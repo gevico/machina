@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use machina_core::address::GPA;
+use machina_hw_core::block::BlockBackend;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
     DtProbeCtx, DtPropKind, DtPropSpec,
@@ -33,9 +34,9 @@ static BINDING: DtBinding = DtBinding {
         },
         DtPropSpec {
             name: "machina,drive",
-            kind: DtPropKind::Str,
+            kind: DtPropKind::U32,
             required: false,
-            description: "Identifier of the backing drive",
+            description: "Index of the backing drive; erased flash if absent",
         },
     ],
     phandle_deps: &[],
@@ -46,7 +47,7 @@ static BINDING: DtBinding = DtBinding {
 struct PFlashDriver;
 
 struct PFlashDt {
-    flash: Arc<PFlashCfi01<MemBackend>>,
+    flash: Arc<PFlashCfi01<Arc<dyn BlockBackend>>>,
 }
 
 fn bus_error(path: String, err: impl std::fmt::Display) -> DtError {
@@ -89,9 +90,22 @@ impl DtDriver for PFlashDriver {
         let num_blocks = u32::try_from(num_blocks)
             .map_err(|_| invalid(path.clone(), "reg", "too many blocks"))?;
 
-        // The drive named by machina,drive is not resolvable by the
-        // framework yet, so the flash is backed by zeroed storage.
-        let backend = MemBackend::new(vec![0; len], false);
+        // Without a drive the flash starts in the erased state of NOR
+        // flash, where every bit reads as one.
+        let backend: Arc<dyn BlockBackend> = match ctx.drive()? {
+            Some(drive) if drive.size() != size => {
+                return Err(invalid(
+                    path,
+                    "machina,drive",
+                    format!(
+                        "drive is {} bytes, flash window is {size}",
+                        drive.size()
+                    ),
+                ));
+            }
+            Some(drive) => drive,
+            None => Arc::new(MemBackend::new(vec![0xff; len], false)),
+        };
         let media = FlashMedia::new(
             backend,
             u32::try_from(sector_len).unwrap_or(u32::MAX),

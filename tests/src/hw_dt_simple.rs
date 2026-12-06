@@ -4,19 +4,28 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use machina_core::address::GPA;
+use machina_core::machine::NetdevOpts;
 use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
+use machina_hw_core::block::BlockBackend;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
-use machina_hw_core::dt::{DriverRegistry, DtBuild, NoBackends};
+use machina_hw_core::chardev::CharFrontend;
+use machina_hw_core::dt::{
+    DriverRegistry, DtBackends, DtBuild, DtError, NoBackends, PowerHandle,
+};
 use machina_hw_firmware::keys;
 use machina_hw_riscv::dt::SifiveTestDt;
 use machina_hw_riscv::sifive_test::ShutdownReason;
+use machina_hw_storage::MemBackend;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 
 const SIMPLE_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/simple_devs.dts");
+
+const FLASH_DRIVE_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/flash_drive.dts");
 
 const PLIC_BASE: u64 = 0x1000_c000;
 const PLIC_PENDING: u64 = 0x1000;
@@ -76,10 +85,19 @@ fn finisher<'a>(build: &'a DtBuild<'_>) -> &'a SifiveTestDt {
 
 /// Runs all three build phases on the fixture and hands the machine to `f`.
 fn with_machine(f: impl FnOnce(&SysBus, &AddressSpace, &DtBuild<'_>)) {
-    let tree = compile_fixture(SIMPLE_DTS);
+    with_backends(SIMPLE_DTS, &NoBackends, f);
+}
+
+/// Like `with_machine`, for the fixture `source` and the given backends.
+fn with_backends(
+    source: &str,
+    backends: &dyn DtBackends,
+    f: impl FnOnce(&SysBus, &AddressSpace, &DtBuild<'_>),
+) {
+    let tree = compile_fixture(source);
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
-    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, backends)
         .expect("probe");
     build.connect_all(&mut sysbus).expect("connect");
     let root = MemoryRegion::container("root", 0x1_0000_0000);
@@ -205,18 +223,112 @@ fn flash_is_mapped_with_the_size_of_its_window() {
 fn flash_ignores_plain_writes_when_unprogrammed() {
     with_machine(|_sysbus, aspace, _build| {
         // Without a program command a data write is not a store: the
-        // device stays in read-array mode and the zeroed backing storage
+        // device stays in read-array mode and the erased backing storage
         // reads back unchanged.
         let word = GPA::new(FLASH_BASE + 0x100);
-        assert_eq!(aspace.read(word, 4), 0);
+        assert_eq!(aspace.read(word, 4), 0xffff_ffff);
         aspace.write(word, 4, 0x1234_5678);
-        assert_eq!(aspace.read(word, 4), 0);
+        assert_eq!(aspace.read(word, 4), 0xffff_ffff);
 
         // The last word of the window is reachable as well.
         let last = GPA::new(FLASH_BASE + FLASH_SIZE - 4);
-        aspace.write(last, 4, 0xffff_ffff);
-        assert_eq!(aspace.read(last, 4), 0);
+        aspace.write(last, 4, 0);
+        assert_eq!(aspace.read(last, 4), 0xffff_ffff);
     });
+}
+
+#[test]
+fn flash_without_a_drive_reads_as_erased() {
+    with_machine(|_sysbus, aspace, _build| {
+        for offset in [0, FLASH_SIZE / 2, FLASH_SIZE - 4] {
+            let word = GPA::new(FLASH_BASE + offset);
+            assert_eq!(aspace.read(word, 4), 0xffff_ffff, "offset {offset:#x}");
+        }
+    });
+}
+
+/// Embedder supplying a single drive whose first, middle and last word
+/// carry marker values.
+struct OneDrive {
+    drive: Arc<MemBackend>,
+}
+
+impl DtBackends for OneDrive {
+    fn drive(&self, index: u32) -> Option<Arc<dyn BlockBackend>> {
+        (index == 0).then(|| Arc::clone(&self.drive) as Arc<dyn BlockBackend>)
+    }
+
+    fn netdev(&self, _index: u32) -> Option<NetdevOpts> {
+        None
+    }
+
+    fn chardev(&self, _path: &str) -> Option<CharFrontend> {
+        None
+    }
+
+    fn power(&self) -> Option<PowerHandle> {
+        None
+    }
+}
+
+fn marked_drive(len: u64) -> Arc<MemBackend> {
+    let mut data = vec![0x3c; usize::try_from(len).expect("drive size")];
+    let last = data.len() - 4;
+    let middle = data.len() / 2;
+    data[..4].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+    data[middle..middle + 4].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+    data[last..].copy_from_slice(&0x3333_3333u32.to_le_bytes());
+    Arc::new(MemBackend::new(data, false))
+}
+
+#[test]
+fn flash_with_a_drive_reads_the_drive_contents() {
+    let backends = OneDrive {
+        drive: marked_drive(FLASH_SIZE),
+    };
+    with_backends(FLASH_DRIVE_DTS, &backends, |_sysbus, aspace, _build| {
+        let at = |offset| aspace.read(GPA::new(FLASH_BASE + offset), 4);
+        assert_eq!(at(0), 0x1111_1111);
+        assert_eq!(at(FLASH_SIZE / 2), 0x2222_2222);
+        assert_eq!(at(FLASH_SIZE - 4), 0x3333_3333);
+        assert_eq!(at(0x100), 0x3c3c_3c3c);
+    });
+}
+
+#[test]
+fn flash_rejects_a_drive_of_the_wrong_size() {
+    let backends = OneDrive {
+        drive: marked_drive(FLASH_SIZE / 2),
+    };
+    let tree = compile_fixture(FLASH_DRIVE_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+    let err =
+        match DtBuild::probe_all(&tree, &registry(), &mut sysbus, &backends) {
+            Ok(_) => panic!("mismatched drive size must be rejected"),
+            Err(err) => err,
+        };
+    assert!(matches!(
+        err,
+        DtError::InvalidProperty { ref prop, .. } if prop == "machina,drive"
+    ));
+    assert!(err.to_string().contains("/soc/flash@4000000"));
+}
+
+#[test]
+fn flash_with_an_unsupplied_drive_names_the_node() {
+    let tree = compile_fixture(FLASH_DRIVE_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+    let err = match DtBuild::probe_all(
+        &tree,
+        &registry(),
+        &mut sysbus,
+        &NoBackends,
+    ) {
+        Ok(_) => panic!("absent drive must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, DtError::MissingBackend { .. }));
+    assert!(err.to_string().contains("/soc/flash@4000000"));
 }
 
 #[test]
