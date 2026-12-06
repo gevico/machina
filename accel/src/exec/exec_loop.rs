@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 
+use super::tb_store::ChainOutcome;
 use super::{ExecEnv, PerCpuState, SharedState, MIN_CODE_BUF_REMAINING};
 use crate::cpu::{ArchExitAction, GuestCpu};
 use crate::ir::context::Context;
@@ -649,8 +650,9 @@ where
 
 /// Patch a goto_tb jump to directly chain src -> dst.
 ///
-/// Lock ordering: always lock src first, then dst, to
-/// prevent deadlocks.
+/// The whole protocol runs under the chaining lock in
+/// [`TbStore::chain`](super::tb_store::TbStore::chain), shared with
+/// `TbStore::invalidate`.
 fn tb_add_jump<B: HostCodeGen>(
     shared: &SharedState<B>,
     per_cpu: &mut PerCpuState,
@@ -658,39 +660,15 @@ fn tb_add_jump<B: HostCodeGen>(
     slot: usize,
     dst: usize,
 ) {
-    let src_tb = shared.tb_store.get(src);
-    let jmp_off = match src_tb.jmp_insn_offset[slot] {
-        Some(off) => off as usize,
-        None => return,
-    };
-
-    let dst_tb = shared.tb_store.get(dst);
-    if dst_tb.invalid.load(Ordering::Acquire)
-        || dst_tb.gen.load(Ordering::Acquire) != shared.tb_store.global_gen()
-    {
-        return;
+    match shared.tb_store.chain(
+        src,
+        slot,
+        dst,
+        shared.code_buf(),
+        &shared.backend,
+    ) {
+        ChainOutcome::Patched => per_cpu.stats.chain_patched += 1,
+        ChainOutcome::Already => per_cpu.stats.chain_already += 1,
+        ChainOutcome::Skipped => {}
     }
-
-    // Lock src TB's jmp state.
-    let mut src_jmp = src_tb.jmp.lock().unwrap();
-
-    if src_jmp.jmp_dest[slot] == Some(dst) {
-        per_cpu.stats.chain_already += 1;
-        return;
-    }
-
-    let abs_dst = shared.tb_store.get(dst).host_offset;
-    shared
-        .backend
-        .patch_jump(shared.code_buf(), jmp_off, abs_dst);
-
-    src_jmp.jmp_dest[slot] = Some(dst);
-    drop(src_jmp);
-
-    // Lock dst TB's jmp state to add incoming edge.
-    let dst_tb = shared.tb_store.get(dst);
-    let mut dst_jmp = dst_tb.jmp.lock().unwrap();
-    dst_jmp.jmp_list.push((src, slot));
-
-    per_cpu.stats.chain_patched += 1;
 }

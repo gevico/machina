@@ -40,6 +40,24 @@ pub struct TbStore {
     /// the generation at which it was created; a mismatch
     /// means the TB is stale.
     global_gen: AtomicUsize,
+    /// Serializes every change to chaining state: the generation
+    /// check of a destination TB, the edge lists, and the patching
+    /// of the branch instruction.  Held across all of them so that
+    /// `chain` and `invalidate` cannot interleave.  The per-TB
+    /// `jmp` mutexes are leaf locks taken one at a time under it.
+    chain_lock: Mutex<()>,
+}
+
+/// Result of [`TbStore::chain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainOutcome {
+    /// The branch was patched and the edge registered.
+    Patched,
+    /// The branch already targets the destination.
+    Already,
+    /// Nothing was done: the source has no such slot or the
+    /// destination is no longer valid.
+    Skipped,
 }
 
 // SAFETY:
@@ -67,7 +85,68 @@ impl TbStore {
             code_pages: cp,
             page_heads: Mutex::new(vec![None; CODE_REFCOUNT_PAGES]),
             global_gen: AtomicUsize::new(1),
+            chain_lock: Mutex::new(()),
         }
+    }
+
+    /// Chain the `slot` exit of TB `src` directly to TB `dst`.
+    ///
+    /// The destination generation check, the incoming-edge
+    /// registration and the branch patch all run under
+    /// `chain_lock`.  `patch_jump` goes through
+    /// `CodeBuffer::patch_scope`, which finishes the instruction
+    /// cache maintenance for the patched range before it returns,
+    /// so the lock is released only after the new instruction word
+    /// is visible to instruction fetch.
+    ///
+    /// A vCPU that is executing the branch concurrently sees either
+    /// the old word or the new one.  Both are safe: the old word
+    /// targets the reset stub or the previous destination, and an
+    /// invalidated TB's code is only reused after every vCPU has
+    /// stopped at a buffer flush, so the old target still holds
+    /// valid code until then.
+    pub fn chain<B: HostCodeGen>(
+        &self,
+        src: usize,
+        slot: usize,
+        dst: usize,
+        code_buf: &CodeBuffer,
+        backend: &B,
+    ) -> ChainOutcome {
+        let src_tb = self.get(src);
+        let jmp_off = match src_tb.jmp_insn_offset[slot] {
+            Some(off) => off as usize,
+            None => return ChainOutcome::Skipped,
+        };
+        let dst_tb = self.get(dst);
+
+        let _chain = self.chain_lock.lock().unwrap();
+        if dst_tb.invalid.load(Ordering::Acquire)
+            || dst_tb.gen.load(Ordering::Acquire) != self.global_gen()
+        {
+            return ChainOutcome::Skipped;
+        }
+        let old = {
+            let mut src_jmp = src_tb.jmp.lock().unwrap();
+            if src_jmp.jmp_dest[slot] == Some(dst) {
+                return ChainOutcome::Already;
+            }
+            src_jmp.jmp_dest[slot].replace(dst)
+        };
+        if let Some(old) = old {
+            // Re-chaining to a new destination: drop the stale
+            // incoming edge so a later invalidate of `old` does not
+            // reset the new branch.
+            self.get(old)
+                .jmp
+                .lock()
+                .unwrap()
+                .jmp_list
+                .retain(|&(s, n)| !(s == src && n == slot));
+        }
+        dst_tb.jmp.lock().unwrap().jmp_list.push((src, slot));
+        backend.patch_jump(code_buf, jmp_off, dst_tb.host_offset);
+        ChainOutcome::Patched
     }
 
     /// Allocate a new TB. Must be called under translate_lock.
@@ -168,46 +247,47 @@ impl TbStore {
         backend: &B,
     ) {
         let tb = self.get(tb_idx);
-        tb.invalid.store(true, Ordering::Release);
+
+        // Marking the TB invalid, resetting every branch into it and
+        // removing its outgoing edges form one critical section under
+        // `chain_lock`, the same lock `chain` holds across its
+        // generation check and its patch.  A concurrent `chain` thus
+        // either completes first and is undone here, or sees the TB
+        // invalid and does nothing.  Each reset is patched, with its
+        // instruction cache maintenance, before the lock is released.
+        {
+            let _chain = self.chain_lock.lock().unwrap();
+            tb.invalid.store(true, Ordering::Release);
+
+            // 1. Unlink incoming edges.
+            let jmp_list = {
+                let mut jmp = tb.jmp.lock().unwrap();
+                std::mem::take(&mut jmp.jmp_list)
+            };
+            for (src, slot) in jmp_list {
+                let src_tb = self.get(src);
+                Self::reset_jump(src_tb, code_buf, backend, slot);
+                src_tb.jmp.lock().unwrap().jmp_dest[slot] = None;
+            }
+
+            // 2. Unlink outgoing edges.
+            for slot in 0..2 {
+                let dst = tb.jmp.lock().unwrap().jmp_dest[slot].take();
+                if let Some(dst) = dst {
+                    self.get(dst)
+                        .jmp
+                        .lock()
+                        .unwrap()
+                        .jmp_list
+                        .retain(|&(s, n)| !(s == tb_idx && n == slot));
+                }
+            }
+        }
 
         // Decrement code-page refcount for the invalidated TB.
         self.dec_code_page(tb.phys_pc >> 12);
         // Unlink from per-page list.
         self.unlink_page(tb.phys_pc >> 12, tb_idx);
-
-        // 1. Unlink incoming edges.
-        let jmp_list = {
-            let mut jmp = tb.jmp.lock().unwrap();
-            std::mem::take(&mut jmp.jmp_list)
-        };
-        for (src, slot) in jmp_list {
-            Self::reset_jump(self.get(src), code_buf, backend, slot);
-            let src_tb = self.get(src);
-            let mut src_jmp = src_tb.jmp.lock().unwrap();
-            src_jmp.jmp_dest[slot] = None;
-        }
-
-        // 2. Unlink outgoing edges.
-        let outgoing = {
-            let mut jmp = tb.jmp.lock().unwrap();
-            let mut out = [(0usize, 0usize); 2];
-            let mut count = 0;
-            for slot in 0..2 {
-                if let Some(dst) = jmp.jmp_dest[slot].take() {
-                    out[count] = (slot, dst);
-                    count += 1;
-                }
-            }
-            (out, count)
-        };
-        let (out, count) = outgoing;
-        for &(_slot, dst) in out.iter().take(count) {
-            let dst_tb = self.get(dst);
-            let mut dst_jmp = dst_tb.jmp.lock().unwrap();
-            dst_jmp
-                .jmp_list
-                .retain(|&(s, n)| !(s == tb_idx && n == _slot));
-        }
 
         // 3. Remove from hash chain.
         let pc = tb.pc;
