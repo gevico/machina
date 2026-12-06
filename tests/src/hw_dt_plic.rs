@@ -208,11 +208,11 @@ fn uart_interrupt_reaches_hart_through_plic_context() {
 #[test]
 fn plic_context_of_a_disabled_hart_gets_an_empty_sink() {
     let tree = compile_fixture(PLIC_CPU_DTS);
-    let hart1 = tree.node_by_path("/cpus/cpu@1").expect("hart 1 node");
+    let hart0 = tree.node_by_path("/cpus/cpu@0").expect("hart 0 node");
     let mut disabled = tree;
     disabled
-        .set_prop(hart1, "status", PropValue::Str(String::from("disabled")))
-        .expect("disable hart 1");
+        .set_prop(hart0, "status", PropValue::Str(String::from("disabled")))
+        .expect("disable hart 0");
     let mut sysbus = SysBus::new("sysbus0");
     let build = DtBuild::probe_all(
         &disabled,
@@ -227,4 +227,26 @@ fn plic_context_of_a_disabled_hart_gets_an_empty_sink() {
     build
         .connect_all(&mut sysbus)
         .expect("a disabled hart must not fail the build");
+    let mut aspace =
+        AddressSpace::new(MemoryRegion::container("root", 0x1_0000_0000));
+    build
+        .post_build_all(&mut sysbus, &mut aspace)
+        .expect("post-build");
+    let mip1 = hart_mip(&build, 1);
+
+    // Source 10 is enabled on context 0, which belongs to the disabled
+    // hart, and on context 2, the machine context of hart 1.
+    aspace.write(GPA::new(PLIC_CPU_BASE + PLIC_PRIORITY + 4 * 10), 4, 1);
+    aspace.write(GPA::new(PLIC_CPU_BASE + PLIC_ENABLE), 4, 1 << 10);
+    aspace.write(GPA::new(PLIC_CPU_BASE + PLIC_ENABLE + 2 * 0x80), 4, 1 << 10);
+
+    // Raising the source drives the empty sink of context 0 and
+    // reaches hart 1 through context 2.
+    aspace.write(GPA::new(UART_BASE + UART_IER), 1, IER_THR_EMPTY);
+    assert_eq!(mip1.load(Ordering::SeqCst), MIP_MEIP);
+
+    // Context 2 keeps its number: it is the one that claims the source.
+    let claim = GPA::new(PLIC_CPU_BASE + PLIC_CONTEXT + 2 * 0x1000 + 4);
+    assert_eq!(aspace.read(claim, 4), 10);
+    assert_eq!(mip1.load(Ordering::SeqCst), 0);
 }

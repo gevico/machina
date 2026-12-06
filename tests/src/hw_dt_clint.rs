@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use machina_core::address::GPA;
-use machina_dt::{compile, DeviceTree, DtsInput};
+use machina_dt::{compile, DeviceTree, DtsInput, PropValue};
 use machina_hw_core::bus::SysBus;
 use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
 use machina_hw_riscv::dt::RiscvHartDt;
@@ -93,6 +93,49 @@ fn clint_drives_software_and_timer_bits_of_each_hart() {
     aspace.write(cmp1, 8, mtime.saturating_sub(1));
     assert_eq!(mip1.load(Ordering::SeqCst), MIP_MTIP);
     assert_eq!(mip0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn clint_pair_of_a_disabled_hart_gets_an_empty_sink() {
+    let mut tree = compile_fixture(CLINT_CPU_DTS);
+    let hart0 = tree.node_by_path("/cpus/cpu@0").expect("hart 0 node");
+    tree.set_prop(hart0, "status", PropValue::Str(String::from("disabled")))
+        .expect("disable hart 0");
+    let mut sysbus = SysBus::new("sysbus0");
+    let build =
+        DtBuild::probe_all(&tree, &registry(), &mut sysbus, &NoBackends)
+            .expect("probe");
+    build
+        .connect_all(&mut sysbus)
+        .expect("a disabled hart must not fail the build");
+    let mut aspace =
+        AddressSpace::new(MemoryRegion::container("root", 0x1_0000_0000));
+    build
+        .post_build_all(&mut sysbus, &mut aspace)
+        .expect("post-build");
+    let mip1 = hart_mip(&build, 1);
+
+    // The software and timer outputs of hart 0 reach nothing, and must
+    // not disturb hart 1.
+    aspace.write(GPA::new(CLINT_BASE + MSIP_BASE), 4, 1);
+    let mtime = aspace.read(GPA::new(CLINT_BASE + MTIME_OFFSET), 8);
+    aspace.write(
+        GPA::new(CLINT_BASE + MTIMECMP_BASE),
+        8,
+        mtime.saturating_sub(1),
+    );
+    assert_eq!(mip1.load(Ordering::SeqCst), 0);
+
+    // Hart 1 keeps its position, the second pair of the node.
+    aspace.write(GPA::new(CLINT_BASE + MSIP_BASE + 4), 4, 1);
+    assert_eq!(mip1.load(Ordering::SeqCst), MIP_MSIP);
+    aspace.write(GPA::new(CLINT_BASE + MSIP_BASE + 4), 4, 0);
+    aspace.write(
+        GPA::new(CLINT_BASE + MTIMECMP_BASE + 8),
+        8,
+        mtime.saturating_sub(1),
+    );
+    assert_eq!(mip1.load(Ordering::SeqCst), MIP_MTIP);
 }
 
 #[test]

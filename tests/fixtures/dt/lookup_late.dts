@@ -1,0 +1,16 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    blind {
+        compatible = "test,lookup-blind";
+        peer = <&late>;
+    };
+
+    late: late {
+        compatible = "test,lookup-src";
+        value = <1>;
+    };
+};
