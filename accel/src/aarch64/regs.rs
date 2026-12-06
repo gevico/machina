@@ -51,4 +51,7 @@ pub const FP: u8 = X29;
 pub const LR: u8 = X30;
 /// Role: scratch vector register for general-to-vector round
 /// trips, e.g. the FMOV/CNT/ADDV population-count sequence.
-pub const VTMP0: u8 = 0;
+/// V0 is reserved for floating-point arguments and return
+/// values in the AArch64 procedure call standard, so the
+/// scratch role uses V31 instead, which carries no such role.
+pub const VTMP0: u8 = 31;

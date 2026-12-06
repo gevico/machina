@@ -2529,53 +2529,23 @@ fn test_dmb_isb() {
 #[test]
 fn test_fmov_scalar() {
     // fmov x0, d1 / fmov x3, d4 / fmov x30, d0
-    assert_eq!(
-        word(|b| emitter::fmov_d_to_x(b, regs::X0, regs::VTMP0 + 1)),
-        0x9e66_0020
-    );
-    assert_eq!(
-        word(|b| emitter::fmov_d_to_x(b, regs::X3, regs::VTMP0 + 4)),
-        0x9e66_0083
-    );
-    assert_eq!(
-        word(|b| emitter::fmov_d_to_x(b, regs::X30, regs::VTMP0)),
-        0x9e66_001e
-    );
+    assert_eq!(word(|b| emitter::fmov_d_to_x(b, regs::X0, 1)), 0x9e66_0020);
+    assert_eq!(word(|b| emitter::fmov_d_to_x(b, regs::X3, 4)), 0x9e66_0083);
+    assert_eq!(word(|b| emitter::fmov_d_to_x(b, regs::X30, 0)), 0x9e66_001e);
     // fmov d0, x1 / fmov d5, x6 / fmov d0, x30
-    assert_eq!(
-        word(|b| emitter::fmov_x_to_d(b, regs::VTMP0, regs::X1)),
-        0x9e67_0020
-    );
-    assert_eq!(
-        word(|b| emitter::fmov_x_to_d(b, regs::VTMP0 + 5, regs::X6)),
-        0x9e67_00c5
-    );
-    assert_eq!(
-        word(|b| emitter::fmov_x_to_d(b, regs::VTMP0, regs::X30)),
-        0x9e67_03c0
-    );
+    assert_eq!(word(|b| emitter::fmov_x_to_d(b, 0, regs::X1)), 0x9e67_0020);
+    assert_eq!(word(|b| emitter::fmov_x_to_d(b, 5, regs::X6)), 0x9e67_00c5);
+    assert_eq!(word(|b| emitter::fmov_x_to_d(b, 0, regs::X30)), 0x9e67_03c0);
 }
 
 #[test]
 fn test_cnt_addv() {
     // cnt v0.8b, v1.8b / cnt v2.8b, v3.8b
-    assert_eq!(
-        word(|b| emitter::cnt_8b(b, regs::VTMP0, regs::VTMP0 + 1)),
-        0x0e20_5820
-    );
-    assert_eq!(
-        word(|b| emitter::cnt_8b(b, regs::VTMP0 + 2, regs::VTMP0 + 3)),
-        0x0e20_5862
-    );
+    assert_eq!(word(|b| emitter::cnt_8b(b, 0, 1)), 0x0e20_5820);
+    assert_eq!(word(|b| emitter::cnt_8b(b, 2, 3)), 0x0e20_5862);
     // addv b0, v1.8b / addv b2, v3.8b
-    assert_eq!(
-        word(|b| emitter::addv_b(b, regs::VTMP0, regs::VTMP0 + 1)),
-        0x0e31_b820
-    );
-    assert_eq!(
-        word(|b| emitter::addv_b(b, regs::VTMP0 + 2, regs::VTMP0 + 3)),
-        0x0e31_b862
-    );
+    assert_eq!(word(|b| emitter::addv_b(b, 0, 1)), 0x0e31_b820);
+    assert_eq!(word(|b| emitter::addv_b(b, 2, 3)), 0x0e31_b862);
 }
 
 #[test]
@@ -2583,14 +2553,14 @@ fn test_ldr_d_str_d() {
     // ldr d0, [x1] at offset 0
     assert_eq!(
         word(|b| {
-            assert!(emitter::ldr_d(b, regs::VTMP0, regs::X1, 0));
+            assert!(emitter::ldr_d(b, 0, regs::X1, 0));
         }),
         0xfd40_0020
     );
     // str d0, [x1] at offset 0
     assert_eq!(
         word(|b| {
-            assert!(emitter::str_d(b, regs::VTMP0, regs::X1, 0));
+            assert!(emitter::str_d(b, 0, regs::X1, 0));
         }),
         0xfd00_0020
     );
@@ -2598,14 +2568,14 @@ fn test_ldr_d_str_d() {
     // offset (imm12 == 0xfff).
     assert_eq!(
         word(|b| {
-            assert!(emitter::ldr_d(b, regs::VTMP0 + 4, regs::X5, 32760));
+            assert!(emitter::ldr_d(b, 4, regs::X5, 32760));
         }),
         0xfd7f_fca4
     );
     // str d4, [x5, #32760]: same maximum offset.
     assert_eq!(
         word(|b| {
-            assert!(emitter::str_d(b, regs::VTMP0 + 4, regs::X5, 32760));
+            assert!(emitter::str_d(b, 4, regs::X5, 32760));
         }),
         0xfd3f_fca4
     );
@@ -2615,24 +2585,25 @@ fn test_ldr_d_str_d() {
 fn test_ldr_d_str_d_unencodable() {
     let mut buf = CodeBuffer::new(4096).unwrap();
     // Not a multiple of the 64-bit access width.
-    assert!(!emitter::ldr_d(&mut buf, regs::VTMP0, regs::X1, 4));
+    assert!(!emitter::ldr_d(&mut buf, 0, regs::X1, 4));
     // One past the maximum 12-bit scaled offset (32760 + 8).
-    assert!(!emitter::str_d(&mut buf, regs::VTMP0, regs::X1, 32768));
+    assert!(!emitter::str_d(&mut buf, 0, regs::X1, 32768));
     assert_eq!(buf.offset(), 0);
 }
 
 #[test]
 fn test_ctpop_sequence() {
-    // The CtPop backend sequence for a 64-bit value in x1:
-    //   fmov d0, x1
-    //   cnt v0.8b, v0.8b
-    //   addv b0, v0.8b
-    //   fmov x1, d0
+    // The CtPop backend sequence for a 64-bit value in x1,
+    // using VTMP0 (v31) as the scratch vector register:
+    //   fmov d31, x1
+    //   cnt v31.8b, v31.8b
+    //   addv b31, v31.8b
+    //   fmov x1, d31
     let ws = words(|b| {
         emitter::fmov_x_to_d(b, regs::VTMP0, regs::X1);
         emitter::cnt_8b(b, regs::VTMP0, regs::VTMP0);
         emitter::addv_b(b, regs::VTMP0, regs::VTMP0);
         emitter::fmov_d_to_x(b, regs::X1, regs::VTMP0);
     });
-    assert_eq!(ws, [0x9e67_0020, 0x0e20_5800, 0x0e31_b800, 0x9e66_0001]);
+    assert_eq!(ws, [0x9e67_003f, 0x0e20_5bff, 0x0e31_bbff, 0x9e66_03e1]);
 }
