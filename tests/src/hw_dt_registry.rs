@@ -3,6 +3,7 @@
 use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
+use machina_dt::PropValue;
 use machina_hw_core::dt::validate;
 use machina_hw_core::dt::DriverRegistry;
 use machina_hw_core::dt::DtBinding;
@@ -234,4 +235,20 @@ fn validate_rejects_bool_with_value() {
         err,
         DtError::InvalidProperty { prop, .. } if prop == "flag"
     ));
+}
+
+#[test]
+fn validate_rejects_unterminated_string_list() {
+    let mut tree = compile_registry();
+    let node = tree.node_by_path("/strs@6000").expect("strs node");
+    tree.set_prop(node, "names", PropValue::Bytes(b"alpha\0beta".to_vec()))
+        .expect("break names");
+
+    let err = validate(&CHECK_BINDING, &tree, node)
+        .expect_err("unterminated string list must fail");
+    assert!(matches!(
+        err,
+        DtError::InvalidProperty { ref prop, .. } if prop == "names"
+    ));
+    assert!(err.to_string().contains("/strs@6000"));
 }

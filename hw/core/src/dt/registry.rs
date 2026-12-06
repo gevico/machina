@@ -142,9 +142,9 @@ fn check_prop(
                 )));
             }
             if spec.kind == DtPropKind::Phandle {
-                // Length was checked above, so the conversion holds.
-                let bytes: [u8; 4] = value.try_into().unwrap_or([0u8; 4]);
-                let handle = u32::from_be_bytes(bytes);
+                let handle = u32::from_be_bytes([
+                    value[0], value[1], value[2], value[3],
+                ]);
                 if tree.node_by_phandle(handle).is_none() {
                     return Err(invalid(format!(
                         "phandle {handle:#x} does not resolve"
@@ -153,17 +153,17 @@ fn check_prop(
             }
         }
         DtPropKind::Str | DtPropKind::Strs => {
-            let text = std::str::from_utf8(value)
+            std::str::from_utf8(value)
                 .map_err(|err| invalid(format!("not valid UTF-8: {err}")))?;
-            if spec.kind == DtPropKind::Str {
-                if !value.ends_with(b"\0") {
-                    return Err(invalid("string is not NUL-terminated".into()));
-                }
-                if text.trim_end_matches('\0').contains('\0') {
-                    return Err(invalid(
-                        "expected a single NUL-terminated string".into(),
-                    ));
-                }
+            if !value.ends_with(b"\0") {
+                return Err(invalid("string is not NUL-terminated".into()));
+            }
+            if spec.kind == DtPropKind::Str
+                && value[..value.len() - 1].contains(&0)
+            {
+                return Err(invalid(
+                    "expected a single NUL-terminated string".into(),
+                ));
             }
         }
         DtPropKind::Bool => {
