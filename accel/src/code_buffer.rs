@@ -21,23 +21,23 @@ const DEFAULT_CODE_BUF_SIZE: usize = 16 * 1024 * 1024;
 /// this amount.  Matches QEMU's HIGHWATER concept.
 const HIGHWATER_MARGIN: usize = 1024;
 
+/// The code buffer passed its highwater mark during emission.
+#[derive(Debug)]
+pub struct BufferFull;
+
 /// JIT code buffer backed by OS-managed executable memory.
 ///
 /// Manages a region of memory for writing and executing
 /// generated host code.  Includes a *highwater* check:
 /// when the write cursor passes `size - HIGHWATER_MARGIN`,
-/// the current translation is aborted via longjmp and
-/// retried with fewer guest instructions (QEMU's
-/// `tcg_raise_tb_overflow` equivalent).
+/// [`CodeBuffer::check_highwater`] reports [`BufferFull`]
+/// and the translation is retried with fewer guest
+/// instructions (QEMU's `tcg_raise_tb_overflow`
+/// equivalent).
 pub struct CodeBuffer {
     ptr: *mut u8,
     size: usize,
     offset: usize,
-    /// Pointer to a `JmpBuf` set by the execution loop.
-    /// Non-null only during active translation.  When
-    /// the highwater mark is exceeded, we longjmp here
-    /// with value -2.
-    pub(crate) jmp_trans: *mut u8,
 }
 
 // SAFETY: CodeBuffer owns its memory exclusively.
@@ -65,7 +65,6 @@ impl CodeBuffer {
             ptr,
             size,
             offset: 0,
-            jmp_trans: ptr::null_mut(),
         })
     }
 
@@ -190,41 +189,17 @@ impl CodeBuffer {
         }
     }
 
-    /// Close write scopes abandoned by a longjmp that
-    /// skipped their exit hooks: end the write phase over
-    /// the bytes emitted so far and reset the depth to zero.
-    pub fn abort_write_scopes(&self) {
-        let open = WRITE_DEPTH.with(|d| {
-            let depth = d.get() > 0;
-            d.set(0);
-            depth
-        });
-        if open {
-            WRITE_RANGE.with(|r| {
-                let (ulo, uhi) = r.get();
-                let hi = uhi.max(self.offset());
-                // ptr_at bounds-checks ulo; hi <= size
-                // because every recorded offset was
-                // bounds-checked.
-                plat::jit_write_end(self.ptr_at(ulo), hi - ulo);
-            });
-        }
-    }
-
     /// Check whether the write cursor has passed the
     /// highwater mark.  Called after emitting each guest
-    /// instruction's host code.  If exceeded and
-    /// `jmp_trans` is set, longjmps back to tb_gen_code
-    /// which retries with fewer instructions.
+    /// instruction's host code.  Returns [`BufferFull`] when
+    /// exceeded so that tb_gen_code can retry with fewer
+    /// instructions.
     #[inline]
-    pub fn check_highwater(&self) {
-        if self.offset + HIGHWATER_MARGIN > self.size
-            && !self.jmp_trans.is_null()
-        {
-            // SAFETY: jmp_trans was set by the exec loop's
-            // do_setjmp call and the frame is still live.
-            unsafe { plat::do_longjmp(self.jmp_trans as *mut plat::JmpBuf, -2) }
+    pub fn check_highwater(&self) -> Result<(), BufferFull> {
+        if self.offset + HIGHWATER_MARGIN > self.size {
+            return Err(BufferFull);
         }
+        Ok(())
     }
 
     // -- Emit methods --

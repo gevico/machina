@@ -1,9 +1,23 @@
-use crate::code_buffer::CodeBuffer;
+use crate::code_buffer::{BufferFull, CodeBuffer};
 use crate::ir::Context;
 use crate::liveness::liveness_analysis;
 use crate::optimize::optimize;
 use crate::regalloc::regalloc_and_codegen;
 use crate::HostCodeGen;
+
+/// Reasons a translation can fail.
+#[derive(Debug)]
+pub enum TranslateError {
+    /// The code buffer passed its highwater mark; the bytes
+    /// emitted so far must be discarded by the caller.
+    BufferFull,
+}
+
+impl From<BufferFull> for TranslateError {
+    fn from(_: BufferFull) -> Self {
+        Self::BufferFull
+    }
+}
 
 /// Full translation pipeline: optimize → liveness → regalloc+codegen.
 /// Returns the offset where TB code starts in the buffer.
@@ -11,12 +25,12 @@ pub fn translate(
     ctx: &mut Context,
     backend: &impl HostCodeGen,
     buf: &mut CodeBuffer,
-) -> usize {
+) -> Result<usize, TranslateError> {
     optimize(ctx);
     liveness_analysis(ctx);
     let tb_start = buf.offset();
-    buf.write_scope(|buf| regalloc_and_codegen(ctx, backend, buf));
-    tb_start
+    buf.write_scope(|buf| regalloc_and_codegen(ctx, backend, buf))?;
+    Ok(tb_start)
 }
 
 /// Translate and execute a TB.
@@ -31,7 +45,7 @@ pub unsafe fn translate_and_execute(
     env: *mut u8,
 ) -> usize {
     // Code emission happens inside a write scope.
-    let tb_start = translate(ctx, backend, buf);
+    let tb_start = translate(ctx, backend, buf).expect("code buffer too small");
 
     // Prologue signature (host JIT ABI):
     //   fn(env: *mut u8, tb_ptr: *const u8) -> usize

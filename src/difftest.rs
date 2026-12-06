@@ -653,8 +653,18 @@ fn tb_gen_single<B: HostCodeGen>(
     shared.backend.clear_goto_tb_offsets();
 
     let code_buf_mut = unsafe { shared.code_buf_mut() };
-    let host_offset =
-        translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut);
+    let saved_offset = code_buf_mut.offset();
+    let Ok(host_offset) =
+        translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut)
+    else {
+        // Buffer full: drop the unpublished TB and its bytes.
+        unsafe {
+            code_buf_mut.set_offset(saved_offset);
+            let tb = shared.tb_store.get_mut(tb_idx);
+            tb.invalid.store(true, Ordering::Release);
+        }
+        return None;
+    };
     let host_size = shared.code_buf().offset() - host_offset;
 
     unsafe {
