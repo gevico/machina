@@ -11,6 +11,13 @@ fn word(f: impl FnOnce(&mut CodeBuffer)) -> u32 {
     buf.read_u32(0)
 }
 
+fn words(f: impl FnOnce(&mut CodeBuffer)) -> Vec<u32> {
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    f(&mut buf);
+    let n = buf.offset() / 4;
+    (0..n).map(|i| buf.read_u32(i * 4)).collect()
+}
+
 #[test]
 fn test_add_reg() {
     // add x0, x1, x2
@@ -505,4 +512,34 @@ fn test_cond_invert() {
     assert_eq!(emitter::Cond::Gt.invert(), emitter::Cond::Le);
     assert_eq!(emitter::Cond::Le.invert(), emitter::Cond::Gt);
     assert_eq!(emitter::Cond::Al.invert(), emitter::Cond::Al);
+}
+
+#[test]
+fn test_mov_imm() {
+    // Expected words from clang; see `.wp-logs/t33.s`.
+    let cases: &[(bool, u64, &[u32])] = &[
+        (true, 0, &[0xd280_0000]),
+        (true, 1, &[0xd280_0020]),
+        (true, 0xffff, &[0xd29f_ffe0]),
+        (true, 0x1_0000, &[0xd2a0_0020]),
+        (true, u64::MAX, &[0x9280_0000]),
+        (true, 0xffff_ffff_ffff_0000, &[0x929f_ffe0]),
+        (true, 0x5555_5555_5555_5555, &[0xb200_f3e0]),
+        (
+            true,
+            0x1234_5678_9abc_def0,
+            &[0xd29b_de00, 0xf2b3_5780, 0xf2ca_cf00, 0xf2e2_4680],
+        ),
+        (true, 0xffff_1234_ffff_5678, &[0x9295_30e0, 0xf2c2_4680]),
+        (true, 0x0000_ffff_0000_1234, &[0xd282_4680, 0xf2df_ffe0]),
+        (false, 0xffff_fffe, &[0x1280_0020]),
+        (false, 0x1234_5678, &[0x528a_cf00, 0x72a2_4680]),
+    ];
+    for &(sf, value, expected) in cases {
+        let got = words(|b| {
+            let n = emitter::mov_imm(b, sf, regs::X0, value);
+            assert_eq!(n, expected.len(), "mov_imm count for {value:#x}");
+        });
+        assert_eq!(got, expected, "mov_imm words for {value:#x}");
+    }
 }

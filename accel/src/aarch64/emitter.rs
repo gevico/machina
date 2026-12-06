@@ -423,3 +423,152 @@ pub fn ands_imm(
 pub fn tst_imm(buf: &mut CodeBuffer, sf: bool, rn: u8, value: u64) -> bool {
     emit_logical_imm(buf, sf, 3, 31, rn, value)
 }
+
+/// MOVZ/MOVN/MOVK wide-immediate encoding, validated against
+/// clang.  `opc` is the 2-bit field at bits [30:29]: MOVN = 0,
+/// MOVZ = 2, MOVK = 3.  `shift` is the halfword shift, a multiple
+/// of 16 within the width's range; `hw` below is `shift / 16`.
+fn wide_imm_word(sf: bool, opc: u32, rd: u8, imm16: u16, shift: u32) -> u32 {
+    if sf {
+        debug_assert!(matches!(shift, 0 | 16 | 32 | 48));
+    } else {
+        debug_assert!(matches!(shift, 0 | 16));
+    }
+    let mut word = 0x25u32 << 23;
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= (opc & 3) << 29;
+    word |= (shift / 16) << 21;
+    word |= u32::from(imm16) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// MOVZ (wide immediate) `rd, #imm16, lsl #(shift / 16)`.
+pub fn movz(buf: &mut CodeBuffer, sf: bool, rd: u8, imm16: u16, shift: u32) {
+    buf.emit_u32(wide_imm_word(sf, 2, rd, imm16, shift));
+}
+
+/// MOVN (wide immediate) `rd, #imm16, lsl #(shift / 16)`.
+pub fn movn(buf: &mut CodeBuffer, sf: bool, rd: u8, imm16: u16, shift: u32) {
+    buf.emit_u32(wide_imm_word(sf, 0, rd, imm16, shift));
+}
+
+/// MOVK (wide immediate) `rd, #imm16, lsl #(shift / 16)`.
+pub fn movk(buf: &mut CodeBuffer, sf: bool, rd: u8, imm16: u16, shift: u32) {
+    buf.emit_u32(wide_imm_word(sf, 3, rd, imm16, shift));
+}
+
+/// Materialise `value` in `rd` using the fewest instructions and
+/// return how many were emitted.  A 32-bit (`!sf`) value is masked
+/// to 32 bits and built from two halfwords.
+///
+/// Tries, in order:
+/// a. at most one non-zero halfword -> one MOVZ (value 0 becomes
+///    `movz rd, #0`);
+/// b. else at most one non-zero halfword of `!value` -> one MOVN;
+/// c. else a logical-immediate encoding exists ->
+///    `orr rd, xzr, #value`;
+/// d. else seed with MOVN when 0xffff halfwords dominate, else
+///    MOVZ, then MOVK the remaining halfwords.
+pub fn mov_imm(buf: &mut CodeBuffer, sf: bool, rd: u8, value: u64) -> usize {
+    let width = if sf { u64::MAX } else { 0xffff_ffff };
+    let value = value & width;
+    let n_hw = if sf { 4 } else { 2 };
+    let hw = [
+        value as u16,
+        (value >> 16) as u16,
+        (value >> 32) as u16,
+        (value >> 48) as u16,
+    ];
+
+    // (a) At most one non-zero halfword: a single MOVZ.
+    let mut nz = 0;
+    let mut nz_idx = 0;
+    for (i, &h) in hw.iter().enumerate().take(n_hw) {
+        if h != 0 {
+            nz += 1;
+            nz_idx = i;
+        }
+    }
+    if nz <= 1 {
+        let imm16 = if nz == 1 { hw[nz_idx] } else { 0 };
+        movz(buf, sf, rd, imm16, (nz_idx as u32) * 16);
+        return 1;
+    }
+
+    // (b) At most one non-zero halfword of !value: a single MOVN.
+    let not_value = !value & width;
+    let not_hw = [
+        not_value as u16,
+        (not_value >> 16) as u16,
+        (not_value >> 32) as u16,
+        (not_value >> 48) as u16,
+    ];
+    let mut nnz = 0;
+    let mut nnz_idx = 0;
+    let mut nnz_imm = 0;
+    for (i, &h) in not_hw.iter().enumerate().take(n_hw) {
+        if h != 0 {
+            nnz += 1;
+            nnz_idx = i;
+            nnz_imm = h;
+        }
+    }
+    if nnz <= 1 {
+        movn(buf, sf, rd, nnz_imm, (nnz_idx as u32) * 16);
+        return 1;
+    }
+
+    // (c) Logical immediate: a single ORR from XZR/WZR.
+    if orr_imm(buf, sf, rd, 31, value) {
+        return 1;
+    }
+
+    // (d) Mixed pattern.  Count 0xffff ("ones") and 0 ("zeros")
+    // halfwords to choose the seed instruction.
+    let mut ones = 0;
+    let mut zeros = 0;
+    for &h in hw.iter().take(n_hw) {
+        if h == 0xffff {
+            ones += 1;
+        } else if h == 0 {
+            zeros += 1;
+        }
+    }
+
+    let mut count = 0;
+    if ones > zeros {
+        // MOVN seed: first halfword that is not 0xffff, inverted.
+        let seed = hw
+            .iter()
+            .take(n_hw)
+            .position(|&h| h != 0xffff)
+            .expect("a non-0xffff halfword must exist");
+        movn(buf, sf, rd, !hw[seed], (seed as u32) * 16);
+        count += 1;
+        for (i, &h) in hw.iter().enumerate().take(n_hw) {
+            if i != seed && h != 0xffff {
+                movk(buf, sf, rd, h, (i as u32) * 16);
+                count += 1;
+            }
+        }
+    } else {
+        // MOVZ seed: first non-zero halfword.
+        let seed = hw
+            .iter()
+            .take(n_hw)
+            .position(|&h| h != 0)
+            .expect("a non-zero halfword must exist");
+        movz(buf, sf, rd, hw[seed], (seed as u32) * 16);
+        count += 1;
+        for (i, &h) in hw.iter().enumerate().take(n_hw) {
+            if i != seed && h != 0 {
+                movk(buf, sf, rd, h, (i as u32) * 16);
+                count += 1;
+            }
+        }
+    }
+    count
+}
