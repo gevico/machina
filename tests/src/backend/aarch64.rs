@@ -57,6 +57,19 @@ fn test_sub_reg() {
 }
 
 #[test]
+fn test_neg() {
+    // neg x0, x1 / neg w2, w3, from .wp-logs/neg_uxtw.s
+    assert_eq!(
+        word(|b| emitter::neg(b, true, regs::X0, regs::X1)),
+        0xcb01_03e0
+    );
+    assert_eq!(
+        word(|b| emitter::neg(b, false, regs::X2, regs::X3)),
+        0x4b03_03e2
+    );
+}
+
+#[test]
 fn test_adds_reg() {
     // adds x0, x1, x2
     assert_eq!(
@@ -1334,6 +1347,8 @@ fn test_sxt_uxt() {
     assert_eq!(word(|b| emitter::uxtb(b, regs::X0, regs::X1)), 0x5300_1c20);
     // uxth w0, w1
     assert_eq!(word(|b| emitter::uxth(b, regs::X0, regs::X1)), 0x5300_3c20);
+    // uxtw x0, w1
+    assert_eq!(word(|b| emitter::uxtw(b, regs::X0, regs::X1)), 0xd340_7c20);
 }
 
 #[test]

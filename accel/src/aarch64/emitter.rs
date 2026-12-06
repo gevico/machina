@@ -117,6 +117,12 @@ pub fn sub_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
     buf.emit_u32(word);
 }
 
+/// NEG (shifted register): SUB `rd, XZR, rm`.
+pub fn neg(buf: &mut CodeBuffer, sf: bool, rd: u8, rm: u8) {
+    let word = add_sub_reg_word(sf, true, false, rd, 31, rm);
+    buf.emit_u32(word);
+}
+
 /// ADDS (shifted register) `rd, rn, rm`.
 pub fn adds_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
     let word = add_sub_reg_word(sf, false, true, rd, rn, rm);
@@ -967,6 +973,12 @@ pub fn uxtb(buf: &mut CodeBuffer, rd: u8, rn: u8) {
 /// UXTH `wd, wn`: zero-extend bits [15:0], UBFM alias.
 pub fn uxth(buf: &mut CodeBuffer, rd: u8, rn: u8) {
     ubfm(buf, false, rd, rn, 0, 15);
+}
+
+/// UXTW `xd, wn`: zero-extend bits [31:0] into a 64-bit `xd`,
+/// UBFM alias.
+pub fn uxtw(buf: &mut CodeBuffer, rd: u8, rn: u8) {
+    ubfm(buf, true, rd, rn, 0, 31);
 }
 
 /// Conditional-select family, base word for `op2 = 00` (CSEL) at
