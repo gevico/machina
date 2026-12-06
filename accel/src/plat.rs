@@ -15,12 +15,19 @@
 /// same `size`.
 #[cfg(unix)]
 pub unsafe fn alloc_rwx(size: usize) -> std::io::Result<*mut u8> {
+    // MAP_JIT subjects the mapping to hardware-enforced W^X on Apple
+    // Silicon: writes only succeed while the thread's JIT write
+    // protection is lifted.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let map_flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT;
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let map_flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            map_flags,
             -1,
             0,
         )
@@ -139,16 +146,91 @@ pub fn page_size() -> usize {
 
 // ── W^X write-scope hooks ──────────────────────────────────────────
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    // libSystem exports sys_icache_invalidate; the libc crate does
+    // not declare it.
+    fn sys_icache_invalidate(start: *const std::ffi::c_void, len: usize);
+}
+
 /// Begin a JIT write phase.
 ///
-/// macOS arm64 will enable writes via `pthread_jit_write_protect`;
-/// all other platforms are no-ops for now.
+/// On macOS arm64 this lifts the thread's JIT write protection so
+/// the MAP_JIT code buffer can be written; other platforms are
+/// no-ops.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn jit_write_begin() {
+    // SAFETY: pthread_jit_write_protect_np only toggles the current
+    // thread's JIT write protection; 0 lifts it for the MAP_JIT
+    // buffer.
+    unsafe { libc::pthread_jit_write_protect_np(0) };
+}
+
+/// Begin a JIT write phase; no-op off macOS arm64.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn jit_write_begin() {}
 
 /// End a JIT write phase over `[ptr, ptr + len)`.
 ///
-/// macOS arm64 will re-protect the range and invalidate the
-/// instruction cache; all other platforms are no-ops for now.
+/// On macOS arm64 this re-applies write protection and invalidates
+/// the instruction cache for the range; on Linux arm64 it performs
+/// the cache maintenance so written code is visible to instruction
+/// fetch; other platforms are no-ops.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn jit_write_end(ptr: *const u8, len: usize) {
+    // SAFETY: pthread_jit_write_protect_np(1) re-applies write
+    // protection on the current thread's JIT pages.
+    unsafe { libc::pthread_jit_write_protect_np(1) };
+    if len != 0 {
+        // SAFETY: [ptr, ptr + len) lies inside the live MAP_JIT
+        // allocation just written; sys_icache_invalidate is a pure
+        // cache operation over that range.
+        unsafe { sys_icache_invalidate(ptr.cast(), len) };
+    }
+}
+
+/// End a JIT write phase over `[ptr, ptr + len)`; clean and
+/// invalidate the data and instruction caches so freshly written
+/// code is visible to instruction fetch.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn jit_write_end(ptr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let ctr: u64;
+    // SAFETY: mrs reads CTR_EL0, a read-only system register with
+    // no side effects.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr) };
+    let dline = 4usize << ((ctr >> 16) & 0xf);
+    let iline = 4usize << (ctr & 0xf);
+    let end = ptr as usize + len;
+    let mut addr = ptr as usize;
+    while addr < end {
+        // SAFETY: dc cvau cleans the data-cache line at addr; addr
+        // is inside the live code buffer written by this thread.
+        unsafe { core::arch::asm!("dc cvau, {}", in(reg) addr) };
+        addr += dline;
+    }
+    // SAFETY: dsb ish orders the cache cleans before the
+    // invalidations below.
+    unsafe { core::arch::asm!("dsb ish") };
+    let mut addr = ptr as usize;
+    while addr < end {
+        // SAFETY: ic ivau invalidates the instruction-cache line at
+        // addr inside the live code buffer.
+        unsafe { core::arch::asm!("ic ivau, {}", in(reg) addr) };
+        addr += iline;
+    }
+    // SAFETY: dsb ish + isb complete the invalidations and
+    // synchronize context before the code runs.
+    unsafe { core::arch::asm!("dsb ish", "isb") };
+}
+
+/// End a JIT write phase; no-op off macOS and Linux arm64.
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+)))]
 pub fn jit_write_end(_ptr: *const u8, _len: usize) {}
 
 /// # Safety
