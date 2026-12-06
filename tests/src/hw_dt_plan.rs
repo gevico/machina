@@ -4,6 +4,7 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_dt::NodeId;
+use machina_dt::PropValue;
 use machina_hw_core::dt::plan_build;
 use machina_hw_core::dt::DriverRegistry;
 use machina_hw_core::dt::DtBinding;
@@ -14,6 +15,8 @@ use machina_hw_core::dt::DtProbeCtx;
 
 const PLAN_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/plan.dts");
+const PLAN_ABSENT_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/plan_absent.dts");
 const PLAN_CYCLE_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/plan_cycle.dts");
 
@@ -129,4 +132,28 @@ fn plan_rejects_phandle_dependency_cycle() {
         }
         other => panic!("expected DependencyCycle, got {other:?}"),
     }
+}
+
+#[test]
+fn plan_treats_an_absent_phandle_dependency_as_no_dependency() {
+    let tree = compile_fixture(PLAN_ABSENT_DTS);
+    let plan = plan_build(&tree, &test_registry()).expect("plan builds");
+    assert_eq!(plan.order.len(), 1);
+}
+
+#[test]
+fn plan_reports_dangling_interrupt_controller_with_node_path() {
+    let mut tree = compile_fixture(PLAN_DTS);
+    let plic = tree.node_by_path("/soc/plic@2000").expect("plic node");
+    tree.set_prop(
+        plic,
+        "interrupts-extended",
+        PropValue::U32List(vec![0xdead, 11]),
+    )
+    .expect("break interrupts-extended");
+
+    let error = plan_build(&tree, &test_registry())
+        .expect_err("dangling controller must fail");
+    assert!(matches!(error, DtError::InvalidProperty { .. }));
+    assert!(error.to_string().contains("/soc/plic@2000"));
 }

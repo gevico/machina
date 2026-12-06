@@ -139,31 +139,69 @@ impl<'a> DtProbeCtx<'a> {
     ///
     /// # Errors
     ///
-    /// Wraps tree errors in [`DtError::Tree`] and returns
-    /// [`DtError::InvalidProperty`] for `reg` when `index` is out of
-    /// range.
+    /// Returns [`DtError::MissingProperty`] when the node has no `reg`
+    /// and [`DtError::InvalidProperty`] for `reg` when it is
+    /// malformed, when `index` is out of range, or when the window
+    /// wraps around the end of the address space.
     pub fn mmio(&self, index: usize) -> Result<(u64, u64), DtError> {
-        let ranges = self.tree.mmio_ranges(self.node).map_err(DtError::Tree)?;
-        ranges
-            .get(index)
-            .map(|entry| (entry.addr, entry.size))
-            .ok_or_else(|| DtError::InvalidProperty {
+        let ranges = self.mmio_ranges()?;
+        let entry =
+            ranges.get(index).ok_or_else(|| DtError::InvalidProperty {
                 node: self.path(),
                 prop: String::from("reg"),
                 reason: format!(
                     "index {index} is out of range for {} reg entries",
                     ranges.len()
                 ),
-            })
+            })?;
+        if entry.addr.checked_add(entry.size).is_none() {
+            return Err(DtError::InvalidProperty {
+                node: self.path(),
+                prop: String::from("reg"),
+                reason: format!(
+                    "window {:#x}+{:#x} wraps the address space",
+                    entry.addr, entry.size
+                ),
+            });
+        }
+        Ok((entry.addr, entry.size))
     }
 
     /// Returns the number of root-translated `reg` windows, or zero
-    /// when the node has no usable `reg` property.
-    #[must_use]
-    pub fn mmio_count(&self) -> usize {
+    /// when the node has no `reg` property.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] when `reg` is present but
+    /// malformed or cannot be translated to a root address.
+    pub fn mmio_count(&self) -> Result<usize, DtError> {
+        match self.mmio_ranges() {
+            Ok(ranges) => Ok(ranges.len()),
+            Err(DtError::MissingProperty { .. }) => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn mmio_ranges(&self) -> Result<Vec<machina_dt::RegEntry>, DtError> {
         self.tree
             .mmio_ranges(self.node)
-            .map_or(0, |ranges| ranges.len())
+            .map_err(|err| DtError::from_tree(&self.path(), "reg", err))
+    }
+
+    /// Returns the number of interrupt specifiers of the probed node,
+    /// from `interrupts-extended` or `interrupts`, or zero when the
+    /// node has neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] naming the node when the
+    /// interrupt properties are malformed or reference an unknown
+    /// controller.
+    pub fn irq_count(&self) -> Result<usize, DtError> {
+        self.tree
+            .interrupts(self.node)
+            .map(|specs| specs.len())
+            .map_err(|err| DtError::from_tree(&self.path(), "interrupts", err))
     }
 
     /// Returns the system bus the probed device is realized onto.
@@ -186,17 +224,29 @@ impl<'a> DtProbeCtx<'a> {
 
     /// Registers `domain` as the interrupt domain of `node`, for
     /// drivers that serve child controller nodes such as per-CPU
-    /// interrupt controllers.
+    /// interrupt controllers. A driver may register one domain per
+    /// child node by calling this once for each.
     ///
     /// # Errors
     ///
-    /// Returns [`DtError::Device`] when a domain is already registered
-    /// for the node.
+    /// Returns [`DtError::Device`] when `node` is neither the probed
+    /// node nor one of its descendants, or when a domain is already
+    /// registered for the node.
     pub fn register_irq_domain_for(
         &mut self,
         node: NodeId,
         domain: Arc<dyn IrqDomain>,
     ) -> Result<(), DtError> {
+        if !self.is_self_or_descendant(node)? {
+            return Err(DtError::Device {
+                node: self.path(),
+                reason: format!(
+                    "cannot register an interrupt domain for {}, which is \
+                     outside the probed node",
+                    node_path(self.tree, node)
+                ),
+            });
+        }
         if self.irq_domains.contains_key(&node) {
             return Err(DtError::Device {
                 node: node_path(self.tree, node),
@@ -209,6 +259,21 @@ impl<'a> DtProbeCtx<'a> {
         Ok(())
     }
 
+    /// Returns whether `node` is the probed node or lies below it.
+    fn is_self_or_descendant(&self, node: NodeId) -> Result<bool, DtError> {
+        let mut level = Some(node);
+        while let Some(id) = level {
+            if id == self.node {
+                return Ok(true);
+            }
+            level = self.tree.parent(id).map_err(|err| DtError::Device {
+                node: self.path(),
+                reason: err.to_string(),
+            })?;
+        }
+        Ok(false)
+    }
+
     /// Maps a [`machina_dt`] error onto the framework error type,
     /// reporting absent properties as [`DtError::MissingProperty`].
     fn map_tree_error(
@@ -216,22 +281,7 @@ impl<'a> DtProbeCtx<'a> {
         err: machina_dt::DtError,
         prop: &'static str,
     ) -> DtError {
-        match err {
-            machina_dt::DtError::PropertyNotFound { .. } => {
-                DtError::MissingProperty {
-                    node: self.path(),
-                    prop,
-                }
-            }
-            machina_dt::DtError::InvalidValue { node, name, reason } => {
-                DtError::InvalidProperty {
-                    node,
-                    prop: name,
-                    reason,
-                }
-            }
-            other => DtError::Tree(other),
-        }
+        DtError::from_tree(&self.path(), prop, err)
     }
 }
 
@@ -282,13 +332,23 @@ impl<'a> DtConnectCtx<'a> {
         node_path(self.tree, self.node)
     }
 
-    /// Returns the number of `interrupts` specifiers of the connected
-    /// node, or zero when the node has no usable `interrupts` property.
-    #[must_use]
-    pub fn irq_count(&self) -> usize {
+    /// Returns the number of interrupt specifiers of the connected
+    /// node, from `interrupts-extended` or `interrupts`, or zero when
+    /// the node has neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] naming the node when the
+    /// interrupt properties are malformed or reference an unknown
+    /// controller.
+    pub fn irq_count(&self) -> Result<usize, DtError> {
+        Ok(self.irq_specs()?.len())
+    }
+
+    fn irq_specs(&self) -> Result<Vec<machina_dt::IrqSpec>, DtError> {
         self.tree
             .interrupts(self.node)
-            .map_or(0, |specs| specs.len())
+            .map_err(|err| DtError::from_tree(&self.path(), "interrupts", err))
     }
 
     /// Returns the system bus the device is realized onto.
@@ -301,12 +361,13 @@ impl<'a> DtConnectCtx<'a> {
     ///
     /// # Errors
     ///
-    /// Wraps tree errors in [`DtError::Tree`], returns
-    /// [`DtError::InvalidProperty`] for `interrupts` when `index` is
-    /// out of range, and [`DtError::NoIrqDomain`] when no domain is
-    /// registered for the specifier's controller.
+    /// Returns [`DtError::InvalidProperty`] for `interrupts` when the
+    /// property is malformed or `index` is out of range,
+    /// [`DtError::NoIrqDomain`] when no domain is registered for the
+    /// specifier's controller, and the error of the domain when it
+    /// rejects the specifier cells.
     pub fn irq(&self, index: usize) -> Result<IrqLine, DtError> {
-        let specs = self.tree.interrupts(self.node).map_err(DtError::Tree)?;
+        let specs = self.irq_specs()?;
         let spec =
             specs.get(index).ok_or_else(|| DtError::InvalidProperty {
                 node: self.path(),

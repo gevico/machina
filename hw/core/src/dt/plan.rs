@@ -132,6 +132,11 @@ fn node_dependencies(
     }
 
     for prop in driver.binding().phandle_deps {
+        // An absent property is no dependency; whether it is required is
+        // up to the binding check.
+        if tree.property(node, prop).is_err() {
+            continue;
+        }
         let cells = tree.get_u32_list(node, prop).map_err(|err| {
             DtError::InvalidProperty {
                 node: path.clone(),
@@ -159,7 +164,10 @@ fn node_dependencies(
         }
     }
 
-    for spec in tree.interrupts(node)? {
+    let specs = tree
+        .interrupts(node)
+        .map_err(|err| DtError::from_tree(&path, "interrupts", err))?;
+    for spec in specs {
         let controller = if bound.contains(&spec.controller) {
             Some(spec.controller)
         } else {

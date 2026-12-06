@@ -41,7 +41,10 @@ pub struct DtBinding {
     pub description: &'static str,
     /// Properties defined by this binding.
     pub properties: &'static [DtPropSpec],
-    /// Property names that are phandles to other device types.
+    /// Names of properties whose every cell is a phandle of a node the
+    /// device depends on. Properties that mix phandles with specifier
+    /// cells, such as `clocks`, cannot be listed here. An absent
+    /// property adds no dependency.
     pub phandle_deps: &'static [&'static str],
     /// Bus type this device attaches to, if any.
     pub on_bus: Option<&'static str>,

@@ -39,7 +39,7 @@ fn uart_is_mapped_at_the_translated_address() {
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
 
-    let mut build =
+    let build =
         DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe uart");
     assert_eq!(build.instances().len(), 1);
     build.connect_all(&mut sysbus).expect("connect uart");
@@ -71,4 +71,5 @@ fn uart_without_reg_fails_validation() {
         Err(err) => err,
     };
     assert!(matches!(err, DtError::MissingProperty { prop: "reg", .. }));
+    assert!(err.to_string().contains("/soc/serial@2000"));
 }

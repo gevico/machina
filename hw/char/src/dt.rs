@@ -130,7 +130,7 @@ impl DtDriver for Uart16550Driver {
 
 impl DtDevice for Uart16550Dt {
     fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
-        if ctx.irq_count() == 0 {
+        if ctx.irq_count()? == 0 {
             return Ok(());
         }
         let line = ctx.irq(0)?;

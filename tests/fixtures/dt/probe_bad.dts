@@ -1,0 +1,16 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    wrap@0 {
+        compatible = "vendor,probe";
+        reg = <0xffffffff 0xfffffff0 0x0 0x100>;
+    };
+
+    badirq@0 {
+        compatible = "vendor,probe";
+        interrupts-extended = <0xdead 1>;
+    };
+};

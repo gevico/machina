@@ -174,7 +174,7 @@ fn phases_run_in_order_and_irqs_resolve() {
     let tree = compile_fixture(BUILD_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let mut build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
         .expect("probe all nodes");
     assert_eq!(build.instances().len(), 3);
     assert_eq!(build.irq_domains().len(), 1);
@@ -217,7 +217,7 @@ fn connect_reports_missing_irq_domain_with_both_paths() {
     let tree = compile_fixture(ORPHAN_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let mut build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
         .expect("probe all nodes");
     let err = build
         .connect_all(&mut sysbus)

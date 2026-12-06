@@ -47,7 +47,7 @@ fn uart_interrupt_reaches_plic_source() {
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
 
-    let mut build =
+    let build =
         DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe");
     // The PLIC is probed before the UART that names it as parent.
     let names: Vec<String> = build

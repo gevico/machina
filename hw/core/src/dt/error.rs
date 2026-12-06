@@ -9,6 +9,9 @@ use std::fmt;
 #[derive(Debug)]
 pub enum DtError {
     /// The underlying devicetree operation failed.
+    ///
+    /// The wrapped error names the node when the tree reports one; the
+    /// framework itself only wraps errors that already do.
     Tree(machina_dt::DtError),
     /// A required property is missing from the node.
     MissingProperty {
@@ -99,6 +102,43 @@ impl fmt::Display for DtError {
             Self::Device { node, reason } => {
                 write!(f, "{node}: device error: {reason}")
             }
+        }
+    }
+}
+
+impl DtError {
+    /// Maps a tree error raised while reading `prop` of the node at
+    /// `node` onto a framework error that names the node.
+    ///
+    /// Absent properties become [`DtError::MissingProperty`] and
+    /// malformed values [`DtError::InvalidProperty`]. Tree errors that
+    /// carry no node path, such as dangling phandles, are reported as
+    /// [`DtError::InvalidProperty`] on `prop`.
+    pub(crate) fn from_tree(
+        node: &str,
+        prop: &'static str,
+        err: machina_dt::DtError,
+    ) -> Self {
+        match err {
+            machina_dt::DtError::PropertyNotFound { .. } => {
+                Self::MissingProperty {
+                    node: node.to_string(),
+                    prop,
+                }
+            }
+            machina_dt::DtError::InvalidValue { node, name, reason } => {
+                Self::InvalidProperty {
+                    node,
+                    prop: name,
+                    reason,
+                }
+            }
+            machina_dt::DtError::Untranslatable { .. } => Self::Tree(err),
+            other => Self::InvalidProperty {
+                node: node.to_string(),
+                prop: prop.to_string(),
+                reason: other.to_string(),
+            },
         }
     }
 }

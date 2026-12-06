@@ -74,7 +74,7 @@ impl<'t> DtBuild<'t> {
     ///
     /// Propagates the errors of each device's connect, stopping at the
     /// first failing device.
-    pub fn connect_all(&mut self, sysbus: &mut SysBus) -> Result<(), DtError> {
+    pub fn connect_all(&self, sysbus: &mut SysBus) -> Result<(), DtError> {
         for instance in &self.instances {
             let mut ctx = DtConnectCtx::new(
                 self.tree,
