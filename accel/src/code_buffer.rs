@@ -1,7 +1,17 @@
+use std::cell::Cell;
 use std::io;
 use std::ptr;
+use std::thread_local;
 
 use crate::plat;
+
+thread_local! {
+    /// Nesting depth of write/patch scopes on this thread.
+    static WRITE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Union `[start, end)` of offsets seen by the outermost
+    /// scope; only meaningful while `WRITE_DEPTH > 0`.
+    static WRITE_RANGE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
 
 /// Default code buffer size: 16 MiB.
 const DEFAULT_CODE_BUF_SIZE: usize = 16 * 1024 * 1024;
@@ -108,6 +118,73 @@ impl CodeBuffer {
     pub fn set_offset(&mut self, offset: usize) {
         assert!(offset <= self.size);
         self.offset = offset;
+    }
+
+    // -- Write scopes (W^X) --
+    //
+    // All writes to the code buffer after creation must happen
+    // inside a scope: [`CodeBuffer::write_scope`] for appending
+    // new code, [`CodeBuffer::patch_scope`] for back-patching an
+    // existing range.  Scopes are re-entrant per thread: only the
+    // outermost scope calls [`plat::jit_write_begin`], and the
+    // outermost scope calls [`plat::jit_write_end`] over the union
+    // of all nested ranges.
+
+    /// Run `f` in a write scope over the bytes appended by `f`.
+    ///
+    /// Records the offset before `f`, runs it, then ends the write
+    /// scope over `[min, max)` of the before/after offsets (the
+    /// offset may move backwards, e.g. on retry).  All writes to
+    /// the code buffer after creation must happen inside a scope.
+    pub fn write_scope<R>(
+        &mut self,
+        f: impl FnOnce(&mut CodeBuffer) -> R,
+    ) -> R {
+        let start = self.offset();
+        write_scope_enter(start, start);
+        let result = f(self);
+        let end = self.offset();
+        self.write_scope_leave(start.min(end), start.max(end));
+        result
+    }
+
+    /// Run `f` in a write scope over the patch range
+    /// `[offset, offset + len)`.
+    ///
+    /// All writes to the code buffer after creation must happen
+    /// inside a scope; use this for back-patching emitted code.
+    pub fn patch_scope<R>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&mut CodeBuffer) -> R,
+    ) -> R {
+        let end = offset + len;
+        write_scope_enter(offset, end);
+        let result = f(self);
+        self.write_scope_leave(offset, end);
+        result
+    }
+
+    /// Leave a write scope: widen the recorded union by `[lo, hi)`
+    /// and, for the outermost scope, call [`plat::jit_write_end`].
+    fn write_scope_leave(&self, lo: usize, hi: usize) {
+        let outer = WRITE_DEPTH.with(|d| {
+            let depth = d.get() - 1;
+            d.set(depth);
+            depth == 0
+        });
+        if outer {
+            WRITE_RANGE.with(|r| {
+                let (ulo, uhi) = r.get();
+                let lo = ulo.min(lo);
+                let hi = uhi.max(hi);
+                r.set((lo, hi));
+                // ptr_at asserts lo <= size; hi <= size because
+                // every recorded offset was bounds-checked.
+                plat::jit_write_end(self.ptr_at(lo), hi - lo);
+            });
+        }
     }
 
     /// Check whether the write cursor has passed the
@@ -226,6 +303,20 @@ impl CodeBuffer {
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: ptr..ptr+offset has been written.
         unsafe { std::slice::from_raw_parts(self.ptr, self.offset) }
+    }
+}
+
+/// Enter a write scope over `[start, end)`; the outermost scope
+/// records the union range and calls [`plat::jit_write_begin`].
+fn write_scope_enter(start: usize, end: usize) {
+    let outer = WRITE_DEPTH.with(|d| {
+        let depth = d.get();
+        d.set(depth + 1);
+        depth == 0
+    });
+    if outer {
+        WRITE_RANGE.with(|r| r.set((start, end)));
+        plat::jit_write_begin();
     }
 }
 

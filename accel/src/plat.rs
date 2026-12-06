@@ -137,6 +137,20 @@ pub fn page_size() -> usize {
     }
 }
 
+// ── W^X write-scope hooks ──────────────────────────────────────────
+
+/// Begin a JIT write phase.
+///
+/// macOS arm64 will enable writes via `pthread_jit_write_protect`;
+/// all other platforms are no-ops for now.
+pub fn jit_write_begin() {}
+
+/// End a JIT write phase over `[ptr, ptr + len)`.
+///
+/// macOS arm64 will re-protect the range and invalidate the
+/// instruction cache; all other platforms are no-ops for now.
+pub fn jit_write_end(_ptr: *const u8, _len: usize) {}
+
 /// # Safety
 /// The returned pointer must be freed with [`free_rwx`] using the
 /// same `size`.
