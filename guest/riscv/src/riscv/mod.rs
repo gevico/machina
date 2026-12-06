@@ -28,7 +28,8 @@ pub struct RiscvDisasContext {
     pub base: DisasContextBase,
     /// Extension configuration for this translation.
     pub cfg: RiscvCfg,
-    /// IR temp for the env pointer (fixed to host RBP).
+    /// IR temp for the env pointer (fixed to the backend's env
+    /// register).
     pub env: TempIdx,
     /// IR temps for guest GPRs x0-x31 (globals).
     pub gpr: [TempIdx; NUM_GPRS],
@@ -139,8 +140,9 @@ impl TranslatorOps for RiscvTranslator {
     type DisasContext = RiscvDisasContext;
 
     fn init_disas_context(ctx: &mut RiscvDisasContext, ir: &mut Context) {
-        // Register the env pointer (fixed to host RBP = reg 5).
-        ctx.env = ir.new_fixed(Type::I64, 5, "env");
+        // Register the env pointer (fixed to the backend's env
+        // register).
+        ctx.env = ir.new_fixed(Type::I64, ir.env_reg(), "env");
 
         // Register guest GPRs as globals at known offsets.
         for i in 0..NUM_GPRS {

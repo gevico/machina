@@ -1,7 +1,7 @@
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET,
 };
@@ -66,7 +66,7 @@ fn run_until_end(cpu: &mut LoongArchCpu, insns: &[u32]) {
             "LoongArch PC outside test program: pc={pc:#x}, len={code_len:#x}"
         );
 
-        let mut backend = X86_64CodeGen::new();
+        let mut backend = new_host_backend();
         backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
         let mut buf = CodeBuffer::new(4096).unwrap();
         backend.emit_prologue(&mut buf);

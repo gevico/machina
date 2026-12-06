@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use machina_accel::exec::{ExecEnv, ExitReason};
-use machina_accel::x86_64::emitter::SoftMmuConfig;
-use machina_accel::X86_64CodeGen;
+use machina_accel::new_host_backend;
+use machina_accel::softmmu::SoftMmuConfig;
 #[cfg(target_os = "linux")]
 use machina_core::machine::NetdevOpts;
 use machina_core::machine::{LoaderSpec, Machine, MachineOpts};
@@ -794,7 +794,7 @@ fn run_machine_cycle(
     }
 
     // JIT backend with SoftMMU/TLB config.
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     #[allow(unused_imports)]
     use machina_system::cpus::fault_pc_offset;
     use machina_system::cpus::{
@@ -978,7 +978,7 @@ fn run_loongarch_machine_cycle(
         process::exit(1);
     }
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();

@@ -3,6 +3,7 @@
 // All arithmetic, conversion, comparison, and classification
 // operations use machina_softfloat instead of host FPU / C fenv.
 
+use machina_accel::jit_abi;
 use machina_softfloat::env::{ExcFlags, FloatEnv, RoundMode};
 use machina_softfloat::ops::{compare, convert, minmax};
 use machina_softfloat::types::{Float16, Float32, Float64};
@@ -219,12 +220,8 @@ fn fclass_f64(bits: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fadd_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fadd_s(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f32(a).add(unbox_f32(b), &mut fe);
@@ -233,12 +230,8 @@ pub extern "sysv64" fn helper_fadd_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsub_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsub_s(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f32(a).sub(unbox_f32(b), &mut fe);
@@ -247,12 +240,8 @@ pub extern "sysv64" fn helper_fsub_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmul_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmul_s(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f32(a).mul(unbox_f32(b), &mut fe);
@@ -261,12 +250,8 @@ pub extern "sysv64" fn helper_fmul_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fdiv_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fdiv_s(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f32(a).div(unbox_f32(b), &mut fe);
@@ -275,11 +260,8 @@ pub extern "sysv64" fn helper_fdiv_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsqrt_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsqrt_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f32(a).sqrt(&mut fe);
@@ -292,7 +274,8 @@ pub extern "sysv64" fn helper_fsqrt_s(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmadd_s(
+#[jit_abi]
+pub fn helper_fmadd_s(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -307,7 +290,8 @@ pub extern "sysv64" fn helper_fmadd_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmsub_s(
+#[jit_abi]
+pub fn helper_fmsub_s(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -323,7 +307,8 @@ pub extern "sysv64" fn helper_fmsub_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fnmsub_s(
+#[jit_abi]
+pub fn helper_fnmsub_s(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -339,7 +324,8 @@ pub extern "sysv64" fn helper_fnmsub_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fnmadd_s(
+#[jit_abi]
+pub fn helper_fnmadd_s(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -360,11 +346,8 @@ pub extern "sysv64" fn helper_fnmadd_s(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnj_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnj_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let _ = env;
     let ab = unbox_f32(a).to_bits();
     let bb = unbox_f32(b).to_bits();
@@ -373,11 +356,8 @@ pub extern "sysv64" fn helper_fsgnj_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnjn_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnjn_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let _ = env;
     let ab = unbox_f32(a).to_bits();
     let bb = unbox_f32(b).to_bits();
@@ -386,11 +366,8 @@ pub extern "sysv64" fn helper_fsgnjn_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnjx_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnjx_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let _ = env;
     let ab = unbox_f32(a).to_bits();
     let bb = unbox_f32(b).to_bits();
@@ -403,11 +380,8 @@ pub extern "sysv64" fn helper_fsgnjx_s(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmin_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmin_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let res = minmax::min(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -416,11 +390,8 @@ pub extern "sysv64" fn helper_fmin_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmax_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmax_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let res = minmax::max(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -433,7 +404,8 @@ pub extern "sysv64" fn helper_fmax_s(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_feq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_feq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let res = compare::eq(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -442,7 +414,8 @@ pub extern "sysv64" fn helper_feq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_flt_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_flt_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let res = compare::lt(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -451,7 +424,8 @@ pub extern "sysv64" fn helper_flt_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fle_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fle_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let res = compare::le(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -464,7 +438,8 @@ pub extern "sysv64" fn helper_fle_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fclass_s(env: *mut RiscvCpu, a: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fclass_s(env: *mut RiscvCpu, a: u64) -> u64 {
     let _ = env;
     fclass_f32(unbox_f32(a).to_bits())
 }
@@ -474,11 +449,8 @@ pub extern "sysv64" fn helper_fclass_s(env: *mut RiscvCpu, a: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_w_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_w_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: i32 = convert::to_i32(unbox_f32(a), &mut fe);
@@ -487,11 +459,8 @@ pub extern "sysv64" fn helper_fcvt_w_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_wu_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_wu_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: u32 = convert::to_u32(unbox_f32(a), &mut fe);
@@ -500,11 +469,8 @@ pub extern "sysv64" fn helper_fcvt_wu_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_l_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_l_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: i64 = convert::to_i64(unbox_f32(a), &mut fe);
@@ -513,11 +479,8 @@ pub extern "sysv64" fn helper_fcvt_l_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_lu_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_lu_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: u64 = convert::to_u64(unbox_f32(a), &mut fe);
@@ -530,11 +493,8 @@ pub extern "sysv64" fn helper_fcvt_lu_s(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_s_w(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_s_w(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::from_i32(a as i32, &mut fe);
@@ -543,11 +503,8 @@ pub extern "sysv64" fn helper_fcvt_s_w(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_s_wu(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_s_wu(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::from_u32(a as u32, &mut fe);
@@ -556,11 +513,8 @@ pub extern "sysv64" fn helper_fcvt_s_wu(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_s_l(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_s_l(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::from_i64(a as i64, &mut fe);
@@ -569,11 +523,8 @@ pub extern "sysv64" fn helper_fcvt_s_l(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_s_lu(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_s_lu(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::from_u64(a, &mut fe);
@@ -590,12 +541,8 @@ pub extern "sysv64" fn helper_fcvt_s_lu(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fadd_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fadd_d(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let af = Float64::from_bits(a);
@@ -606,12 +553,8 @@ pub extern "sysv64" fn helper_fadd_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsub_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsub_d(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let af = Float64::from_bits(a);
@@ -622,12 +565,8 @@ pub extern "sysv64" fn helper_fsub_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmul_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmul_d(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let af = Float64::from_bits(a);
@@ -638,12 +577,8 @@ pub extern "sysv64" fn helper_fmul_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fdiv_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fdiv_d(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let af = Float64::from_bits(a);
@@ -654,11 +589,8 @@ pub extern "sysv64" fn helper_fdiv_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsqrt_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsqrt_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = Float64::from_bits(a).sqrt(&mut fe);
@@ -671,7 +603,8 @@ pub extern "sysv64" fn helper_fsqrt_d(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmadd_d(
+#[jit_abi]
+pub fn helper_fmadd_d(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -689,7 +622,8 @@ pub extern "sysv64" fn helper_fmadd_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmsub_d(
+#[jit_abi]
+pub fn helper_fmsub_d(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -707,7 +641,8 @@ pub extern "sysv64" fn helper_fmsub_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fnmsub_d(
+#[jit_abi]
+pub fn helper_fnmsub_d(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -725,7 +660,8 @@ pub extern "sysv64" fn helper_fnmsub_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fnmadd_d(
+#[jit_abi]
+pub fn helper_fnmadd_d(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -747,31 +683,22 @@ pub extern "sysv64" fn helper_fnmadd_d(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnj_d(
-    _env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnj_d(_env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let sign = b & (1u64 << 63);
     (a & !(1u64 << 63)) | sign
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnjn_d(
-    _env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnjn_d(_env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let sign = (!b) & (1u64 << 63);
     (a & !(1u64 << 63)) | sign
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnjx_d(
-    _env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnjx_d(_env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let sign = (a ^ b) & (1u64 << 63);
     (a & !(1u64 << 63)) | sign
 }
@@ -781,11 +708,8 @@ pub extern "sysv64" fn helper_fsgnjx_d(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmin_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmin_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let af = Float64::from_bits(a);
@@ -796,11 +720,8 @@ pub extern "sysv64" fn helper_fmin_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmax_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmax_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let af = Float64::from_bits(a);
@@ -815,7 +736,8 @@ pub extern "sysv64" fn helper_fmax_d(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_feq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_feq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let af = Float64::from_bits(a);
@@ -826,7 +748,8 @@ pub extern "sysv64" fn helper_feq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_flt_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_flt_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let af = Float64::from_bits(a);
@@ -837,7 +760,8 @@ pub extern "sysv64" fn helper_flt_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fle_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fle_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let af = Float64::from_bits(a);
@@ -852,7 +776,8 @@ pub extern "sysv64" fn helper_fle_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fclass_d(env: *mut RiscvCpu, a: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fclass_d(env: *mut RiscvCpu, a: u64) -> u64 {
     let _ = env;
     fclass_f64(a)
 }
@@ -862,11 +787,8 @@ pub extern "sysv64" fn helper_fclass_d(env: *mut RiscvCpu, a: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_w_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_w_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: i32 = convert::to_i32(Float64::from_bits(a), &mut fe);
@@ -875,11 +797,8 @@ pub extern "sysv64" fn helper_fcvt_w_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_wu_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_wu_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: u32 = convert::to_u32(Float64::from_bits(a), &mut fe);
@@ -888,11 +807,8 @@ pub extern "sysv64" fn helper_fcvt_wu_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_l_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_l_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: i64 = convert::to_i64(Float64::from_bits(a), &mut fe);
@@ -901,11 +817,8 @@ pub extern "sysv64" fn helper_fcvt_l_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_lu_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_lu_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: u64 = convert::to_u64(Float64::from_bits(a), &mut fe);
@@ -918,11 +831,8 @@ pub extern "sysv64" fn helper_fcvt_lu_d(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_d_w(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_d_w(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float64 = convert::from_i32(a as i32, &mut fe);
@@ -931,11 +841,8 @@ pub extern "sysv64" fn helper_fcvt_d_w(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_d_wu(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_d_wu(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float64 = convert::from_u32(a as u32, &mut fe);
@@ -944,11 +851,8 @@ pub extern "sysv64" fn helper_fcvt_d_wu(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_d_l(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_d_l(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float64 = convert::from_i64(a as i64, &mut fe);
@@ -957,11 +861,8 @@ pub extern "sysv64" fn helper_fcvt_d_l(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_d_lu(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_d_lu(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float64 = convert::from_u64(a, &mut fe);
@@ -974,11 +875,8 @@ pub extern "sysv64" fn helper_fcvt_d_lu(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_s_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_s_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::convert(Float64::from_bits(a), &mut fe);
@@ -987,11 +885,8 @@ pub extern "sysv64" fn helper_fcvt_s_d(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_d_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_d_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float64 = convert::convert(unbox_f32(a), &mut fe);
@@ -1004,7 +899,8 @@ pub extern "sysv64" fn helper_fcvt_d_s(
 // ===============================================================
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcsr_read(env: *mut RiscvCpu) -> u64 {
+#[jit_abi]
+pub fn helper_fcsr_read(env: *mut RiscvCpu) -> u64 {
     let env = unsafe { &mut *env };
     let fflags = env.fflags & FFLAGS_MASK;
     let frm = env.frm & FRM_MASK;
@@ -1012,7 +908,8 @@ pub extern "sysv64" fn helper_fcsr_read(env: *mut RiscvCpu) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcsr_write(env: *mut RiscvCpu, val: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fcsr_write(env: *mut RiscvCpu, val: u64) -> u64 {
     let env = unsafe { &mut *env };
     let old =
         (env.fflags & FFLAGS_MASK) | ((env.frm & FRM_MASK) << FCSR_RD_SHIFT);
@@ -1030,12 +927,8 @@ pub extern "sysv64" fn helper_fcsr_write(env: *mut RiscvCpu, val: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fadd_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fadd_h(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f16(a).add(unbox_f16(b), &mut fe);
@@ -1044,12 +937,8 @@ pub extern "sysv64" fn helper_fadd_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsub_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsub_h(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f16(a).sub(unbox_f16(b), &mut fe);
@@ -1058,12 +947,8 @@ pub extern "sysv64" fn helper_fsub_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmul_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmul_h(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f16(a).mul(unbox_f16(b), &mut fe);
@@ -1072,12 +957,8 @@ pub extern "sysv64" fn helper_fmul_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fdiv_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fdiv_h(env: *mut RiscvCpu, a: u64, b: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f16(a).div(unbox_f16(b), &mut fe);
@@ -1086,11 +967,8 @@ pub extern "sysv64" fn helper_fdiv_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsqrt_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsqrt_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = unbox_f16(a).sqrt(&mut fe);
@@ -1103,7 +981,8 @@ pub extern "sysv64" fn helper_fsqrt_h(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmadd_h(
+#[jit_abi]
+pub fn helper_fmadd_h(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -1118,7 +997,8 @@ pub extern "sysv64" fn helper_fmadd_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmsub_h(
+#[jit_abi]
+pub fn helper_fmsub_h(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -1134,7 +1014,8 @@ pub extern "sysv64" fn helper_fmsub_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fnmsub_h(
+#[jit_abi]
+pub fn helper_fnmsub_h(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -1150,7 +1031,8 @@ pub extern "sysv64" fn helper_fnmsub_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fnmadd_h(
+#[jit_abi]
+pub fn helper_fnmadd_h(
     env: *mut RiscvCpu,
     a: u64,
     b: u64,
@@ -1171,11 +1053,8 @@ pub extern "sysv64" fn helper_fnmadd_h(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnj_h(
-    _env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnj_h(_env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let ab = unbox_f16(a).to_bits();
     let bb = unbox_f16(b).to_bits();
     let sign = bb & 0x8000;
@@ -1183,11 +1062,8 @@ pub extern "sysv64" fn helper_fsgnj_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnjn_h(
-    _env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnjn_h(_env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let ab = unbox_f16(a).to_bits();
     let bb = unbox_f16(b).to_bits();
     let sign = (!bb) & 0x8000;
@@ -1195,11 +1071,8 @@ pub extern "sysv64" fn helper_fsgnjn_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fsgnjx_h(
-    _env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fsgnjx_h(_env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let ab = unbox_f16(a).to_bits();
     let bb = unbox_f16(b).to_bits();
     let sign = (ab ^ bb) & 0x8000;
@@ -1211,11 +1084,8 @@ pub extern "sysv64" fn helper_fsgnjx_h(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmin_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmin_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = FloatEnv::new(RoundMode::NearEven);
     fe.set_default_nan(true);
@@ -1225,11 +1095,8 @@ pub extern "sysv64" fn helper_fmin_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fmax_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    b: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fmax_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = FloatEnv::new(RoundMode::NearEven);
     fe.set_default_nan(true);
@@ -1243,7 +1110,8 @@ pub extern "sysv64" fn helper_fmax_h(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_feq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_feq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = FloatEnv::new(RoundMode::NearEven);
     fe.set_default_nan(true);
@@ -1253,7 +1121,8 @@ pub extern "sysv64" fn helper_feq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_flt_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_flt_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = FloatEnv::new(RoundMode::NearEven);
     fe.set_default_nan(true);
@@ -1263,7 +1132,8 @@ pub extern "sysv64" fn helper_flt_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fle_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fle_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = FloatEnv::new(RoundMode::NearEven);
     fe.set_default_nan(true);
@@ -1277,7 +1147,8 @@ pub extern "sysv64" fn helper_fle_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fclass_h(_env: *mut RiscvCpu, a: u64) -> u64 {
+#[jit_abi]
+pub fn helper_fclass_h(_env: *mut RiscvCpu, a: u64) -> u64 {
     fclass_f16(unbox_f16(a).to_bits())
 }
 
@@ -1286,11 +1157,8 @@ pub extern "sysv64" fn helper_fclass_h(_env: *mut RiscvCpu, a: u64) -> u64 {
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_w_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_w_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: i32 = convert::to_i32(unbox_f16(a), &mut fe);
@@ -1299,11 +1167,8 @@ pub extern "sysv64" fn helper_fcvt_w_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_wu_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_wu_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: u32 = convert::to_u32(unbox_f16(a), &mut fe);
@@ -1312,11 +1177,8 @@ pub extern "sysv64" fn helper_fcvt_wu_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_l_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_l_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: i64 = convert::to_i64(unbox_f16(a), &mut fe);
@@ -1325,11 +1187,8 @@ pub extern "sysv64" fn helper_fcvt_l_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_lu_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_lu_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let val: u64 = convert::to_u64(unbox_f16(a), &mut fe);
@@ -1342,11 +1201,8 @@ pub extern "sysv64" fn helper_fcvt_lu_h(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_h_w(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_h_w(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::from_i32(a as i32, &mut fe);
@@ -1355,11 +1211,8 @@ pub extern "sysv64" fn helper_fcvt_h_w(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_h_wu(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_h_wu(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::from_u32(a as u32, &mut fe);
@@ -1368,11 +1221,8 @@ pub extern "sysv64" fn helper_fcvt_h_wu(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_h_l(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_h_l(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::from_i64(a as i64, &mut fe);
@@ -1381,11 +1231,8 @@ pub extern "sysv64" fn helper_fcvt_h_l(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_h_lu(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_h_lu(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::from_u64(a, &mut fe);
@@ -1398,11 +1245,8 @@ pub extern "sysv64" fn helper_fcvt_h_lu(
 // ---------------------------------------------------------------
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_s_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_s_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::convert(unbox_f16(a), &mut fe);
@@ -1411,11 +1255,8 @@ pub extern "sysv64" fn helper_fcvt_s_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_h_s(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_h_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::convert(unbox_f32(a), &mut fe);
@@ -1424,11 +1265,8 @@ pub extern "sysv64" fn helper_fcvt_h_s(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_d_h(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_d_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float64 = convert::convert(unbox_f16(a), &mut fe);
@@ -1437,11 +1275,8 @@ pub extern "sysv64" fn helper_fcvt_d_h(
 }
 
 #[no_mangle]
-pub extern "sysv64" fn helper_fcvt_h_d(
-    env: *mut RiscvCpu,
-    a: u64,
-    rm: u64,
-) -> u64 {
+#[jit_abi]
+pub fn helper_fcvt_h_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::convert(Float64::from_bits(a), &mut fe);

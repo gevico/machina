@@ -720,9 +720,9 @@ fn test_fence_i_invalidates_dirty_page_tbs() {
     assert!(!store.get(idx).invalid.load(Ordering::Acquire));
 
     use machina_accel::code_buffer::CodeBuffer;
-    use machina_accel::X86_64CodeGen;
+    use machina_accel::new_host_backend;
     let buf = CodeBuffer::new(4096).unwrap();
-    let backend = X86_64CodeGen::new();
+    let backend = new_host_backend();
 
     // phys_pc >> 12 = 0x8000_1000 >> 12 = 0x8_0001
     store.invalidate_phys_page(0x8000_1000 >> 12, &buf, &backend);

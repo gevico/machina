@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
 use machina_guest_loongarch::loongarch::cpu::{
@@ -566,12 +566,9 @@ fn split_page_access(gva: u64, size: u32) -> Option<(u32, u64, u32)> {
 
 /// # Safety
 /// `env` must point to a valid `LoongArchCpu` for the duration of the call.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn loongarch_mem_read(
-    env: *mut u8,
-    gva: u64,
-    size: u32,
-) -> u64 {
+pub unsafe fn loongarch_mem_read(env: *mut u8, gva: u64, size: u32) -> u64 {
     let cpu = &mut *(env as *mut LoongArchCpu);
     let Some(pa) = translate_for_helper(cpu, gva, mmu::AccessType::Load, size)
     else {
@@ -597,13 +594,9 @@ pub unsafe extern "sysv64" fn loongarch_mem_read(
 
 /// # Safety
 /// `env` must point to a valid `LoongArchCpu` for the duration of the call.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn loongarch_mem_write(
-    env: *mut u8,
-    gva: u64,
-    val: u64,
-    size: u32,
-) {
+pub unsafe fn loongarch_mem_write(env: *mut u8, gva: u64, val: u64, size: u32) {
     let cpu = &mut *(env as *mut LoongArchCpu);
     let Some(pa) = translate_for_helper(cpu, gva, mmu::AccessType::Store, size)
     else {

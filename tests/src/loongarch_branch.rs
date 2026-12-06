@@ -5,7 +5,9 @@ use machina_accel::ir::tb::{
 };
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{ArchExitAction, GuestCpu, HostCodeGen, X86_64CodeGen};
+use machina_accel::{
+    new_host_backend, ArchExitAction, GuestCpu, HostBackend, HostCodeGen,
+};
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
 use machina_guest_loongarch::loongarch::trans::{
@@ -57,7 +59,7 @@ fn run_one_tb(cpu: &mut LoongArchCpu, start_pc: u64, insn: u32) -> usize {
     code[start_pc as usize..start_pc as usize + 4]
         .copy_from_slice(&insn.to_le_bytes());
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -181,7 +183,7 @@ impl GuestCpu for ExecLoopLoongArchCpu {
 }
 
 fn run_exec_loop(
-    env: &mut ExecEnv<X86_64CodeGen>,
+    env: &mut ExecEnv<HostBackend>,
     cpu: &mut ExecLoopLoongArchCpu,
 ) {
     let r = unsafe { cpu_exec_loop_env(env, cpu) };
@@ -319,7 +321,7 @@ fn loongarch_conditional_branch_chaining_uses_explicit_goto_tb_slots() {
     ];
 
     let mut cpu = ExecLoopLoongArchCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_branch(1, 2);
     run_exec_loop(&mut env, &mut cpu);
@@ -330,7 +332,7 @@ fn loongarch_conditional_branch_chaining_uses_explicit_goto_tb_slots() {
     assert_eq!(cpu.branch_result(), 22);
 
     let mut cpu = ExecLoopLoongArchCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_branch(3, 3);
     run_exec_loop(&mut env, &mut cpu);

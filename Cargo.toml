@@ -9,6 +9,7 @@ authors = ["Chao Liu <chao.liu.zevorn@gmail.com>"]
 members = [
     "core",
     "accel",
+    "accel/macros",
     "guest/riscv",
     "guest/loongarch",
     "decode",
@@ -61,6 +62,7 @@ machina-hw-core     = { version = "0.1.2", path = "hw/core" }
 machina-hw-core-macros = { version = "0.1.2", path = "hw/core/macros" }
 machina-monitor     = { version = "0.1.2", path = "monitor" }
 machina-accel       = { version = "0.1.2", path = "accel" }
+machina-accel-macros    = { version = "0.1.2", path = "accel/macros" }
 machina-guest-riscv = { version = "0.1.2", path = "guest/riscv" }
 machina-guest-loongarch = { version = "0.1.2", path = "guest/loongarch" }
 machina-hw-char     = { version = "0.1.2", path = "hw/char" }

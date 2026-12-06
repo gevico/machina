@@ -960,6 +960,7 @@ fn test_decode_near_miss_cacop_prefix_bit_flip() {
 #[test]
 fn test_translator_dispatch_valid_insn() {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -973,6 +974,7 @@ fn test_translator_dispatch_valid_insn() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -986,6 +988,7 @@ fn test_translator_dispatch_valid_insn() {
 #[test]
 fn test_translator_dispatch_invalid_insn() {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -999,6 +1002,7 @@ fn test_translator_dispatch_invalid_insn() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1012,6 +1016,7 @@ fn test_translator_dispatch_invalid_insn() {
 /// Helper to translate one instruction and return number of IR ops emitted.
 fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -1023,6 +1028,7 @@ fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     let ops_before = ir.ops().len();
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1033,6 +1039,7 @@ fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
 
 fn translate_one_ir(insn: u32) -> machina_accel::ir::Context {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -1044,6 +1051,7 @@ fn translate_one_ir(insn: u32) -> machina_accel::ir::Context {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
     LoongArchTranslator::translate_insn(&mut ctx, &mut ir);
@@ -1291,6 +1299,7 @@ fn test_beq_translation() {
 fn test_translator_tb_stop_emits_goto_and_exit() {
     use machina_accel::ir::opcode::Opcode;
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -1303,6 +1312,7 @@ fn test_translator_tb_stop_emits_goto_and_exit() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);

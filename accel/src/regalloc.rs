@@ -1,6 +1,5 @@
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
-use crate::ir::label::RelocKind;
 use crate::ir::temp::TempKind;
 use crate::ir::types::{RegSet, TempVal, Type};
 use crate::ir::{Context, OpFlags, Opcode, TempIdx, OPCODE_DEFS};
@@ -8,7 +7,7 @@ use crate::HostCodeGen;
 
 /// Register allocator state.
 struct RegAllocState {
-    reg_to_temp: [Option<TempIdx>; 16],
+    reg_to_temp: [Option<TempIdx>; 64],
     free_regs: RegSet,
     allocatable: RegSet,
 }
@@ -16,7 +15,7 @@ struct RegAllocState {
 impl RegAllocState {
     fn new(allocatable: RegSet) -> Self {
         Self {
-            reg_to_temp: [None; 16],
+            reg_to_temp: [None; 64],
             free_regs: allocatable,
             allocatable,
         }
@@ -220,10 +219,10 @@ fn temp_sync(
 fn clobber_caller_saved(
     ctx: &mut Context,
     state: &mut RegAllocState,
+    backend: &impl HostCodeGen,
     output: Option<TempIdx>,
 ) {
-    const CALLER_SAVED: [u8; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11];
-    for &reg in &CALLER_SAVED {
+    for &reg in backend.caller_saved_regs() {
         if let Some(tidx) = state.reg_to_temp[reg as usize] {
             // Skip the op's output — its register
             // value is correct and must be preserved.
@@ -333,16 +332,13 @@ fn regalloc_call(
     let nb_cargs = def.nb_cargs as usize;
     let life = op.life;
 
-    // x86-64 System V caller-saved registers.
-    const CALLER_SAVED: [u8; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11];
-
     // 1. Sync all globals to memory (helper reads
     //    CPU state via env pointer).
     sync_globals(ctx, backend, buf);
 
     // 2. Spill any live local temps in caller-saved
     //    regs (they will be clobbered by the call).
-    for &reg in &CALLER_SAVED {
+    for &reg in backend.caller_saved_regs() {
         if let Some(tidx) = state.reg_to_temp[reg as usize] {
             let temp = ctx.temp(tidx);
             if !temp.is_global_or_fixed() {
@@ -370,9 +366,10 @@ fn regalloc_call(
     }
     let mut moves: Vec<RegMove> = Vec::new();
 
+    let arg_regs = backend.call_arg_regs();
     for i in 0..nb_iargs {
         let tidx = op.args[nb_oargs + i];
-        let target = ct.args[nb_oargs + i].regs.first().unwrap();
+        let target = arg_regs[i];
         let temp = ctx.temp(tidx);
         match temp.val_type {
             TempVal::Reg => {
@@ -397,7 +394,7 @@ fn regalloc_call(
     // Resolve reg-to-reg moves with overlap detection.
     // Use a topological-sort approach: emit moves
     // whose dst is not any remaining src, then repeat.
-    // For cycles, break with R11 as temp register.
+    // For cycles, break with the scratch register.
     let mut done = vec![false; moves.len()];
     let mut progress = true;
     while progress {
@@ -421,13 +418,14 @@ fn regalloc_call(
         }
     }
     // Any remaining undone moves form a cycle.
-    // Break cycles using R11 as temporary.
+    // Break cycles using the backend scratch register.
+    let scratch = backend.scratch_reg();
     for mi in 0..moves.len() {
         if done[mi] {
             continue;
         }
         let m = &moves[mi];
-        backend.tcg_out_mov(buf, m.ty, 11, m.src);
+        backend.tcg_out_mov(buf, m.ty, scratch, m.src);
         // Follow the cycle from m.dst.
         let mut cur_dst = m.dst;
         loop {
@@ -445,7 +443,7 @@ fn regalloc_call(
                 None => break,
             }
         }
-        backend.tcg_out_mov(buf, m.ty, m.dst, 11);
+        backend.tcg_out_mov(buf, m.ty, m.dst, scratch);
         done[mi] = true;
     }
 
@@ -497,7 +495,7 @@ fn regalloc_call(
     // globals are stale. QEMU does this with
     // save_globals() which sets all globals to
     // TEMP_VAL_MEM.
-    for &reg in &CALLER_SAVED {
+    for &reg in backend.caller_saved_regs() {
         if let Some(tidx) = state.reg_to_temp[reg as usize] {
             let temp = ctx.temp(tidx);
             if temp.is_global_or_fixed() {
@@ -537,7 +535,7 @@ fn regalloc_call(
     let out_reg = ct.args[0].regs.first().unwrap();
     backend.tcg_out_op(buf, ctx, op, &[out_reg], &i_regs[..nb_iargs], &cargs);
 
-    // 7. Assign output to return register (RAX).
+    // 7. Assign output to the return register.
     let dst_tidx = op.args[0];
     state.assign(out_reg, dst_tidx);
     let t = ctx.temp_mut(dst_tidx);
@@ -823,7 +821,7 @@ pub fn regalloc_and_codegen(
     backend: &impl HostCodeGen,
     buf: &mut CodeBuffer,
 ) {
-    let allocatable = crate::x86_64::regs::ALLOCATABLE_REGS;
+    let allocatable = backend.allocatable_regs();
     let mut state = RegAllocState::new(allocatable);
 
     // Initialize fixed temps (always in their register)
@@ -906,12 +904,7 @@ pub fn regalloc_and_codegen(
                 label.set_value(offset);
                 let uses = std::mem::take(&mut label.uses);
                 for u in uses {
-                    match u.kind {
-                        RelocKind::Rel32 => {
-                            let disp = (offset as i64) - (u.offset as i64 + 4);
-                            buf.patch_u32(u.offset, disp as u32);
-                        }
-                    }
+                    backend.patch_label_use(buf, u, offset);
                 }
             }
 
@@ -920,13 +913,10 @@ pub fn regalloc_and_codegen(
                 sync_globals(ctx, backend, buf);
                 let label = ctx.label(label_id);
                 if label.has_value {
-                    crate::x86_64::emitter::emit_jmp(buf, label.value);
+                    backend.emit_br(buf, label.value);
                 } else {
-                    buf.emit_u8(0xE9);
-                    let patch_off = buf.offset();
-                    buf.emit_u32(0);
-                    ctx.label_mut(label_id)
-                        .add_use(patch_off, RelocKind::Rel32);
+                    let u = backend.emit_br_fwd(buf);
+                    ctx.label_mut(label_id).add_use(u);
                 }
             }
 
@@ -970,8 +960,8 @@ pub fn regalloc_and_codegen(
 
             Opcode::Mb => {
                 // NP (NOT_PRESENT): no register allocation,
-                // emit directly.
-                crate::x86_64::emitter::emit_mfence(buf);
+                // emit directly with the op's barrier arg.
+                backend.emit_mb(buf, op.cargs()[0].0);
             }
 
             Opcode::BrCond => {
@@ -1015,15 +1005,13 @@ pub fn regalloc_and_codegen(
                 sync_globals(ctx, backend, buf);
 
                 let label_id = cargs[1];
-                let label = ctx.label(label_id);
-                let label_resolved = label.has_value;
 
-                backend.tcg_out_op(buf, ctx, &op, &[], &iregs, &cargs);
-
-                if !label_resolved {
-                    let patch_off = buf.offset() - 4;
-                    ctx.label_mut(label_id)
-                        .add_use(patch_off, RelocKind::Rel32);
+                // A branch to an unresolved label yields a
+                // LabelUse, registered with the label here.
+                if let Some(u) =
+                    backend.tcg_out_op(buf, ctx, &op, &[], &iregs, &cargs)
+                {
+                    ctx.label_mut(label_id).add_use(u);
                 }
             }
 
@@ -1040,7 +1028,7 @@ pub fn regalloc_and_codegen(
                     } else {
                         None
                     };
-                    clobber_caller_saved(ctx, &mut state, out);
+                    clobber_caller_saved(ctx, &mut state, backend, out);
                 }
                 if flags.contains(OpFlags::BB_END) {
                     sync_globals(ctx, backend, buf);

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET, NUM_GPRS,
 };
@@ -365,7 +365,7 @@ fn run_machina(test: &LoongArchDifftestCase) -> [u64; NUM_GPRS] {
             test.name
         );
 
-        let mut backend = X86_64CodeGen::new();
+        let mut backend = new_host_backend();
         backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
         let mut buf = CodeBuffer::new(4096).unwrap();
         backend.emit_prologue(&mut buf);

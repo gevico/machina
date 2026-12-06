@@ -1,9 +1,11 @@
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
-use crate::ir::{Cond, Context, Op, Opcode, Type};
+use crate::ir::{Cond, Context, LabelUse, Op, Opcode, Type};
 use crate::x86_64::emitter::*;
 use crate::x86_64::regs::{
-    Reg, CALLEE_SAVED, STACK_ADDEND, STATIC_CALL_ARGS_SIZE, TB_ENTRY_ARG_REGS,
+    Reg, ALLOCATABLE_REGS, CALLEE_SAVED, CALLER_SAVED, CALL_ARG_REGS_NUM,
+    LABEL_KIND_REL32, SCRATCH_REG, STACK_ADDEND, STATIC_CALL_ARGS_SIZE,
+    TB_ENTRY_ARG_REGS,
 };
 use crate::HostCodeGen;
 
@@ -60,6 +62,7 @@ impl HostCodeGen for X86_64CodeGen {
     fn init_context(&self, ctx: &mut crate::ir::Context) {
         use crate::x86_64::regs;
         ctx.reserved_regs = regs::RESERVED_REGS;
+        ctx.set_env_reg(Reg::Rbp as u8);
         ctx.set_frame(
             Reg::Rsp as u8,
             STATIC_CALL_ARGS_SIZE as i64,
@@ -124,7 +127,7 @@ impl HostCodeGen for X86_64CodeGen {
         oregs: &[u8],
         iregs: &[u8],
         cargs: &[u32],
-    ) {
+    ) -> Option<LabelUse> {
         let rexw = op.op_type == Type::I64;
         match op.opc {
             Opcode::Add => {
@@ -213,7 +216,12 @@ impl HostCodeGen for X86_64CodeGen {
                     emit_jcc(buf, x86c, label.value);
                 } else {
                     emit_opc(buf, OPC_JCC_long + (x86c as u32), 0, 0);
+                    let disp_off = buf.offset();
                     buf.emit_u32(0);
+                    return Some(LabelUse {
+                        offset: disp_off,
+                        kind: LABEL_KIND_REL32,
+                    });
                 }
             }
             Opcode::Ld => {
@@ -684,6 +692,54 @@ impl HostCodeGen for X86_64CodeGen {
                 panic!("tcg_out_op: unhandled {:?}", op.opc,);
             }
         }
+        // Branches to unresolved labels return their LabelUse
+        // to the caller (regalloc.rs), which registers it with
+        // the label.
+        None
+    }
+
+    fn allocatable_regs(&self) -> crate::ir::RegSet {
+        ALLOCATABLE_REGS
+    }
+
+    fn caller_saved_regs(&self) -> &'static [u8] {
+        CALLER_SAVED
+    }
+
+    fn call_arg_regs(&self) -> &'static [u8] {
+        CALL_ARG_REGS_NUM
+    }
+
+    fn scratch_reg(&self) -> u8 {
+        SCRATCH_REG
+    }
+
+    fn emit_br(&self, buf: &mut CodeBuffer, target: usize) {
+        emit_jmp(buf, target);
+    }
+
+    fn emit_br_fwd(&self, buf: &mut CodeBuffer) -> LabelUse {
+        let offset = emit_jmp_fwd(buf);
+        LabelUse {
+            offset,
+            kind: LABEL_KIND_REL32,
+        }
+    }
+
+    fn patch_label_use(
+        &self,
+        buf: &mut CodeBuffer,
+        u: LabelUse,
+        target: usize,
+    ) {
+        let disp = (target as i64) - (u.offset as i64 + 4);
+        buf.patch_u32(u.offset, disp as u32);
+    }
+
+    fn emit_mb(&self, buf: &mut CodeBuffer, _bar: u32) {
+        // x86-TSO: a single mfence satisfies every
+        // TCG_MO_*/TCG_BAR_* barrier combination.
+        emit_mfence(buf);
     }
 
     fn neg_align_offset(&self) -> i32 {

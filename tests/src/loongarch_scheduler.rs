@@ -4,8 +4,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use machina_accel::exec::{ExecEnv, ExitReason};
+use machina_accel::new_host_backend;
 use machina_accel::GuestCpu;
-use machina_accel::X86_64CodeGen;
 use machina_core::address::GPA;
 use machina_core::machine::{Machine, MachineOpts};
 use machina_guest_loongarch::loongarch::cpu::{
@@ -103,7 +103,7 @@ fn task45_loongarch_virt_cpu_runs_under_cpu_manager() {
     machine.init(&opts).unwrap();
     machine.boot().unwrap();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
@@ -352,7 +352,7 @@ fn task97_cpu_manager_runs_secondary_loongarch_cpus() {
         manager.add_loongarch_cpu(cpu);
     }
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
@@ -403,7 +403,7 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
         manager.add_loongarch_cpu(cpu);
     }
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
@@ -435,7 +435,7 @@ fn task84_loongarch_idle_waits_for_async_irq_instead_of_exiting_vm() {
     machine.init(&opts).unwrap();
     machine.boot().unwrap();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();

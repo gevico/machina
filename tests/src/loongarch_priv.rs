@@ -6,7 +6,7 @@ use machina_accel::exec::{cpu_exec_loop_env, ExecEnv, ExitReason};
 use machina_accel::ir::tb::EXCP_LOONGARCH_DONE;
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{GuestCpu, HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, GuestCpu, HostBackend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET, NUM_SAVE,
 };
@@ -220,7 +220,7 @@ fn run_priv_la_at(cpu: &mut LoongArchCpu, insns: &[u32], pc: u64) -> usize {
         code[off..off + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -277,8 +277,8 @@ fn full_system_cpu_with_code(
     }
 }
 
-fn loongarch_soft_mmu_env() -> ExecEnv<X86_64CodeGen> {
-    let mut backend = X86_64CodeGen::new();
+fn loongarch_soft_mmu_env() -> ExecEnv<HostBackend> {
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
     backend.mmio = Some(loongarch_soft_mmu_config());
@@ -2262,6 +2262,7 @@ fn task17_translated_idle_at_plv3_raises_ipe_without_halting() {
 #[test]
 fn translated_csrrd_under_plv3_sets_noreturn() {
     use machina_accel::ir::Context;
+    use machina_accel::{new_host_backend, HostCodeGen};
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -2275,6 +2276,7 @@ fn translated_csrrd_under_plv3_sets_noreturn() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -2776,7 +2778,7 @@ fn task21_exec_loop_flushes_stale_dmw_tb_after_translated_csrwr() {
     assert!(cpu.take_tb_flush());
 
     let mut sys = full_system_cpu_with_code(cpu, &code);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     sys.cpu.set_pc(4);
     let warm = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
@@ -3719,7 +3721,7 @@ fn task24_exec_loop_fetch_miss_enters_tlbrentry_and_continues() {
     cpu.csr_write(CSR_CRMD, CRMD_PLV_MASK | CRMD_IE | CRMD_PG);
     cpu.csr_write(CSR_TLBRENTRY, 0);
     let mut sys = full_system_cpu_with_code(cpu, &code);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
 

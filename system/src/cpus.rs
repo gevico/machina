@@ -565,7 +565,11 @@ impl GuestCpu for FullSystemCpu {
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
-            d.env = ir.new_fixed(machina_accel::ir::types::Type::I64, 5, "env");
+            d.env = ir.new_fixed(
+                machina_accel::ir::types::Type::I64,
+                ir.env_reg(),
+                "env",
+            );
             for i in 0..NUM_GPRS {
                 d.gpr[i] = ir.new_global(
                     machina_accel::ir::types::Type::I64,
@@ -1360,12 +1364,9 @@ fn is_phys_backed(cpu: &RiscvCpu, pa: u64, size: u32) -> bool {
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn machina_mem_read(
-    env: *mut u8,
-    gva: u64,
-    size: u32,
-) -> u64 {
+pub unsafe fn machina_mem_read(env: *mut u8, gva: u64, size: u32) -> u64 {
     let cpu = &mut *(env as *mut RiscvCpu);
     match translate_for_helper(cpu, gva, AccessType::Read, size) {
         Some(pa) => {
@@ -1384,13 +1385,9 @@ pub unsafe extern "sysv64" fn machina_mem_read(
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn machina_mem_write(
-    env: *mut u8,
-    gva: u64,
-    val: u64,
-    size: u32,
-) {
+pub unsafe fn machina_mem_write(env: *mut u8, gva: u64, val: u64, size: u32) {
     let cpu = &mut *(env as *mut RiscvCpu);
     if let Some(pa) = translate_for_helper(cpu, gva, AccessType::Write, size) {
         if !is_phys_backed(cpu, pa, size) {
@@ -1406,12 +1403,9 @@ pub unsafe extern "sysv64" fn machina_mem_write(
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn machina_lr_op(
-    env: *mut u8,
-    gva: u64,
-    size: u64,
-) -> u64 {
+pub unsafe fn machina_lr_op(env: *mut u8, gva: u64, size: u64) -> u64 {
     let cpu = &mut *(env as *mut RiscvCpu);
     let Some(pa) =
         translate_for_helper(cpu, gva, AccessType::Read, size as u32)
@@ -1458,8 +1452,9 @@ pub unsafe extern "sysv64" fn machina_lr_op(
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn machina_sc_op(
+pub unsafe fn machina_sc_op(
     env: *mut u8,
     gva: u64,
     val: u64,
@@ -1516,8 +1511,9 @@ pub unsafe extern "sysv64" fn machina_sc_op(
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn machina_amo_op(
+pub unsafe fn machina_amo_op(
     env: *mut u8,
     gva: u64,
     val: u64,
@@ -1691,8 +1687,9 @@ unsafe fn cpu_loop_exit(cpu: &RiscvCpu) -> ! {
 /// # Safety
 /// Caller must ensure `env` is a valid pointer to a
 /// `RiscvCpu` instance.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn machina_csr_op(
+pub unsafe fn machina_csr_op(
     env: *mut u8,
     csr: u64,
     rs1_val: u64,

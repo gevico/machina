@@ -12,10 +12,10 @@ use machina_accel::ir::tb::{
     decode_tb_exit, EXCP_ECALL, EXCP_FENCE_I, EXCP_MRET, EXCP_PRIV_CSR,
     EXCP_SFENCE_VMA, EXCP_SRET, EXCP_WFI, TB_EXIT_NOCHAIN,
 };
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::new_host_backend;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 use machina_core::machine::{Machine, MachineOpts};
 use machina_difftest::gdb::{GdbClient, RegState};
 use machina_hw_riscv::ref_machine::RefMachine;
@@ -45,7 +45,7 @@ pub fn run_difftest(opts: &MachineOpts, ram_mib: u64) {
     }
 
     // Build JIT backend.
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.mmio = Some(SoftMmuConfig {
         tlb_ptr_offset: tlb_ptr_offset(),
         entry_size: tlb_offsets::ENTRY_SIZE,
@@ -485,10 +485,8 @@ fn exec_one_insn<B: HostCodeGen>(
         let tb = shared.tb_store.get(tb_idx);
         let tb_ptr = shared.code_buf().ptr_at(tb.host_offset);
         let env_ptr = cpu.env_ptr();
-        let prologue_fn: unsafe extern "sysv64" fn(
-            *mut u8,
-            *const u8,
-        ) -> usize = core::mem::transmute(shared.code_buf().base_ptr());
+        let prologue_fn: machina_accel::TbEntryFn =
+            core::mem::transmute(shared.code_buf().base_ptr());
         prologue_fn(env_ptr, tb_ptr)
     };
 

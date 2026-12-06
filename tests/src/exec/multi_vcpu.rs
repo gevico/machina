@@ -6,7 +6,7 @@ use machina_accel::exec::exec_loop::{cpu_exec_loop, ExitReason};
 use machina_accel::exec::{ExecEnv, PerCpuState};
 use machina_accel::ir::context::Context;
 use machina_accel::ir::TempIdx;
-use machina_accel::X86_64CodeGen;
+use machina_accel::new_host_backend;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
@@ -133,7 +133,7 @@ fn test_mt_sum_loop() {
     let insns = [addi(1, 1, 1), add(2, 2, 1), bne(1, 3, -8), ecall()];
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
 
-    let env = ExecEnv::new(X86_64CodeGen::new());
+    let env = ExecEnv::new(new_host_backend());
     let shared = env.shared.clone();
 
     let code1 = code.clone();
@@ -175,7 +175,7 @@ fn test_shared_tb_cache() {
     let insns = [addi(1, 0, 42), ecall()];
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
 
-    let env = ExecEnv::new(X86_64CodeGen::new());
+    let env = ExecEnv::new(new_host_backend());
     let shared = env.shared.clone();
 
     let mut handles = Vec::new();
@@ -208,7 +208,7 @@ fn test_concurrent_tb_lookup() {
     let insns = [addi(1, 0, 1), ecall()];
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
 
-    let env = ExecEnv::new(X86_64CodeGen::new());
+    let env = ExecEnv::new(new_host_backend());
     let shared = env.shared.clone();
 
     // Pre-translate by running once.
@@ -253,7 +253,7 @@ fn test_concurrent_chaining() {
     let insns = [addi(1, 1, 1), bne(1, 3, -4), ecall()];
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
 
-    let env = ExecEnv::new(X86_64CodeGen::new());
+    let env = ExecEnv::new(new_host_backend());
     let shared = env.shared.clone();
 
     let mut handles = Vec::new();
@@ -285,7 +285,7 @@ fn test_concurrent_translation() {
     let insns = [addi(1, 1, 1), add(2, 2, 1), bne(1, 3, -8), ecall()];
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
 
-    let env = ExecEnv::new(X86_64CodeGen::new());
+    let env = ExecEnv::new(new_host_backend());
     let shared = env.shared.clone();
 
     let mut handles = Vec::new();
