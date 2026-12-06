@@ -1,5 +1,6 @@
 //! Integration tests for the execution loop.
 
+mod code_buffer_limit;
 mod multi_vcpu;
 
 use std::sync::atomic::Ordering;
@@ -119,14 +120,6 @@ impl GuestCpu for TestCpu {
 
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {
         machina_accel::exec::handle_riscv_arch_exit(self, code)
-    }
-
-    fn set_jmp_env(&mut self, ptr: u64) {
-        self.cpu.jmp_env = ptr;
-    }
-
-    fn clear_jmp_env(&mut self) {
-        self.cpu.jmp_env = 0;
     }
 
     fn tlb_flush(&mut self) {
@@ -305,6 +298,47 @@ fn test_exec_loop_sum() {
     );
     assert_eq!(t.cpu.gpr[1], 5);
     assert_eq!(t.cpu.gpr[2], 15); // 1+2+3+4+5
+}
+
+/// A long straight-line block overflows a small code buffer, so
+/// translation reports BufferFull mid-emission and is retried with
+/// fewer guest instructions.  When even the retries cannot fit, the
+/// loop exits with BufferFull and the caller flushes the buffer and
+/// re-enters; the final result must match the guest semantics.
+#[test]
+fn test_exec_loop_buffer_full_flush() {
+    const N: usize = 400;
+    let mut insns = vec![addi(1, 1, 1); N];
+    insns.push(ecall());
+
+    let mut t = TestCpu::new(&insns);
+    let mut env = ExecEnv::with_code_buffer_size(new_host_backend(), 12 * 1024);
+    let mut flushes = 0u32;
+    loop {
+        let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
+        match r {
+            ExitReason::BufferFull => {
+                flushes += 1;
+                assert!(flushes < 100, "BufferFull storm");
+                let shared = env.shared.clone();
+                let _g = shared.translate_lock.lock().unwrap();
+                shared
+                    .tb_store
+                    .invalidate_all(shared.code_buf(), &shared.backend);
+                // SAFETY: translate_lock is held and the only vCPU
+                // is idle between exec loop runs.
+                unsafe {
+                    shared.tb_store.flush();
+                    shared.code_buf_mut().set_offset(shared.code_gen_start);
+                }
+                env.per_cpu.jump_cache.invalidate();
+            }
+            ExitReason::Ecall { priv_level: 0 } => break,
+            other => panic!("unexpected exit {other:?}"),
+        }
+    }
+    assert!(flushes >= 1, "code buffer never filled up");
+    assert_eq!(t.cpu.gpr[1], N as u64);
 }
 
 // ── New multi-TB tests ──────────────────────────────────────

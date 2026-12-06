@@ -14,7 +14,7 @@ mod arch_exit;
 
 pub use arch_exit::handle_riscv_arch_exit;
 pub use exec_loop::{cpu_exec_loop_env, ExitReason};
-pub use tb_store::TbStore;
+pub use tb_store::{ChainOutcome, TbStore};
 
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -136,8 +136,6 @@ impl<B: HostCodeGen> SharedState<B> {
 
 /// Spin lock used only to serialize translated atomic TB execution.
 ///
-/// It can be force-unlocked after helper longjmp because Rust destructors are
-/// skipped by that control transfer.
 pub struct AtomicTbLock {
     locked: AtomicBool,
 }
@@ -197,7 +195,6 @@ impl Drop for AtomicTbLockGuard<'_> {
 pub struct PerCpuState {
     pub jump_cache: JumpCache,
     pub stats: ExecStats,
-    pub atomic_lock_held: bool,
 }
 
 impl PerCpuState {
@@ -205,7 +202,6 @@ impl PerCpuState {
         Self {
             jump_cache: JumpCache::new(),
             stats: ExecStats::default(),
-            atomic_lock_held: false,
         }
     }
 }
@@ -232,9 +228,12 @@ impl<B: HostCodeGen> ExecEnv<B> {
     }
 
     pub fn with_code_buffer_size(mut backend: B, size: usize) -> Self {
+        let size = size.min(backend.max_code_buffer_size());
         let mut code_buf = CodeBuffer::new(size).expect("mmap failed");
-        backend.emit_prologue(&mut code_buf);
-        backend.emit_epilogue(&mut code_buf);
+        code_buf.write_scope(|buf| {
+            backend.emit_prologue(buf);
+            backend.emit_epilogue(buf);
+        });
         let code_gen_start = code_buf.offset();
 
         let mut ir_ctx = Context::new();
@@ -254,7 +253,6 @@ impl<B: HostCodeGen> ExecEnv<B> {
             per_cpu: PerCpuState {
                 jump_cache: JumpCache::new(),
                 stats: ExecStats::default(),
-                atomic_lock_held: false,
             },
         }
     }

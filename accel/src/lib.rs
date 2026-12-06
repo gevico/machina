@@ -43,10 +43,16 @@ pub fn new_host_backend() -> HostBackend {
 pub trait HostCodeGen {
     /// Emit the prologue: save callee-saved registers, set up
     /// env pointer, allocate stack frame, jump to TB code.
+    ///
+    /// Opens its own [`CodeBuffer::write_scope`], so callers need
+    /// none.
     fn emit_prologue(&mut self, buf: &mut CodeBuffer);
 
     /// Emit the epilogue: restore callee-saved registers,
     /// deallocate stack frame, return to caller.
+    ///
+    /// Opens its own [`CodeBuffer::write_scope`], so callers need
+    /// none.
     fn emit_epilogue(&mut self, buf: &mut CodeBuffer);
 
     /// Patch a direct jump at `jump_offset` to point to
@@ -60,6 +66,17 @@ pub trait HostCodeGen {
         jump_offset: usize,
         target_offset: usize,
     );
+
+    /// Largest code buffer, in bytes, this backend can address.
+    ///
+    /// `ExecEnv` clamps its code buffer to this value.  A backend
+    /// whose direct branch has a limited reach (AArch64 `B imm26`
+    /// reaches +/-128 MiB) returns that reach here so that any
+    /// branch inside the buffer is always encodable.  The default
+    /// is no limit.
+    fn max_code_buffer_size(&self) -> usize {
+        usize::MAX
+    }
 
     /// Return the offset of the TB return path.
     fn epilogue_offset(&self) -> usize;

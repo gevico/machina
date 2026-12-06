@@ -15,30 +15,47 @@ impl HostCodeGen for X86_64CodeGen {
     }
 
     fn emit_prologue(&mut self, buf: &mut CodeBuffer) {
-        self.prologue_offset = buf.offset();
-        for &reg in CALLEE_SAVED {
-            emit_push(buf, reg);
-        }
-        // Move the TB entry's first argument into TCG_AREG0 (RBP).
-        emit_mov_rr(buf, true, Reg::Rbp, TB_ENTRY_ARG_REGS[0]);
-        // Load guest_base into R14: mov r14, [rbp+guest_base_offset]
-        emit_load(buf, true, Reg::R14, Reg::Rbp, self.guest_base_offset);
-        // sub rsp, STACK_ADDEND
-        emit_arith_ri(buf, ArithOp::Sub, true, Reg::Rsp, STACK_ADDEND as i32);
-        // Jump to the TB pointer passed as the TB entry's second argument.
-        emit_jmp_reg(buf, TB_ENTRY_ARG_REGS[1]);
-        self.code_gen_start = buf.offset();
+        buf.write_scope(|buf| {
+            self.prologue_offset = buf.offset();
+            for &reg in CALLEE_SAVED {
+                emit_push(buf, reg);
+            }
+            // Move the TB entry's first argument into TCG_AREG0 (RBP).
+            emit_mov_rr(buf, true, Reg::Rbp, TB_ENTRY_ARG_REGS[0]);
+            // Load guest_base into R14: mov r14, [rbp+guest_base_offset]
+            emit_load(buf, true, Reg::R14, Reg::Rbp, self.guest_base_offset);
+            // sub rsp, STACK_ADDEND
+            emit_arith_ri(
+                buf,
+                ArithOp::Sub,
+                true,
+                Reg::Rsp,
+                STACK_ADDEND as i32,
+            );
+            // Jump to the TB pointer passed as the TB entry's second
+            // argument.
+            emit_jmp_reg(buf, TB_ENTRY_ARG_REGS[1]);
+            self.code_gen_start = buf.offset();
+        });
     }
 
     fn emit_epilogue(&mut self, buf: &mut CodeBuffer) {
-        self.epilogue_return_zero_offset = buf.offset();
-        emit_mov_ri(buf, false, Reg::Rax, 0);
-        self.tb_ret_offset = buf.offset();
-        emit_arith_ri(buf, ArithOp::Add, true, Reg::Rsp, STACK_ADDEND as i32);
-        for &reg in CALLEE_SAVED.iter().rev() {
-            emit_pop(buf, reg);
-        }
-        emit_ret(buf);
+        buf.write_scope(|buf| {
+            self.epilogue_return_zero_offset = buf.offset();
+            emit_mov_ri(buf, false, Reg::Rax, 0);
+            self.tb_ret_offset = buf.offset();
+            emit_arith_ri(
+                buf,
+                ArithOp::Add,
+                true,
+                Reg::Rsp,
+                STACK_ADDEND as i32,
+            );
+            for &reg in CALLEE_SAVED.iter().rev() {
+                emit_pop(buf, reg);
+            }
+            emit_ret(buf);
+        });
     }
 
     fn patch_jump(
@@ -52,7 +69,9 @@ impl HostCodeGen for X86_64CodeGen {
             (i32::MIN as i64..=i32::MAX as i64).contains(&disp),
             "jump displacement out of i32 range"
         );
-        buf.patch_u32(jump_offset + 1, disp as u32);
+        buf.patch_scope(jump_offset + 1, 4, |buf| {
+            buf.patch_u32(jump_offset + 1, disp as u32)
+        });
     }
 
     fn epilogue_offset(&self) -> usize {
@@ -733,7 +752,9 @@ impl HostCodeGen for X86_64CodeGen {
         target: usize,
     ) {
         let disp = (target as i64) - (u.offset as i64 + 4);
-        buf.patch_u32(u.offset, disp as u32);
+        buf.patch_scope(u.offset, 4, |buf| {
+            buf.patch_u32(u.offset, disp as u32)
+        });
     }
 
     fn emit_mb(&self, buf: &mut CodeBuffer, _bar: u32) {

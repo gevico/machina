@@ -7,13 +7,13 @@ use machina_accel::code_buffer::CodeBuffer;
 
 fn word(f: impl FnOnce(&mut CodeBuffer)) -> u32 {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    f(&mut buf);
+    buf.write_scope(f);
     buf.read_u32(0)
 }
 
 fn words(f: impl FnOnce(&mut CodeBuffer)) -> Vec<u32> {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    f(&mut buf);
+    buf.write_scope(f);
     let n = buf.offset() / 4;
     (0..n).map(|i| buf.read_u32(i * 4)).collect()
 }

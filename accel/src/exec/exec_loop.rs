@@ -1,7 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use crate::plat::{self, JmpBuf};
-
+use super::tb_store::ChainOutcome;
 use super::{ExecEnv, PerCpuState, SharedState, MIN_CODE_BUF_REMAINING};
 use crate::cpu::{ArchExitAction, GuestCpu};
 use crate::ir::context::Context;
@@ -10,7 +9,7 @@ use crate::ir::tb::{
     cflags::CF_SINGLE_STEP, decode_tb_exit, TranslationBlock, EXCP_ARCH_BASE,
     EXCP_PRIV_CSR, EXCP_UNDEF, EXIT_TARGET_NONE, TB_EXIT_NOCHAIN,
 };
-use crate::translate::translate;
+use crate::translate::{translate, TranslateError};
 use crate::HostCodeGen;
 
 /// Reason the execution loop exited.
@@ -63,22 +62,7 @@ where
 {
     let mut next_tb_hint: Option<usize> = None;
 
-    // Set up setjmp context for helper longjmp.
-    // Helpers call longjmp(jmp_env, 1) when they need
-    // to abort TB execution (e.g. illegal CSR access).
-    let mut jmp_env: JmpBuf = std::mem::zeroed();
-    let jmp_ptr = &mut jmp_env as *mut JmpBuf;
-    cpu.set_jmp_env(jmp_ptr as u64);
-
     'dispatch: loop {
-        if plat::do_setjmp(jmp_ptr) != 0 {
-            if per_cpu.atomic_lock_held {
-                per_cpu.atomic_lock_held = false;
-                shared.atomic_lock.force_unlock();
-            }
-            // Helper raised an exception via longjmp.
-            next_tb_hint = None;
-        }
         per_cpu.stats.loop_iters += 1;
 
         let stepping = cpu.gdb_single_step();
@@ -170,12 +154,8 @@ where
         }
 
         let raw_exit = if shared.tb_store.get(tb_idx).contains_atomic {
-            let atomic_guard = shared.atomic_lock.lock();
-            per_cpu.atomic_lock_held = true;
-            let raw_exit = cpu_tb_exec(shared, cpu, tb_idx);
-            per_cpu.atomic_lock_held = false;
-            drop(atomic_guard);
-            raw_exit
+            let _atomic_guard = shared.atomic_lock.lock();
+            cpu_tb_exec(shared, cpu, tb_idx)
         } else {
             cpu_tb_exec(shared, cpu, tb_idx)
         };
@@ -544,83 +524,67 @@ where
 
     // Translation with overflow retry (QEMU
     // tcg_raise_tb_overflow equivalent).  If the backend
-    // emits more code than fits in the buffer, siglongjmp
-    // lands here with rc == -2 and we retry with halved
-    // max_insns.
+    // emits more code than fits in the buffer, translate
+    // reports BufferFull and we retry with halved max_insns.
     let orig_max = TranslationBlock::max_insns(cflags);
     let mut cur_max = orig_max;
-    let mut jmp_buf: JmpBuf = unsafe { std::mem::zeroed() };
-    let jmp_ptr = &mut jmp_buf as *mut JmpBuf;
     let saved_offset = shared.code_buf().offset();
 
-    loop {
-        let rc = unsafe { plat::do_setjmp(jmp_ptr) };
-        if rc == -2 {
-            // Overflow: reset code buffer cursor and
-            // retry with fewer instructions.
+    let (tb_idx, host_offset) = loop {
+        // SAFETY: we hold translate_lock.
+        let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, cflags) }?;
+
+        guard.ir_ctx.reset();
+        guard.ir_ctx.tb_idx = tb_idx as u32;
+        let guest_size = cpu.gen_code(&mut guard.ir_ctx, pc, cur_max);
+        if guest_size == 0 {
             unsafe {
-                shared.code_buf_mut().jmp_trans = std::ptr::null_mut();
-                shared.code_buf_mut().set_offset(saved_offset);
+                let tb = shared.tb_store.get_mut(tb_idx);
+                tb.invalid.store(true, Ordering::Release);
             }
-            cur_max = (cur_max / 2).max(1);
-            let give_up = if ephemeral {
-                cur_max == 1 && orig_max == 1
-            } else {
-                cur_max == 1
-            };
-            if give_up {
-                return None;
-            }
-            continue;
+            return None;
         }
-        break;
-    }
-
-    // SAFETY: we hold translate_lock.
-    let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, cflags) }?;
-
-    guard.ir_ctx.reset();
-    guard.ir_ctx.tb_idx = tb_idx as u32;
-    let guest_size = cpu.gen_code(&mut guard.ir_ctx, pc, cur_max);
-    if guest_size == 0 {
+        let guest_insns = count_guest_insns(&guard.ir_ctx);
+        let phys_pc = cpu.last_phys_pc();
         unsafe {
             let tb = shared.tb_store.get_mut(tb_idx);
-            tb.invalid.store(true, Ordering::Release);
+            tb.size = guest_size;
+            tb.icount = guest_insns;
+            tb.instret_discarded = guard.ir_ctx.instret_discarded;
+            tb.phys_pc = phys_pc;
+            // Stamp TB with current global generation so
+            // that invalidate_all's O(1) generation bump
+            // correctly identifies stale TBs.
+            tb.gen
+                .store(shared.tb_store.global_gen(), Ordering::Release);
         }
-        return None;
-    }
-    let guest_insns = count_guest_insns(&guard.ir_ctx);
-    let phys_pc = cpu.last_phys_pc();
-    unsafe {
-        let tb = shared.tb_store.get_mut(tb_idx);
-        tb.size = guest_size;
-        tb.icount = guest_insns;
-        tb.instret_discarded = guard.ir_ctx.instret_discarded;
-        tb.phys_pc = phys_pc;
-        // Stamp TB with current global generation so
-        // that invalidate_all's O(1) generation bump
-        // correctly identifies stale TBs.
-        tb.gen
-            .store(shared.tb_store.global_gen(), Ordering::Release);
-    }
-    shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
+        shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
 
-    shared.backend.clear_goto_tb_offsets();
+        shared.backend.clear_goto_tb_offsets();
 
-    // Install jmp_trans on code buffer so highwater
-    // check can longjmp back here on overflow.
-    unsafe {
-        shared.code_buf_mut().jmp_trans = jmp_ptr as *mut u8;
-    }
-
-    let code_buf_mut = unsafe { shared.code_buf_mut() };
-    let host_offset =
-        translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut);
-
-    // Clear jmp_trans after translation completes.
-    unsafe {
-        shared.code_buf_mut().jmp_trans = std::ptr::null_mut();
-    }
+        let code_buf_mut = unsafe { shared.code_buf_mut() };
+        match translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut) {
+            Ok(host_offset) => break (tb_idx, host_offset),
+            Err(TranslateError::BufferFull) => {
+                // Discard the unpublished TB and its bytes,
+                // then retry with fewer instructions.
+                unsafe {
+                    let tb = shared.tb_store.get_mut(tb_idx);
+                    tb.invalid.store(true, Ordering::Release);
+                    code_buf_mut.set_offset(saved_offset);
+                }
+                cur_max = (cur_max / 2).max(1);
+                let give_up = if ephemeral {
+                    cur_max == 1 && orig_max == 1
+                } else {
+                    cur_max == 1
+                };
+                if give_up {
+                    return None;
+                }
+            }
+        }
+    };
 
     let host_size = shared.code_buf().offset() - host_offset;
 
@@ -686,8 +650,9 @@ where
 
 /// Patch a goto_tb jump to directly chain src -> dst.
 ///
-/// Lock ordering: always lock src first, then dst, to
-/// prevent deadlocks.
+/// The whole protocol runs under the chaining lock in
+/// [`TbStore::chain`](super::tb_store::TbStore::chain), shared with
+/// `TbStore::invalidate`.
 fn tb_add_jump<B: HostCodeGen>(
     shared: &SharedState<B>,
     per_cpu: &mut PerCpuState,
@@ -695,39 +660,15 @@ fn tb_add_jump<B: HostCodeGen>(
     slot: usize,
     dst: usize,
 ) {
-    let src_tb = shared.tb_store.get(src);
-    let jmp_off = match src_tb.jmp_insn_offset[slot] {
-        Some(off) => off as usize,
-        None => return,
-    };
-
-    let dst_tb = shared.tb_store.get(dst);
-    if dst_tb.invalid.load(Ordering::Acquire)
-        || dst_tb.gen.load(Ordering::Acquire) != shared.tb_store.global_gen()
-    {
-        return;
+    match shared.tb_store.chain(
+        src,
+        slot,
+        dst,
+        shared.code_buf(),
+        &shared.backend,
+    ) {
+        ChainOutcome::Patched => per_cpu.stats.chain_patched += 1,
+        ChainOutcome::Already => per_cpu.stats.chain_already += 1,
+        ChainOutcome::Skipped => {}
     }
-
-    // Lock src TB's jmp state.
-    let mut src_jmp = src_tb.jmp.lock().unwrap();
-
-    if src_jmp.jmp_dest[slot] == Some(dst) {
-        per_cpu.stats.chain_already += 1;
-        return;
-    }
-
-    let abs_dst = shared.tb_store.get(dst).host_offset;
-    shared
-        .backend
-        .patch_jump(shared.code_buf(), jmp_off, abs_dst);
-
-    src_jmp.jmp_dest[slot] = Some(dst);
-    drop(src_jmp);
-
-    // Lock dst TB's jmp state to add incoming edge.
-    let dst_tb = shared.tb_store.get(dst);
-    let mut dst_jmp = dst_tb.jmp.lock().unwrap();
-    dst_jmp.jmp_list.push((src, slot));
-
-    per_cpu.stats.chain_patched += 1;
 }

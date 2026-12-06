@@ -1,7 +1,8 @@
 //! Common IR generation utilities shared across extensions.
 
 use super::super::cpu::{
-    fpr_offset, MSTATUS_OFFSET, USTATUS_FS_DIRTY, USTATUS_FS_MASK,
+    fpr_offset, HELPER_RESULT_OFFSET, MSTATUS_OFFSET, USTATUS_FS_DIRTY,
+    USTATUS_FS_MASK,
 };
 use super::super::insn_decode::*;
 use super::super::RiscvDisasContext;
@@ -121,6 +122,37 @@ impl RiscvDisasContext {
         let dst = ir.new_temp(Type::I64);
         ir.gen_call(dst, helper as u64, args);
         dst
+    }
+
+    /// Call a helper that returns a status and leaves its value
+    /// in `helper_result`. A non-zero status means the helper
+    /// already delivered an exception and redirected the guest
+    /// PC, so the TB exits and the exec loop looks the next TB
+    /// up. Otherwise the value is loaded into the returned temp.
+    /// The value goes through memory because temps do not live
+    /// across the branch.
+    pub(super) fn gen_helper_call_checked(
+        &self,
+        ir: &mut Context,
+        helper: u64,
+        args: &[TempIdx],
+    ) -> TempIdx {
+        let status = ir.new_temp(Type::I64);
+        ir.gen_call(status, helper, args);
+        let zero = ir.new_const(Type::I64, 0);
+        let ok = ir.new_label();
+        ir.gen_brcond(
+            Type::I64,
+            status,
+            zero,
+            machina_accel::ir::types::Cond::Eq,
+            ok,
+        );
+        ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
+        ir.gen_set_label(ok);
+        let val = ir.new_temp(Type::I64);
+        ir.gen_ld(Type::I64, val, self.env, HELPER_RESULT_OFFSET);
+        val
     }
 
     /// Write the current instruction's PC to the env
