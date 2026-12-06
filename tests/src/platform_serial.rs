@@ -34,6 +34,21 @@ fn tree(file: &str) -> DeviceTree {
     DeviceTree::from_dtb(&dtb).expect("parse compiled tree")
 }
 
+fn board_tree() -> DeviceTree {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+    let board = Path::new(root).join("boards/machina/riscv64-ref");
+    let dts_dir = Path::new(root).join("dts");
+    let include = dts_dir.join("include");
+    let input = DtsInput {
+        file: &board.join("riscv64-ref.dts"),
+        fragments: &[],
+        include_dirs: &[dts_dir.as_path(), include.as_path()],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile board dts");
+    DeviceTree::from_dtb(&dtb).expect("parse compiled tree")
+}
+
 fn specs(list: &[&str]) -> Vec<SerialSpec> {
     parse_serial_specs(list).expect("valid specs")
 }
@@ -76,6 +91,16 @@ fn specs_map_onto_aliases_in_order() {
             (UART0.to_string(), SerialSpec::File("/a.log".into())),
             (UART1.to_string(), SerialSpec::Null),
         ]
+    );
+}
+
+#[test]
+fn board_source_serial_alias_reaches_its_uart() {
+    let t = board_tree();
+    let plan = resolve_serials(&t, &specs(&["null"]), false).expect("resolve");
+    assert_eq!(
+        plan.assignments(),
+        &[("/soc/serial@10000000".to_string(), SerialSpec::Null)]
     );
 }
 

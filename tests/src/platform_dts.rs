@@ -17,6 +17,10 @@ const SNAPSHOT: &str = concat!(
 /// Nodes added by `dtc -@`; they carry no hardware.
 const SYMBOL_NODES: [&str; 1] = ["/__symbols__"];
 
+/// Nodes the board source adds so `-serial` can address its UART. The
+/// generator snapshot has no such node.
+const BOARD_ONLY_NODES: [&str; 1] = ["/aliases"];
+
 /// Properties whose value dtc assigns, so the two trees may differ.
 const DTC_ASSIGNED: [&str; 2] = ["phandle", "linux,phandle"];
 
@@ -58,7 +62,9 @@ fn snapshot_tree() -> DeviceTree {
 
 fn collect_paths(tree: &DeviceTree, node: NodeId, out: &mut Vec<String>) {
     let path = tree.path(node).expect("node path").to_string();
-    if SYMBOL_NODES.contains(&path.as_str()) {
+    if SYMBOL_NODES.contains(&path.as_str())
+        || BOARD_ONLY_NODES.contains(&path.as_str())
+    {
         return;
     }
     out.push(path);
@@ -107,6 +113,21 @@ fn symbols_are_the_only_extra_node() {
     let snapshot = snapshot_tree();
     assert!(board.node_by_path("/__symbols__").is_some());
     assert!(snapshot.node_by_path("/__symbols__").is_none());
+}
+
+#[test]
+fn aliases_exist_only_in_the_board_tree() {
+    // Deliberate difference: the board source maps serial0 to its UART so
+    // `-serial` can address it. The generator snapshot has no /aliases.
+    let board = board_tree();
+    let snapshot = snapshot_tree();
+    for path in BOARD_ONLY_NODES {
+        assert!(board.node_by_path(path).is_some(), "{path} on board");
+        assert!(snapshot.node_by_path(path).is_none(), "{path} in snapshot");
+    }
+    let aliases = board.node_by_path("/aliases").expect("board aliases");
+    let target = board.get_str(aliases, "serial0").expect("serial0 alias");
+    assert_eq!(target, "/soc/serial@10000000");
 }
 
 #[test]

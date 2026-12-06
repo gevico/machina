@@ -8,6 +8,10 @@
 	model = "Machina RISC-V Reference Platform";
 	compatible = "machina,riscv64-ref";
 
+	aliases {
+		serial0 = &uart0;
+	};
+
 	chosen {
 		stdout-path = &uart0;
 	};
