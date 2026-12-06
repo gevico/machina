@@ -124,26 +124,21 @@ struct PtLoadSeg {
     p_memsz: u64,
 }
 
-/// Load an ELF-64 binary into the address space and return
-/// the entry point.
-///
-/// For ET_EXEC segments are loaded at their `p_paddr`.
-/// For ET_DYN (PIE) segments are loaded relative to
-/// `base_addr`.  The `LoadInfo.bias` field carries the
-/// offset so the caller can relocate the entry address.
-///
-/// All PT_LOAD segments are validated in a first pass — header
-/// bounds, file-data bounds, `p_filesz <= p_memsz`, and address
-/// arithmetic are all checked — before any byte is written, so a
-/// malformed ELF cannot leave guest memory in a partially loaded
-/// state.
-pub fn load_elf(
-    data: &[u8],
-    base_addr: u64,
-    as_: &AddressSpace,
-) -> Result<LoadInfo, String> {
-    let hdr = parse_elf_header(data)?;
+/// Result of validating every PT_LOAD segment of an ELF-64 image.
+struct PtLoadScan {
+    segs: Vec<PtLoadSeg>,
+    total_memsz: u64,
+    low_addr: u64,
+    high_addr: u64,
+}
 
+/// Parse and validate every PT_LOAD segment without touching guest
+/// memory.
+fn scan_pt_load(
+    data: &[u8],
+    hdr: &ElfHeader,
+    base_addr: u64,
+) -> Result<PtLoadScan, String> {
     let is_dyn = hdr.e_type == ET_DYN;
 
     let mut segs: Vec<PtLoadSeg> = Vec::new();
@@ -151,7 +146,6 @@ pub fn load_elf(
     let mut low_addr: u64 = u64::MAX;
     let mut high_addr: u64 = 0;
 
-    // Pass 1: parse and validate every PT_LOAD segment.
     for i in 0..hdr.e_phnum {
         let stride = i
             .checked_mul(hdr.e_phentsize)
@@ -230,6 +224,62 @@ pub fn load_elf(
             p_memsz,
         });
     }
+
+    Ok(PtLoadScan {
+        segs,
+        total_memsz,
+        low_addr,
+        high_addr,
+    })
+}
+
+/// Return the guest range `(start, end)` every PT_LOAD segment of an
+/// ELF-64 image would occupy, without loading anything.
+///
+/// `base_addr` is the load bias of an ET_DYN image and is ignored for
+/// ET_EXEC. The same validation as [`load_elf`] applies.
+pub fn elf_load_ranges(
+    data: &[u8],
+    base_addr: u64,
+) -> Result<Vec<(u64, u64)>, String> {
+    let hdr = parse_elf_header(data)?;
+    let scan = scan_pt_load(data, &hdr, base_addr)?;
+    Ok(scan
+        .segs
+        .iter()
+        .map(|s| (s.load_addr, s.load_addr + s.p_memsz))
+        .collect())
+}
+
+/// Load an ELF-64 binary into the address space and return
+/// the entry point.
+///
+/// For ET_EXEC segments are loaded at their `p_paddr`.
+/// For ET_DYN (PIE) segments are loaded relative to
+/// `base_addr`.  The `LoadInfo.bias` field carries the
+/// offset so the caller can relocate the entry address.
+///
+/// All PT_LOAD segments are validated in a first pass — header
+/// bounds, file-data bounds, `p_filesz <= p_memsz`, and address
+/// arithmetic are all checked — before any byte is written, so a
+/// malformed ELF cannot leave guest memory in a partially loaded
+/// state.
+pub fn load_elf(
+    data: &[u8],
+    base_addr: u64,
+    as_: &AddressSpace,
+) -> Result<LoadInfo, String> {
+    let hdr = parse_elf_header(data)?;
+
+    let is_dyn = hdr.e_type == ET_DYN;
+
+    // Pass 1: parse and validate every PT_LOAD segment.
+    let PtLoadScan {
+        segs,
+        total_memsz,
+        low_addr,
+        high_addr,
+    } = scan_pt_load(data, &hdr, base_addr)?;
 
     // Pass 2: write all validated segments. Arithmetic here cannot
     // overflow because pass 1 already vetted every address.

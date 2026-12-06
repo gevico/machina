@@ -25,6 +25,10 @@ use machina_memory::AddressSpace;
 
 use crate::error::PlatformError;
 
+mod elf;
+
+pub use elf::ElfBoot;
+
 const CHOSEN: &str = "/chosen";
 const CPUS: &str = "/cpus";
 const PROTOCOL_PROPERTY: &str = "machina,boot-protocol";
@@ -337,9 +341,16 @@ pub trait BootProtocol {
 pub fn boot_protocol(
     id: BootProtocolId,
 ) -> Result<Box<dyn BootProtocol>, PlatformError> {
-    Err(PlatformError::BootProtocolUnavailable {
-        protocol: id.name(),
-    })
+    match id {
+        BootProtocolId::Elf => Ok(Box::new(ElfBoot)),
+        BootProtocolId::RiscvFwDynamic
+        | BootProtocolId::K230Sdk
+        | BootProtocolId::LoongarchLinux => {
+            Err(PlatformError::BootProtocolUnavailable {
+                protocol: id.name(),
+            })
+        }
+    }
 }
 
 /// Runs the boot protocol the devicetree selects.

@@ -14,7 +14,7 @@ mod validate;
 pub use boot::{
     boot_protocol, enabled_cpus, run_boot, select_boot_cpu, BootOptions,
     BootPrivilege, BootProtocol, BootProtocolId, BootState, CpuBootState,
-    CpuPower, CpuRef,
+    CpuPower, CpuRef, ElfBoot,
 };
 pub use build::build_devicetree;
 pub use embedded::materialise_embedded;

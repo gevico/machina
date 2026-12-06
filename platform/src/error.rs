@@ -110,6 +110,18 @@ pub enum PlatformError {
     UnknownBootCpu { reference: String },
     /// `/chosen/machina,boot-cpu` references a disabled CPU.
     DisabledBootCpu { node: String },
+    /// The boot protocol needs a kernel image and none was given.
+    BootKernelMissing { protocol: &'static str },
+    /// The devicetree has no memory range to load the kernel into.
+    BootNoMemory,
+    /// The kernel file is not an ELF-64 image the loader accepts.
+    BootNotElf { file: PathBuf, reason: String },
+    /// A segment of the kernel file lies outside every memory range.
+    BootSegmentOutsideMemory {
+        file: PathBuf,
+        address: u64,
+        end: u64,
+    },
 }
 
 impl fmt::Display for PlatformError {
@@ -270,6 +282,21 @@ impl fmt::Display for PlatformError {
             Self::DisabledBootCpu { node } => {
                 write!(f, "/chosen/machina,boot-cpu: cpu {node} is disabled")
             }
+            Self::BootKernelMissing { protocol } => {
+                write!(f, "boot protocol '{protocol}' needs -kernel")
+            }
+            Self::BootNoMemory => {
+                write!(f, "the devicetree has no memory to load -kernel into")
+            }
+            Self::BootNotElf { file, reason } => {
+                write!(f, "{} is not a loadable ELF: {reason}", file.display())
+            }
+            Self::BootSegmentOutsideMemory { file, address, end } => write!(
+                f,
+                "{}: segment {address:#x}..{end:#x} is outside every \
+                 memory range",
+                file.display()
+            ),
         }
     }
 }
