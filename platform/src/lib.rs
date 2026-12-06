@@ -5,6 +5,7 @@ mod fixup;
 mod model;
 mod registry;
 mod root;
+mod serial;
 
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
@@ -14,3 +15,6 @@ pub use model::{
 };
 pub use registry::{driver_registry, list_compatibles, CompatibleEntry};
 pub use root::{BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry};
+pub use serial::{
+    parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
+};

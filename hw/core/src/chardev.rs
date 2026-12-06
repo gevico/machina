@@ -167,6 +167,81 @@ impl Chardev for NullChardev {
     }
 }
 
+/// Appends output to a host file and never produces input.
+pub struct FileChardev {
+    file: std::fs::File,
+}
+
+impl FileChardev {
+    /// Creates (or truncates) the file at `path`.
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            file: std::fs::File::create(path)?,
+        })
+    }
+}
+
+impl Chardev for FileChardev {
+    fn read(&mut self) -> Option<u8> {
+        None
+    }
+
+    fn write(&mut self, data: u8) {
+        let _ = self.file.write_all(&[data]);
+    }
+
+    fn can_read(&self) -> bool {
+        false
+    }
+}
+
+/// Bidirectional chardev on a host named pipe (or any readable and
+/// writable file): output goes to the pipe, input is read from it.
+pub struct PipeChardev {
+    file: std::fs::File,
+}
+
+impl PipeChardev {
+    /// Opens `path` for reading and writing, which never blocks on a FIFO.
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self { file })
+    }
+}
+
+impl Chardev for PipeChardev {
+    fn read(&mut self) -> Option<u8> {
+        None
+    }
+
+    fn write(&mut self, data: u8) {
+        let _ = self.file.write_all(&[data]);
+    }
+
+    fn can_read(&self) -> bool {
+        true
+    }
+
+    fn start_input(&mut self, cb: ByteCb) {
+        use std::io::Read;
+        let Ok(mut input) = self.file.try_clone() else {
+            return;
+        };
+        // The reader blocks on the pipe for the life of the process.
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            while let Ok(1) = input.read(&mut buf) {
+                if let Ok(mut f) = cb.lock() {
+                    f(buf[0]);
+                }
+            }
+        });
+    }
+}
+
 /// Writes output to host stdout and never produces input.
 pub struct StdoutChardev;
 

@@ -58,6 +58,15 @@ pub enum PlatformError {
     },
     /// `-m` does not fit the size cells of the memory node.
     MemorySizeOverflow { node: String, requested: u64 },
+    /// A `-serial` spec is not `stdio`, `null`, `file:<path>` or
+    /// `pipe:<path>`.
+    InvalidSerialSpec { spec: String, reason: &'static str },
+    /// More `-serial` specs were given than `/aliases/serialN` entries.
+    TooManySerials { specs: usize, aliases: usize },
+    /// `/aliases/<alias>` names a path that has no node.
+    SerialAliasDangling { alias: String, path: String },
+    /// A serial backend could not be opened.
+    SerialBackend { node: String, reason: String },
 }
 
 impl fmt::Display for PlatformError {
@@ -132,6 +141,21 @@ impl fmt::Display for PlatformError {
                 "-m {requested:#x}: size does not fit the size cells of \
                  memory node {node}"
             ),
+            Self::InvalidSerialSpec { spec, reason } => {
+                write!(f, "-serial '{spec}': {reason}")
+            }
+            Self::TooManySerials { specs, aliases } => write!(
+                f,
+                "-serial given {specs} times but the devicetree has only \
+                 {aliases} serial aliases"
+            ),
+            Self::SerialAliasDangling { alias, path } => write!(
+                f,
+                "/aliases/{alias} points at '{path}', which is not a node"
+            ),
+            Self::SerialBackend { node, reason } => {
+                write!(f, "serial backend of {node}: {reason}")
+            }
         }
     }
 }
