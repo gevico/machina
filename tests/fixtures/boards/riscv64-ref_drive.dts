@@ -1,0 +1,101 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <0x02>;
+	#size-cells = <0x02>;
+	compatible = "machina,riscv64-ref";
+	model = "Machina RISC-V Reference Platform";
+
+	chosen {
+		stdout-path = "/soc/serial@10000000";
+	};
+
+	cpus {
+		#address-cells = <0x01>;
+		#size-cells = <0x00>;
+		timebase-frequency = <0x989680>;
+
+		cpu@0 {
+			compatible = "riscv";
+			device_type = "cpu";
+			mmu-type = "riscv,sv39";
+			reg = <0x00>;
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+			status = "okay";
+
+			interrupt-controller {
+				#interrupt-cells = <0x01>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				phandle = <0x01>;
+			};
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x00 0x80000000 0x00 0x8000000>;
+	};
+
+	soc {
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		compatible = "simple-bus";
+		ranges;
+
+		clint@2000000 {
+			compatible = "riscv,clint0";
+			interrupts-extended = <0x01 0x07 0x01 0x03>;
+			reg = <0x00 0x2000000 0x00 0x10000>;
+		};
+
+		flash@20000000 {
+			bank-width = <0x04>;
+			compatible = "cfi-flash";
+			reg = <0x00 0x20000000 0x00 0x2000000>;
+		};
+
+		fw_cfg@10100000 {
+			compatible = "qemu,fw-cfg-mmio";
+			dma-coherent;
+			reg = <0x00 0x10100000 0x00 0x18>;
+		};
+
+		plic@c000000 {
+			#interrupt-cells = <0x01>;
+			compatible = "sifive,plic-1.0.0";
+			interrupt-controller;
+			interrupts-extended = <0x01 0x0b 0x01 0x09>;
+			phandle = <0x02>;
+			reg = <0x00 0xc000000 0x00 0x4000000>;
+			riscv,ndev = <0x5f>;
+		};
+
+		rtc@101000 {
+			compatible = "google,goldfish-rtc";
+			interrupt-parent = <0x02>;
+			interrupts = <0x0b>;
+			reg = <0x00 0x101000 0x00 0x1000>;
+		};
+
+		serial@10000000 {
+			clock-frequency = "", "8@";
+			compatible = "ns16550a";
+			interrupt-parent = <0x02>;
+			interrupts = <0x0a>;
+			reg = <0x00 0x10000000 0x00 0x100>;
+		};
+
+		test@100000 {
+			compatible = "sifive,test0";
+			reg = <0x00 0x100000 0x00 0x1000>;
+		};
+
+		virtio_mmio@10001000 {
+			compatible = "virtio,mmio";
+			interrupt-parent = <0x02>;
+			interrupts = <0x01>;
+			reg = <0x00 0x10001000 0x00 0x1000>;
+		};
+	};
+};

@@ -83,6 +83,29 @@ fn riscv64_ref_default_dtb() {
 }
 
 #[test]
+fn riscv64_ref_drive_dtb() {
+    let mut image = tempfile::NamedTempFile::new().unwrap();
+    image.write_all(&[0u8; 512]).unwrap();
+
+    let mut m = RefMachine::new();
+    let mut opts = default_opts();
+    opts.drive = Some(image.path().to_path_buf());
+    m.init(&opts).expect("init failed");
+    let blob = m.fdt_blob();
+    check_golden("riscv64-ref_drive.dts", &dtb_to_dts(blob));
+}
+
+#[test]
+fn riscv64_ref_bios_builtin_dtb() {
+    let mut m = RefMachine::new();
+    let mut opts = default_opts();
+    opts.bios_builtin = true;
+    m.init(&opts).expect("init failed");
+    let blob = m.fdt_blob();
+    check_golden("riscv64-ref_bios_builtin.dts", &dtb_to_dts(blob));
+}
+
+#[test]
 fn riscv64_ref_smp2_dtb() {
     let mut m = RefMachine::new();
     let mut opts = default_opts();
