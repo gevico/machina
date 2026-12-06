@@ -85,14 +85,8 @@ pub fn build_devicetree(
 ) -> Result<DeviceTree, PlatformError> {
     let board = board_source(target)?;
     let mut overlays = Overlays::default();
-    let known = root.list_snippets()?;
     for name in snippets {
-        let snippet =
-            known.iter().find(|s| s.file.name == *name).ok_or_else(|| {
-                PlatformError::UnknownSnippet {
-                    name: (*name).to_owned(),
-                }
-            })?;
+        let snippet = root.snippet(name)?;
         let files = snippet.file.append.iter().flat_map(|a| &a.overlays);
         for file in files {
             overlays.add(snippet.dir.join(file))?;
@@ -102,14 +96,20 @@ pub fn build_devicetree(
         overlays.add(path.clone())?;
     }
 
-    let dts_dir = root.dir()?.join("dts");
-    let include_dir = dts_dir.join("include");
+    // Every root contributes `dts/` and `dts/include/`, first root first.
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    for dir in root.dirs()? {
+        include_dirs.push(dir.join("dts"));
+        include_dirs.push(dir.join("dts").join("include"));
+    }
+    let include_dirs: Vec<&Path> =
+        include_dirs.iter().map(PathBuf::as_path).collect();
     let fragments: Vec<&Path> =
         overlays.sources.iter().map(PathBuf::as_path).collect();
     let input = DtsInput {
         file: &board,
         fragments: &fragments,
-        include_dirs: &[dts_dir.as_path(), include_dir.as_path()],
+        include_dirs: &include_dirs,
         defines: &[],
     };
     let mut dtb =

@@ -18,7 +18,9 @@ pub use model::{
     SocEntryDef, SocFamily, SocFile, SocRef, SocSeries, SocVariant,
 };
 pub use registry::{driver_registry, list_compatibles, CompatibleEntry};
-pub use root::{BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry};
+pub use root::{
+    BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry, BOARD_ROOT_ENV,
+};
 pub use serial::{
     parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
 };

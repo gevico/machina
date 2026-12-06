@@ -18,6 +18,13 @@ pub enum PlatformError {
         path: PathBuf,
         source: serde_yaml_ng::Error,
     },
+    /// Two catalog roots define the same name.
+    DuplicateName {
+        kind: &'static str,
+        name: String,
+        first: PathBuf,
+        second: PathBuf,
+    },
     /// The target string is syntactically invalid.
     InvalidTarget {
         target: String,
@@ -94,6 +101,17 @@ impl fmt::Display for PlatformError {
             Self::Parse { path, source } => {
                 write!(f, "cannot parse {}: {source}", path.display())
             }
+            Self::DuplicateName {
+                kind,
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "{kind} '{name}' is defined in both {} and {}",
+                first.display(),
+                second.display()
+            ),
             Self::InvalidTarget { target, reason } => {
                 write!(f, "invalid board target '{target}': {reason}")
             }

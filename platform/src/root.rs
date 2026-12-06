@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -18,11 +21,20 @@ enum Source {
     Embedded(Arc<OnceLock<PathBuf>>),
 }
 
-/// A catalog rooted at a directory with `boards/`, `soc/`, `snippets/`,
-/// or at the tree embedded in the binary.
+/// Environment variable holding extra catalog roots, separated like the
+/// entries of `PATH`.
+pub const BOARD_ROOT_ENV: &str = "MACHINA_BOARD_ROOT";
+
+/// A catalog search list. Each root holds `boards/`, `soc/`, `snippets/`
+/// and `dts/`, and is either a directory or the tree embedded in the
+/// binary.
+///
+/// The root the catalog was created with comes first and extra roots
+/// follow in the order they were added. Lookups take the first match;
+/// listings merge every root and reject a name defined in two roots.
 #[derive(Debug, Clone)]
 pub struct HwRoot {
-    source: Source,
+    sources: Vec<Source>,
 }
 
 /// A loaded `board.yml` together with its location.
@@ -62,22 +74,8 @@ pub struct ResolvedTarget {
 impl HwRoot {
     /// Open a catalog rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PlatformError> {
-        let root = root.into();
-        let meta = fs::metadata(&root).map_err(|source| PlatformError::Io {
-            path: root.clone(),
-            source,
-        })?;
-        if !meta.is_dir() {
-            return Err(PlatformError::Io {
-                path: root,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotADirectory,
-                    "not a directory",
-                ),
-            });
-        }
         Ok(Self {
-            source: Source::Dir(root),
+            sources: vec![dir_source(root.into())?],
         })
     }
 
@@ -86,11 +84,55 @@ impl HwRoot {
     /// Nothing is written to disk until a directory is first needed.
     pub fn embedded() -> Self {
         Self {
-            source: Source::Embedded(Arc::new(OnceLock::new())),
+            sources: vec![Source::Embedded(Arc::new(OnceLock::new()))],
         }
     }
 
-    /// Directory the catalog is rooted at.
+    /// Append the directory `root` to the search list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `root` is not a directory.
+    pub fn add_root(
+        &mut self,
+        root: impl Into<PathBuf>,
+    ) -> Result<(), PlatformError> {
+        self.sources.push(dir_source(root.into())?);
+        Ok(())
+    }
+
+    /// Append every entry of `list`, a path list separated the way the
+    /// host separates `PATH` entries. Empty entries are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first entry that is not a directory.
+    pub fn add_roots_from_list(
+        &mut self,
+        list: &OsStr,
+    ) -> Result<(), PlatformError> {
+        for root in env::split_paths(list) {
+            if !root.as_os_str().is_empty() {
+                self.add_root(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Append the roots listed in `MACHINA_BOARD_ROOT`, if it is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first entry that is not a directory.
+    pub fn add_roots_from_env(&mut self) -> Result<(), PlatformError> {
+        match env::var_os(BOARD_ROOT_ENV) {
+            Some(list) => self.add_roots_from_list(&list),
+            None => Ok(()),
+        }
+    }
+
+    /// Directory of the first root, the one the catalog was created
+    /// with.
     ///
     /// For the embedded catalog this writes the tree to the cache
     /// directory on first use and returns that directory.
@@ -99,48 +141,129 @@ impl HwRoot {
     ///
     /// Returns an error when the embedded tree cannot be written.
     pub fn dir(&self) -> Result<&Path, PlatformError> {
-        match &self.source {
-            Source::Dir(dir) => Ok(dir),
-            Source::Embedded(cell) => {
-                if let Some(dir) = cell.get() {
-                    return Ok(dir);
-                }
-                let dir = materialise_embedded()?;
-                Ok(cell.get_or_init(|| dir))
+        source_dir(&self.sources[0])
+    }
+
+    /// Directories of every root in search order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedded tree cannot be written.
+    pub fn dirs(&self) -> Result<Vec<&Path>, PlatformError> {
+        self.sources.iter().map(source_dir).collect()
+    }
+
+    /// List every `boards/<vendor>/<board>/board.yml` of every root,
+    /// sorted by path within each root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a board name is defined in two roots.
+    pub fn list_boards(&self) -> Result<Vec<BoardEntry>, PlatformError> {
+        self.merged(
+            "board",
+            boards_in,
+            |b| vec![b.file.board.name.clone()],
+            |b| &b.dir,
+        )
+    }
+
+    /// List every `soc/<vendor>/<soc>/soc.yml` of every root, sorted by
+    /// path within each root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a SoC name is defined in two roots.
+    pub fn list_socs(&self) -> Result<Vec<SocEntry>, PlatformError> {
+        self.merged(
+            "soc",
+            socs_in,
+            |s| {
+                let families = s.file.family.iter();
+                let socs = families.flat_map(|f| &f.series);
+                socs.flat_map(|s| &s.socs).map(|s| s.name.clone()).collect()
+            },
+            |s| &s.dir,
+        )
+    }
+
+    /// List every `snippets/<name>/snippet.yml` of every root, sorted by
+    /// path within each root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a snippet name is defined in two roots.
+    pub fn list_snippets(&self) -> Result<Vec<SnippetEntry>, PlatformError> {
+        self.merged(
+            "snippet",
+            snippets_in,
+            |s| vec![s.file.name.clone()],
+            |s| &s.dir,
+        )
+    }
+
+    /// Look up a board by its `board.name`; the first root defining it
+    /// wins.
+    pub fn board(&self, name: &str) -> Result<BoardEntry, PlatformError> {
+        for dir in self.dirs()? {
+            let found = boards_in(dir)?
+                .into_iter()
+                .find(|b| b.file.board.name == name);
+            if let Some(board) = found {
+                return Ok(board);
             }
         }
-    }
-
-    /// List every `boards/<vendor>/<board>/board.yml`, sorted by path.
-    pub fn list_boards(&self) -> Result<Vec<BoardEntry>, PlatformError> {
-        self.load_all("boards", "board.yml", 2, |dir, file| BoardEntry {
-            dir,
-            file,
+        Err(PlatformError::UnknownBoard {
+            target: name.to_owned(),
+            board: name.to_owned(),
         })
     }
 
-    /// List every `soc/<vendor>/<soc>/soc.yml`, sorted by path.
-    pub fn list_socs(&self) -> Result<Vec<SocEntry>, PlatformError> {
-        self.load_all("soc", "soc.yml", 2, |dir, file| SocEntry { dir, file })
-    }
-
-    /// List every `snippets/<name>/snippet.yml`, sorted by path.
-    pub fn list_snippets(&self) -> Result<Vec<SnippetEntry>, PlatformError> {
-        self.load_all("snippets", "snippet.yml", 1, |dir, file| SnippetEntry {
-            dir,
-            file,
+    /// Look up a snippet by its `name`; the first root defining it wins.
+    pub fn snippet(&self, name: &str) -> Result<SnippetEntry, PlatformError> {
+        for dir in self.dirs()? {
+            let found =
+                snippets_in(dir)?.into_iter().find(|s| s.file.name == name);
+            if let Some(snippet) = found {
+                return Ok(snippet);
+            }
+        }
+        Err(PlatformError::UnknownSnippet {
+            name: name.to_owned(),
         })
     }
 
-    /// Look up a board by its `board.name`.
-    pub fn board(&self, name: &str) -> Result<BoardEntry, PlatformError> {
-        self.list_boards()?
-            .into_iter()
-            .find(|b| b.file.board.name == name)
-            .ok_or_else(|| PlatformError::UnknownBoard {
-                target: name.to_owned(),
-                board: name.to_owned(),
-            })
+    /// Load the entries of every root and concatenate them in root
+    /// order, failing when a name from `names` shows up in two roots.
+    fn merged<E>(
+        &self,
+        kind: &'static str,
+        load: impl Fn(&Path) -> Result<Vec<E>, PlatformError>,
+        names: impl Fn(&E) -> Vec<String>,
+        dir_of: impl Fn(&E) -> &Path,
+    ) -> Result<Vec<E>, PlatformError> {
+        let mut seen: HashMap<String, PathBuf> = HashMap::new();
+        let mut out = Vec::new();
+        for root in self.dirs()? {
+            let entries = load(root)?;
+            let mut defined = Vec::new();
+            for entry in &entries {
+                for name in names(entry) {
+                    if let Some(first) = seen.get(&name) {
+                        return Err(PlatformError::DuplicateName {
+                            kind,
+                            name,
+                            first: first.clone(),
+                            second: dir_of(entry).to_path_buf(),
+                        });
+                    }
+                    defined.push((name, dir_of(entry).to_path_buf()));
+                }
+            }
+            seen.extend(defined);
+            out.extend(entries);
+        }
+        Ok(out)
     }
 
     /// Resolve `<board>[/<soc>[/<variant>]]` against the catalog.
@@ -208,49 +331,101 @@ impl HwRoot {
             variant,
         })
     }
+}
 
-    /// Load `<root>/<sub>/<depth dirs>/<file_name>` for every match.
-    fn load_all<T, E>(
-        &self,
-        sub: &str,
-        file_name: &str,
-        depth: usize,
-        make: impl Fn(PathBuf, T) -> E,
-    ) -> Result<Vec<E>, PlatformError>
-    where
-        T: DeserializeOwned,
-    {
-        let mut dirs = vec![self.dir()?.join(sub)];
-        for _ in 0..depth {
-            let mut next = Vec::new();
-            for dir in &dirs {
-                next.extend(sub_dirs(dir)?);
-            }
-            dirs = next;
-        }
-        dirs.sort();
-        let mut out = Vec::new();
-        for dir in dirs {
-            let path = dir.join(file_name);
-            if !path.is_file() {
-                continue;
-            }
-            let text = fs::read_to_string(&path).map_err(|source| {
-                PlatformError::Io {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            let value = serde_yaml_ng::from_str(&text).map_err(|source| {
-                PlatformError::Parse {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            out.push(make(dir, value));
-        }
-        Ok(out)
+/// A directory source for `root`, which must be an existing directory.
+fn dir_source(root: PathBuf) -> Result<Source, PlatformError> {
+    let meta = fs::metadata(&root).map_err(|source| PlatformError::Io {
+        path: root.clone(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(PlatformError::Io {
+            path: root,
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "not a directory",
+            ),
+        });
     }
+    Ok(Source::Dir(root))
+}
+
+/// Directory of `source`, writing the embedded tree to the cache
+/// directory on first use.
+fn source_dir(source: &Source) -> Result<&Path, PlatformError> {
+    match source {
+        Source::Dir(dir) => Ok(dir),
+        Source::Embedded(cell) => {
+            if let Some(dir) = cell.get() {
+                return Ok(dir);
+            }
+            let dir = materialise_embedded()?;
+            Ok(cell.get_or_init(|| dir))
+        }
+    }
+}
+
+fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
+    load_all(root, "boards", "board.yml", 2, |dir, file| BoardEntry {
+        dir,
+        file,
+    })
+}
+
+fn socs_in(root: &Path) -> Result<Vec<SocEntry>, PlatformError> {
+    load_all(root, "soc", "soc.yml", 2, |dir, file| SocEntry {
+        dir,
+        file,
+    })
+}
+
+fn snippets_in(root: &Path) -> Result<Vec<SnippetEntry>, PlatformError> {
+    load_all(root, "snippets", "snippet.yml", 1, |dir, file| {
+        SnippetEntry { dir, file }
+    })
+}
+
+/// Load `<root>/<sub>/<depth dirs>/<file_name>` for every match.
+fn load_all<T, E>(
+    root: &Path,
+    sub: &str,
+    file_name: &str,
+    depth: usize,
+    make: impl Fn(PathBuf, T) -> E,
+) -> Result<Vec<E>, PlatformError>
+where
+    T: DeserializeOwned,
+{
+    let mut dirs = vec![root.join(sub)];
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for dir in &dirs {
+            next.extend(sub_dirs(dir)?);
+        }
+        dirs = next;
+    }
+    dirs.sort();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let path = dir.join(file_name);
+        if !path.is_file() {
+            continue;
+        }
+        let text =
+            fs::read_to_string(&path).map_err(|source| PlatformError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let value = serde_yaml_ng::from_str(&text).map_err(|source| {
+            PlatformError::Parse {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        out.push(make(dir, value));
+    }
+    Ok(out)
 }
 
 /// Immediate subdirectories of `dir`; a missing `dir` yields none.
