@@ -2,6 +2,9 @@ set shell := ["bash", "-cu"]
 
 default: build
 
+# Build all crates (debug); same as `build`
+all: build
+
 # Build all crates (debug)
 build:
     cargo build --workspace

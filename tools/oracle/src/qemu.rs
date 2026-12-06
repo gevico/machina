@@ -36,7 +36,9 @@ fn substitute_dummy_payload(arg: &str) -> String {
             std::process::id()
         ));
         // 1 MiB of zeros loads fine as a dummy BIOS payload.
-        let _ = std::fs::write(&file, vec![0u8; 1024 * 1024]);
+        std::fs::write(&file, vec![0u8; 1024 * 1024]).unwrap_or_else(|e| {
+            panic!("write dummy QEMU payload {}: {e}", file.display())
+        });
         file
     });
     path.to_string_lossy().into_owned()

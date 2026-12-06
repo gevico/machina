@@ -669,16 +669,19 @@ unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
     (mctx.__ss.__pc as u64, mctx.__ss.__fp as u64)
 }
 
-#[cfg(not(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    all(
-        target_os = "macos",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            target_os = "macos",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))
+))]
 unsafe fn crash_regs(_ctx: *const libc::ucontext_t) -> (u64, u64) {
     (0, 0)
 }
