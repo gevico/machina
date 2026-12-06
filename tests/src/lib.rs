@@ -183,6 +183,8 @@ mod monitor;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]
+mod platform_build;
+#[cfg(test)]
 mod platform_catalog;
 #[cfg(test)]
 mod platform_dts;

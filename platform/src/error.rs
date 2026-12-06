@@ -67,6 +67,16 @@ pub enum PlatformError {
     SerialAliasDangling { alias: String, path: String },
     /// A serial backend could not be opened.
     SerialBackend { node: String, reason: String },
+    /// The board has no source for the selected target.
+    BoardSourceMissing { board: String, path: PathBuf },
+    /// No snippet with this name exists in the catalog.
+    UnknownSnippet { name: String },
+    /// An overlay file does not exist.
+    OverlayMissing { path: PathBuf },
+    /// An overlay file has an extension that is not a known overlay kind.
+    OverlayKind { path: PathBuf },
+    /// Compiling a source or applying an overlay failed.
+    DtCompile { path: PathBuf, source: DtError },
 }
 
 impl fmt::Display for PlatformError {
@@ -156,6 +166,25 @@ impl fmt::Display for PlatformError {
             Self::SerialBackend { node, reason } => {
                 write!(f, "serial backend of {node}: {reason}")
             }
+            Self::BoardSourceMissing { board, path } => write!(
+                f,
+                "board '{board}' has no devicetree source {}",
+                path.display()
+            ),
+            Self::UnknownSnippet { name } => {
+                write!(f, "unknown snippet '{name}'")
+            }
+            Self::OverlayMissing { path } => {
+                write!(f, "overlay file {} does not exist", path.display())
+            }
+            Self::OverlayKind { path } => write!(
+                f,
+                "overlay file {} is not .dts, .dtsi, .overlay or .dtbo",
+                path.display()
+            ),
+            Self::DtCompile { path, source } => {
+                write!(f, "devicetree {}: {source}", path.display())
+            }
         }
     }
 }
@@ -166,6 +195,7 @@ impl std::error::Error for PlatformError {
             Self::Io { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
             Self::Devicetree { source, .. } => Some(source),
+            Self::DtCompile { source, .. } => Some(source),
             _ => None,
         }
     }
