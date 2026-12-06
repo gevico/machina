@@ -100,9 +100,14 @@ impl DtDriver for Uart16550Driver {
             })?;
 
         let uart = Arc::new(Uart16550::new_named(&name));
-        // The chardev resolver arrives with the platform crate.
-        uart.set_chardev_property(&format!("/machine/chardev/{name}"))
-            .map_err(|e| device_error(path.clone(), e))?;
+        // Not every serial port has a backend; it then stays unattached.
+        match ctx.chardev() {
+            Ok(frontend) => uart
+                .attach_chardev(frontend)
+                .map_err(|e| device_error(path.clone(), e))?,
+            Err(DtError::MissingBackend { .. }) => {}
+            Err(err) => return Err(err),
+        }
         uart.attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
         let region = if shift == 0 {
