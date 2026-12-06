@@ -4,8 +4,9 @@ use machina_core::address::GPA;
 use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
+use machina_dt::PropValue;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
-use machina_hw_core::dt::{DriverRegistry, DtBuild};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError};
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 
@@ -86,4 +87,45 @@ fn uart_interrupt_reaches_plic_source() {
     // Enabling the THR-empty interrupt raises the UART line.
     aspace.write(GPA::new(UART_BASE + UART_IER), 1, IER_THR_EMPTY);
     assert_eq!(aspace.read(pending, 4), 1 << 10);
+}
+
+#[test]
+fn plic_rejects_source_count_outside_the_specification() {
+    for ndev in [0u32, 1024, u32::MAX] {
+        let mut tree = compile_fixture(PLIC_UART_DTS);
+        let plic = tree
+            .node_by_path("/soc/interrupt-controller@c000")
+            .expect("plic node");
+        tree.set_prop(plic, "riscv,ndev", PropValue::U32(ndev))
+            .expect("set riscv,ndev");
+        let mut sysbus = SysBus::new("sysbus0");
+
+        let err = match DtBuild::probe_all(&tree, &registry(), &mut sysbus) {
+            Ok(_) => panic!("ndev {ndev} must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            DtError::InvalidProperty { ref prop, .. } if prop == "riscv,ndev"
+        ));
+        assert!(err.to_string().contains("/soc/interrupt-controller@c000"));
+    }
+}
+
+#[test]
+fn plic_rejects_interrupt_source_outside_its_range() {
+    let mut tree = compile_fixture(PLIC_UART_DTS);
+    let uart = tree.node_by_path("/soc/serial@1000").expect("uart node");
+    // The PLIC of the fixture has 31 sources, numbered 1 to 31.
+    tree.set_prop(uart, "interrupts", PropValue::U32List(vec![32]))
+        .expect("set interrupts");
+    let mut sysbus = SysBus::new("sysbus0");
+
+    let build = DtBuild::probe_all(&tree, &registry(), &mut sysbus)
+        .expect("probe does not map interrupts");
+    let err = build
+        .connect_all(&mut sysbus)
+        .expect_err("source 32 must be rejected");
+    assert!(matches!(err, DtError::InvalidProperty { .. }));
+    assert!(err.to_string().contains("/soc/interrupt-controller@c000"));
 }

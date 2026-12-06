@@ -52,6 +52,11 @@ static BINDING: DtBinding = DtBinding {
     provides_bus: None,
 };
 
+/// Highest source id of the PLIC specification, which has 10-bit ids.
+const MAX_SOURCES: u32 = 1023;
+/// Highest context count of the PLIC specification.
+const MAX_CONTEXTS: u32 = 15872;
+
 struct PlicDriver;
 
 struct PlicDt {
@@ -105,27 +110,35 @@ impl DtDriver for PlicDriver {
         let name = ctx.tree.name(ctx.node)?.to_string();
         let (base, size) = ctx.mmio(0)?;
         let ndev = ctx.u32("riscv,ndev")?;
+        if !(1..=MAX_SOURCES).contains(&ndev) {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: String::from("riscv,ndev"),
+                reason: format!(
+                    "{ndev} is outside the supported range 1..={MAX_SOURCES}"
+                ),
+            });
+        }
         // Source 0 is reserved, so a PLIC with N devices has N + 1 inputs.
-        let num_sources =
-            ndev.checked_add(1)
-                .ok_or_else(|| DtError::InvalidProperty {
-                    node: path.clone(),
-                    prop: String::from("riscv,ndev"),
-                    reason: format!("{ndev} sources overflow"),
-                })?;
+        let num_sources = ndev + 1;
         // Each interrupts-extended entry is one hart context.
         let num_contexts =
             if ctx.tree.property(ctx.node, "interrupts-extended").is_ok() {
-                u32::try_from(ctx.tree.interrupts(ctx.node)?.len()).map_err(
-                    |_| DtError::InvalidProperty {
-                        node: path.clone(),
-                        prop: String::from("interrupts-extended"),
-                        reason: String::from("too many contexts"),
-                    },
-                )?
+                ctx.irq_count()?
             } else {
                 0
             };
+        let num_contexts = u32::try_from(num_contexts)
+            .ok()
+            .filter(|count| *count <= MAX_CONTEXTS)
+            .ok_or_else(|| DtError::InvalidProperty {
+                node: path.clone(),
+                prop: String::from("interrupts-extended"),
+                reason: format!(
+                    "{num_contexts} contexts exceed the maximum \
+                     {MAX_CONTEXTS}"
+                ),
+            })?;
 
         let plic = Arc::new(Plic::new_named(&name, num_sources, num_contexts));
         plic.attach_to_bus(ctx.sysbus())
