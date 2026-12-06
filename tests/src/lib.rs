@@ -35,6 +35,8 @@ mod disas_bitmanip;
 #[cfg(test)]
 mod dt_address;
 #[cfg(test)]
+mod dt_irq;
+#[cfg(test)]
 mod dt_tree;
 #[cfg(test)]
 mod exec;

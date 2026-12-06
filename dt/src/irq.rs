@@ -16,10 +16,12 @@ pub struct IrqSpec {
 impl DeviceTree {
     /// Returns the interrupt specifiers of a node.
     ///
-    /// Both `interrupts-extended` and `interrupts` properties are supported.
-    /// Plain `interrupts` specifiers use the node's `interrupt-parent`,
-    /// inherited from the nearest ancestor when absent. The controller is
-    /// the exact node referenced by the phandle.
+    /// Both `interrupts-extended` and `interrupts` properties are supported;
+    /// `interrupts-extended` wins when a node carries both. Plain
+    /// `interrupts` specifiers use the node's `interrupt-parent`, inherited
+    /// from the nearest ancestor when absent, and are split into one
+    /// [`IrqSpec`] per `#interrupt-cells` group of the controller. The
+    /// controller is the exact node referenced by the phandle.
     ///
     /// Returns an empty vector when the node has neither property. Nodes
     /// whose interrupt specifier is routed through an `interrupt-map` are
@@ -29,8 +31,10 @@ impl DeviceTree {
     ///
     /// Returns [`DtError::PhandleNotFound`] for dangling phandles,
     /// [`DtError::Unsupported`] for `interrupt-map` routed interrupts,
-    /// [`DtError::InvalidValue`] for malformed properties and
-    /// [`DtError::NodeNotFound`] when no `interrupt-parent` can be found.
+    /// [`DtError::InvalidValue`] for malformed properties,
+    /// [`DtError::PropertyNotFound`] when a controller lacks
+    /// `#interrupt-cells` and [`DtError::NodeNotFound`] when no
+    /// `interrupt-parent` can be found.
     pub fn interrupts(&self, node: NodeId) -> Result<Vec<IrqSpec>, DtError> {
         let mut specs = Vec::new();
         let node_path = self.path(node)?.to_string();
@@ -64,16 +68,41 @@ impl DeviceTree {
                 });
                 offset += width;
             }
+            return Ok(specs);
         }
 
         if self.property(node, "interrupts").is_ok() {
             let controller = self.resolve_interrupt_parent(node)?;
             self.reject_interrupt_map(node, controller)?;
+            let width = self.controller_cells(controller)?;
             let cells = self.get_u32_list(node, "interrupts")?;
-            specs.push(IrqSpec { controller, cells });
+            if cells.len() % width != 0 {
+                return Err(DtError::InvalidValue {
+                    node: node_path,
+                    name: String::from("interrupts"),
+                    reason: format!(
+                        "length {} is not a multiple of the controller \
+                         cell width {width}",
+                        cells.len()
+                    ),
+                });
+            }
+            for group in cells.chunks(width) {
+                specs.push(IrqSpec {
+                    controller,
+                    cells: group.to_vec(),
+                });
+            }
         }
 
         Ok(specs)
+    }
+
+    /// Returns the `#interrupt-cells` width of an interrupt controller.
+    fn controller_cells(&self, controller: NodeId) -> Result<usize, DtError> {
+        let cells = self.get_u32(controller, "#interrupt-cells")?;
+        let width = usize::try_from(cells).unwrap_or(0).max(1);
+        Ok(width)
     }
 
     /// Resolves the interrupt controller for plain `interrupts` specifiers.
