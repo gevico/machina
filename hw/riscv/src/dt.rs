@@ -3,14 +3,17 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
 use machina_hw_core::dt::{
-    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtProbeCtx, DtPropKind,
-    DtPropSpec, IrqDomain,
+    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
+    DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
 use machina_hw_core::irq::{IrqLine, IrqSink};
+use machina_memory::region::MemoryRegion;
 
 use crate::ref_machine::RiscvCpuIrqSink;
+use crate::sifive_test::SifiveTest;
 
 static BINDING: DtBinding = DtBinding {
     compatible: &["riscv"],
@@ -168,8 +171,87 @@ impl DtDriver for RiscvHartDriver {
     }
 }
 
+static SIFIVE_TEST_BINDING: DtBinding = DtBinding {
+    compatible: &["sifive,test0", "sifive,test1"],
+    description: "SiFive test finisher",
+    properties: &[DtPropSpec {
+        name: "reg",
+        kind: DtPropKind::U32List,
+        required: true,
+        description: "MMIO window of the finisher register",
+    }],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+};
+
+struct SifiveTestDriver;
+
+/// A SiFive test finisher instantiated from a devicetree node.
+pub struct SifiveTestDt {
+    device: Arc<SifiveTest>,
+}
+
+impl SifiveTestDt {
+    /// Returns the finisher model, e.g. to install its shutdown handler.
+    #[must_use]
+    pub fn device(&self) -> &Arc<SifiveTest> {
+        &self.device
+    }
+}
+
+impl DtDriver for SifiveTestDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &SIFIVE_TEST_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio(0)?;
+        let bus_error = |err: &dyn std::fmt::Display| DtError::Bus {
+            node: path.clone(),
+            reason: err.to_string(),
+        };
+
+        // The shutdown handler is installed by the machine through
+        // `SifiveTestDt::device()`; the framework has no machine hook yet.
+        let device = Arc::new(SifiveTest::new_named(&name));
+        device
+            .attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(&e))?;
+        let region = MemoryRegion::io(&name, size, Arc::clone(&device) as _);
+        device
+            .register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(&e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(SifiveTestDt { device }),
+        })
+    }
+}
+
+impl DtDevice for SifiveTestDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.device
+            .realize_onto(sysbus, space)
+            .map_err(|e| DtError::Bus {
+                node: path,
+                reason: e.to_string(),
+            })
+    }
+
+    fn reset(&self) {
+        self.device.reset_runtime();
+    }
+}
+
 static DRIVER: RiscvHartDriver = RiscvHartDriver;
-static DRIVERS: [&dyn DtDriver; 1] = [&DRIVER];
+static SIFIVE_TEST_DRIVER: SifiveTestDriver = SifiveTestDriver;
+static DRIVERS: [&dyn DtDriver; 2] = [&DRIVER, &SIFIVE_TEST_DRIVER];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

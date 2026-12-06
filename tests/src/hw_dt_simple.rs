@@ -1,11 +1,16 @@
 //! Tests for the devicetree drivers of the simple MMIO devices.
 
+use std::any::Any;
+use std::sync::{Arc, Mutex};
+
 use machina_core::address::GPA;
 use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
 use machina_hw_core::dt::{DriverRegistry, DtBuild};
+use machina_hw_riscv::dt::SifiveTestDt;
+use machina_hw_riscv::sifive_test::ShutdownReason;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 
@@ -15,6 +20,7 @@ const SIMPLE_DTS: &str =
 const PLIC_BASE: u64 = 0x1000_c000;
 const PLIC_PENDING: u64 = 0x1000;
 const RTC_BASE: u64 = 0x1000_1000;
+const FINISHER_BASE: u64 = 0x1000_2000;
 const RTC_TIME_LOW: u64 = 0x00;
 const RTC_TIME_HIGH: u64 = 0x04;
 const RTC_ALARM_LOW: u64 = 0x08;
@@ -41,6 +47,20 @@ fn registry() -> DriverRegistry {
         .add(machina_hw_rtc::dt::dt_drivers())
         .expect("register rtc driver");
     registry
+        .add(machina_hw_riscv::dt::dt_drivers())
+        .expect("register riscv drivers");
+    registry
+}
+
+fn finisher<'a>(build: &'a DtBuild<'_>) -> &'a SifiveTestDt {
+    build
+        .instances()
+        .iter()
+        .find_map(|instance| {
+            let device: &dyn Any = &*instance.device;
+            device.downcast_ref::<SifiveTestDt>()
+        })
+        .expect("finisher instance")
 }
 
 /// Runs all three build phases on the fixture and hands the machine to `f`.
@@ -105,4 +125,43 @@ fn rtc_alarm_checks(aspace: &AddressSpace) {
     aspace.write(GPA::new(RTC_BASE + RTC_ALARM_HIGH), 4, 0);
     aspace.write(GPA::new(RTC_BASE + RTC_ALARM_LOW), 4, 0);
     assert_eq!(aspace.read(pending, 4), 1 << 11);
+}
+
+#[test]
+fn finisher_is_mapped_at_the_translated_address() {
+    with_machine(|sysbus, _aspace, _build| {
+        assert!(sysbus.mappings().contains(&SysBusMapping {
+            owner: String::from("test@2000"),
+            name: String::from("test@2000"),
+            base: GPA::new(FINISHER_BASE),
+            size: 0x1000,
+        }));
+    });
+}
+
+#[test]
+fn finisher_writes_request_shutdown_and_reset() {
+    with_machine(|_sysbus, aspace, build| {
+        let device = finisher(build).device();
+        let reason = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&reason);
+        device.set_shutdown_handler(Box::new(move |value| {
+            *seen.lock().unwrap() = Some(value);
+        }));
+        let base = GPA::new(FINISHER_BASE);
+
+        // Reads have no side effects.
+        assert_eq!(aspace.read(base, 4), 0);
+        assert!(!device.is_triggered());
+
+        aspace.write(base, 4, 0x002a_5555);
+        assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Pass));
+        assert!(device.is_triggered());
+
+        aspace.write(base, 4, 0x0000_7777);
+        assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Reset));
+
+        aspace.write(base, 4, 0x002b_3333);
+        assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Fail(0x2b)));
+    });
 }

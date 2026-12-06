@@ -23,5 +23,10 @@
             interrupt-parent = <&plic>;
             interrupts = <11>;
         };
+
+        test@2000 {
+            compatible = "sifive,test0";
+            reg = <0x2000 0x1000>;
+        };
     };
 };
