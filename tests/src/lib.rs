@@ -33,6 +33,8 @@ mod decode;
 #[cfg(test)]
 mod disas_bitmanip;
 #[cfg(test)]
+mod dt_tree;
+#[cfg(test)]
 mod exec;
 #[cfg(test)]
 mod frontend;

@@ -29,6 +29,7 @@ machina-hw-watchdog = { workspace = true }
 machina-hw-misc = { workspace = true }
 machina-hw-gpio = { workspace = true }
 machina-hw-rtc = { workspace = true }
+machina-dt = { workspace = true }
 machina-oracle = { workspace = true }
 machina-hw-virtio = { workspace = true }
 machina-disas = { workspace = true }
