@@ -44,8 +44,9 @@ impl RiscvDisasContext {
 
     /// Generate a helper call for the full CSR operation.
     /// The helper does read-modify-write and returns old
-    /// value. On illegal access, it raises exception via
-    /// longjmp (never returns).
+    /// value. On illegal access, it raises the exception and
+    /// returns a non-zero status; the TB then exits before rd
+    /// or the PC are updated.
     pub(super) fn gen_csr_helper(
         &mut self,
         ir: &mut Context,
@@ -67,9 +68,9 @@ impl RiscvDisasContext {
         let csr_arg = ir.new_const(Type::I64, csr as u64);
         let rs1_arg = ir.new_const(Type::I64, rs1_idx as u64);
         let f3_arg = ir.new_const(Type::I64, funct3 as u64);
-        let old = self.gen_helper_call(
+        let old = self.gen_helper_call_checked(
             ir,
-            self.csr_helper as usize,
+            self.csr_helper,
             &[self.env, csr_arg, rs1_val, rs1_arg, f3_arg],
         );
         self.gen_set_gpr(ir, rd, old);

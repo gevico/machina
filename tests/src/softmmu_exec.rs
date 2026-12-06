@@ -2622,7 +2622,7 @@ fn test_riscv_time_csr_uses_configured_mmio_addr() {
     cpu.as_ptr = &*addr_space as *const AddressSpace as u64;
     cpu.time_mmio_addr = K230_MTIME;
 
-    let old = unsafe {
+    let status = unsafe {
         machina_csr_op(
             &mut cpu as *mut RiscvCpu as *mut u8,
             u64::from(CSR_TIME),
@@ -2631,7 +2631,8 @@ fn test_riscv_time_csr_uses_configured_mmio_addr() {
             2,
         )
     };
-    assert_eq!(old, 0x1234_5678_9abc_def0);
+    assert_eq!(status, 0);
+    assert_eq!(cpu.helper_result, 0x1234_5678_9abc_def0);
 }
 
 // ── Regression: slow-path register corruption ──────

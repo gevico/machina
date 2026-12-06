@@ -1399,7 +1399,34 @@ pub unsafe fn machina_mem_write(env: *mut u8, gva: u64, val: u64, size: u32) {
     }
 }
 
+/// Outcome of a JIT helper that may deliver an exception: the result
+/// value, or the exception to raise together with its `tval`.
+type HelperResult = Result<u64, (Exception, u64)>;
+
+/// Status returned to generated code by the helpers below.
+const HELPER_OK: u64 = 0;
+const HELPER_EXCP_PENDING: u64 = 1;
+
+/// Publish the outcome of a helper. On success the value is stored in
+/// `helper_result` for the generated code to load. On failure the
+/// exception is delivered, and the non-zero status makes the generated
+/// code leave the TB.
+fn helper_finish(cpu: &mut RiscvCpu, res: HelperResult) -> u64 {
+    match res {
+        Ok(val) => {
+            cpu.helper_result = val;
+            HELPER_OK
+        }
+        Err((excp, tval)) => {
+            cpu.raise_exception(excp, tval);
+            HELPER_EXCP_PENDING
+        }
+    }
+}
+
 /// JIT helper: RISC-V load-reserved.
+///
+/// Returns a status; the loaded value is in `helper_result`.
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
@@ -1407,6 +1434,11 @@ pub unsafe fn machina_mem_write(env: *mut u8, gva: u64, val: u64, size: u32) {
 #[no_mangle]
 pub unsafe fn machina_lr_op(env: *mut u8, gva: u64, size: u64) -> u64 {
     let cpu = &mut *(env as *mut RiscvCpu);
+    let res = lr_op(cpu, gva, size);
+    helper_finish(cpu, res)
+}
+
+unsafe fn lr_op(cpu: &mut RiscvCpu, gva: u64, size: u64) -> HelperResult {
     let Some(pa) =
         translate_for_helper(cpu, gva, AccessType::Read, size as u32)
     else {
@@ -1420,14 +1452,12 @@ pub unsafe fn machina_lr_op(env: *mut u8, gva: u64, size: u64) -> u64 {
             _ => Exception::LoadPageFault,
         };
         cpu.load_res = u64::MAX;
-        cpu.raise_exception(excp, tval);
-        cpu_loop_exit(cpu);
+        return Err((excp, tval));
     };
 
     if !is_phys_backed(cpu, pa, size as u32) {
         cpu.load_res = u64::MAX;
-        cpu.raise_exception(Exception::LoadAccessFault, gva);
-        cpu_loop_exit(cpu);
+        return Err((Exception::LoadAccessFault, gva));
     }
 
     {
@@ -1439,7 +1469,7 @@ pub unsafe fn machina_lr_op(env: *mut u8, gva: u64, size: u64) -> u64 {
         };
         cpu.load_res = pa;
         cpu.load_val = val;
-        val
+        Ok(val)
     }
 }
 
@@ -1449,6 +1479,9 @@ pub unsafe fn machina_lr_op(env: *mut u8, gva: u64, size: u64) -> u64 {
 /// a valid LR reservation does not permit writing through a
 /// read-only TLB entry after Linux has write-protected a COW
 /// page.
+///
+/// Returns a status; the SC result (0 success, 1 failure) is in
+/// `helper_result`.
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
@@ -1461,6 +1494,16 @@ pub unsafe fn machina_sc_op(
     size: u64,
 ) -> u64 {
     let cpu = &mut *(env as *mut RiscvCpu);
+    let res = sc_op(cpu, gva, val, size);
+    helper_finish(cpu, res)
+}
+
+unsafe fn sc_op(
+    cpu: &mut RiscvCpu,
+    gva: u64,
+    val: u64,
+    size: u64,
+) -> HelperResult {
     let Some(pa) =
         translate_for_helper(cpu, gva, AccessType::Write, size as u32)
     else {
@@ -1474,19 +1517,17 @@ pub unsafe fn machina_sc_op(
             _ => Exception::StorePageFault,
         };
         cpu.load_res = u64::MAX;
-        cpu.raise_exception(excp, tval);
-        cpu_loop_exit(cpu);
+        return Err((excp, tval));
     };
 
     if cpu.load_res != pa {
         cpu.load_res = u64::MAX;
-        return 1;
+        return Ok(1);
     }
 
     if !is_phys_backed(cpu, pa, size as u32) {
         cpu.load_res = u64::MAX;
-        cpu.raise_exception(Exception::StoreAccessFault, gva);
-        cpu_loop_exit(cpu);
+        return Err((Exception::StoreAccessFault, gva));
     }
 
     {
@@ -1498,16 +1539,18 @@ pub unsafe fn machina_sc_op(
         };
         if current != cpu.load_val {
             cpu.load_res = u64::MAX;
-            return 1;
+            return Ok(1);
         }
 
         write_phys_sized(cpu, pa, val, size as u32);
     }
     cpu.load_res = u64::MAX;
-    0
+    Ok(0)
 }
 
 /// JIT helper: RISC-V atomic memory operation.
+///
+/// Returns a status; the old memory value is in `helper_result`.
 ///
 /// # Safety
 /// `env` must point to a valid `RiscvCpu`.
@@ -1520,6 +1563,18 @@ pub unsafe fn machina_amo_op(
     size: u64,
     op: u64,
 ) -> u64 {
+    let cpu = &mut *(env as *mut RiscvCpu);
+    let res = amo_op(cpu, gva, val, size, op);
+    helper_finish(cpu, res)
+}
+
+unsafe fn amo_op(
+    cpu: &mut RiscvCpu,
+    gva: u64,
+    val: u64,
+    size: u64,
+    op: u64,
+) -> HelperResult {
     const AMO_SWAP: u64 = 0;
     const AMO_ADD: u64 = 1;
     const AMO_XOR: u64 = 2;
@@ -1530,15 +1585,12 @@ pub unsafe fn machina_amo_op(
     const AMO_MINU: u64 = 7;
     const AMO_MAXU: u64 = 8;
 
-    let cpu = &mut *(env as *mut RiscvCpu);
     let size = size as u32;
     if size != 4 && size != 8 {
-        cpu.raise_exception(Exception::StoreAccessFault, gva);
-        cpu_loop_exit(cpu);
+        return Err((Exception::StoreAccessFault, gva));
     }
     if gva & (u64::from(size) - 1) != 0 {
-        cpu.raise_exception(Exception::StoreMisaligned, gva);
-        cpu_loop_exit(cpu);
+        return Err((Exception::StoreMisaligned, gva));
     }
 
     let Some(pa) = translate_for_helper(cpu, gva, AccessType::Write, size)
@@ -1552,17 +1604,14 @@ pub unsafe fn machina_amo_op(
             15 => Exception::StorePageFault,
             _ => Exception::StorePageFault,
         };
-        cpu.raise_exception(excp, tval);
-        cpu_loop_exit(cpu);
+        return Err((excp, tval));
     };
 
     if !is_phys_backed(cpu, pa, size) {
-        cpu.raise_exception(Exception::StoreAccessFault, gva);
-        cpu_loop_exit(cpu);
+        return Err((Exception::StoreAccessFault, gva));
     }
     if op > AMO_MAXU {
-        cpu.raise_exception(Exception::IllegalInstruction, 0);
-        cpu_loop_exit(cpu);
+        return Err((Exception::IllegalInstruction, 0));
     }
 
     let _guard = fullsystem_atomic_lock();
@@ -1634,46 +1683,11 @@ pub unsafe fn machina_amo_op(
     };
 
     write_phys_sized(cpu, pa, new_raw, size);
-    if size == 4 {
+    Ok(if size == 4 {
         (old_raw as u32 as i32) as i64 as u64
     } else {
         old_raw
-    }
-}
-
-// ---- longjmp-based TB abort ----
-
-// Abort the current TB and return to the exec loop via
-// longjmp. The caller must have already delivered the
-// exception via raise_exception() before calling this.
-//
-// SAFETY: cpu.jmp_env must point to a valid JmpBuf set
-// by the exec loop's do_setjmp call.
-#[cfg(unix)]
-unsafe extern "C" {
-    fn siglongjmp(env: *mut u8, val: i32) -> !;
-}
-
-// On Windows, machina_longjmp is defined in machina-accel
-// via global_asm! and linked into the final binary.
-#[cfg(windows)]
-unsafe extern "C" {
-    fn machina_longjmp(env: *mut u8, val: i32);
-}
-
-unsafe fn cpu_loop_exit(cpu: &RiscvCpu) -> ! {
-    let ptr = cpu.jmp_env;
-    assert!(ptr != 0, "cpu_loop_exit: no jmp_env");
-    #[cfg(unix)]
-    {
-        siglongjmp(ptr as *mut u8, 1)
-    }
-    #[cfg(windows)]
-    {
-        machina_longjmp(ptr as *mut u8, 1);
-        // SAFETY: machina_longjmp never returns.
-        unsafe { std::hint::unreachable_unchecked() }
-    }
+    })
 }
 
 // ---- CSR helper for JIT ----
@@ -1681,8 +1695,10 @@ unsafe fn cpu_loop_exit(cpu: &RiscvCpu) -> ! {
 /// JIT helper: execute a CSR read-modify-write.
 ///
 /// Called from JIT code via gen_call instead of exiting
-/// the TB. On illegal CSR access, delivers the exception
-/// via raise_exception + longjmp back to exec loop.
+/// the TB. Returns a status; the old CSR value is in
+/// `helper_result`. On illegal CSR access it delivers the
+/// exception and returns a non-zero status so the generated
+/// code leaves the TB.
 ///
 /// # Safety
 /// Caller must ensure `env` is a valid pointer to a
@@ -1696,10 +1712,21 @@ pub unsafe fn machina_csr_op(
     rs1_idx: u64,
     funct3: u64,
 ) -> u64 {
+    let cpu = &mut *(env as *mut RiscvCpu);
+    let res = csr_op(cpu, csr, rs1_val, rs1_idx, funct3);
+    helper_finish(cpu, res)
+}
+
+unsafe fn csr_op(
+    cpu: &mut RiscvCpu,
+    csr: u64,
+    rs1_val: u64,
+    rs1_idx: u64,
+    funct3: u64,
+) -> HelperResult {
     use machina_guest_riscv::riscv::csr::{
         CSR_PMPADDR0, CSR_PMPCFG0, CSR_SATP, PMP_COUNT,
     };
-    let cpu = &mut *(env as *mut RiscvCpu);
     let csr_addr = csr as u16;
     let priv_level = cpu.priv_level;
     let profile = cpu.profile;
@@ -1719,10 +1746,7 @@ pub unsafe fn machina_csr_op(
         machina_guest_riscv::riscv::csr::CSR_INSTRET => cpu.csr.instret,
         _ => match cpu.csr.read_for_profile(csr_addr, priv_level, &profile) {
             Ok(v) => v,
-            Err(_) => {
-                cpu.raise_exception(Exception::IllegalInstruction, 0);
-                cpu_loop_exit(cpu);
-            }
+            Err(_) => return Err((Exception::IllegalInstruction, 0)),
         },
     };
 
@@ -1730,7 +1754,7 @@ pub unsafe fn machina_csr_op(
         1 | 5 => rs1_val,
         2 | 6 => old | rs1_val,
         3 | 7 => old & !rs1_val,
-        _ => return old,
+        _ => return Ok(old),
     };
 
     let do_write = match funct3 {
@@ -1744,8 +1768,7 @@ pub unsafe fn machina_csr_op(
             .write_for_profile(csr_addr, new_val, priv_level, &profile)
             .is_err()
         {
-            cpu.raise_exception(Exception::IllegalInstruction, 0);
-            cpu_loop_exit(cpu);
+            return Err((Exception::IllegalInstruction, 0));
         }
         let is_pmp = (CSR_PMPCFG0..=CSR_PMPCFG0 + 3).contains(&csr_addr)
             || (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_COUNT as u16)
@@ -1762,7 +1785,7 @@ pub unsafe fn machina_csr_op(
         }
     }
 
-    old
+    Ok(old)
 }
 
 // ---- GDB register access and GdbTarget implementation ----
