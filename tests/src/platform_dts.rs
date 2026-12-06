@@ -203,19 +203,30 @@ fn resolved(tree: &DeviceTree, node: NodeId, name: &str) -> Vec<String> {
     }
 }
 
-/// Returns the property names of a node minus the dtc-assigned ones.
-fn compared_names(tree: &DeviceTree, node: NodeId) -> Vec<String> {
+/// Returns the property names of a node minus the dtc-assigned ones and the
+/// `extra` exclusions a caller documents.
+fn compared_names_without(
+    tree: &DeviceTree,
+    node: NodeId,
+    extra: &[&str],
+) -> Vec<String> {
     let mut names: Vec<String> = tree
         .property_names(node)
         .expect("property names")
         .into_iter()
         .filter(|name| {
-            !DTC_ASSIGNED.contains(name) && !BOARD_ONLY.contains(name)
+            !DTC_ASSIGNED.contains(name)
+                && !BOARD_ONLY.contains(name)
+                && !extra.contains(name)
         })
         .map(str::to_string)
         .collect();
     names.sort();
     names
+}
+
+fn compared_names(tree: &DeviceTree, node: NodeId) -> Vec<String> {
+    compared_names_without(tree, node, &[])
 }
 
 #[test]
@@ -271,4 +282,157 @@ fn interrupt_routing_resolves_to_the_same_controllers() {
         irqs(&board, clint),
         [(intc.clone(), vec![7]), (intc, vec![3])]
     );
+}
+
+const LA_SNAPSHOT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/fixtures/boards/loongarch64-ref_smp1.dts"
+);
+
+/// The snapshot tooling zeroes this /chosen property because the machine
+/// draws it at random on every boot; the board source cannot carry it.
+const LA_RNG_SEED: &str = "rng-seed";
+
+fn la_board_tree() -> DeviceTree {
+    let board =
+        platform_path("boards/machina/loongarch64-ref/loongarch64-ref.dts");
+    let dts_dir = platform_path("dts");
+    let include = platform_path("dts/include");
+    compile_tree(&board, &[dts_dir.as_path(), include.as_path()])
+}
+
+fn la_snapshot_tree() -> DeviceTree {
+    compile_tree(Path::new(LA_SNAPSHOT), &[])
+}
+
+#[test]
+fn la_node_set_matches_the_snapshot() {
+    assert_eq!(
+        node_paths(&la_board_tree()),
+        node_paths(&la_snapshot_tree())
+    );
+}
+
+#[test]
+fn la_board_only_nodes_and_properties_are_asserted() {
+    // Deliberate differences, each asserted here and then excluded from the
+    // comparisons below: /__symbols__ comes from labels (dtc -@), /aliases
+    // lets `-serial` address the UART, machina,resizable marks the memory
+    // node for `-m`. The snapshot has none of them.
+    let board = la_board_tree();
+    let snapshot = la_snapshot_tree();
+    assert!(board.node_by_path("/__symbols__").is_some());
+    assert!(snapshot.node_by_path("/__symbols__").is_none());
+    assert!(board.node_by_path("/aliases").is_some());
+    assert!(snapshot.node_by_path("/aliases").is_none());
+    let aliases = board.node_by_path("/aliases").unwrap();
+    let target = board.get_str(aliases, "serial0").expect("serial0 alias");
+    assert_eq!(target, "/serial@1fe001e0");
+
+    let b = board.node_by_path("/memory@0").expect("board memory");
+    let s = snapshot.node_by_path("/memory@0").expect("snapshot memory");
+    for name in BOARD_ONLY {
+        assert!(board.property(b, name).is_ok(), "{name} on board");
+        assert!(snapshot.property(s, name).is_err(), "{name} in snapshot");
+    }
+}
+
+#[test]
+fn la_rng_seed_is_excluded_explicitly() {
+    // The snapshot holds the zeroed placeholder; the board source holds no
+    // seed because the machine generates one per boot.
+    let board = la_board_tree();
+    let snapshot = la_snapshot_tree();
+    let b = board.node_by_path("/chosen").expect("board chosen");
+    let s = snapshot.node_by_path("/chosen").expect("snapshot chosen");
+    assert!(board.property(b, LA_RNG_SEED).is_err());
+    assert_eq!(snapshot.property(s, LA_RNG_SEED).unwrap(), [0u8; 32]);
+}
+
+#[test]
+fn la_every_node_matches_the_snapshot() {
+    let board = la_board_tree();
+    let snapshot = la_snapshot_tree();
+
+    for path in node_paths(&snapshot) {
+        let b = board.node_by_path(&path).expect("board node");
+        let s = snapshot.node_by_path(&path).expect("snapshot node");
+
+        assert_eq!(board.compatible(b), snapshot.compatible(s), "{path}");
+        assert_eq!(irqs(&board, b), irqs(&snapshot, s), "{path} interrupts");
+
+        let has_reg = snapshot.property(s, "reg").is_ok();
+        assert_eq!(board.property(b, "reg").is_ok(), has_reg, "{path}");
+        if has_reg && path.starts_with("/cpus/") {
+            assert_eq!(
+                board.get_u32_list(b, "reg").unwrap(),
+                snapshot.get_u32_list(s, "reg").unwrap(),
+                "{path} reg"
+            );
+        } else if has_reg {
+            assert_eq!(
+                board.mmio_ranges(b).unwrap(),
+                snapshot.mmio_ranges(s).unwrap(),
+                "{path} reg"
+            );
+        }
+    }
+}
+
+#[test]
+fn la_every_property_matches_the_snapshot() {
+    let board = la_board_tree();
+    let snapshot = la_snapshot_tree();
+
+    for path in node_paths(&snapshot) {
+        let b = board.node_by_path(&path).expect("board node");
+        let s = snapshot.node_by_path(&path).expect("snapshot node");
+
+        let names = compared_names_without(&snapshot, s, &[LA_RNG_SEED]);
+        assert_eq!(
+            compared_names_without(&board, b, &[LA_RNG_SEED]),
+            names,
+            "{path} property set"
+        );
+
+        for name in &names {
+            if PHANDLE_VALUED.contains(&name.as_str()) {
+                assert_eq!(
+                    resolved(&board, b, name),
+                    resolved(&snapshot, s, name),
+                    "{path} {name} (phandles resolved to node paths)"
+                );
+                continue;
+            }
+            assert_eq!(
+                board.property(b, name).unwrap(),
+                snapshot.property(s, name).unwrap(),
+                "{path} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn la_interrupt_routing_resolves_to_the_same_controllers() {
+    // Spot-check by value: the UART and the RTC hang off the PCH-PIC, the
+    // PCH-PIC and the PCH-MSI off the EIOINTC, the EIOINTC off the CPU.
+    let board = la_board_tree();
+    let parent = |path: &str| {
+        let node = board.node_by_path(path).unwrap();
+        let cells = board.get_u32_list(node, "interrupt-parent").unwrap();
+        let target = board.node_by_phandle(cells[0]).unwrap();
+        board.path(target).unwrap().to_string()
+    };
+    assert_eq!(parent("/serial@1fe001e0"), "/platic@10000000");
+    assert_eq!(parent("/rtc@100d0100"), "/platic@10000000");
+    assert_eq!(parent("/platic@10000000"), "/eiointc@2000000");
+    assert_eq!(parent("/msi@2ff00000"), "/eiointc@2000000");
+    assert_eq!(parent("/eiointc@2000000"), "/cpuic");
+
+    let uart = board.node_by_path("/serial@1fe001e0").unwrap();
+    let rtc = board.node_by_path("/rtc@100d0100").unwrap();
+    let pic = "/platic@10000000".to_string();
+    assert_eq!(irqs(&board, uart), [(pic.clone(), vec![2, 4])]);
+    assert_eq!(irqs(&board, rtc), [(pic, vec![6, 4])]);
 }
