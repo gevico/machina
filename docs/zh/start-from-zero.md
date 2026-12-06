@@ -3,7 +3,7 @@
 本文档面向希望参与 Machina 开发的新贡献者，提供从克隆代码到提交 PR 的完整可复现流程。
 
 借助github codespace
-已经具备了make环境，执行curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh，构建rust环境，source "$HOME/.cargo/env"在当前终端下构建环境变量 执行just release随后执行sudo apt-get update
+已经具备了基础工具链，但还需要安装just：执行curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh，构建rust环境，source "$HOME/.cargo/env"在当前终端下构建环境变量，安装Rust后执行cargo install just安装just，随后执行just release再执行sudo apt-get update
 sudo apt-get install gcc-riscv64-linux-gnu
 
 sudo apt-get install -y qemu-system-riscv64 qemu-user
@@ -15,13 +15,13 @@ sudo apt-get install -y qemu-system-riscv64 qemu-user
 
 本文档面向希望参与 Machina 开发的新贡献者，提供从克隆代码到提交 PR 的完整可复现流程。
 
-> **推荐环境**：GitHub Codespace（已预置 make 等基础工具链）
+> **推荐环境**：GitHub Codespace（已具备基础工具链，但需要自行安装 `just`：安装 Rust 后执行 `cargo install just`）
 
 ## 环境准备
 
 ### 1. 安装 Rust 工具链
 
-GitHub Codespace 已具备 make 环境，需要手动安装 Rust：
+GitHub Codespace 已具备基础工具链，需要手动安装 Rust；安装 Rust 后还需执行 `cargo install just` 安装 `just`：
 
 ```bash
 # 安装 Rust（选择默认安装选项 1）

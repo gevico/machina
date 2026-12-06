@@ -292,7 +292,8 @@ fn missing_difftest_deps() -> Option<String> {
         None
     } else {
         Some(format!(
-            "difftest needs {} (Debian/Ubuntu: gcc-riscv64-linux-gnu, qemu-user)",
+            "difftest needs {} (Debian/Ubuntu: gcc-riscv64-linux-gnu, "
+            "qemu-user)",
             missing.join(" and ")
         ))
     }
