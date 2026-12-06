@@ -119,13 +119,6 @@ pub struct RiscvCpu {
     /// faults have the correct mepc.
     pub fault_pc: u64,
 
-    /// Pointer to the exec loop's jmp_buf for longjmp.
-    /// Set by the exec loop before TB execution. Helpers
-    /// call longjmp through this pointer when they need
-    /// to abort TB execution (e.g. illegal CSR access).
-    /// Zero means longjmp is not available.
-    pub jmp_env: u64,
-
     /// Result of the last JIT helper that can deliver an
     /// exception (LR/SC, AMO, CSR). Those helpers return a
     /// status (non-zero: exception delivered, leave the TB)
@@ -261,7 +254,6 @@ impl RiscvCpu {
             tb_flush_pending: false,
             last_phys_pc: 0,
             fault_pc: 0,
-            jmp_env: 0,
             helper_result: 0,
             neg_align: AtomicI32::new(0),
             dirty_pages: Vec::new(),

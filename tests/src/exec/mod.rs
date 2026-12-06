@@ -121,14 +121,6 @@ impl GuestCpu for TestCpu {
         machina_accel::exec::handle_riscv_arch_exit(self, code)
     }
 
-    fn set_jmp_env(&mut self, ptr: u64) {
-        self.cpu.jmp_env = ptr;
-    }
-
-    fn clear_jmp_env(&mut self) {
-        self.cpu.jmp_env = 0;
-    }
-
     fn tlb_flush(&mut self) {
         self.cpu.mmu.flush();
     }

@@ -775,14 +775,6 @@ impl GuestCpu for FullSystemCpu {
             && (self.cpu.csr.mstatus & MSTATUS_TVM) != 0
     }
 
-    fn set_jmp_env(&mut self, ptr: u64) {
-        self.cpu.jmp_env = ptr;
-    }
-
-    fn clear_jmp_env(&mut self) {
-        self.cpu.jmp_env = 0;
-    }
-
     fn tlb_flush(&mut self) {
         self.cpu.mmu.flush();
     }
