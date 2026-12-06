@@ -1,6 +1,10 @@
 //! Tests for serial backend selection from the devicetree aliases.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use machina_dt::compile;
 use machina_dt::DeviceTree;
@@ -182,10 +186,47 @@ fn file_backend_receives_written_bytes() {
 }
 
 #[test]
-fn pipe_backend_writes_to_its_path() {
+fn pipe_backend_delivers_bytes_through_a_fifo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("uart1.fifo");
+    match Command::new("mkfifo").arg(&path).status() {
+        Ok(status) => assert!(status.success(), "mkfifo failed: {status}"),
+        Err(e) => {
+            eprintln!("SKIP: mkfifo is not available: {e}");
+            return;
+        }
+    }
+
+    // Opening a FIFO for reading blocks until a writer exists, so the
+    // reader runs on its own thread and the backend open releases it.
+    let (tx, rx) = mpsc::channel();
+    let fifo = path.clone();
+    let reader = std::thread::spawn(move || {
+        let mut input = std::fs::File::open(&fifo).expect("open fifo");
+        let mut buf = [0u8; 4];
+        input.read_exact(&mut buf).expect("read fifo");
+        tx.send(buf).expect("send bytes");
+    });
+
+    let spec = format!("pipe:{}", path.display());
+    let t = tree(SERIAL_DTS);
+    let plan =
+        resolve_serials(&t, &specs(&["null", &spec]), false).expect("resolve");
+    let mut fe = plan.take_frontend(UART1).expect("take frontend");
+    fe.write(b"ping");
+
+    let got = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reader received bytes");
+    assert_eq!(&got, b"ping");
+    reader.join().expect("reader thread");
+}
+
+#[test]
+fn pipe_backend_accepts_a_regular_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("uart1.pipe");
-    std::fs::write(&path, b"").expect("create pipe stand-in");
+    std::fs::write(&path, b"").expect("create file");
     let spec = format!("pipe:{}", path.display());
     let t = tree(SERIAL_DTS);
     let plan =
