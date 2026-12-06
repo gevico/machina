@@ -7,6 +7,9 @@ use machina_memory::region::MmioOps;
 
 const PCH_MSI_MAX_IRQ_NUM: u32 = 224;
 
+/// Bytes of the doorbell register block.
+pub const MMIO_SIZE: u64 = 8;
+
 struct PchMsiRegs {
     irq_base: u32,
     irq_num: u32,

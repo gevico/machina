@@ -7,8 +7,11 @@ use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtProbeCtx, DtPropKind,
     DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{IrqLine, IrqSink};
+use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
+use machina_hw_intc::eiointc::Eiointc;
 
+use crate::dt_intc;
+pub use crate::dt_intc::{EiointcDt, PchMsiDt, PchPicDt};
 use crate::interrupt::{LoongArchCpuHwiSink, LoongArchInterruptCascade};
 
 static CPU_BINDING: DtBinding = DtBinding {
@@ -124,6 +127,14 @@ static CPUIC_BINDING: DtBinding = DtBinding {
 /// Hardware interrupt pins of a CPU, `HWI0` to `HWI7`.
 const HWI_COUNT: u32 = 8;
 
+/// Interrupt cell of `HWI0`. The cell is the interrupt number of the
+/// CPU, as in the `ECFG` and `ESTAT` bit layout, where the two software
+/// interrupts come first.
+const HWI_FIRST_CELL: u32 = 2;
+
+/// CPUs by core id.
+pub(crate) type CpuList = Vec<(u32, Arc<Mutex<LoongArchCpu>>)>;
+
 struct LoongArchCpuIcDriver;
 
 /// The CPU interrupt controller of a devicetree machine.
@@ -133,7 +144,7 @@ struct LoongArchCpuIcDriver;
 /// time by the EIOINTC, not by the tree.
 pub struct LoongArchCpuIcDt {
     /// Enabled CPUs by core id, in ascending order.
-    cpus: Vec<(u32, Arc<Mutex<LoongArchCpu>>)>,
+    cpus: CpuList,
 }
 
 impl LoongArchCpuIcDt {
@@ -151,19 +162,71 @@ impl LoongArchCpuIcDt {
         cascade: &LoongArchInterruptCascade,
         hwi: u8,
     ) {
+        self.connect_eiointc(&cascade.eiointc(), hwi);
+    }
+
+    /// Connects hardware interrupt pin `hwi` of every CPU to the
+    /// outputs of `eiointc`, which then picks the target core from
+    /// its coremap.
+    pub fn connect_eiointc(&self, eiointc: &Arc<Eiointc>, hwi: u8) {
         for (cpu_id, cpu) in &self.cpus {
-            cascade.connect_cpu_hwi(*cpu_id, hwi, Arc::clone(cpu));
+            eiointc.connect_hwi_output(
+                *cpu_id,
+                hwi,
+                InterruptSource::new(
+                    Arc::new(LoongArchCpuHwiSink::new(Arc::clone(cpu)))
+                        as Arc<dyn IrqSink>,
+                    u32::from(hwi),
+                ),
+            );
         }
     }
 }
 
 impl DtDevice for LoongArchCpuIcDt {}
 
+/// Returns the enabled CPUs the phandle list `prop` of the probed node
+/// names, by ascending core id.
+///
+/// `-smp` disables the CPUs it does not run; they have no device and
+/// are left out.
+///
+/// # Errors
+///
+/// Returns the error of the lookup of a CPU, and
+/// [`DtError::InvalidProperty`] when the list names a core twice.
+pub(crate) fn enabled_cpus(
+    ctx: &DtProbeCtx<'_>,
+    prop: &'static str,
+) -> Result<CpuList, DtError> {
+    let mut cpus = CpuList::new();
+    for node in ctx.phandle_nodes(prop)? {
+        if !ctx.tree.is_enabled(node) {
+            continue;
+        }
+        let cpu = ctx.device_as::<LoongArchCpuDt>(node)?;
+        if cpus.iter().any(|(id, _)| *id == cpu.cpu_id()) {
+            return Err(DtError::InvalidProperty {
+                node: ctx.path(),
+                prop: String::from(prop),
+                reason: format!(
+                    "{} lists core {} twice",
+                    ctx.tree.path(node)?,
+                    cpu.cpu_id()
+                ),
+            });
+        }
+        cpus.push((cpu.cpu_id(), cpu.cpu()));
+    }
+    cpus.sort_by_key(|(id, _)| *id);
+    Ok(cpus)
+}
+
 /// Maps the single interrupt cell to a hardware interrupt pin of the
 /// boot CPU, the lowest core id, for devices wired straight to the
-/// CPU pins. Interrupts the EIOINTC routes use [`connect_cascade`].
+/// CPU pins. Interrupts the EIOINTC routes use [`connect_eiointc`].
 ///
-/// [`connect_cascade`]: LoongArchCpuIcDt::connect_cascade
+/// [`connect_eiointc`]: LoongArchCpuIcDt::connect_eiointc
 struct CpuIcDomain {
     path: String,
     boot_cpu: Arc<Mutex<LoongArchCpu>>,
@@ -182,14 +245,15 @@ impl IrqDomain for CpuIcDomain {
                 cells.len()
             )));
         };
-        if *hwi >= HWI_COUNT {
-            return Err(invalid(format!(
-                "hardware interrupt {hwi} is out of range"
-            )));
-        }
+        let pin = hwi
+            .checked_sub(HWI_FIRST_CELL)
+            .filter(|pin| *pin < HWI_COUNT)
+            .ok_or_else(|| {
+                invalid(format!("interrupt {hwi} is not a hardware interrupt"))
+            })?;
         let sink: Arc<dyn IrqSink> =
             Arc::new(LoongArchCpuHwiSink::new(Arc::clone(&self.boot_cpu)));
-        Ok(IrqLine::new(sink, *hwi))
+        Ok(IrqLine::new(sink, pin))
     }
 }
 
@@ -208,28 +272,7 @@ impl DtDriver for LoongArchCpuIcDriver {
             });
         }
 
-        let mut cpus: Vec<(u32, Arc<Mutex<LoongArchCpu>>)> = Vec::new();
-        for node in ctx.phandle_nodes("cpus")? {
-            // `-smp` disables the CPUs it does not run; they have no
-            // device and nothing to serve.
-            if !ctx.tree.is_enabled(node) {
-                continue;
-            }
-            let cpu = ctx.device_as::<LoongArchCpuDt>(node)?;
-            if cpus.iter().any(|(id, _)| *id == cpu.cpu_id()) {
-                return Err(DtError::InvalidProperty {
-                    node: ctx.path(),
-                    prop: String::from("cpus"),
-                    reason: format!(
-                        "{} lists core {} twice",
-                        ctx.tree.path(node)?,
-                        cpu.cpu_id()
-                    ),
-                });
-            }
-            cpus.push((cpu.cpu_id(), cpu.cpu()));
-        }
-        cpus.sort_by_key(|(id, _)| *id);
+        let cpus = enabled_cpus(ctx, "cpus")?;
         let Some((_, boot_cpu)) = cpus.first() else {
             return Err(DtError::InvalidProperty {
                 node: ctx.path(),
@@ -251,7 +294,13 @@ impl DtDriver for LoongArchCpuIcDriver {
 
 static CPU_DRIVER: LoongArchCpuDriver = LoongArchCpuDriver;
 static CPUIC_DRIVER: LoongArchCpuIcDriver = LoongArchCpuIcDriver;
-static DRIVERS: [&dyn DtDriver; 2] = [&CPU_DRIVER, &CPUIC_DRIVER];
+static DRIVERS: [&dyn DtDriver; 5] = [
+    &CPU_DRIVER,
+    &CPUIC_DRIVER,
+    &dt_intc::EIOINTC_DRIVER,
+    &dt_intc::PCH_PIC_DRIVER,
+    &dt_intc::PCH_MSI_DRIVER,
+];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

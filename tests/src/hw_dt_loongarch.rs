@@ -4,21 +4,48 @@
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
-use machina_dt::{compile, DeviceTree, DtsInput};
+use machina_core::address::GPA;
+use machina_dt::{compile, DeviceTree, DtsInput, PropValue};
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::csr::{
     CRMD_DA, CRMD_IE, CSR_CPUID, CSR_CRMD, CSR_ECFG,
 };
-use machina_hw_core::bus::SysBus;
+use machina_hw_core::bus::{SysBus, SysBusMapping};
 use machina_hw_core::dt::{
     DriverRegistry, DtBuild, DtDevice, DtError, NoBackends,
 };
-use machina_hw_loongarch::dt::{LoongArchCpuDt, LoongArchCpuIcDt};
+use machina_hw_loongarch::dt::{
+    EiointcDt, LoongArchCpuDt, LoongArchCpuIcDt, PchMsiDt, PchPicDt,
+};
 use machina_hw_loongarch::interrupt::{
     LoongArchInterruptCascade, LOONGARCH_DEVICE_HWI,
 };
+use machina_memory::address_space::AddressSpace;
+use machina_memory::region::MemoryRegion;
 
 const HWI1: u64 = 1 << 3;
+
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+
+const EIOINTC: &str = "/eiointc@2000000";
+const PCH_PIC: &str = "/platic@10000000";
+const PCH_MSI: &str = "/msi@2ff00000";
+
+const EIOINTC_BASE: u64 = 0x0200_0000;
+const PCH_PIC_BASE: u64 = 0x1000_0000;
+const PCH_MSI_BASE: u64 = 0x2ff0_0000;
+
+/// Register offsets of the EIOINTC.
+const EIO_IPMAP: u64 = 0xc0;
+const EIO_ENABLE: u64 = 0x200;
+const EIO_COREMAP: u64 = 0x800;
+
+/// Register offsets of the PCH-PIC.
+const PCH_INT_MASK: u64 = 0x20;
+const PCH_HTMSI_VEC: u64 = 0x200;
+
+/// Trigger type cell of a level, active high source.
+const LEVEL_HIGH: u32 = 4;
 
 const CPU_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/loongarch_cpu.dts");
@@ -122,7 +149,8 @@ fn domain_line_reaches_a_hardware_pin_of_the_boot_cpu() {
 
     let cpuic = tree.node_by_path("/cpuic").expect("cpuic node");
     let domain = &build.irq_domains()[&cpuic];
-    let line = domain.map(&[1]).expect("map hwi 1");
+    // Cell 3 is interrupt number 3 of the CPU, the ESTAT bit of HWI1.
+    let line = domain.map(&[3]).expect("map hwi 1");
     assert_eq!(line.irq_num(), 1);
 
     line.raise();
@@ -131,7 +159,8 @@ fn domain_line_reaches_a_hardware_pin_of_the_boot_cpu() {
     line.lower();
     assert_eq!(pending(&cpu0.cpu()), None);
 
-    for cells in [&[][..], &[1, 2][..], &[8][..]] {
+    // The software interrupts and anything past HWI7 are no pins.
+    for cells in [&[][..], &[3, 2][..], &[1][..], &[10][..]] {
         match domain.map(cells) {
             Err(DtError::InvalidProperty { node, prop, .. }) => {
                 assert_eq!(node, "/cpuic");
@@ -196,5 +225,267 @@ fn cpu_list_naming_a_node_without_a_cpu_is_rejected() {
             assert!(reason.contains("/scratch"), "{reason}");
         }
         other => panic!("unexpected result: {:?}", other.err()),
+    }
+}
+
+/// Compiles the reference board source the machine is assembled from.
+fn board_tree() -> DeviceTree {
+    let root = std::path::Path::new(PLATFORM);
+    let board = root.join("boards/machina/loongarch64-ref/loongarch64-ref.dts");
+    let dts_dir = root.join("dts");
+    let include = root.join("dts/include");
+    let input = DtsInput {
+        file: &board,
+        fragments: &[],
+        include_dirs: &[dts_dir.as_path(), include.as_path()],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile the board source");
+    DeviceTree::from_dtb(&dtb).expect("parse compiled tree")
+}
+
+/// Probes, connects and realizes the machine the tree describes.
+fn assemble<'t>(tree: &'t DeviceTree) -> (DtBuild<'t>, SysBus, AddressSpace) {
+    let mut sysbus = SysBus::new("sysbus0");
+    let build = DtBuild::probe_all(tree, &registry(), &mut sysbus, &NoBackends)
+        .expect("probe");
+    build.connect_all(&mut sysbus).expect("connect");
+    let mut space =
+        AddressSpace::new(MemoryRegion::container("root", 0x1_0000_0000));
+    build
+        .post_build_all(&mut sysbus, &mut space)
+        .expect("post-build");
+    (build, sysbus, space)
+}
+
+fn mapping_of(sysbus: &SysBus, owner: &str) -> SysBusMapping {
+    let mappings = sysbus.mappings();
+    let found: Vec<&SysBusMapping> = mappings
+        .iter()
+        .filter(|mapping| mapping.owner == owner)
+        .collect();
+    assert_eq!(found.len(), 1, "{owner}: {found:?}");
+    found[0].clone()
+}
+
+/// Sets the `reg` window of `path` to `size` bytes at `base`.
+fn set_window(tree: &mut DeviceTree, path: &str, base: u64, size: u64) {
+    let node = tree.node_by_path(path).expect("node");
+    let cells = vec![
+        (base >> 32) as u32,
+        base as u32,
+        (size >> 32) as u32,
+        size as u32,
+    ];
+    tree.set_prop(node, "reg", PropValue::U32List(cells))
+        .expect("set reg");
+}
+
+fn set_u32(tree: &mut DeviceTree, path: &str, prop: &str, value: u32) {
+    let node = tree.node_by_path(path).expect("node");
+    tree.set_prop(node, prop, PropValue::U32(value))
+        .expect("set property");
+}
+
+fn cpus(
+    build: &DtBuild<'_>,
+    tree: &DeviceTree,
+    count: u32,
+) -> Vec<Arc<Mutex<LoongArchCpu>>> {
+    (0..count)
+        .map(|id| {
+            let path = format!("/cpus/cpu@{id}");
+            let cpu: Arc<LoongArchCpuDt> = device_at(build, tree, &path);
+            enable_hwi1(&cpu.cpu());
+            cpu.cpu()
+        })
+        .collect()
+}
+
+fn pending_cores(cpus: &[Arc<Mutex<LoongArchCpu>>]) -> Vec<usize> {
+    (0..cpus.len())
+        .filter(|id| pending(&cpus[*id]).is_some())
+        .collect()
+}
+
+/// Steers EIOINTC vector `vector` to core `core` on pin HWI1.
+fn route_vector(space: &AddressSpace, vector: u64, core: u64) {
+    let word = vector / 32;
+    space.write(GPA::new(EIOINTC_BASE + EIO_IPMAP + word), 1, 1 << 1);
+    space.write(GPA::new(EIOINTC_BASE + EIO_COREMAP + vector), 1, 1 << core);
+    let enable = GPA::new(EIOINTC_BASE + EIO_ENABLE + word * 4);
+    let old = space.read(enable, 4);
+    space.write(enable, 4, old | 1 << (vector % 32));
+}
+
+#[test]
+fn external_controllers_map_at_their_devicetree_addresses() {
+    let tree = board_tree();
+    let (build, sysbus, _space) = assemble(&tree);
+
+    for (path, owner, base, size) in [
+        (EIOINTC, "eiointc@2000000", EIOINTC_BASE, 0x1_0000),
+        (PCH_PIC, "platic@10000000", PCH_PIC_BASE, 0x400),
+        (PCH_MSI, "msi@2ff00000", PCH_MSI_BASE, 0x8),
+    ] {
+        let mapping = mapping_of(&sysbus, owner);
+        assert_eq!(mapping.base, GPA::new(base), "{path}");
+        assert_eq!(mapping.size, size, "{path}");
+    }
+
+    // The CPU controller and the three external ones serve interrupts.
+    for path in ["/cpuic", EIOINTC, PCH_PIC, PCH_MSI] {
+        let node = tree.node_by_path(path).expect("node");
+        assert!(build.irq_domains().contains_key(&node), "{path}");
+    }
+    let _: Arc<EiointcDt> = device_at(&build, &tree, EIOINTC);
+    let _: Arc<PchPicDt> = device_at(&build, &tree, PCH_PIC);
+    let _: Arc<PchMsiDt> = device_at(&build, &tree, PCH_MSI);
+}
+
+#[test]
+fn pch_pic_source_reaches_the_core_the_coremap_selects() {
+    let tree = board_tree();
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = cpus(&build, &tree, 4);
+
+    // A device on the PCH-PIC resolves its line through the domain.
+    let pic = tree.node_by_path(PCH_PIC).expect("pic node");
+    let line = build.irq_domains()[&pic]
+        .map(&[6, LEVEL_HIGH])
+        .expect("map source 6");
+    assert_eq!(line.irq_num(), 6);
+
+    // Output 9 of the PCH-PIC is EIOINTC vector 9, as pic-base-vec is 0.
+    space.write(GPA::new(PCH_PIC_BASE + PCH_HTMSI_VEC + 6), 1, 9);
+    space.write(GPA::new(PCH_PIC_BASE + PCH_INT_MASK), 8, 0);
+
+    for core in [1, 3, 0] {
+        route_vector(&space, 9, core);
+        line.raise();
+        assert_eq!(pending_cores(&cores), [core as usize], "core {core}");
+        line.lower();
+        assert!(pending_cores(&cores).is_empty(), "core {core} lowered");
+    }
+}
+
+#[test]
+fn pch_pic_base_vector_comes_from_the_devicetree() {
+    let mut tree = board_tree();
+    set_u32(&mut tree, PCH_PIC, "loongson,pic-base-vec", 16);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = cpus(&build, &tree, 4);
+
+    let pic = tree.node_by_path(PCH_PIC).expect("pic node");
+    let line = build.irq_domains()[&pic]
+        .map(&[6, LEVEL_HIGH])
+        .expect("map source 6");
+    space.write(GPA::new(PCH_PIC_BASE + PCH_HTMSI_VEC + 6), 1, 9);
+    space.write(GPA::new(PCH_PIC_BASE + PCH_INT_MASK), 8, 0);
+
+    // Output 9 now lands on vector 16 + 9, so vector 9 sees nothing.
+    route_vector(&space, 9, 2);
+    line.raise();
+    assert!(pending_cores(&cores).is_empty());
+    route_vector(&space, 25, 2);
+    assert_eq!(pending_cores(&cores), [2]);
+}
+
+#[test]
+fn pch_msi_doorbell_reaches_the_core_the_coremap_selects() {
+    let tree = board_tree();
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = cpus(&build, &tree, 4);
+
+    // The default doorbell starts at vector 32 and has 224 vectors.
+    route_vector(&space, 35, 3);
+    space.write(GPA::new(PCH_MSI_BASE), 4, 35);
+    assert_eq!(pending_cores(&cores), [3]);
+
+    // A vector below the doorbell range signals nothing.
+    let msi: Arc<PchMsiDt> = device_at(&build, &tree, PCH_MSI);
+    msi.msi().reset_runtime();
+    assert!(pending_cores(&cores).is_empty());
+    route_vector(&space, 5, 1);
+    space.write(GPA::new(PCH_MSI_BASE), 4, 5);
+    assert!(pending_cores(&cores).is_empty());
+}
+
+#[test]
+fn pch_msi_range_comes_from_the_devicetree() {
+    let mut tree = board_tree();
+    set_u32(&mut tree, PCH_MSI, "loongson,msi-base-vec", 64);
+    set_u32(&mut tree, PCH_MSI, "loongson,msi-num-vecs", 8);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = cpus(&build, &tree, 4);
+
+    let msi = tree.node_by_path(PCH_MSI).expect("msi node");
+    let domain = &build.irq_domains()[&msi];
+    assert!(domain.map(&[7]).is_ok());
+    assert!(domain.map(&[8]).is_err());
+
+    route_vector(&space, 66, 2);
+    space.write(GPA::new(PCH_MSI_BASE), 4, 66);
+    assert_eq!(pending_cores(&cores), [2]);
+}
+
+#[test]
+fn controller_window_too_small_for_its_registers_is_rejected() {
+    for (path, base, size, owner) in [
+        (EIOINTC, EIOINTC_BASE, 0x100, "/eiointc@2000000"),
+        (PCH_PIC, PCH_PIC_BASE, 0x20, "/platic@10000000"),
+        (PCH_MSI, PCH_MSI_BASE, 0x4, "/msi@2ff00000"),
+    ] {
+        let mut tree = board_tree();
+        set_window(&mut tree, path, base, size);
+        match probe(&tree) {
+            Err(DtError::InvalidProperty { node, prop, reason }) => {
+                assert_eq!(node, owner);
+                assert_eq!(prop, "reg");
+                assert!(reason.contains("smaller"), "{reason}");
+            }
+            other => panic!("{path}: unexpected result {:?}", other.err()),
+        }
+    }
+}
+
+#[test]
+fn msi_vectors_outside_the_eiointc_are_rejected() {
+    for (base, count, prop) in [
+        (32, 0, "loongson,msi-num-vecs"),
+        (32, 225, "loongson,msi-num-vecs"),
+        (64, 224, "loongson,msi-base-vec"),
+    ] {
+        let mut tree = board_tree();
+        set_u32(&mut tree, PCH_MSI, "loongson,msi-base-vec", base);
+        set_u32(&mut tree, PCH_MSI, "loongson,msi-num-vecs", count);
+        match probe(&tree) {
+            Err(DtError::InvalidProperty {
+                node, prop: bad, ..
+            }) => {
+                assert_eq!(node, PCH_MSI);
+                assert_eq!(bad, prop);
+            }
+            other => panic!("unexpected result: {:?}", other.err()),
+        }
+    }
+}
+
+#[test]
+fn pch_pic_domain_rejects_what_the_model_cannot_serve() {
+    let tree = board_tree();
+    let build = probe(&tree).expect("probe");
+    let pic = tree.node_by_path(PCH_PIC).expect("pic node");
+    let domain = &build.irq_domains()[&pic];
+    for cells in [&[][..], &[6][..], &[32, LEVEL_HIGH][..], &[6, 1][..]] {
+        match domain.map(cells) {
+            Err(DtError::InvalidProperty { node, prop, .. }) => {
+                assert_eq!(node, PCH_PIC);
+                assert_eq!(prop, "interrupts");
+            }
+            other => {
+                panic!("unexpected result for {cells:?}: {:?}", other.err())
+            }
+        }
     }
 }
