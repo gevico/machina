@@ -65,6 +65,7 @@
 
 	ipi: ipi@1000000 {
 		compatible = "loongson,ipi";
+		cpus = <&cpu0 &cpu1 &cpu2 &cpu3>;
 		reg = <0x0 0x01000000 0x0 0x100>;
 	};
 

@@ -15,7 +15,8 @@ use machina_hw_core::dt::{
     DriverRegistry, DtBuild, DtDevice, DtError, NoBackends,
 };
 use machina_hw_loongarch::dt::{
-    EiointcDt, LoongArchCpuDt, LoongArchCpuIcDt, PchMsiDt, PchPicDt,
+    EiointcDt, LoongArchCpuDt, LoongArchCpuIcDt, LoongArchIpiDt, PchMsiDt,
+    PchPicDt,
 };
 use machina_hw_loongarch::interrupt::{
     LoongArchInterruptCascade, LOONGARCH_DEVICE_HWI,
@@ -31,6 +32,9 @@ const EIOINTC: &str = "/eiointc@2000000";
 const PCH_PIC: &str = "/platic@10000000";
 const PCH_MSI: &str = "/msi@2ff00000";
 
+const IPI: &str = "/ipi@1000000";
+
+const IPI_BASE: u64 = 0x0100_0000;
 const EIOINTC_BASE: u64 = 0x0200_0000;
 const PCH_PIC_BASE: u64 = 0x1000_0000;
 const PCH_MSI_BASE: u64 = 0x2ff0_0000;
@@ -43,6 +47,12 @@ const EIO_COREMAP: u64 = 0x800;
 /// Register offsets of the PCH-PIC.
 const PCH_INT_MASK: u64 = 0x20;
 const PCH_HTMSI_VEC: u64 = 0x200;
+
+/// Register offsets of the IPI block, and the ECFG bit of its interrupt.
+const IPI_CORE_EN: u64 = 0x04;
+const IPI_CORE_CLEAR: u64 = 0x0c;
+const IPI_SEND: u64 = 0x40;
+const ECFG_IPI: u64 = 1 << 12;
 
 /// Trigger type cell of a level, active high source.
 const LEVEL_HIGH: u32 = 4;
@@ -327,6 +337,7 @@ fn external_controllers_map_at_their_devicetree_addresses() {
         (EIOINTC, "eiointc@2000000", EIOINTC_BASE, 0x1_0000),
         (PCH_PIC, "platic@10000000", PCH_PIC_BASE, 0x400),
         (PCH_MSI, "msi@2ff00000", PCH_MSI_BASE, 0x8),
+        (IPI, "ipi@1000000", IPI_BASE, 0x100),
     ] {
         let mapping = mapping_of(&sysbus, owner);
         assert_eq!(mapping.base, GPA::new(base), "{path}");
@@ -341,6 +352,12 @@ fn external_controllers_map_at_their_devicetree_addresses() {
     let _: Arc<EiointcDt> = device_at(&build, &tree, EIOINTC);
     let _: Arc<PchPicDt> = device_at(&build, &tree, PCH_PIC);
     let _: Arc<PchMsiDt> = device_at(&build, &tree, PCH_MSI);
+
+    // The IPI block has no interrupt line, only a mailbox per core.
+    let ipi: Arc<LoongArchIpiDt> = device_at(&build, &tree, IPI);
+    assert_eq!(ipi.cpu_ids(), [0, 1, 2, 3]);
+    let node = tree.node_by_path(IPI).expect("ipi node");
+    assert!(!build.irq_domains().contains_key(&node));
 }
 
 #[test]
@@ -429,12 +446,82 @@ fn pch_msi_range_comes_from_the_devicetree() {
     assert_eq!(pending_cores(&cores), [2]);
 }
 
+/// Lets the cores take the IPI interrupt, and enables it in each mailbox.
+fn enable_ipi(cores: &[Arc<Mutex<LoongArchCpu>>], ipi: &LoongArchIpiDt) {
+    for (id, cpu) in cores.iter().enumerate() {
+        cpu.lock().unwrap().csr_write(CSR_ECFG, ECFG_IPI);
+        ipi.ipi().mmio_write(id as u32, IPI_CORE_EN, !0);
+    }
+}
+
+#[test]
+fn ipi_to_core_one_raises_core_one_only() {
+    let tree = board_tree();
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = cpus(&build, &tree, 4);
+    let ipi: Arc<LoongArchIpiDt> = device_at(&build, &tree, IPI);
+    enable_ipi(&cores, &ipi);
+
+    // The window is the boot core's view; the target is in the value.
+    space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (1 << 16) | 3);
+    assert_eq!(pending_cores(&cores), [1]);
+    assert_eq!(pending(&cores[1]), Some(12));
+
+    ipi.ipi().mmio_write(1, IPI_CORE_CLEAR, 1 << 3);
+    assert!(pending_cores(&cores).is_empty());
+
+    space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (3 << 16) | 3);
+    assert_eq!(pending_cores(&cores), [3]);
+}
+
+#[test]
+fn ipi_has_no_mailbox_for_a_core_that_smp_disabled() {
+    let mut tree = board_tree();
+    for id in [2, 3] {
+        let node = tree.node_by_path(&format!("/cpus/cpu@{id}")).unwrap();
+        tree.set_prop(node, "status", PropValue::Str(String::from("disabled")))
+            .expect("disable cpu");
+    }
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = cpus(&build, &tree, 2);
+    let ipi: Arc<LoongArchIpiDt> = device_at(&build, &tree, IPI);
+    assert_eq!(ipi.cpu_ids(), [0, 1]);
+    enable_ipi(&cores, &ipi);
+
+    // Core 3 is gone, so its IPI has nowhere to go, and core 1 is intact.
+    space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (3 << 16) | 3);
+    assert!(pending_cores(&cores).is_empty());
+    space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (1 << 16) | 3);
+    assert_eq!(pending_cores(&cores), [1]);
+}
+
+#[test]
+fn ipi_cpu_list_without_an_enabled_cpu_is_rejected() {
+    let mut tree = board_tree();
+    let ipi = tree.node_by_path(IPI).expect("ipi node");
+    let cpu0 = tree.node_by_path("/cpus/cpu@0").expect("cpu0");
+    let phandle = tree.get_u32(cpu0, "phandle").expect("phandle");
+    tree.set_prop(ipi, "cpus", PropValue::U32List(vec![phandle]))
+        .expect("set cpus");
+    tree.set_prop(cpu0, "status", PropValue::Str(String::from("disabled")))
+        .expect("disable cpu");
+    match probe(&tree) {
+        Err(DtError::InvalidProperty { node, prop, reason }) => {
+            assert_eq!(node, IPI);
+            assert_eq!(prop, "cpus");
+            assert!(reason.contains("no enabled CPU"), "{reason}");
+        }
+        other => panic!("unexpected result: {:?}", other.err()),
+    }
+}
+
 #[test]
 fn controller_window_too_small_for_its_registers_is_rejected() {
     for (path, base, size, owner) in [
         (EIOINTC, EIOINTC_BASE, 0x100, "/eiointc@2000000"),
         (PCH_PIC, PCH_PIC_BASE, 0x20, "/platic@10000000"),
         (PCH_MSI, PCH_MSI_BASE, 0x4, "/msi@2ff00000"),
+        (IPI, IPI_BASE, 0x40, "/ipi@1000000"),
     ] {
         let mut tree = board_tree();
         set_window(&mut tree, path, base, size);

@@ -1,9 +1,12 @@
-//! Devicetree drivers for the LoongArch external interrupt controllers.
+//! Devicetree drivers for the LoongArch external interrupt controllers
+//! and the inter-processor interrupt block.
 //!
 //! The EIOINTC hangs off the CPU interrupt controller, and the PCH-PIC
 //! and the PCH-MSI hang off the EIOINTC. Each driver finds its parent
 //! through `interrupt-parent`, which its binding lists as a dependency,
-//! so the parent is probed first.
+//! so the parent is probed first. The IPI block has no interrupt
+//! parent: each core reaches its own mailbox, and the block drives the
+//! IPI pin of the cores its `cpus` property names.
 
 use std::sync::Arc;
 
@@ -14,13 +17,14 @@ use machina_hw_core::dt::{
 };
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_hw_intc::eiointc::{self, Eiointc, EiointcIrqSink, EiointcMmio};
+use machina_hw_intc::ipi::{self, LoongArchIpi, LoongArchIpiMmio};
 use machina_hw_intc::pch_msi::{self, PchMsi, PchMsiMmio};
 use machina_hw_intc::pch_pic::{self, PchPic, PchPicIrqSink, PchPicMmio};
 use machina_memory::region::{MemoryRegion, MmioOps};
 
-use crate::dt::LoongArchCpuIcDt;
+use crate::dt::{enabled_cpus, CpuList, LoongArchCpuIcDt};
 use crate::virt_machine::{
-    LOONGARCH_PCH_MSI_IRQ_BASE, LOONGARCH_PCH_MSI_IRQ_NUM,
+    LoongArchCpuIpiSink, LOONGARCH_PCH_MSI_IRQ_BASE, LOONGARCH_PCH_MSI_IRQ_NUM,
 };
 
 /// Interrupt sources the PCH-PIC of the reference board wires.
@@ -142,6 +146,29 @@ static PCH_MSI_BINDING: DtBinding = DtBinding {
         },
     ],
     phandle_deps: &["interrupt-parent"],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+static IPI_BINDING: DtBinding = DtBinding {
+    compatible: &["loongson,ipi"],
+    description: "LoongArch inter-processor interrupt block",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "MMIO window of the register block of the boot core",
+        },
+        DtPropSpec {
+            name: "cpus",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "Phandles of the CPUs that have a mailbox",
+        },
+    ],
+    phandle_deps: &["cpus"],
     on_bus: None,
     provides_bus: None,
     device_type: None,
@@ -588,6 +615,92 @@ impl DtDevice for PchMsiDt {
     }
 }
 
+pub(crate) struct IpiDriver;
+
+/// The IPI block of a devicetree machine.
+pub struct LoongArchIpiDt {
+    ipi: Arc<LoongArchIpi>,
+    cpus: CpuList,
+}
+
+impl LoongArchIpiDt {
+    /// Returns the block, shared with the machine.
+    #[must_use]
+    pub fn ipi(&self) -> Arc<LoongArchIpi> {
+        Arc::clone(&self.ipi)
+    }
+
+    /// Returns the core ids that have a mailbox.
+    #[must_use]
+    pub fn cpu_ids(&self) -> Vec<u32> {
+        self.cpus.iter().map(|(id, _)| *id).collect()
+    }
+}
+
+impl DtDriver for IpiDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &IPI_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let cpus = enabled_cpus(ctx, "cpus")?;
+        let Some((last, _)) = cpus.last() else {
+            return Err(invalid(
+                &ctx.path(),
+                "cpus",
+                String::from("no enabled CPU"),
+            ));
+        };
+        // One mailbox per core id up to the last one, which keeps the
+        // mailbox index equal to the core id.
+        let mailboxes = last + 1;
+        let (base, size) = ctx.mmio_min(0, ipi::MMIO_SIZE)?;
+
+        // The window is the register block as the boot core sees it, as
+        // in the machine without a devicetree.
+        let device = Arc::new(LoongArchIpi::new_named(&name, mailboxes));
+        map_window!(
+            ctx,
+            device,
+            &name,
+            base,
+            size,
+            LoongArchIpiMmio(Arc::clone(&device), 0)
+        );
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(LoongArchIpiDt { ipi: device, cpus }),
+        })
+    }
+}
+
+impl DtDevice for LoongArchIpiDt {
+    fn connect(&self, _ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        for (cpu_id, cpu) in &self.cpus {
+            self.ipi.connect_output(
+                *cpu_id,
+                InterruptSource::new(
+                    Arc::new(LoongArchCpuIpiSink {
+                        cpu: Arc::clone(cpu),
+                    }) as Arc<dyn IrqSink>,
+                    0,
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.ipi
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+}
+
+pub(crate) static IPI_DRIVER: IpiDriver = IpiDriver;
 pub(crate) static EIOINTC_DRIVER: EiointcDriver = EiointcDriver;
 pub(crate) static PCH_PIC_DRIVER: PchPicDriver = PchPicDriver;
 pub(crate) static PCH_MSI_DRIVER: PchMsiDriver = PchMsiDriver;

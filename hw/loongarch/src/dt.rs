@@ -11,7 +11,7 @@ use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_hw_intc::eiointc::Eiointc;
 
 use crate::dt_intc;
-pub use crate::dt_intc::{EiointcDt, PchMsiDt, PchPicDt};
+pub use crate::dt_intc::{EiointcDt, LoongArchIpiDt, PchMsiDt, PchPicDt};
 use crate::interrupt::{LoongArchCpuHwiSink, LoongArchInterruptCascade};
 
 static CPU_BINDING: DtBinding = DtBinding {
@@ -294,9 +294,10 @@ impl DtDriver for LoongArchCpuIcDriver {
 
 static CPU_DRIVER: LoongArchCpuDriver = LoongArchCpuDriver;
 static CPUIC_DRIVER: LoongArchCpuIcDriver = LoongArchCpuIcDriver;
-static DRIVERS: [&dyn DtDriver; 5] = [
+static DRIVERS: [&dyn DtDriver; 6] = [
     &CPU_DRIVER,
     &CPUIC_DRIVER,
+    &dt_intc::IPI_DRIVER,
     &dt_intc::EIOINTC_DRIVER,
     &dt_intc::PCH_PIC_DRIVER,
     &dt_intc::PCH_MSI_DRIVER,
