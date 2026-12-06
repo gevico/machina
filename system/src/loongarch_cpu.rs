@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
 use machina_guest_loongarch::loongarch::cpu::{

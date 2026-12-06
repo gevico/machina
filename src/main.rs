@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use machina_accel::exec::{ExecEnv, ExitReason};
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::X86_64CodeGen;
 #[cfg(target_os = "linux")]
 use machina_core::machine::NetdevOpts;

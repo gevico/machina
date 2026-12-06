@@ -1,4 +1,5 @@
 use machina_accel::ir::label::*;
+use machina_accel::x86_64::regs::LABEL_KIND_REL32;
 
 #[test]
 fn label_new() {
@@ -12,8 +13,14 @@ fn label_new() {
 #[test]
 fn label_add_use() {
     let mut l = Label::new(1);
-    l.add_use(100, RelocKind::Rel32);
-    l.add_use(200, RelocKind::Rel32);
+    l.add_use(LabelUse {
+        offset: 100,
+        kind: LABEL_KIND_REL32,
+    });
+    l.add_use(LabelUse {
+        offset: 200,
+        kind: LABEL_KIND_REL32,
+    });
     assert_eq!(l.uses.len(), 2);
     assert_eq!(l.uses[0].offset, 100);
     assert_eq!(l.uses[1].offset, 200);
@@ -23,7 +30,10 @@ fn label_add_use() {
 #[test]
 fn label_resolve() {
     let mut l = Label::new(2);
-    l.add_use(50, RelocKind::Rel32);
+    l.add_use(LabelUse {
+        offset: 50,
+        kind: LABEL_KIND_REL32,
+    });
     assert!(l.has_pending_uses());
 
     l.set_value(300);
@@ -43,8 +53,8 @@ fn label_no_uses_not_pending() {
 fn label_reloc_kind() {
     let u = LabelUse {
         offset: 42,
-        kind: RelocKind::Rel32,
+        kind: LABEL_KIND_REL32,
     };
-    assert_eq!(u.kind, RelocKind::Rel32);
+    assert_eq!(u.kind, LABEL_KIND_REL32);
     assert_eq!(u.offset, 42);
 }

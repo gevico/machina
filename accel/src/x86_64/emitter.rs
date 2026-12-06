@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use crate::code_buffer::CodeBuffer;
+use crate::softmmu::SoftMmuConfig;
 use crate::x86_64::regs::{Reg, CALL_ARG_REGS};
 
 // -- Prefix flags (matching QEMU's P_* constants) --
@@ -921,6 +922,15 @@ pub fn emit_jmp(buf: &mut CodeBuffer, target_offset: usize) {
     buf.emit_u32(disp as i32 as u32);
 }
 
+/// Emit a JMP rel32 placeholder to be patched later.
+/// Returns the offset of the disp32 field.
+pub fn emit_jmp_fwd(buf: &mut CodeBuffer) -> usize {
+    buf.emit_u8(OPC_JMP_long as u8);
+    let disp_off = buf.offset();
+    buf.emit_u32(0);
+    disp_off
+}
+
 /// Emit CALL rel32 to absolute offset.
 pub fn emit_call(buf: &mut CodeBuffer, target_offset: usize) {
     buf.emit_u8(OPC_CALL_Jz as u8);
@@ -1168,45 +1178,6 @@ fn emit_vex_modrm(buf: &mut CodeBuffer, opc: u32, r: Reg, v: Reg, rm: Reg) {
 // ==========================================================
 // X86_64CodeGen — backend code generator struct
 // ==========================================================
-
-/// SoftMMU/TLB configuration for full-system emulation.
-///
-/// When present, QemuLd/QemuSt codegen emits an inline
-/// TLB tag check: TLB hits use the addend-based fast
-/// path; misses call the slow-path helper which does
-/// MMU translation and TLB fill.
-pub struct SoftMmuConfig {
-    /// Offset of the TLB base pointer from env (rbp).
-    /// The TLB is stored as Box<[TlbEntry; N]>, so this
-    /// offset points to the Box's inner pointer.
-    pub tlb_ptr_offset: usize,
-    /// Size of one TlbEntry in bytes.
-    pub entry_size: usize,
-    /// Offset of addr_read within TlbEntry.
-    pub addr_read_off: usize,
-    /// Offset of addr_write within TlbEntry.
-    pub addr_write_off: usize,
-    /// Offset of addend within TlbEntry.
-    pub addend_off: usize,
-    /// TLB index mask (TLB_SIZE - 1).
-    pub index_mask: u64,
-    /// Address of the load slow-path helper:
-    /// `machina_mem_read(env, gva, size) -> u64`.
-    pub load_helper: u64,
-    /// Address of the store slow-path helper:
-    /// `machina_mem_write(env, gva, val, size)`.
-    pub store_helper: u64,
-    /// Offset of `mem_fault_cause` within env (for
-    /// checking after helper returns).
-    pub fault_cause_offset: usize,
-    /// Offset of `fault_pc` within env (for precise
-    /// fault mepc).
-    pub fault_pc_offset: usize,
-    /// Offset of `dirty` flag within TlbEntry.
-    pub dirty_offset: usize,
-    /// Epilogue offset for exiting TB on helper fault.
-    pub tb_ret_addr: u64,
-}
 
 /// x86-64 backend code generator.
 pub const DEFAULT_GUEST_BASE_OFFSET: i32 = 520;

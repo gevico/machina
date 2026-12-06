@@ -3,10 +3,12 @@ pub mod constraint;
 pub mod cpu;
 pub mod exec;
 pub mod ir;
+pub mod jit;
 pub mod liveness;
 pub mod optimize;
 pub mod plat;
 pub mod regalloc;
+pub mod softmmu;
 pub mod timer;
 pub mod translate;
 pub mod x86_64;
@@ -14,7 +16,21 @@ pub mod x86_64;
 pub use code_buffer::CodeBuffer;
 pub use constraint::{ArgConstraint, OpConstraint};
 pub use cpu::{ArchExitAction, GuestCpu};
+pub use jit::TbEntryFn;
 pub use x86_64::X86_64CodeGen;
+
+/// Host backend type for the current target architecture.
+///
+/// Only x86_64 has a backend so far; the AArch64 backend lands
+/// with WP3.
+#[cfg(target_arch = "x86_64")]
+pub type HostBackend = X86_64CodeGen;
+
+/// Construct the host backend for the current target.
+#[cfg(target_arch = "x86_64")]
+pub fn new_host_backend() -> HostBackend {
+    X86_64CodeGen::new()
+}
 
 /// Trait for host architecture code generators.
 ///
@@ -95,6 +111,11 @@ pub trait HostCodeGen {
     /// allocated. `oregs`/`iregs` are allocated host register
     /// numbers. `cargs` are raw constant values from the op's
     /// carg slots.
+    ///
+    /// Returns `Some` when the emitted code contains a branch
+    /// to an unresolved label; the caller registers the returned
+    /// [`LabelUse`](ir::LabelUse) with that label so the backend
+    /// can patch it when the label is placed.
     fn tcg_out_op(
         &self,
         buf: &mut CodeBuffer,
@@ -103,7 +124,44 @@ pub trait HostCodeGen {
         oregs: &[u8],
         iregs: &[u8],
         cargs: &[u32],
+    ) -> Option<ir::LabelUse>;
+
+    /// Set of host registers available for register allocation.
+    fn allocatable_regs(&self) -> ir::RegSet;
+
+    /// Caller-saved host registers, clobbered by any call made
+    /// from generated code. Raw register numbers.
+    fn caller_saved_regs(&self) -> &'static [u8];
+
+    /// Host registers used to pass helper-call arguments, in
+    /// order. Raw register numbers.
+    fn call_arg_regs(&self) -> &'static [u8];
+
+    /// Scratch register for breaking register-move cycles when
+    /// shuffling `regalloc_call` arguments.
+    fn scratch_reg(&self) -> u8;
+
+    /// Emit a direct branch to `target`.
+    fn emit_br(&self, buf: &mut CodeBuffer, target: usize);
+
+    /// Emit a direct branch whose target is not known yet.
+    /// Returns the [`LabelUse`](ir::LabelUse) describing the
+    /// branch's immediate field for later patching.
+    fn emit_br_fwd(&self, buf: &mut CodeBuffer) -> ir::LabelUse;
+
+    /// Patch a branch returned by [`emit_br_fwd`](Self::emit_br_fwd)
+    /// (or by [`tcg_out_op`](Self::tcg_out_op)) to jump to
+    /// `target`.
+    fn patch_label_use(
+        &self,
+        buf: &mut CodeBuffer,
+        u: ir::LabelUse,
+        target: usize,
     );
+
+    /// Emit a memory barrier of type `bar` (see QEMU's
+    /// `TCG_BAR_*` values).
+    fn emit_mb(&self, buf: &mut CodeBuffer, bar: u32);
 
     /// Byte offset of the exit-request flag (neg_align)
     /// within the CPU struct, or 0 if not configured.

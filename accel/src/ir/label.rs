@@ -20,17 +20,12 @@ pub struct Label {
 /// was emitted so it can be patched once the label's address is known.
 #[derive(Debug, Clone, Copy)]
 pub struct LabelUse {
-    /// Offset in the code buffer where the branch was emitted.
+    /// Offset in the code buffer of the branch's immediate field.
     pub offset: usize,
-    /// Type of relocation needed.
-    pub kind: RelocKind,
-}
-
-/// Relocation types for label back-patching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelocKind {
-    /// x86-64 RIP-relative 32-bit displacement (at offset+1 from jmp/jcc opcode).
-    Rel32,
+    /// Kind of immediate to patch. The meaning of `kind` is
+    /// backend-specific (x86-64: rel32; AArch64: imm26, imm19,
+    /// imm14); only the emitting backend interprets it.
+    pub kind: u8,
 }
 
 impl Label {
@@ -45,8 +40,8 @@ impl Label {
     }
 
     /// Record a forward reference to this label.
-    pub fn add_use(&mut self, offset: usize, kind: RelocKind) {
-        self.uses.push(LabelUse { offset, kind });
+    pub fn add_use(&mut self, u: LabelUse) {
+        self.uses.push(u);
     }
 
     /// Mark this label as placed at the given code buffer offset.

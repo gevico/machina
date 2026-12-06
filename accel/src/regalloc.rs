@@ -1,9 +1,10 @@
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
-use crate::ir::label::RelocKind;
+use crate::ir::label::LabelUse;
 use crate::ir::temp::TempKind;
 use crate::ir::types::{RegSet, TempVal, Type};
 use crate::ir::{Context, OpFlags, Opcode, TempIdx, OPCODE_DEFS};
+use crate::x86_64::regs::LABEL_KIND_REL32;
 use crate::HostCodeGen;
 
 /// Register allocator state.
@@ -907,9 +908,12 @@ pub fn regalloc_and_codegen(
                 let uses = std::mem::take(&mut label.uses);
                 for u in uses {
                     match u.kind {
-                        RelocKind::Rel32 => {
+                        LABEL_KIND_REL32 => {
                             let disp = (offset as i64) - (u.offset as i64 + 4);
                             buf.patch_u32(u.offset, disp as u32);
+                        }
+                        other => {
+                            unimplemented!("unsupported label kind {other}");
                         }
                     }
                 }
@@ -925,8 +929,10 @@ pub fn regalloc_and_codegen(
                     buf.emit_u8(0xE9);
                     let patch_off = buf.offset();
                     buf.emit_u32(0);
-                    ctx.label_mut(label_id)
-                        .add_use(patch_off, RelocKind::Rel32);
+                    ctx.label_mut(label_id).add_use(LabelUse {
+                        offset: patch_off,
+                        kind: LABEL_KIND_REL32,
+                    });
                 }
             }
 
@@ -1022,8 +1028,10 @@ pub fn regalloc_and_codegen(
 
                 if !label_resolved {
                     let patch_off = buf.offset() - 4;
-                    ctx.label_mut(label_id)
-                        .add_use(patch_off, RelocKind::Rel32);
+                    ctx.label_mut(label_id).add_use(LabelUse {
+                        offset: patch_off,
+                        kind: LABEL_KIND_REL32,
+                    });
                 }
             }
 

@@ -12,7 +12,7 @@ use machina_accel::ir::tb::{
     decode_tb_exit, EXCP_ECALL, EXCP_FENCE_I, EXCP_MRET, EXCP_PRIV_CSR,
     EXCP_SFENCE_VMA, EXCP_SRET, EXCP_WFI, TB_EXIT_NOCHAIN,
 };
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
 use machina_accel::X86_64CodeGen;

@@ -37,6 +37,12 @@ pub struct Context {
     /// Registers reserved by the backend (not available for allocation).
     pub reserved_regs: RegSet,
 
+    // -- Backend-provided register assignments --
+    /// Host register holding the env (CPU state) pointer. Set by
+    /// `HostCodeGen::init_context`; frontends place their fixed
+    /// env temp there via `env_reg()`.
+    env_reg: Option<u8>,
+
     // -- Constant deduplication --
     /// Per-type hash map from constant value to TempIdx,
     /// avoiding duplicate const temps.
@@ -68,6 +74,7 @@ impl Context {
             frame_end: 0,
             frame_alloc_end: 0,
             reserved_regs: RegSet::EMPTY,
+            env_reg: None,
             const_table: Default::default(),
             gen_insn_end_off: Vec::with_capacity(MAX_INSNS),
             tb_idx: 0,
@@ -298,12 +305,30 @@ impl Context {
             frame_end: 0,
             frame_alloc_end: 0,
             reserved_regs: RegSet::EMPTY,
+            env_reg: None,
             const_table: Default::default(),
             gen_insn_end_off: Vec::new(),
             tb_idx: 0,
             contains_atomic: false,
             instret_discarded: 0,
         }
+    }
+
+    // -- Backend register assignments --
+
+    /// Host register holding the env (CPU state) pointer.
+    ///
+    /// Set by `HostCodeGen::init_context`. Frontends use it to
+    /// place the fixed env temp in the backend's env register
+    /// instead of hard-coding one.
+    pub fn env_reg(&self) -> u8 {
+        self.env_reg
+            .expect("env_reg read before HostCodeGen::init_context")
+    }
+
+    /// Set the env register. Called by `HostCodeGen::init_context`.
+    pub(crate) fn set_env_reg(&mut self, reg: u8) {
+        self.env_reg = Some(reg);
     }
 }
 

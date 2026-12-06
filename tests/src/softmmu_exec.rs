@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use machina_accel::exec::exec_loop::{cpu_exec_loop_env, ExitReason};
 use machina_accel::exec::{ExecEnv, PerCpuState};
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::X86_64CodeGen;
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
