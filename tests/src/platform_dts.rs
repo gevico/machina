@@ -17,25 +17,14 @@ const SNAPSHOT: &str = concat!(
 /// Nodes added by `dtc -@`; they carry no hardware.
 const SYMBOL_NODES: [&str; 1] = ["/__symbols__"];
 
-/// Plain properties compared byte for byte, present or absent, per node.
-const VALUE_PROPS: [&str; 16] = [
-    "#address-cells",
-    "#interrupt-cells",
-    "#size-cells",
-    "bank-width",
-    "clock-frequency",
-    "device_type",
-    "dma-coherent",
-    "interrupt-controller",
-    "mmu-type",
-    "model",
-    "ranges",
-    "riscv,isa",
-    "riscv,ndev",
-    "status",
-    "stdout-path",
-    "timebase-frequency",
-];
+/// Properties whose value dtc assigns, so the two trees may differ.
+const DTC_ASSIGNED: [&str; 2] = ["phandle", "linux,phandle"];
+
+/// Properties that hold phandle numbers. dtc numbers the two trees
+/// differently (the PLIC and the hart interrupt controller swap), so these
+/// are equivalent rather than byte-identical and are compared with every
+/// phandle replaced by the path of the node it names.
+const PHANDLE_VALUED: [&str; 2] = ["interrupts-extended", "interrupt-parent"];
 
 fn platform_path(rel: &str) -> PathBuf {
     Path::new(PLATFORM).join(rel)
@@ -144,13 +133,77 @@ fn every_node_matches_the_snapshot() {
                 "{path} reg"
             );
         }
+    }
+}
 
-        // Same bytes, or the same absence, for every plain property. The
-        // phandle-bearing properties are covered by the interrupt checks.
-        for name in VALUE_PROPS {
+/// Returns a phandle-valued property with each phandle replaced by the path
+/// of its target. `interrupts-extended` entries are a phandle followed by the
+/// specifier cells defined by the target's `#interrupt-cells`.
+fn resolved(tree: &DeviceTree, node: NodeId, name: &str) -> Vec<String> {
+    let target = |phandle: u32| {
+        let id = tree.node_by_phandle(phandle).expect("phandle target");
+        (id, tree.path(id).expect("target path").to_string())
+    };
+    let cells = tree.get_u32_list(node, name).expect("phandle cells");
+    match name {
+        "interrupt-parent" => vec![target(cells[0]).1],
+        "interrupts-extended" => {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < cells.len() {
+                let (id, path) = target(cells[i]);
+                let n = tree.interrupt_cells(id) as usize;
+                out.push(format!("{path} {:?}", &cells[i + 1..=i + n]));
+                i += 1 + n;
+            }
+            out
+        }
+        _ => unreachable!("not a phandle-valued property: {name}"),
+    }
+}
+
+/// Returns the property names of a node minus the dtc-assigned ones.
+fn compared_names(tree: &DeviceTree, node: NodeId) -> Vec<String> {
+    let mut names: Vec<String> = tree
+        .property_names(node)
+        .expect("property names")
+        .into_iter()
+        .filter(|name| !DTC_ASSIGNED.contains(name))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn every_property_matches_the_snapshot() {
+    let board = board_tree();
+    let snapshot = snapshot_tree();
+
+    for path in node_paths(&snapshot) {
+        let b = board.node_by_path(&path).expect("board node");
+        let s = snapshot.node_by_path(&path).expect("snapshot node");
+
+        // The full property sets agree, so a property present on one side
+        // only cannot go unnoticed.
+        let names = compared_names(&snapshot, s);
+        assert_eq!(compared_names(&board, b), names, "{path} property set");
+
+        // Every shared property carries the same bytes. Phandle cells are
+        // dtc-assigned numbers, so the properties holding them are compared
+        // through the interrupt checks instead of by bytes.
+        for name in &names {
+            if PHANDLE_VALUED.contains(&name.as_str()) {
+                assert_eq!(
+                    resolved(&board, b, name),
+                    resolved(&snapshot, s, name),
+                    "{path} {name} (phandles resolved to node paths)"
+                );
+                continue;
+            }
             assert_eq!(
-                board.property(b, name).ok(),
-                snapshot.property(s, name).ok(),
+                board.property(b, name).unwrap(),
+                snapshot.property(s, name).unwrap(),
                 "{path} {name}"
             );
         }
