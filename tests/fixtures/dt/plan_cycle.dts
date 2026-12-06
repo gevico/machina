@@ -1,0 +1,18 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    da: da@100 {
+        compatible = "test,dep-a";
+        reg = <0x100 0x100>;
+        dep = <&db>;
+    };
+
+    db: db@200 {
+        compatible = "test,dep-b";
+        reg = <0x200 0x100>;
+        dep = <&da>;
+    };
+};

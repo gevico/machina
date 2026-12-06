@@ -9,6 +9,7 @@
 mod binding;
 mod driver;
 mod error;
+mod plan;
 mod registry;
 
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
@@ -17,4 +18,5 @@ pub use driver::{
     IrqDomain, IrqDomainMap,
 };
 pub use error::DtError;
+pub use plan::{plan_build, BuildPlan};
 pub use registry::{validate, DriverRegistry};
