@@ -130,6 +130,28 @@ impl AddressSpace {
         }
     }
 
+    /// Return the host window of the largest RAM range as
+    /// `(host pointer, guest base, size)`.
+    ///
+    /// The pointer stays valid for as long as the region tree holds the
+    /// backing block. Returns `None` when no RAM is mapped.
+    pub fn largest_ram(&self) -> Option<(*mut u8, GPA, u64)> {
+        let fv = self.flat_view.read().unwrap();
+        fv.ranges
+            .iter()
+            .filter_map(|fr| match &fr.kind {
+                FlatRangeKind::Ram { block } => {
+                    // SAFETY: offset_in_region lies within the block.
+                    let ptr = unsafe {
+                        block.as_ptr().add(fr.offset_in_region as usize)
+                    };
+                    Some((ptr, fr.addr, fr.size))
+                }
+                _ => None,
+            })
+            .max_by_key(|(_, _, size)| *size)
+    }
+
     /// Return whether the full byte range `[addr, addr + size)`
     /// is mapped by some region.
     pub fn is_mapped(&self, addr: GPA, size: u32) -> bool {

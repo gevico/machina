@@ -77,6 +77,8 @@ mod hw_dt_simple;
 #[cfg(test)]
 mod hw_dt_uart;
 #[cfg(test)]
+mod hw_dt_virtio;
+#[cfg(test)]
 mod hw_eiointc;
 #[cfg(test)]
 mod hw_fdt;

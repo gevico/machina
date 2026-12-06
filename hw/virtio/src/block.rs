@@ -3,7 +3,9 @@
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
+use machina_hw_core::block::BlockBackend;
 use memmap2::MmapMut;
 
 use crate::queue::{Desc, VirtQueue, MAX_QUEUE_SIZE, VRING_DESC_F_WRITE};
@@ -27,9 +29,51 @@ const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_TOPOLOGY: u64 = 1 << 10;
 const VIRTIO_BLK_SEG_MAX: u32 = MAX_QUEUE_SIZE - 2;
 
-/// VirtIO block device backed by a raw file.
+/// Where the disk contents live.
+enum Storage {
+    /// A raw image mapped into the host address space.
+    Mmap(MmapMut),
+    /// A block backend supplied by the embedder.
+    Backend(Arc<dyn BlockBackend>),
+}
+
+impl Storage {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> bool {
+        match self {
+            Self::Mmap(mmap) => {
+                let Some(src) = usize::try_from(off)
+                    .ok()
+                    .and_then(|o| mmap.get(o..o.checked_add(dst.len())?))
+                else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+                true
+            }
+            Self::Backend(backend) => backend.read_exact(off, dst).is_ok(),
+        }
+    }
+
+    fn write_at(&mut self, off: u64, src: &[u8]) -> bool {
+        match self {
+            Self::Mmap(mmap) => {
+                let Some(dst) = usize::try_from(off)
+                    .ok()
+                    .and_then(|o| mmap.get_mut(o..o.checked_add(src.len())?))
+                else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+                true
+            }
+            Self::Backend(backend) => backend.write_exact(off, src).is_ok(),
+        }
+    }
+}
+
+/// VirtIO block device backed by a raw file or a block backend.
 pub struct VirtioBlk {
-    mmap: MmapMut,
+    storage: Storage,
     capacity: u64,
 }
 
@@ -56,7 +100,22 @@ impl VirtioBlk {
         let mmap = unsafe { MmapMut::map_mut(&file)? };
         Ok(Self {
             capacity: len as u64 / SECTOR_SIZE,
-            mmap,
+            storage: Storage::Mmap(mmap),
+        })
+    }
+
+    /// Serve the disk from a block backend.
+    pub fn from_backend(backend: Arc<dyn BlockBackend>) -> io::Result<Self> {
+        let len = backend.size();
+        if len == 0 || !len.is_multiple_of(SECTOR_SIZE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("disk size {len} not aligned to {SECTOR_SIZE}"),
+            ));
+        }
+        Ok(Self {
+            capacity: len / SECTOR_SIZE,
+            storage: Storage::Backend(backend),
         })
     }
 
@@ -65,16 +124,11 @@ impl VirtioBlk {
         self.capacity
     }
 
-    /// Raw pointer to the start of the mapped data.
-    fn data_ptr(&self) -> *mut u8 {
-        self.mmap.as_ptr() as *mut u8
-    }
-
     /// Process a single block request from a descriptor
     /// chain. Returns total bytes written to
     /// device-writable descriptors.
     fn process_request(
-        &self,
+        &mut self,
         chain: &[Desc],
         ram: *mut u8,
         ram_base: u64,
@@ -168,12 +222,15 @@ impl VirtioBlk {
             if disk_off + len > disk_cap {
                 return VIRTIO_BLK_S_IOERR;
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.data_ptr().add(disk_off as usize),
+            // SAFETY: guest_off + len was checked against ram_size above.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
                     ram.add(guest_off as usize),
                     len as usize,
-                );
+                )
+            };
+            if !self.storage.read_at(disk_off, dst) {
+                return VIRTIO_BLK_S_IOERR;
             }
             disk_off += len;
             *total_written += desc.len;
@@ -182,7 +239,7 @@ impl VirtioBlk {
     }
 
     fn do_write(
-        &self,
+        &mut self,
         sector: u64,
         data_descs: &[Desc],
         ram: *mut u8,
@@ -209,12 +266,15 @@ impl VirtioBlk {
             if disk_off + len > disk_cap {
                 return VIRTIO_BLK_S_IOERR;
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(
+            // SAFETY: guest_off + len was checked against ram_size above.
+            let src = unsafe {
+                std::slice::from_raw_parts(
                     ram.add(guest_off as usize),
-                    self.data_ptr().add(disk_off as usize),
                     len as usize,
-                );
+                )
+            };
+            if !self.storage.write_at(disk_off, src) {
+                return VIRTIO_BLK_S_IOERR;
             }
             disk_off += len;
         }
