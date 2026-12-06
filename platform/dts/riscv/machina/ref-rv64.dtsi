@@ -1,0 +1,86 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
+#include <dt-bindings/interrupt-controller/riscv-cpu-intc.h>
+#include <dt-bindings/machina/ref-rv64.h>
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <10000000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <0>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu0_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+	};
+
+	soc: soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		rtc: rtc@101000 {
+			compatible = "google,goldfish-rtc";
+			reg = <0x0 0x00101000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <REF_RV64_PLIC_IRQ_RTC>;
+		};
+
+		test: test@100000 {
+			compatible = "sifive,test0";
+			reg = <0x0 0x00100000 0x0 0x1000>;
+		};
+
+		clint: clint@2000000 {
+			compatible = "riscv,clint0";
+			reg = <0x0 0x02000000 0x0 0x10000>;
+			interrupts-extended = <&cpu0_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu0_intc RISCV_IRQ_M_SOFT>;
+		};
+
+		plic: plic@c000000 {
+			compatible = "sifive,plic-1.0.0";
+			reg = <0x0 0x0c000000 0x0 0x4000000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupts-extended = <&cpu0_intc RISCV_IRQ_M_EXT>,
+					      <&cpu0_intc RISCV_IRQ_S_EXT>;
+			riscv,ndev = <REF_RV64_PLIC_NDEV>;
+		};
+
+		uart0: serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x10000000 0x0 0x100>;
+			clock-frequency = <3686400>;
+			interrupt-parent = <&plic>;
+			interrupts = <REF_RV64_PLIC_IRQ_UART0>;
+		};
+
+		fw_cfg: fw_cfg@10100000 {
+			compatible = "qemu,fw-cfg-mmio";
+			reg = <0x0 0x10100000 0x0 0x18>;
+			dma-coherent;
+		};
+
+		flash: flash@20000000 {
+			compatible = "cfi-flash";
+			reg = <0x0 0x20000000 0x0 0x2000000>;
+			bank-width = <4>;
+		};
+	};
+};
