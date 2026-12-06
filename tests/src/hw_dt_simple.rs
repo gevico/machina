@@ -1,0 +1,108 @@
+//! Tests for the devicetree drivers of the simple MMIO devices.
+
+use machina_core::address::GPA;
+use machina_dt::compile;
+use machina_dt::DeviceTree;
+use machina_dt::DtsInput;
+use machina_hw_core::bus::{SysBus, SysBusMapping};
+use machina_hw_core::dt::{DriverRegistry, DtBuild};
+use machina_memory::address_space::AddressSpace;
+use machina_memory::region::MemoryRegion;
+
+const SIMPLE_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/simple_devs.dts");
+
+const PLIC_BASE: u64 = 0x1000_c000;
+const PLIC_PENDING: u64 = 0x1000;
+const RTC_BASE: u64 = 0x1000_1000;
+const RTC_TIME_LOW: u64 = 0x00;
+const RTC_TIME_HIGH: u64 = 0x04;
+const RTC_ALARM_LOW: u64 = 0x08;
+const RTC_ALARM_HIGH: u64 = 0x0c;
+const RTC_IRQ_ENABLED: u64 = 0x10;
+
+fn compile_fixture(source: &str) -> DeviceTree {
+    let input = DtsInput {
+        file: std::path::Path::new(source),
+        fragments: &[],
+        include_dirs: &[],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile simple fixture");
+    DeviceTree::from_dtb(&dtb).expect("parse compiled tree")
+}
+
+fn registry() -> DriverRegistry {
+    let mut registry = DriverRegistry::new();
+    registry
+        .add(machina_hw_intc::dt::dt_drivers())
+        .expect("register intc drivers");
+    registry
+        .add(machina_hw_rtc::dt::dt_drivers())
+        .expect("register rtc driver");
+    registry
+}
+
+/// Runs all three build phases on the fixture and hands the machine to `f`.
+fn with_machine(f: impl FnOnce(&SysBus, &AddressSpace, &DtBuild<'_>)) {
+    let tree = compile_fixture(SIMPLE_DTS);
+    let registry = registry();
+    let mut sysbus = SysBus::new("sysbus0");
+    let build =
+        DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe");
+    build.connect_all(&mut sysbus).expect("connect");
+    let root = MemoryRegion::container("root", 0x1_0000_0000);
+    let mut aspace = AddressSpace::new(root);
+    build
+        .post_build_all(&mut sysbus, &mut aspace)
+        .expect("post-build");
+    f(&sysbus, &aspace, &build);
+}
+
+#[test]
+fn rtc_is_mapped_at_the_translated_address() {
+    with_machine(|sysbus, _aspace, _build| {
+        assert!(sysbus.mappings().contains(&SysBusMapping {
+            owner: String::from("rtc@1000"),
+            name: String::from("rtc@1000"),
+            base: GPA::new(RTC_BASE),
+            size: 0x1000,
+        }));
+    });
+}
+
+#[test]
+fn rtc_time_register_reads_a_monotonic_value() {
+    with_machine(|_sysbus, aspace, _build| rtc_time_checks(aspace));
+}
+
+fn rtc_time_checks(aspace: &AddressSpace) {
+    let time_low = GPA::new(RTC_BASE + RTC_TIME_LOW);
+    let time_high = GPA::new(RTC_BASE + RTC_TIME_HIGH);
+
+    let first = aspace.read(time_low, 4) | (aspace.read(time_high, 4) << 32);
+    let second = aspace.read(time_low, 4) | (aspace.read(time_high, 4) << 32);
+    assert!(second >= first);
+
+    // The guest sets the clock through the same registers.
+    aspace.write(time_high, 4, 1);
+    aspace.write(time_low, 4, 5);
+    let value = aspace.read(time_low, 4) | (aspace.read(time_high, 4) << 32);
+    assert_eq!(value, (1 << 32) | 5);
+}
+
+#[test]
+fn rtc_alarm_interrupt_reaches_plic_source() {
+    with_machine(|_sysbus, aspace, _build| rtc_alarm_checks(aspace));
+}
+
+fn rtc_alarm_checks(aspace: &AddressSpace) {
+    let pending = GPA::new(PLIC_BASE + PLIC_PENDING);
+    assert_eq!(aspace.read(pending, 4), 0);
+
+    // The clock starts at zero, so an alarm at zero fires immediately.
+    aspace.write(GPA::new(RTC_BASE + RTC_IRQ_ENABLED), 4, 1);
+    aspace.write(GPA::new(RTC_BASE + RTC_ALARM_HIGH), 4, 0);
+    aspace.write(GPA::new(RTC_BASE + RTC_ALARM_LOW), 4, 0);
+    assert_eq!(aspace.read(pending, 4), 1 << 11);
+}
