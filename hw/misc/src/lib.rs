@@ -1,5 +1,6 @@
 pub mod cmgcr;
 pub mod cpc;
+pub mod dt;
 pub mod led;
 pub mod pl050;
 pub mod pvpanic;

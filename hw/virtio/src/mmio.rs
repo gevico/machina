@@ -56,7 +56,8 @@ const VIRTIO_VERSION: u32 = 2;
 
 pub struct VirtioMmioState {
     device: Box<dyn VirtioDevice>,
-    irq: IrqLine,
+    /// Interrupt output; `None` until the line is wired.
+    irq: Option<IrqLine>,
 
     // Transport state.
     status: u32,
@@ -80,6 +81,12 @@ pub struct VirtioMmioState {
 unsafe impl Send for VirtioMmioState {}
 
 impl VirtioMmioState {
+    fn set_irq(&self, level: bool) {
+        if let Some(irq) = &self.irq {
+            irq.set(level);
+        }
+    }
+
     fn reset(&mut self) {
         self.status = 0;
         self.device_features_sel = 0;
@@ -91,7 +98,7 @@ impl VirtioMmioState {
         }
         self.interrupt_status = 0;
         self.guest_page_size = 0;
-        self.irq.set(false);
+        self.set_irq(false);
         self.device.reset();
     }
 
@@ -103,7 +110,7 @@ impl VirtioMmioState {
     pub fn inject_rx(&mut self, _queue_idx: u32, used_count: u32) {
         if used_count > 0 {
             self.interrupt_status |= 1;
-            self.irq.set(true);
+            self.set_irq(true);
         }
     }
 
@@ -146,7 +153,7 @@ impl VirtioMmioState {
         };
         if n > 0 {
             self.interrupt_status |= 1;
-            self.irq.set(true);
+            self.set_irq(true);
         }
     }
 }
@@ -183,6 +190,45 @@ impl VirtioMmio {
             "virtio-mmio IRQ registration \
                  must succeed at creation",
         );
+        Self::with_state(state, device, Some(irq), ram_ptr, ram_base, ram_size)
+    }
+
+    /// Creates a transport whose interrupt line is wired later with
+    /// [`Self::wire_irq`] and whose guest RAM is supplied later
+    /// with [`Self::set_ram`].
+    pub fn new_unwired(local_id: &str, device: Box<dyn VirtioDevice>) -> Self {
+        let mut state = SysBusDeviceState::new(local_id);
+        state
+            .declare_irq()
+            .expect("virtio-mmio IRQ slot must be declarable at creation");
+        Self::with_state(state, device, None, std::ptr::null_mut(), 0, 0)
+    }
+
+    /// Connects the interrupt output of an unwired transport.
+    pub fn wire_irq(&mut self, irq: IrqLine) -> Result<(), SysBusError> {
+        self.device.connect_irq(0, irq.clone())?;
+        self.state.lock().unwrap().irq = Some(irq);
+        Ok(())
+    }
+
+    /// Supplies the guest RAM window the device performs DMA on.
+    ///
+    /// The window must stay valid for as long as the transport lives.
+    pub fn set_ram(&self, ram_ptr: *mut u8, ram_base: u64, ram_size: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.ram_ptr = ram_ptr;
+        state.ram_base = ram_base;
+        state.ram_size = ram_size;
+    }
+
+    fn with_state(
+        state: SysBusDeviceState,
+        device: Box<dyn VirtioDevice>,
+        irq: Option<IrqLine>,
+        ram_ptr: *mut u8,
+        ram_base: u64,
+        ram_size: u64,
+    ) -> Self {
         let nq = device.num_queues().max(1);
         let mmio_state = Arc::new(Mutex::new(VirtioMmioState {
             device,
@@ -354,7 +400,7 @@ impl VirtioMmio {
             INTERRUPT_ACK => {
                 state.interrupt_status &= !v32;
                 if state.interrupt_status == 0 {
-                    state.irq.set(false);
+                    state.set_irq(false);
                 }
             }
             STATUS => {

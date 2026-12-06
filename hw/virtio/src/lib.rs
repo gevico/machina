@@ -1,4 +1,5 @@
 pub mod block;
+pub mod dt;
 pub mod mmio;
 #[cfg(unix)]
 pub mod net;

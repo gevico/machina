@@ -36,6 +36,7 @@ pub struct DtPropSpec {
 /// Static binding of a device type to a set of compatible strings.
 pub struct DtBinding {
     /// Compatible strings this binding matches, most specific first.
+    /// May be empty for a binding matched by `device_type` alone.
     pub compatible: &'static [&'static str],
     /// Human-readable description of the device type.
     pub description: &'static str,
@@ -50,4 +51,11 @@ pub struct DtBinding {
     pub on_bus: Option<&'static str>,
     /// Bus type this device provides to children, if any.
     pub provides_bus: Option<&'static str>,
+    /// Value of the `device_type` property this binding matches, for
+    /// nodes that carry no `compatible` string, such as `/memory`. A
+    /// compatible match always takes precedence over a `device_type`
+    /// match; see [`DriverRegistry::find`].
+    ///
+    /// [`DriverRegistry::find`]: super::DriverRegistry::find
+    pub device_type: Option<&'static str>,
 }

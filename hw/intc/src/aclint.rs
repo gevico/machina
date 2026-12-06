@@ -28,7 +28,7 @@ use machina_memory::region::MmioOps;
 
 const MSIP_BASE: u64 = 0x0000;
 const MTIMECMP_BASE: u64 = 0x4000;
-const MTIME_OFFSET: u64 = 0xBFF8;
+pub(crate) const MTIME_OFFSET: u64 = 0xBFF8;
 const TIMER_WORKER_POLL: Duration = Duration::from_millis(1);
 const TIMER_DISABLED: u64 = u64::MAX;
 

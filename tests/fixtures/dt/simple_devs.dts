@@ -1,0 +1,44 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x0 0x10000000>;
+
+        plic: interrupt-controller@c000 {
+            compatible = "sifive,plic-1.0.0";
+            reg = <0xc000 0x4000>;
+            riscv,ndev = <31>;
+            interrupt-controller;
+            #interrupt-cells = <1>;
+        };
+
+        rtc@1000 {
+            compatible = "google,goldfish-rtc";
+            reg = <0x1000 0x1000>;
+            interrupt-parent = <&plic>;
+            interrupts = <11>;
+        };
+
+        test@2000 {
+            compatible = "sifive,test0";
+            reg = <0x2000 0x1000>;
+        };
+
+        fw_cfg@3000 {
+            compatible = "qemu,fw-cfg-mmio";
+            dma-coherent;
+            reg = <0x3000 0x18>;
+        };
+
+        flash@4000000 {
+            compatible = "cfi-flash";
+            bank-width = <4>;
+            reg = <0x4000000 0x400000>;
+        };
+    };
+};

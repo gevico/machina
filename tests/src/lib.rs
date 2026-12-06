@@ -61,6 +61,12 @@ mod hw_dma;
 #[cfg(test)]
 mod hw_dt_build;
 #[cfg(test)]
+mod hw_dt_clint;
+#[cfg(test)]
+mod hw_dt_cpu;
+#[cfg(test)]
+mod hw_dt_memory;
+#[cfg(test)]
 mod hw_dt_plan;
 #[cfg(test)]
 mod hw_dt_plic;
@@ -69,7 +75,13 @@ mod hw_dt_probe_ctx;
 #[cfg(test)]
 mod hw_dt_registry;
 #[cfg(test)]
+mod hw_dt_simple;
+#[cfg(test)]
 mod hw_dt_uart;
+#[cfg(test)]
+mod hw_dt_virtio;
+#[cfg(test)]
+mod hw_dt_window;
 #[cfg(test)]
 mod hw_eiointc;
 #[cfg(test)]

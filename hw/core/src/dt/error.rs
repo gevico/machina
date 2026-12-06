@@ -34,6 +34,11 @@ pub enum DtError {
         /// The compatible string that could not be claimed again.
         compatible: String,
     },
+    /// A `device_type` value is already claimed by another driver.
+    DuplicateDeviceType {
+        /// The `device_type` value that could not be claimed again.
+        device_type: String,
+    },
     /// No driver matches any of the node's compatible strings.
     NoDriver {
         /// Path of the unmatched node.
@@ -60,6 +65,13 @@ pub enum DtError {
         /// Why the bus attachment failed.
         reason: String,
     },
+    /// The embedder cannot supply a host resource the node asks for.
+    MissingBackend {
+        /// Path of the node asking for the resource.
+        node: String,
+        /// The resource that is missing, e.g. `drive 0`.
+        resource: String,
+    },
     /// Building the device failed.
     Device {
         /// Path of the node being built.
@@ -82,6 +94,9 @@ impl fmt::Display for DtError {
             Self::DuplicateCompatible { compatible } => {
                 write!(f, "compatible '{compatible}' is already claimed")
             }
+            Self::DuplicateDeviceType { device_type } => {
+                write!(f, "device_type '{device_type}' is already claimed")
+            }
             Self::NoDriver { node, compatible } => {
                 write!(f, "{node}: no driver for compatible {compatible:?}")
             }
@@ -98,6 +113,9 @@ impl fmt::Display for DtError {
             }
             Self::Bus { node, reason } => {
                 write!(f, "{node}: bus error: {reason}")
+            }
+            Self::MissingBackend { node, resource } => {
+                write!(f, "{node}: no host backend for {resource}")
             }
             Self::Device { node, reason } => {
                 write!(f, "{node}: device error: {reason}")

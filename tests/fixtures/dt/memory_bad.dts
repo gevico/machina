@@ -1,0 +1,13 @@
+/dts-v1/;
+
+/* A memory node whose reg value is chosen by the REG define. */
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    sram@1000 {
+        compatible = "mmio-sram";
+        reg = REG;
+    };
+};

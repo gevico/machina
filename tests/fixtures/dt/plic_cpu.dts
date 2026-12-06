@@ -1,0 +1,66 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <10000000>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            riscv,isa = "rv64imafdc";
+            mmu-type = "riscv,sv48";
+            status = "okay";
+
+            cpu0_intc: interrupt-controller {
+                compatible = "riscv,cpu-intc";
+                interrupt-controller;
+                #interrupt-cells = <1>;
+            };
+        };
+
+        cpu1: cpu@1 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <1>;
+            riscv,isa = "rv64imafdc";
+            mmu-type = "riscv,sv48";
+            status = "okay";
+
+            cpu1_intc: interrupt-controller {
+                compatible = "riscv,cpu-intc";
+                interrupt-controller;
+                #interrupt-cells = <1>;
+            };
+        };
+    };
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x0 0x10000000>;
+
+        plic: interrupt-controller@400000 {
+            compatible = "sifive,plic-1.0.0";
+            reg = <0x400000 0x400000>;
+            riscv,ndev = <31>;
+            interrupt-controller;
+            #interrupt-cells = <1>;
+            interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>,
+                                  <&cpu1_intc 11>, <&cpu1_intc 9>;
+        };
+
+        serial@1000 {
+            compatible = "ns16550a";
+            reg = <0x1000 0x100>;
+            clock-frequency = <3686400>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+        };
+    };
+};

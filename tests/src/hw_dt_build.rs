@@ -17,6 +17,7 @@ use machina_hw_core::dt::DtInstance;
 use machina_hw_core::dt::DtPostBuildCtx;
 use machina_hw_core::dt::DtProbeCtx;
 use machina_hw_core::dt::IrqDomain;
+use machina_hw_core::dt::NoBackends;
 use machina_hw_core::irq::IrqLine;
 use machina_hw_core::irq::OrIrq;
 use machina_hw_core::irq::SplitIrq;
@@ -50,6 +51,7 @@ static CTRL_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 static DEV_BINDING: DtBinding = DtBinding {
@@ -59,6 +61,7 @@ static DEV_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 struct CtrlDriver {
@@ -174,7 +177,7 @@ fn phases_run_in_order_and_irqs_resolve() {
     let tree = compile_fixture(BUILD_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
         .expect("probe all nodes");
     assert_eq!(build.instances().len(), 3);
     assert_eq!(build.irq_domains().len(), 1);
@@ -217,7 +220,7 @@ fn connect_reports_missing_irq_domain_with_both_paths() {
     let tree = compile_fixture(ORPHAN_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
         .expect("probe all nodes");
     let err = build
         .connect_all(&mut sysbus)
