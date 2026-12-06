@@ -113,6 +113,20 @@ impl Plic {
         }
     }
 
+    /// Number of contexts this PLIC was built with.
+    pub fn num_contexts(&self) -> u32 {
+        self.num_contexts
+    }
+
+    /// Downstream input number driven by `ctx`, if connected.
+    pub fn context_output_irq(&self, ctx: u32) -> Option<u32> {
+        let outputs = self.context_outputs.lock();
+        outputs
+            .get(ctx as usize)?
+            .as_ref()
+            .map(InterruptSource::irq_num)
+    }
+
     pub fn reset_runtime(&self) {
         for p in &self.priority {
             p.store(0, Ordering::Relaxed);

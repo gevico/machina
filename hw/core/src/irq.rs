@@ -32,6 +32,11 @@ impl IrqLine {
         self.sink.set_irq(self.irq, level);
     }
 
+    /// The downstream input number this line was bound to.
+    pub fn irq_num(&self) -> u32 {
+        self.irq
+    }
+
     /// Drive the wire high. Equivalent to `self.set(true)`.
     pub fn raise(&self) {
         self.set(true);

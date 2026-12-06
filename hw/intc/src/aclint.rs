@@ -192,6 +192,23 @@ impl Aclint {
         }
     }
 
+    /// Number of harts this ACLINT was built with.
+    pub fn num_harts(&self) -> u32 {
+        self.num_harts
+    }
+
+    /// Downstream input number driven by the MTI of `hart`.
+    pub fn mti_output_irq(&self, hart: u32) -> Option<u32> {
+        let outputs = self.mti_outputs.lock();
+        outputs.get(hart as usize)?.as_ref().map(IrqLine::irq_num)
+    }
+
+    /// Downstream input number driven by the MSI of `hart`.
+    pub fn msi_output_irq(&self, hart: u32) -> Option<u32> {
+        let outputs = self.msi_outputs.lock();
+        outputs.get(hart as usize)?.as_ref().map(IrqLine::irq_num)
+    }
+
     /// Register an exit-request callback for a hart so timer
     /// interrupts can break goto_tb chains.
     pub fn connect_exit_request(&self, hart: u32, request: ExitRequest) {

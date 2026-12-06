@@ -318,6 +318,72 @@ fn k230_irq_map() {
     check_golden("k230_irq.txt", &(text + "\n"));
 }
 
+// Interrupt delivery paths: device -> PLIC source -> CPU input bit.
+// The PLIC context outputs and ACLINT lines are read from the wired
+// machine; device-to-PLIC sources come from the machine IRQ maps.
+fn irq_paths_text(
+    devices: &[(&str, u32)],
+    plic: &machina_hw_intc::plic::Plic,
+    aclint: &machina_hw_intc::aclint::Aclint,
+) -> String {
+    let mut lines = Vec::new();
+    for hart in 0..aclint.num_harts() {
+        for ctx in [2 * hart, 2 * hart + 1] {
+            let bit = plic
+                .context_output_irq(ctx)
+                .expect("PLIC context wired to a CPU input");
+            for &(name, source) in devices {
+                lines.push(format!(
+                    "{name} -> plic:{source} -> hart{hart}:{ctx}:{bit}"
+                ));
+            }
+        }
+        let mti = aclint.mti_output_irq(hart).expect("MTI wired");
+        let msi = aclint.msi_output_irq(hart).expect("MSI wired");
+        lines.push(format!("aclint -> hart{hart}:{mti}"));
+        lines.push(format!("aclint -> hart{hart}:{msi}"));
+    }
+    lines.sort();
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn riscv64_ref_irq_paths() {
+    let mut opts = default_opts();
+    opts.cpu_count = 2;
+    let mut m = RefMachine::new();
+    m.init(&opts).expect("init failed");
+    let devices = [
+        ("rtc", REF_IRQMAP.rtc),
+        ("uart0", REF_IRQMAP.uart0),
+        ("virtio_base", REF_IRQMAP.virtio_base),
+        ("virtio_net", REF_IRQMAP.virtio_net),
+    ];
+    let text = irq_paths_text(&devices, m.plic(), m.aclint());
+    check_golden("riscv64-ref_irq_paths.txt", &text);
+}
+
+#[test]
+fn k230_irq_paths() {
+    let mut opts = k230_opts();
+    opts.cpu_count = 2;
+    let mut m = K230Machine::new();
+    m.init(&opts).expect("init failed");
+    let devices = [
+        ("sd0", K230IrqMap::SD0),
+        ("sd1", K230IrqMap::SD1),
+        ("uart0", K230IrqMap::UART0),
+        ("uart1", K230IrqMap::UART1),
+        ("uart2", K230IrqMap::UART2),
+        ("uart3", K230IrqMap::UART3),
+        ("uart4", K230IrqMap::UART4),
+        ("wdt0", K230IrqMap::WDT0),
+        ("wdt1", K230IrqMap::WDT1),
+    ];
+    let text = irq_paths_text(&devices, m.plic(), m.aclint());
+    check_golden("k230_irq_paths.txt", &text);
+}
+
 #[test]
 fn riscv64_ref_smp2_dtb() {
     let mut m = RefMachine::new();

@@ -1,0 +1,40 @@
+aclint -> hart0:3
+aclint -> hart0:7
+aclint -> hart1:3
+aclint -> hart1:7
+sd0 -> plic:142 -> hart0:0:11
+sd0 -> plic:142 -> hart0:1:9
+sd0 -> plic:142 -> hart1:2:11
+sd0 -> plic:142 -> hart1:3:9
+sd1 -> plic:144 -> hart0:0:11
+sd1 -> plic:144 -> hart0:1:9
+sd1 -> plic:144 -> hart1:2:11
+sd1 -> plic:144 -> hart1:3:9
+uart0 -> plic:16 -> hart0:0:11
+uart0 -> plic:16 -> hart0:1:9
+uart0 -> plic:16 -> hart1:2:11
+uart0 -> plic:16 -> hart1:3:9
+uart1 -> plic:17 -> hart0:0:11
+uart1 -> plic:17 -> hart0:1:9
+uart1 -> plic:17 -> hart1:2:11
+uart1 -> plic:17 -> hart1:3:9
+uart2 -> plic:18 -> hart0:0:11
+uart2 -> plic:18 -> hart0:1:9
+uart2 -> plic:18 -> hart1:2:11
+uart2 -> plic:18 -> hart1:3:9
+uart3 -> plic:19 -> hart0:0:11
+uart3 -> plic:19 -> hart0:1:9
+uart3 -> plic:19 -> hart1:2:11
+uart3 -> plic:19 -> hart1:3:9
+uart4 -> plic:20 -> hart0:0:11
+uart4 -> plic:20 -> hart0:1:9
+uart4 -> plic:20 -> hart1:2:11
+uart4 -> plic:20 -> hart1:3:9
+wdt0 -> plic:107 -> hart0:0:11
+wdt0 -> plic:107 -> hart0:1:9
+wdt0 -> plic:107 -> hart1:2:11
+wdt0 -> plic:107 -> hart1:3:9
+wdt1 -> plic:108 -> hart0:0:11
+wdt1 -> plic:108 -> hart0:1:9
+wdt1 -> plic:108 -> hart1:2:11
+wdt1 -> plic:108 -> hart1:3:9
