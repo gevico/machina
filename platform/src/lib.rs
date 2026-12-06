@@ -3,6 +3,7 @@
 mod error;
 mod fixup;
 mod model;
+mod registry;
 mod root;
 
 pub use error::PlatformError;
@@ -11,4 +12,5 @@ pub use model::{
     Board, BoardFile, CpuCluster, Machina, SnippetAppend, SnippetFile,
     SocEntryDef, SocFamily, SocFile, SocRef, SocSeries, SocVariant,
 };
+pub use registry::{driver_registry, list_compatibles, CompatibleEntry};
 pub use root::{BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry};

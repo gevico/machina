@@ -9,6 +9,9 @@ description = "Board and SoC catalog for Machina"
 
 [dependencies]
 machina-dt = { workspace = true }
+machina-hw-char = { workspace = true }
+machina-hw-core = { workspace = true }
+machina-hw-intc = { workspace = true }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }
 
