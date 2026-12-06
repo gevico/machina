@@ -7,7 +7,7 @@ use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{IrqLine, IrqSink};
+use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
 use crate::plic::{Plic, PlicIrqSink, PlicMmio};
@@ -93,6 +93,18 @@ impl IrqDomain for PlicDomain {
     }
 }
 
+/// Adapts a domain-mapped line to the sink shape of a PLIC context output.
+///
+/// The line already carries its downstream input number, so the number
+/// passed by the caller is ignored.
+struct LineSink(IrqLine);
+
+impl IrqSink for LineSink {
+    fn set_irq(&self, _irq: u32, level: bool) {
+        self.0.set(level);
+    }
+}
+
 fn bus_error(path: String, err: impl std::fmt::Display) -> DtError {
     DtError::Bus {
         node: path,
@@ -165,8 +177,18 @@ impl DtDriver for PlicDriver {
 }
 
 impl DtDevice for PlicDt {
-    fn connect(&self, _ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
-        // Contexts are wired once a CPU driver provides the hart sinks.
+    fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        // Entry i of interrupts-extended is the output of context i.
+        for index in 0..ctx.irq_count()? {
+            let line = ctx.irq(index)?;
+            let context =
+                u32::try_from(index).expect("context count is bounded");
+            let irq = line.irq_num();
+            self.plic.connect_context_output(
+                context,
+                InterruptSource::new(Arc::new(LineSink(line)), irq),
+            );
+        }
         Ok(())
     }
 
