@@ -67,6 +67,13 @@ pub enum PlatformError {
     },
     /// `-m` does not fit the size cells of the memory node.
     MemorySizeOverflow { node: String, requested: u64 },
+    /// `-m` leaves no room in the last range of a multi-range memory node
+    /// once the fixed ranges before it are kept.
+    MemoryTooSmall {
+        node: String,
+        requested: u64,
+        fixed: u64,
+    },
     /// A `-serial` spec is not `stdio`, `null`, `file:<path>` or
     /// `pipe:<path>`.
     InvalidSerialSpec { spec: String, reason: &'static str },
@@ -174,6 +181,15 @@ impl fmt::Display for PlatformError {
                 f,
                 "-m {requested:#x}: size does not fit the size cells of \
                  memory node {node}"
+            ),
+            Self::MemoryTooSmall {
+                node,
+                requested,
+                fixed,
+            } => write!(
+                f,
+                "-m {requested:#x}: memory node {node} keeps {fixed:#x} \
+                 bytes in its fixed ranges, so -m must exceed that"
             ),
             Self::InvalidSerialSpec { spec, reason } => {
                 write!(f, "-serial '{spec}': {reason}")

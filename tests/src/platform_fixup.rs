@@ -57,6 +57,23 @@ fn riscv64_ref() -> DeviceTree {
     compile_tree(&file, &[dts.as_path(), include.as_path()])
 }
 
+fn loongarch64_ref() -> DeviceTree {
+    let root = Path::new(PLATFORM);
+    let file = root.join("boards/machina/loongarch64-ref/loongarch64-ref.dts");
+    let dts = root.join("dts");
+    let include = root.join("dts/include");
+    compile_tree(&file, &[dts.as_path(), include.as_path()])
+}
+
+/// Returns the `(addr, size)` ranges of `/memory@<unit>` after a dtb round
+/// trip, so the check reads what the machine will read.
+fn memory_ranges(tree: &DeviceTree, path: &str) -> Vec<(u64, u64)> {
+    let tree = DeviceTree::from_dtb(&tree.to_dtb()).expect("reparse");
+    let node = tree.node_by_path(path).expect("memory node");
+    let reg = tree.reg(node).expect("reg");
+    reg.iter().map(|r| (r.addr, r.size)).collect()
+}
+
 fn smp(n: u32) -> CliFixups {
     CliFixups {
         smp: Some(n),
@@ -167,6 +184,101 @@ fn resizing_the_reference_board_memory_survives_a_dtb_round_trip() {
     assert_eq!(reg.len(), 1);
     assert_eq!(reg[0].addr, 0x8000_0000);
     assert_eq!(reg[0].size, 0x4000_0000);
+}
+
+/// Ranges of `/memory@0` on the loongarch64-ref board: RAM minus the
+/// windows the device models claim. `-m` keeps the first three.
+const LA_FIXED: [(u64, u64); 3] = [
+    (0x0, 0x8000),
+    (0x1_8000, 0xfe_8000),
+    (0x100_1000, 0xff_f000),
+];
+const LA_LAST_ADDR: u64 = 0x201_0000;
+const LA_DEFAULT_TOTAL: u64 = 0x3fd_f000;
+const LA_FIXED_TOTAL: u64 = 0x1fe_f000;
+
+fn la_board() -> BoardFile {
+    HwRoot::open(PLATFORM)
+        .expect("open catalog")
+        .board("loongarch64-ref")
+        .expect("loongarch64-ref board")
+        .file
+}
+
+#[test]
+fn memory_size_resizes_the_last_range_of_a_multi_range_node() {
+    let mut tree = loongarch64_ref();
+    assert_eq!(
+        memory_ranges(&tree, "/memory@0")
+            .iter()
+            .map(|r| r.1)
+            .sum::<u64>(),
+        LA_DEFAULT_TOTAL
+    );
+    let asked = 0x800_0000;
+    apply(&mut tree, &la_board(), &memory(asked)).expect("resize");
+
+    let ranges = memory_ranges(&tree, "/memory@0");
+    assert_eq!(ranges.len(), 4);
+    assert_eq!(ranges[..3], LA_FIXED);
+    assert_eq!(ranges[3], (LA_LAST_ADDR, asked - LA_FIXED_TOTAL));
+    assert_eq!(ranges.iter().map(|r| r.1).sum::<u64>(), asked);
+}
+
+#[test]
+fn memory_size_equal_to_the_total_of_a_multi_range_node_is_a_no_op() {
+    let mut tree = loongarch64_ref();
+    let before = tree.to_dtb();
+    apply(&mut tree, &la_board(), &memory(LA_DEFAULT_TOTAL)).expect("same");
+    assert_eq!(tree.to_dtb(), before);
+}
+
+#[test]
+fn memory_size_just_above_the_fixed_ranges_leaves_one_byte_in_the_last() {
+    let mut tree = loongarch64_ref();
+    apply(&mut tree, &la_board(), &memory(LA_FIXED_TOTAL + 1)).expect("min");
+    let ranges = memory_ranges(&tree, "/memory@0");
+    assert_eq!(ranges[3], (LA_LAST_ADDR, 1));
+}
+
+#[test]
+fn memory_size_not_above_the_fixed_ranges_is_an_error() {
+    for asked in [LA_FIXED_TOTAL, 0x1000, 0] {
+        let mut tree = loongarch64_ref();
+        let before = tree.to_dtb();
+        let err = apply(&mut tree, &la_board(), &memory(asked)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PlatformError::MemoryTooSmall { requested, fixed, .. }
+                    if requested == asked && fixed == LA_FIXED_TOTAL
+            ),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("/memory@0"), "{text}");
+        assert!(text.contains(&format!("{asked:#x}")), "{text}");
+        assert!(text.contains("0x1fef000"), "{text}");
+        assert_eq!(tree.to_dtb(), before, "-m {asked:#x} edited the tree");
+    }
+}
+
+#[test]
+fn memory_size_on_a_single_range_node_sets_that_range() {
+    for asked in [0x100_0000, 0x4000_0000] {
+        let mut tree = riscv64_ref();
+        apply(&mut tree, &board(), &memory(asked)).expect("resize");
+        assert_eq!(
+            memory_ranges(&tree, "/memory@80000000"),
+            [(0x8000_0000, asked)]
+        );
+    }
+    let mut tree = riscv64_ref();
+    let err = apply(&mut tree, &board(), &memory(0)).unwrap_err();
+    assert!(matches!(
+        err,
+        PlatformError::MemoryTooSmall { fixed: 0, .. }
+    ));
 }
 
 #[test]

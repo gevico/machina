@@ -208,24 +208,25 @@ fn not_resizable(tree: &DeviceTree, node: NodeId, size: u64) -> PlatformError {
         .path(node)
         .map_or_else(|_| String::from("?"), str::to_string);
     match tree.reg(node) {
-        Ok(regs) => match regs.first() {
-            Some(first) => PlatformError::MemoryNotResizable {
-                node: path,
-                tree_size: first.size,
-                requested: size,
-            },
-            None => node_err(
-                &path,
-                DtError::PropertyNotFound {
-                    node: path.clone(),
-                    name: String::from("reg"),
-                },
-            ),
+        Ok(regs) if !regs.is_empty() => PlatformError::MemoryNotResizable {
+            node: path,
+            tree_size: regs.iter().fold(0, |t, r| t.saturating_add(r.size)),
+            requested: size,
         },
+        Ok(_) => node_err(
+            &path,
+            DtError::PropertyNotFound {
+                node: path.clone(),
+                name: String::from("reg"),
+            },
+        ),
         Err(e) => node_err(&path, e),
     }
 }
 
+/// `-m` sets the total RAM across all `reg` ranges: the last range is
+/// resized, the ranges before it keep their size, and a `-m` that leaves
+/// the last range empty is an error.
 fn apply_memory(tree: &mut DeviceTree, size: u64) -> Result<(), PlatformError> {
     let nodes = memory_nodes(tree)?;
     if nodes.is_empty() {
@@ -250,7 +251,11 @@ fn apply_memory(tree: &mut DeviceTree, size: u64) -> Result<(), PlatformError> {
         .map_err(|e| dt_err(tree, target, e))?
         .to_string();
     let regs = tree.reg(target).map_err(|e| node_err(&path, e))?;
-    let first = regs.first().ok_or_else(|| {
+    let overflow = || PlatformError::MemorySizeOverflow {
+        node: path.clone(),
+        requested: size,
+    };
+    let (last, before) = regs.split_last().ok_or_else(|| {
         node_err(
             &path,
             DtError::PropertyNotFound {
@@ -259,23 +264,35 @@ fn apply_memory(tree: &mut DeviceTree, size: u64) -> Result<(), PlatformError> {
             },
         )
     })?;
-    if first.size == size {
+    // `-m` is the total RAM: the ranges before the last one are fixed
+    // windows around devices, and the last range takes the remainder.
+    let fixed = before
+        .iter()
+        .try_fold(0u64, |t, r| t.checked_add(r.size))
+        .ok_or_else(overflow)?;
+    if fixed.checked_add(last.size) == Some(size) {
         return Ok(());
     }
+    let last_size = match size.checked_sub(fixed) {
+        Some(rest) if rest > 0 => rest,
+        _ => {
+            return Err(PlatformError::MemoryTooSmall {
+                node: path,
+                requested: size,
+                fixed,
+            });
+        }
+    };
     let parent = tree
         .parent(target)
         .map_err(|e| node_err(&path, e))?
         .unwrap_or_else(|| tree.root());
     let acells = tree.address_cells(parent);
     let scells = tree.size_cells(parent);
-    let overflow = || PlatformError::MemorySizeOverflow {
-        node: path.clone(),
-        requested: size,
-    };
     let mut cells = Vec::new();
     for entry in &regs {
-        let entry_size = if std::ptr::eq(entry, first) {
-            size
+        let entry_size = if std::ptr::eq(entry, last) {
+            last_size
         } else {
             entry.size
         };
