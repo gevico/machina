@@ -35,6 +35,15 @@ pub fn translate(
 
 /// Translate and execute a TB.
 ///
+/// A harness for tests and tools that run one TB in a scratch
+/// buffer.  The exec loop does not use it: it calls [`translate`]
+/// and recovers from `BufferFull` by retrying with fewer guest
+/// instructions or flushing the buffer.
+///
+/// # Panics
+/// Panics when the TB does not fit in `buf`; the harness has no
+/// buffer to flush.
+///
 /// # Safety
 /// `env` must point to a valid CPUState-like struct that
 /// matches the globals registered in `ctx`.
@@ -44,8 +53,8 @@ pub unsafe fn translate_and_execute(
     buf: &mut CodeBuffer,
     env: *mut u8,
 ) -> usize {
-    // Code emission happens inside a write scope.
-    let tb_start = translate(ctx, backend, buf).expect("code buffer too small");
+    let tb_start = translate(ctx, backend, buf)
+        .expect("translate_and_execute: TB does not fit in the code buffer");
 
     // Prologue signature (host JIT ABI):
     //   fn(env: *mut u8, tb_ptr: *const u8) -> usize
