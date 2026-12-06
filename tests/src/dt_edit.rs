@@ -137,7 +137,6 @@ fn set_status_disabled_survives_round_trip() {
 #[test]
 fn remove_node_drops_subtree_and_all_lookups() {
     let mut tree = tree();
-    let cpus = tree.node_by_path("/cpus").expect("cpus node");
     let clk = tree.node_by_label("clk24").expect("clk24 label");
     let uart = tree.node_by_label("uart0").expect("uart0 label");
     let clk_phandle = tree.get_u32_list(uart, "clocks").unwrap()[0];
