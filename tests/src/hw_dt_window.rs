@@ -1,8 +1,11 @@
 //! Tests that drivers reject a `reg` window smaller than their registers.
 
+use machina_core::address::GPA;
 use machina_dt::{compile, DeviceTree, DtsInput};
 use machina_hw_core::bus::SysBus;
 use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
+use machina_memory::address_space::AddressSpace;
+use machina_memory::region::MemoryRegion;
 
 const WINDOW_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/window.dts");
@@ -77,6 +80,52 @@ fn assert_probes(result: Result<(), DtError>) {
     if let Err(err) = result {
         panic!("a window of the register block size must probe: {err}");
     }
+}
+
+/// Builds the fixture with a UART of the given shift and window and
+/// hands the address space to `f`.
+fn with_uart(shift: u32, size: u32, f: impl FnOnce(&AddressSpace)) {
+    let defines = [
+        "UART",
+        &format!("SIZE={size:#x}"),
+        &format!("SHIFT={shift}"),
+    ];
+    let tree = compile_window(&defines);
+    let registry = registry();
+    let mut sysbus = SysBus::new("sysbus0");
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe");
+    build.connect_all(&mut sysbus).expect("connect");
+    let root = MemoryRegion::container("root", 0x1_0000_0000);
+    let mut aspace = AddressSpace::new(root);
+    build
+        .post_build_all(&mut sysbus, &mut aspace)
+        .expect("post-build");
+    f(&aspace);
+}
+
+#[test]
+fn uart_registers_sit_one_stride_apart() {
+    // With reg-shift = 2 register n lives at offset 4 * n; the scratch
+    // register is number 7 and the line status register number 5.
+    with_uart(2, 0x20, |aspace| {
+        let base = 0x1000_1000;
+        let scratch = GPA::new(base + 7 * 4);
+        aspace.write(scratch, 1, 0x5a);
+        assert_eq!(aspace.read(scratch, 1), 0x5a);
+        // The transmitter is idle without a backend: THRE and TEMT.
+        assert_eq!(aspace.read(GPA::new(base + 5 * 4), 1) & 0x60, 0x60);
+        // Offset 7 is not a register of the shifted layout.
+        assert_ne!(aspace.read(GPA::new(base + 7), 1), 0x5a);
+    });
+}
+
+#[test]
+fn uart_unsupported_register_shift_is_rejected() {
+    let err = probe("UART", 0x100, &["SHIFT=8"]).expect_err("shift 8");
+    assert!(matches!(&err, DtError::InvalidProperty { prop, .. }
+        if prop == "reg-shift"));
+    assert!(err.to_string().contains("/soc/serial@1000"));
 }
 
 #[test]

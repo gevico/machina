@@ -176,6 +176,8 @@ fn uart_without_a_backend_probes_and_realizes() {
         .post_build_all(&mut sysbus, &mut aspace)
         .expect("realize uart without a backend");
 
-    // Transmitting with nothing attached must not fault.
+    // Transmitting with nothing attached must not fault and the
+    // transmitter reads as idle afterwards (LSR THRE and TEMT).
     aspace.write(GPA::new(0x1000_1000), 1, u64::from(b'x'));
+    assert_eq!(aspace.read(GPA::new(0x1000_1005), 1) & 0x60, 0x60);
 }
