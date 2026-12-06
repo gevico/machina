@@ -1,6 +1,7 @@
 //! Board and SoC catalog modelled on Zephyr's hardware model v2.
 
 mod build;
+mod embedded;
 mod error;
 mod fixup;
 mod model;
@@ -9,6 +10,7 @@ mod root;
 mod serial;
 
 pub use build::build_devicetree;
+pub use embedded::materialise_embedded;
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
 pub use model::{

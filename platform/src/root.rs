@@ -1,15 +1,28 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use serde::de::DeserializeOwned;
 
+use crate::embedded::materialise_embedded;
 use crate::error::PlatformError;
 use crate::model::{BoardFile, SnippetFile, SocFile};
 
-/// A catalog rooted at a directory with `boards/`, `soc/`, `snippets/`.
+/// Where a catalog's files come from.
+#[derive(Debug, Clone)]
+enum Source {
+    /// A directory on disk.
+    Dir(PathBuf),
+    /// The tree embedded in the binary, written to the cache directory
+    /// the first time a path is needed.
+    Embedded(Arc<OnceLock<PathBuf>>),
+}
+
+/// A catalog rooted at a directory with `boards/`, `soc/`, `snippets/`,
+/// or at the tree embedded in the binary.
 #[derive(Debug, Clone)]
 pub struct HwRoot {
-    root: PathBuf,
+    source: Source,
 }
 
 /// A loaded `board.yml` together with its location.
@@ -63,12 +76,39 @@ impl HwRoot {
                 ),
             });
         }
-        Ok(Self { root })
+        Ok(Self {
+            source: Source::Dir(root),
+        })
+    }
+
+    /// The catalog embedded in the binary.
+    ///
+    /// Nothing is written to disk until a directory is first needed.
+    pub fn embedded() -> Self {
+        Self {
+            source: Source::Embedded(Arc::new(OnceLock::new())),
+        }
     }
 
     /// Directory the catalog is rooted at.
-    pub fn path(&self) -> &Path {
-        &self.root
+    ///
+    /// For the embedded catalog this writes the tree to the cache
+    /// directory on first use and returns that directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedded tree cannot be written.
+    pub fn dir(&self) -> Result<&Path, PlatformError> {
+        match &self.source {
+            Source::Dir(dir) => Ok(dir),
+            Source::Embedded(cell) => {
+                if let Some(dir) = cell.get() {
+                    return Ok(dir);
+                }
+                let dir = materialise_embedded()?;
+                Ok(cell.get_or_init(|| dir))
+            }
+        }
     }
 
     /// List every `boards/<vendor>/<board>/board.yml`, sorted by path.
@@ -180,7 +220,7 @@ impl HwRoot {
     where
         T: DeserializeOwned,
     {
-        let mut dirs = vec![self.root.join(sub)];
+        let mut dirs = vec![self.dir()?.join(sub)];
         for _ in 0..depth {
             let mut next = Vec::new();
             for dir in &dirs {

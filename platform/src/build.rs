@@ -102,7 +102,7 @@ pub fn build_devicetree(
         overlays.add(path.clone())?;
     }
 
-    let dts_dir = root.path().join("dts");
+    let dts_dir = root.dir()?.join("dts");
     let include_dir = dts_dir.join("include");
     let fragments: Vec<&Path> =
         overlays.sources.iter().map(PathBuf::as_path).collect();

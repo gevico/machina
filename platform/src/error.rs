@@ -11,6 +11,8 @@ pub enum PlatformError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// The user has no cache directory to hold the embedded catalog.
+    NoCacheDir,
     /// A catalog yml file failed to parse.
     Parse {
         path: PathBuf,
@@ -85,6 +87,10 @@ impl fmt::Display for PlatformError {
             Self::Io { path, source } => {
                 write!(f, "cannot read {}: {source}", path.display())
             }
+            Self::NoCacheDir => write!(
+                f,
+                "no user cache directory to hold the embedded board catalog"
+            ),
             Self::Parse { path, source } => {
                 write!(f, "cannot parse {}: {source}", path.display())
             }
