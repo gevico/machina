@@ -31,12 +31,63 @@ pub unsafe fn alloc_rwx(size: usize) -> std::io::Result<*mut u8> {
     Ok(ptr as *mut u8)
 }
 
+/// Detect whether this process is translated by Rosetta 2.
+///
+/// The result is cached: the sysctl value never changes during a
+/// process lifetime.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn running_under_rosetta() -> bool {
+    use std::sync::OnceLock;
+    static TRANSLATED: OnceLock<bool> = OnceLock::new();
+    *TRANSLATED.get_or_init(|| {
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: sysctlbyname queries the read-only integer sysctl
+        // "sysctl.proc_translated"; val and len are valid for the
+        // duration of the call.
+        let ret = unsafe {
+            libc::sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                &mut val as *mut i32 as *mut _,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        ret == 0 && val == 1
+    })
+}
+
 /// Free memory allocated by [`alloc_rwx`].
+///
+/// Under Rosetta 2, munmap can leave stale translations behind when
+/// another thread reuses the address. On macOS x86_64 the range is
+/// instead re-protected PROT_NONE so the address stays reserved.
 ///
 /// # Safety
 /// `ptr` and `size` must match a prior [`alloc_rwx`] call.
 #[cfg(unix)]
 pub unsafe fn free_rwx(ptr: *mut u8, size: usize) {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    if running_under_rosetta() {
+        // SAFETY: Re-map the range just freed with PROT_NONE and
+        // MAP_FIXED; ptr and size match a prior alloc_rwx call and
+        // no other mapping covers this range. Pages are released,
+        // the address stays reserved and is never reused for code.
+        unsafe {
+            libc::mmap(
+                ptr as *mut _,
+                size,
+                libc::PROT_NONE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        return;
+    }
+    // SAFETY: ptr and size match a prior alloc_rwx call and the
+    // region is not shared with any other mapping.
     unsafe { libc::munmap(ptr as *mut libc::c_void, size) };
 }
 
