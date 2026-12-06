@@ -101,7 +101,7 @@ fn exists(tree: &DeviceTree, path: &str) -> bool {
 #[test]
 fn smp_below_cpu_count_disables_rest_and_prunes_cpu_map() {
     let mut tree = fixture();
-    apply(&mut tree, &board(), &smp(3)).expect("apply smp");
+    apply(&mut tree, &default_rule_board(), &smp(3)).expect("apply smp");
 
     for cpu in ["/cpus/cpu@0", "/cpus/cpu@1", "/cpus/cpu@2"] {
         assert_eq!(status(&tree, cpu), "okay", "{cpu}");
@@ -115,7 +115,7 @@ fn smp_below_cpu_count_disables_rest_and_prunes_cpu_map() {
 #[test]
 fn smp_removes_clusters_left_empty() {
     let mut tree = fixture();
-    apply(&mut tree, &board(), &smp(1)).expect("apply smp");
+    apply(&mut tree, &default_rule_board(), &smp(1)).expect("apply smp");
 
     assert_eq!(status(&tree, "/cpus/cpu@0"), "okay");
     for cpu in ["/cpus/cpu@1", "/cpus/cpu@2", "/cpus/cpu@3"] {
@@ -137,28 +137,35 @@ fn smp_equal_to_cpu_count_changes_nothing() {
     };
     let mut tree = fixture();
     let before = tree.to_dtb();
-    apply(&mut tree, &board(), &fixups).expect("apply smp");
+    apply(&mut tree, &default_rule_board(), &fixups).expect("apply smp");
     assert!(tree.to_dtb() == before, "smp == cpu count edited the tree");
 
+    // riscv64-ref scales its eight harts: -smp 8 keeps them all.
     let mut tree = riscv64_ref();
     let before = tree.to_dtb();
-    apply(&mut tree, &board(), &smp(1)).expect("apply smp");
+    apply(&mut tree, &board(), &smp(8)).expect("apply smp");
     assert!(tree.to_dtb() == before, "smp == cpu count edited the tree");
 }
 
 #[test]
 fn smp_above_cpu_count_is_an_error_naming_both_numbers() {
     let mut tree = riscv64_ref();
-    let err = apply(&mut tree, &board(), &smp(2)).unwrap_err();
+    let err = apply(&mut tree, &board(), &smp(9)).unwrap_err();
     assert!(matches!(
         err,
         PlatformError::SmpTooLarge {
-            requested: 2,
-            available: 1
+            requested: 9,
+            available: 8
         }
     ));
     let text = err.to_string();
-    assert!(text.contains('2') && text.contains('1'), "{text}");
+    assert!(text.contains('9') && text.contains('8'), "{text}");
+}
+
+/// The riscv64-ref board with the default `machina.smp` rule: every CPU of
+/// the tree is scaled and none is capped.
+fn default_rule_board() -> BoardFile {
+    board_with_smp(None, None)
 }
 
 /// The riscv64-ref board with its `machina.smp` table replaced.
@@ -251,8 +258,13 @@ fn smp_rule_naming_a_missing_cluster_or_a_zero_max_is_an_error() {
 
 #[test]
 fn catalog_boards_state_their_smp_rule() {
-    // riscv64-ref has one CPU and no cpu-map: the default rule applies.
-    assert_eq!(board().machina.and_then(|m| m.smp), None);
+    assert_eq!(
+        board().machina.and_then(|m| m.smp),
+        Some(SmpRule {
+            cluster: Some(String::from("cluster0")),
+            max: Some(8),
+        })
+    );
     assert_eq!(
         la_board().machina.and_then(|m| m.smp),
         Some(SmpRule {
@@ -443,9 +455,9 @@ fn applying_the_fixups_twice_is_idempotent() {
         netdevs: BTreeSet::new(),
     };
     let mut tree = fixture();
-    apply(&mut tree, &board(), &fixups).expect("first apply");
+    apply(&mut tree, &default_rule_board(), &fixups).expect("first apply");
     let once = tree.to_dtb();
-    apply(&mut tree, &board(), &fixups).expect("second apply");
+    apply(&mut tree, &default_rule_board(), &fixups).expect("second apply");
     assert_eq!(tree.to_dtb(), once);
     assert_eq!(status(&tree, "/cpus/cpu@2"), "disabled");
     assert!(!exists(&tree, "/cpus/cpu-map/cluster1"));

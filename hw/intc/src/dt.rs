@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use machina_core::address::GPA;
+use machina_dt::{DeviceTree, NodeId};
 use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
@@ -188,10 +189,28 @@ impl DtDriver for PlicDriver {
     }
 }
 
+/// Returns true when the hart controller `intc` sits under no disabled
+/// node. A disabled hart has no controller domain, so its outputs stay
+/// unconnected.
+fn hart_enabled(tree: &DeviceTree, intc: NodeId) -> Result<bool, DtError> {
+    let mut node = Some(intc);
+    while let Some(id) = node {
+        if !tree.is_enabled(id) {
+            return Ok(false);
+        }
+        node = tree.parent(id)?;
+    }
+    Ok(true)
+}
+
 impl DtDevice for PlicDt {
     fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        let specs = ctx.tree.interrupts(ctx.node)?;
         // Entry i of interrupts-extended is the output of context i.
-        for index in 0..ctx.irq_count()? {
+        for (index, spec) in specs.iter().enumerate() {
+            if !hart_enabled(ctx.tree, spec.controller)? {
+                continue;
+            }
             let line = ctx.irq(index)?;
             let context =
                 u32::try_from(index).map_err(|_| DtError::InvalidProperty {
@@ -341,6 +360,9 @@ impl DtDevice for ClintDt {
             .interrupts(ctx.node)
             .map_err(|err| clint_error(&ctx.path(), err.to_string()))?;
         for (index, spec) in specs.iter().enumerate() {
+            if !hart_enabled(ctx.tree, spec.controller)? {
+                continue;
+            }
             let line = ctx.irq(index)?;
             let hart = u32::try_from(index / 2).map_err(|_| {
                 clint_error(&ctx.path(), String::from("too many harts"))

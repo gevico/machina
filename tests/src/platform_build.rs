@@ -25,7 +25,17 @@ const SERIAL_OFF: &str = concat!(
 );
 
 /// Nodes the board source adds on top of the generator snapshot.
-const BOARD_ONLY_NODES: [&str; 2] = ["/__symbols__", "/aliases"];
+const BOARD_ONLY_NODES: [&str; 3] =
+    ["/__symbols__", "/aliases", "/cpus/cpu-map"];
+
+/// The `-smp 1` fixup the snapshot corresponds to: the board source holds
+/// every hart and leaves the ones past `-smp` disabled.
+fn one_hart() -> CliFixups {
+    CliFixups {
+        smp: Some(1),
+        ..CliFixups::default()
+    }
+}
 const UART: &str = "/soc/serial@10000000";
 
 fn real() -> HwRoot {
@@ -47,7 +57,9 @@ fn build(
 
 fn collect_paths(tree: &DeviceTree, node: NodeId, out: &mut Vec<String>) {
     let path = tree.path(node).expect("node path").to_string();
-    if BOARD_ONLY_NODES.contains(&path.as_str()) {
+    // A hart disabled by -smp stays in the tree; the snapshot has no node
+    // for it.
+    if BOARD_ONLY_NODES.contains(&path.as_str()) || !tree.is_enabled(node) {
         return;
     }
     out.push(path);
@@ -109,7 +121,7 @@ fn write_serial_off_dtbo(path: &Path) {
 
 #[test]
 fn board_node_set_matches_the_snapshot() {
-    let tree = build(&[], &[], &CliFixups::default()).expect("build");
+    let tree = build(&[], &[], &one_hart()).expect("build");
     assert_eq!(node_paths(&tree), node_paths(&snapshot_tree()));
     assert_eq!(bootargs(&tree), None);
     assert_eq!(uart_status(&tree), None);
@@ -117,8 +129,7 @@ fn board_node_set_matches_the_snapshot() {
 
 #[test]
 fn snippet_source_overlay_changes_the_tree() {
-    let tree =
-        build(&["boot-quiet"], &[], &CliFixups::default()).expect("build");
+    let tree = build(&["boot-quiet"], &[], &one_hart()).expect("build");
     assert_eq!(bootargs(&tree).as_deref(), Some("quiet loglevel=3"));
     assert_eq!(
         node_paths(&tree),
