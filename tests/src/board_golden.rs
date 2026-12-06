@@ -1,5 +1,6 @@
 use machina_core::address::GPA;
 use machina_core::machine::{Machine, MachineOpts};
+use machina_core::MObject;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_hw_loongarch::virt_machine::{LoongArchVirtMachine, VIRT_RAM_BASE};
 use machina_hw_riscv::k230::{K230IrqMap, K230Machine};
@@ -7,6 +8,7 @@ use machina_hw_riscv::k230_dtb::{
     test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
 };
 use machina_hw_riscv::ref_machine::{RefMachine, REF_IRQMAP};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -588,4 +590,83 @@ fn loongarch64_ref_efi_memmap() {
     out += &format!("system_table={system_table_addr:#x}\n");
     out += &format!("device_tree_guid={device_tree_ptr:#x}\n");
     check_golden("loongarch64-ref_efi_memmap.txt", &out);
+}
+
+// Walks MOM child links from every root. Returns the sorted,
+// de-duplicated object paths reached.
+fn walk_mom_paths(
+    roots: Vec<String>,
+    children_of: impl Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue = roots;
+    while let Some(path) = queue.pop() {
+        if seen.insert(path.clone()) {
+            queue.extend(children_of(&path));
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn mom_paths_text(paths: &[String]) -> String {
+    paths.iter().map(|path| format!("{path}\n")).collect()
+}
+
+#[test]
+fn riscv64_ref_mom_paths() {
+    let mut m = RefMachine::new();
+    m.init(&default_opts()).expect("init failed");
+    let root = m.machine_state().object();
+    let root_path = root.object_path().expect("machine root path").to_string();
+    let sysbus_path = m
+        .sysbus()
+        .object_info()
+        .object_path
+        .expect("sysbus object path");
+    let paths = walk_mom_paths(vec![root_path.clone(), sysbus_path], |path| {
+        if path == root_path {
+            root.child_paths().to_vec()
+        } else {
+            m.lookup_object_by_path(path)
+                .unwrap_or_else(|| panic!("no MOM entry for {path}"))
+                .child_paths
+        }
+    });
+    check_golden("riscv64-ref_mom.txt", &mom_paths_text(&paths));
+}
+
+#[test]
+fn k230_mom_paths() {
+    let mut m = K230Machine::new();
+    m.init(&k230_opts()).expect("init failed");
+    let mut paths: Vec<String> = m
+        .mom_object_infos()
+        .into_iter()
+        .filter_map(|info| info.object_path)
+        .collect();
+    paths.sort();
+    check_golden("k230_mom.txt", &mom_paths_text(&paths));
+}
+
+#[test]
+fn loongarch64_ref_mom_paths() {
+    let mut m = LoongArchVirtMachine::new();
+    m.init(&loongarch_opts()).expect("init failed");
+    // LoongArch exposes no MOM lookup, so the walk reads child links
+    // from the machine root and the sysbus root only.
+    let root = m.machine_state().object();
+    let root_path = root.object_path().expect("machine root path").to_string();
+    let sysbus = m.sysbus().object_info();
+    let sysbus_path = sysbus.object_path.clone().expect("sysbus object path");
+    let paths =
+        walk_mom_paths(vec![root_path.clone(), sysbus_path.clone()], |path| {
+            if path == root_path {
+                root.child_paths().to_vec()
+            } else if path == sysbus_path {
+                sysbus.child_paths.clone()
+            } else {
+                Vec::new()
+            }
+        });
+    check_golden("loongarch64-ref_mom.txt", &mom_paths_text(&paths));
 }

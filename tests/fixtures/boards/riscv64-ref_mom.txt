@@ -1,0 +1,9 @@
+/machine
+/sysbus0
+/sysbus0/aclint0
+/sysbus0/fw_cfg0
+/sysbus0/goldfish-rtc0
+/sysbus0/pflash0
+/sysbus0/plic0
+/sysbus0/sifive-test0
+/sysbus0/uart0
