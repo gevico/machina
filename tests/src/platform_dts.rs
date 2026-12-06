@@ -7,6 +7,11 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_dt::NodeId;
+use machina_dt::RegEntry;
+use machina_platform::apply;
+use machina_platform::BoardFile;
+use machina_platform::CliFixups;
+use machina_platform::HwRoot;
 
 const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
 const SNAPSHOT: &str = concat!(
@@ -284,16 +289,30 @@ fn interrupt_routing_resolves_to_the_same_controllers() {
     );
 }
 
-const LA_SNAPSHOT: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/fixtures/boards/loongarch64-ref_smp1.dts"
-);
+/// The `-smp` values the snapshots cover.
+const LA_SMP_CASES: [u32; 2] = [1, 4];
+
+/// CPUs the board source describes; `-smp N` keeps the first N.
+const LA_CPUS: u32 = 4;
 
 /// The snapshot tooling zeroes this /chosen property because the machine
 /// draws it at random on every boot; the board source cannot carry it.
 const LA_RNG_SEED: &str = "rng-seed";
 
-fn la_board_tree() -> DeviceTree {
+/// Subtree the board source adds for `-smp` to prune. The snapshots, taken
+/// from the old machine, have no `cpu-map`.
+const LA_CPU_MAP: &str = "/cpus/cpu-map";
+
+fn la_board_file() -> BoardFile {
+    HwRoot::open(PLATFORM)
+        .expect("open catalog")
+        .board("loongarch64-ref")
+        .expect("loongarch64-ref board")
+        .file
+}
+
+/// Returns the board source as compiled, before any fixup.
+fn la_source_tree() -> DeviceTree {
     let board =
         platform_path("boards/machina/loongarch64-ref/loongarch64-ref.dts");
     let dts_dir = platform_path("dts");
@@ -301,16 +320,133 @@ fn la_board_tree() -> DeviceTree {
     compile_tree(&board, &[dts_dir.as_path(), include.as_path()])
 }
 
-fn la_snapshot_tree() -> DeviceTree {
-    compile_tree(Path::new(LA_SNAPSHOT), &[])
+/// Returns the board tree with `-smp smp` applied.
+fn la_board_tree(smp: u32) -> DeviceTree {
+    let mut tree = la_source_tree();
+    let fixups = CliFixups {
+        smp: Some(smp),
+        ..CliFixups::default()
+    };
+    apply(&mut tree, &la_board_file(), &fixups).expect("apply -smp");
+    tree
+}
+
+fn la_snapshot_tree(smp: u32) -> DeviceTree {
+    let name = format!("fixtures/boards/loongarch64-ref_smp{smp}.dts");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    compile_tree(&file, &[])
+}
+
+/// CPU nodes `-smp smp` leaves in the tree but disabled. The snapshot of
+/// the old machine has no node for them.
+fn la_disabled_cpus(smp: u32) -> Vec<String> {
+    (smp..LA_CPUS).map(|i| format!("/cpus/cpu@{i}")).collect()
+}
+
+/// Node paths of the board tree that the snapshot must also hold: the
+/// board-only subtree and the disabled CPU nodes are listed separately and
+/// asserted in `la_fixup_differences_are_asserted_explicitly`.
+fn la_comparable_paths(tree: &DeviceTree, smp: u32) -> Vec<String> {
+    let disabled = la_disabled_cpus(smp);
+    node_paths(tree)
+        .into_iter()
+        .filter(|p| !p.starts_with(LA_CPU_MAP) && !disabled.contains(p))
+        .collect()
+}
+
+/// Asserts the one `reg` difference between board and snapshot, or that
+/// there is none. With more than one CPU the old machine reserves the page
+/// at 0x1000 for the secondary boot code and splits the first RAM range;
+/// the board source describes the RAM before that reservation.
+fn la_assert_reg_matches(
+    board: &DeviceTree,
+    b: NodeId,
+    snapshot: &DeviceTree,
+    s: NodeId,
+    path: &str,
+    smp: u32,
+) {
+    let board_ranges = board.mmio_ranges(b).unwrap();
+    let snapshot_ranges = snapshot.mmio_ranges(s).unwrap();
+    if path != "/memory@0" || smp == 1 {
+        assert_eq!(board_ranges, snapshot_ranges, "{path} reg");
+        return;
+    }
+    let mut expected = board_ranges.clone();
+    assert_eq!((expected[0].addr, expected[0].size), (0, 0x8000));
+    expected[0].size = 0x1000;
+    expected.insert(
+        1,
+        RegEntry {
+            addr: 0x2000,
+            size: 0x6000,
+        },
+    );
+    assert_eq!(snapshot_ranges, expected, "{path} reg (smp {smp})");
 }
 
 #[test]
 fn la_node_set_matches_the_snapshot() {
+    for smp in LA_SMP_CASES {
+        assert_eq!(
+            la_comparable_paths(&la_board_tree(smp), smp),
+            node_paths(&la_snapshot_tree(smp)),
+            "smp {smp}"
+        );
+    }
+}
+
+#[test]
+fn la_fixup_differences_are_asserted_explicitly() {
+    // Deliberate differences, asserted here instead of being excluded
+    // silently: the fixups keep every CPU node of the board source and mark
+    // the ones past -smp as disabled, while the old machine's snapshot only
+    // has the CPUs it runs; /cpus/cpu-map exists only on the board and
+    // keeps one core per enabled CPU.
+    for smp in LA_SMP_CASES {
+        let board = la_board_tree(smp);
+        let snapshot = la_snapshot_tree(smp);
+        for i in 0..LA_CPUS {
+            let path = format!("/cpus/cpu@{i}");
+            let node = board.node_by_path(&path).expect("board cpu");
+            let core = format!("{LA_CPU_MAP}/cluster0/core{i}");
+            if i < smp {
+                assert!(board.property(node, "status").is_err(), "{path}");
+                assert!(snapshot.node_by_path(&path).is_some(), "{path}");
+                assert!(board.node_by_path(&core).is_some(), "{core}");
+            } else {
+                let status = board.get_str(node, "status").unwrap();
+                assert_eq!(status, "disabled", "{path}");
+                assert!(snapshot.node_by_path(&path).is_none(), "{path}");
+                assert!(board.node_by_path(&core).is_none(), "{core}");
+            }
+        }
+        assert!(board.node_by_path(LA_CPU_MAP).is_some());
+        assert!(snapshot.node_by_path(LA_CPU_MAP).is_none());
+    }
     assert_eq!(
-        node_paths(&la_board_tree()),
-        node_paths(&la_snapshot_tree())
+        la_disabled_cpus(1),
+        ["/cpus/cpu@1", "/cpus/cpu@2", "/cpus/cpu@3"]
     );
+    assert!(la_disabled_cpus(4).is_empty());
+}
+
+#[test]
+fn la_every_cpu_hangs_off_the_cpu_interrupt_controller() {
+    // The old machine has one /cpuic shared by all CPUs, so the board source
+    // keeps it at the root instead of repeating it under each CPU.
+    let board = la_source_tree();
+    let cpuic = board.node_by_path("/cpuic").expect("cpuic");
+    assert_eq!(
+        board.compatible(cpuic),
+        ["loongson,cpu-interrupt-controller"]
+    );
+    for i in 0..LA_CPUS {
+        let path = format!("/cpus/cpu@{i}");
+        let node = board.node_by_path(&path).expect("cpu");
+        assert_eq!(board.compatible(node), ["loongarch,la464"], "{path}");
+        assert_eq!(board.get_u32(node, "reg").unwrap(), i, "{path}");
+    }
 }
 
 #[test]
@@ -319,8 +455,8 @@ fn la_board_only_nodes_and_properties_are_asserted() {
     // comparisons below: /__symbols__ comes from labels (dtc -@), /aliases
     // lets `-serial` address the UART, machina,resizable marks the memory
     // node for `-m`. The snapshot has none of them.
-    let board = la_board_tree();
-    let snapshot = la_snapshot_tree();
+    let board = la_board_tree(1);
+    let snapshot = la_snapshot_tree(1);
     assert!(board.node_by_path("/__symbols__").is_some());
     assert!(snapshot.node_by_path("/__symbols__").is_none());
     assert!(board.node_by_path("/aliases").is_some());
@@ -341,8 +477,8 @@ fn la_board_only_nodes_and_properties_are_asserted() {
 fn la_rng_seed_is_excluded_explicitly() {
     // The snapshot holds the zeroed placeholder; the board source holds no
     // seed because the machine generates one per boot.
-    let board = la_board_tree();
-    let snapshot = la_snapshot_tree();
+    let board = la_board_tree(1);
+    let snapshot = la_snapshot_tree(1);
     let b = board.node_by_path("/chosen").expect("board chosen");
     let s = snapshot.node_by_path("/chosen").expect("snapshot chosen");
     assert!(board.property(b, LA_RNG_SEED).is_err());
@@ -351,64 +487,74 @@ fn la_rng_seed_is_excluded_explicitly() {
 
 #[test]
 fn la_every_node_matches_the_snapshot() {
-    let board = la_board_tree();
-    let snapshot = la_snapshot_tree();
+    for smp in LA_SMP_CASES {
+        let board = la_board_tree(smp);
+        let snapshot = la_snapshot_tree(smp);
 
-    for path in node_paths(&snapshot) {
-        let b = board.node_by_path(&path).expect("board node");
-        let s = snapshot.node_by_path(&path).expect("snapshot node");
+        for path in node_paths(&snapshot) {
+            let b = board.node_by_path(&path).expect("board node");
+            let s = snapshot.node_by_path(&path).expect("snapshot node");
 
-        assert_eq!(board.compatible(b), snapshot.compatible(s), "{path}");
-        assert_eq!(irqs(&board, b), irqs(&snapshot, s), "{path} interrupts");
-
-        let has_reg = snapshot.property(s, "reg").is_ok();
-        assert_eq!(board.property(b, "reg").is_ok(), has_reg, "{path}");
-        if has_reg && path.starts_with("/cpus/") {
+            assert_eq!(board.compatible(b), snapshot.compatible(s), "{path}");
             assert_eq!(
-                board.get_u32_list(b, "reg").unwrap(),
-                snapshot.get_u32_list(s, "reg").unwrap(),
-                "{path} reg"
+                irqs(&board, b),
+                irqs(&snapshot, s),
+                "{path} interrupts"
             );
-        } else if has_reg {
-            assert_eq!(
-                board.mmio_ranges(b).unwrap(),
-                snapshot.mmio_ranges(s).unwrap(),
-                "{path} reg"
-            );
+
+            let has_reg = snapshot.property(s, "reg").is_ok();
+            assert_eq!(board.property(b, "reg").is_ok(), has_reg, "{path}");
+            if has_reg && path.starts_with("/cpus/") {
+                assert_eq!(
+                    board.get_u32_list(b, "reg").unwrap(),
+                    snapshot.get_u32_list(s, "reg").unwrap(),
+                    "{path} reg"
+                );
+            } else if has_reg {
+                la_assert_reg_matches(&board, b, &snapshot, s, &path, smp);
+            }
         }
     }
 }
 
 #[test]
 fn la_every_property_matches_the_snapshot() {
-    let board = la_board_tree();
-    let snapshot = la_snapshot_tree();
+    for smp in LA_SMP_CASES {
+        let board = la_board_tree(smp);
+        let snapshot = la_snapshot_tree(smp);
 
-    for path in node_paths(&snapshot) {
-        let b = board.node_by_path(&path).expect("board node");
-        let s = snapshot.node_by_path(&path).expect("snapshot node");
+        for path in node_paths(&snapshot) {
+            let b = board.node_by_path(&path).expect("board node");
+            let s = snapshot.node_by_path(&path).expect("snapshot node");
 
-        let names = compared_names_without(&snapshot, s, &[LA_RNG_SEED]);
-        assert_eq!(
-            compared_names_without(&board, b, &[LA_RNG_SEED]),
-            names,
-            "{path} property set"
-        );
-
-        for name in &names {
-            if PHANDLE_VALUED.contains(&name.as_str()) {
-                assert_eq!(
-                    resolved(&board, b, name),
-                    resolved(&snapshot, s, name),
-                    "{path} {name} (phandles resolved to node paths)"
-                );
-                continue;
-            }
+            let names = compared_names_without(&snapshot, s, &[LA_RNG_SEED]);
             assert_eq!(
-                board.property(b, name).unwrap(),
-                snapshot.property(s, name).unwrap(),
-                "{path} {name}"
+                compared_names_without(&board, b, &[LA_RNG_SEED]),
+                names,
+                "{path} property set (smp {smp})"
             );
+
+            for name in &names {
+                if PHANDLE_VALUED.contains(&name.as_str()) {
+                    assert_eq!(
+                        resolved(&board, b, name),
+                        resolved(&snapshot, s, name),
+                        "{path} {name} (phandles resolved to node paths)"
+                    );
+                    continue;
+                }
+                if path == "/memory@0" && name == "reg" && smp > 1 {
+                    // Compared range by range, with the secondary boot
+                    // page split explained, in la_assert_reg_matches.
+                    la_assert_reg_matches(&board, b, &snapshot, s, &path, smp);
+                    continue;
+                }
+                assert_eq!(
+                    board.property(b, name).unwrap(),
+                    snapshot.property(s, name).unwrap(),
+                    "{path} {name} (smp {smp})"
+                );
+            }
         }
     }
 }
@@ -417,7 +563,7 @@ fn la_every_property_matches_the_snapshot() {
 fn la_interrupt_routing_resolves_to_the_same_controllers() {
     // Spot-check by value: the UART and the RTC hang off the PCH-PIC, the
     // PCH-PIC and the PCH-MSI off the EIOINTC, the EIOINTC off the CPU.
-    let board = la_board_tree();
+    let board = la_board_tree(LA_CPUS);
     let parent = |path: &str| {
         let node = board.node_by_path(path).unwrap();
         let cells = board.get_u32_list(node, "interrupt-parent").unwrap();

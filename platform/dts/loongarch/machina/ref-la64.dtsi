@@ -15,6 +15,45 @@
 			compatible = "loongarch,la464";
 			reg = <0>;
 		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <1>;
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <2>;
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <3>;
+		};
+
+		/* -smp N disables the CPUs past N and prunes their cores. */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+
+				core1 {
+					cpu = <&cpu1>;
+				};
+
+				core2 {
+					cpu = <&cpu2>;
+				};
+
+				core3 {
+					cpu = <&cpu3>;
+				};
+			};
+		};
 	};
 
 	cpuic: cpuic {
