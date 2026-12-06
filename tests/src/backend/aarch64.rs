@@ -805,3 +805,533 @@ fn test_lslv_lsrv_asrv_rorv() {
         0x9ac2_2c3e
     );
 }
+
+#[test]
+fn test_bitfield_raw() {
+    // ubfm x0, x1, #3, #10
+    assert_eq!(
+        word(|b| emitter::ubfm(b, true, regs::X0, regs::X1, 3, 10)),
+        0xd343_2820
+    );
+    // ubfm w0, w1, #3, #10
+    assert_eq!(
+        word(|b| emitter::ubfm(b, false, regs::X0, regs::X1, 3, 10)),
+        0x5303_2820
+    );
+    // ubfm x30, x1, #63, #62
+    assert_eq!(
+        word(|b| emitter::ubfm(b, true, regs::X30, regs::X1, 63, 62)),
+        0xd37f_f83e
+    );
+    // sbfm x0, x1, #3, #10
+    assert_eq!(
+        word(|b| emitter::sbfm(b, true, regs::X0, regs::X1, 3, 10)),
+        0x9343_2820
+    );
+    // sbfm w0, w1, #3, #10
+    assert_eq!(
+        word(|b| emitter::sbfm(b, false, regs::X0, regs::X1, 3, 10)),
+        0x1303_2820
+    );
+    // bfm x0, x1, #3, #10
+    assert_eq!(
+        word(|b| emitter::bfm(b, true, regs::X0, regs::X1, 3, 10)),
+        0xb343_2820
+    );
+    // bfm w0, w1, #3, #10
+    assert_eq!(
+        word(|b| emitter::bfm(b, false, regs::X0, regs::X1, 3, 10)),
+        0x3303_2820
+    );
+}
+
+#[test]
+fn test_ubfx_sbfx() {
+    // ubfx x0, x1, #0, #1
+    assert_eq!(
+        word(|b| emitter::ubfx(b, true, regs::X0, regs::X1, 0, 1)),
+        0xd340_0020
+    );
+    // ubfx x0, x1, #8, #16
+    assert_eq!(
+        word(|b| emitter::ubfx(b, true, regs::X0, regs::X1, 8, 16)),
+        0xd348_5c20
+    );
+    // ubfx x0, x1, #0, #64
+    assert_eq!(
+        word(|b| emitter::ubfx(b, true, regs::X0, regs::X1, 0, 64)),
+        0xd340_fc20
+    );
+    // ubfx x0, x1, #63, #1
+    assert_eq!(
+        word(|b| emitter::ubfx(b, true, regs::X0, regs::X1, 63, 1)),
+        0xd37f_fc20
+    );
+    // ubfx w0, w1, #0, #1
+    assert_eq!(
+        word(|b| emitter::ubfx(b, false, regs::X0, regs::X1, 0, 1)),
+        0x5300_0020
+    );
+    // ubfx w0, w1, #4, #12
+    assert_eq!(
+        word(|b| emitter::ubfx(b, false, regs::X0, regs::X1, 4, 12)),
+        0x5304_3c20
+    );
+    // ubfx w0, w1, #0, #32
+    assert_eq!(
+        word(|b| emitter::ubfx(b, false, regs::X0, regs::X1, 0, 32)),
+        0x5300_7c20
+    );
+    // ubfx w0, w1, #31, #1
+    assert_eq!(
+        word(|b| emitter::ubfx(b, false, regs::X0, regs::X1, 31, 1)),
+        0x531f_7c20
+    );
+    // sbfx x0, x1, #0, #1
+    assert_eq!(
+        word(|b| emitter::sbfx(b, true, regs::X0, regs::X1, 0, 1)),
+        0x9340_0020
+    );
+    // sbfx x0, x1, #8, #16
+    assert_eq!(
+        word(|b| emitter::sbfx(b, true, regs::X0, regs::X1, 8, 16)),
+        0x9348_5c20
+    );
+    // sbfx x0, x1, #0, #64
+    assert_eq!(
+        word(|b| emitter::sbfx(b, true, regs::X0, regs::X1, 0, 64)),
+        0x9340_fc20
+    );
+    // sbfx x0, x1, #63, #1
+    assert_eq!(
+        word(|b| emitter::sbfx(b, true, regs::X0, regs::X1, 63, 1)),
+        0x937f_fc20
+    );
+    // sbfx w0, w1, #0, #1
+    assert_eq!(
+        word(|b| emitter::sbfx(b, false, regs::X0, regs::X1, 0, 1)),
+        0x1300_0020
+    );
+    // sbfx w0, w1, #4, #12
+    assert_eq!(
+        word(|b| emitter::sbfx(b, false, regs::X0, regs::X1, 4, 12)),
+        0x1304_3c20
+    );
+    // sbfx w0, w1, #0, #32
+    assert_eq!(
+        word(|b| emitter::sbfx(b, false, regs::X0, regs::X1, 0, 32)),
+        0x1300_7c20
+    );
+    // sbfx w0, w1, #31, #1
+    assert_eq!(
+        word(|b| emitter::sbfx(b, false, regs::X0, regs::X1, 31, 1)),
+        0x131f_7c20
+    );
+}
+
+#[test]
+fn test_bfxil() {
+    // bfxil x0, x1, #0, #1
+    assert_eq!(
+        word(|b| emitter::bfxil(b, true, regs::X0, regs::X1, 0, 1)),
+        0xb340_0020
+    );
+    // bfxil x0, x1, #8, #16
+    assert_eq!(
+        word(|b| emitter::bfxil(b, true, regs::X0, regs::X1, 8, 16)),
+        0xb348_5c20
+    );
+    // bfxil x0, x1, #0, #64
+    assert_eq!(
+        word(|b| emitter::bfxil(b, true, regs::X0, regs::X1, 0, 64)),
+        0xb340_fc20
+    );
+    // bfxil x0, x1, #63, #1
+    assert_eq!(
+        word(|b| emitter::bfxil(b, true, regs::X0, regs::X1, 63, 1)),
+        0xb37f_fc20
+    );
+    // bfxil w0, w1, #0, #1
+    assert_eq!(
+        word(|b| emitter::bfxil(b, false, regs::X0, regs::X1, 0, 1)),
+        0x3300_0020
+    );
+    // bfxil w0, w1, #4, #12
+    assert_eq!(
+        word(|b| emitter::bfxil(b, false, regs::X0, regs::X1, 4, 12)),
+        0x3304_3c20
+    );
+    // bfxil w0, w1, #0, #32
+    assert_eq!(
+        word(|b| emitter::bfxil(b, false, regs::X0, regs::X1, 0, 32)),
+        0x3300_7c20
+    );
+    // bfxil w0, w1, #31, #1
+    assert_eq!(
+        word(|b| emitter::bfxil(b, false, regs::X0, regs::X1, 31, 1)),
+        0x331f_7c20
+    );
+}
+
+#[test]
+fn test_ubfiz_sbfiz_bfi() {
+    // ubfiz x0, x1, #0, #1
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, true, regs::X0, regs::X1, 0, 1)),
+        0xd340_0020
+    );
+    // ubfiz x0, x1, #8, #16
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, true, regs::X0, regs::X1, 8, 16)),
+        0xd378_3c20
+    );
+    // ubfiz x0, x1, #0, #64
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, true, regs::X0, regs::X1, 0, 64)),
+        0xd340_fc20
+    );
+    // ubfiz x0, x1, #63, #1
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, true, regs::X0, regs::X1, 63, 1)),
+        0xd341_0020
+    );
+    // ubfiz w0, w1, #0, #1
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, false, regs::X0, regs::X1, 0, 1)),
+        0x5300_0020
+    );
+    // ubfiz w0, w1, #4, #12
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, false, regs::X0, regs::X1, 4, 12)),
+        0x531c_2c20
+    );
+    // ubfiz w0, w1, #0, #32
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, false, regs::X0, regs::X1, 0, 32)),
+        0x5300_7c20
+    );
+    // ubfiz w0, w1, #31, #1
+    assert_eq!(
+        word(|b| emitter::ubfiz(b, false, regs::X0, regs::X1, 31, 1)),
+        0x5301_0020
+    );
+    // sbfiz x0, x1, #0, #1
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, true, regs::X0, regs::X1, 0, 1)),
+        0x9340_0020
+    );
+    // sbfiz x0, x1, #8, #16
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, true, regs::X0, regs::X1, 8, 16)),
+        0x9378_3c20
+    );
+    // sbfiz x0, x1, #0, #64
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, true, regs::X0, regs::X1, 0, 64)),
+        0x9340_fc20
+    );
+    // sbfiz x0, x1, #63, #1
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, true, regs::X0, regs::X1, 63, 1)),
+        0x9341_0020
+    );
+    // sbfiz w0, w1, #0, #1
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, false, regs::X0, regs::X1, 0, 1)),
+        0x1300_0020
+    );
+    // sbfiz w0, w1, #4, #12
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, false, regs::X0, regs::X1, 4, 12)),
+        0x131c_2c20
+    );
+    // sbfiz w0, w1, #0, #32
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, false, regs::X0, regs::X1, 0, 32)),
+        0x1300_7c20
+    );
+    // sbfiz w0, w1, #31, #1
+    assert_eq!(
+        word(|b| emitter::sbfiz(b, false, regs::X0, regs::X1, 31, 1)),
+        0x1301_0020
+    );
+    // bfi x0, x1, #0, #1
+    assert_eq!(
+        word(|b| emitter::bfi(b, true, regs::X0, regs::X1, 0, 1)),
+        0xb340_0020
+    );
+    // bfi x0, x1, #8, #16
+    assert_eq!(
+        word(|b| emitter::bfi(b, true, regs::X0, regs::X1, 8, 16)),
+        0xb378_3c20
+    );
+    // bfi x0, x1, #0, #64
+    assert_eq!(
+        word(|b| emitter::bfi(b, true, regs::X0, regs::X1, 0, 64)),
+        0xb340_fc20
+    );
+    // bfi x0, x1, #63, #1
+    assert_eq!(
+        word(|b| emitter::bfi(b, true, regs::X0, regs::X1, 63, 1)),
+        0xb341_0020
+    );
+    // bfi w0, w1, #0, #1
+    assert_eq!(
+        word(|b| emitter::bfi(b, false, regs::X0, regs::X1, 0, 1)),
+        0x3300_0020
+    );
+    // bfi w0, w1, #4, #12
+    assert_eq!(
+        word(|b| emitter::bfi(b, false, regs::X0, regs::X1, 4, 12)),
+        0x331c_2c20
+    );
+    // bfi w0, w1, #0, #32
+    assert_eq!(
+        word(|b| emitter::bfi(b, false, regs::X0, regs::X1, 0, 32)),
+        0x3300_7c20
+    );
+    // bfi w0, w1, #31, #1
+    assert_eq!(
+        word(|b| emitter::bfi(b, false, regs::X0, regs::X1, 31, 1)),
+        0x3301_0020
+    );
+}
+
+#[test]
+fn test_shift_imm() {
+    // lsl x0, x1, #0
+    assert_eq!(
+        word(|b| emitter::lsl_imm(b, true, regs::X0, regs::X1, 0)),
+        0xd340_fc20
+    );
+    // lsl x0, x1, #1
+    assert_eq!(
+        word(|b| emitter::lsl_imm(b, true, regs::X0, regs::X1, 1)),
+        0xd37f_f820
+    );
+    // lsl x0, x1, #63
+    assert_eq!(
+        word(|b| emitter::lsl_imm(b, true, regs::X0, regs::X1, 63)),
+        0xd341_0020
+    );
+    // lsl w0, w1, #0
+    assert_eq!(
+        word(|b| emitter::lsl_imm(b, false, regs::X0, regs::X1, 0)),
+        0x5300_7c20
+    );
+    // lsl w0, w1, #1
+    assert_eq!(
+        word(|b| emitter::lsl_imm(b, false, regs::X0, regs::X1, 1)),
+        0x531f_7820
+    );
+    // lsl w0, w1, #31
+    assert_eq!(
+        word(|b| emitter::lsl_imm(b, false, regs::X0, regs::X1, 31)),
+        0x5301_0020
+    );
+    // lsr x0, x1, #0
+    assert_eq!(
+        word(|b| emitter::lsr_imm(b, true, regs::X0, regs::X1, 0)),
+        0xd340_fc20
+    );
+    // lsr x0, x1, #1
+    assert_eq!(
+        word(|b| emitter::lsr_imm(b, true, regs::X0, regs::X1, 1)),
+        0xd341_fc20
+    );
+    // lsr x0, x1, #63
+    assert_eq!(
+        word(|b| emitter::lsr_imm(b, true, regs::X0, regs::X1, 63)),
+        0xd37f_fc20
+    );
+    // lsr w0, w1, #0
+    assert_eq!(
+        word(|b| emitter::lsr_imm(b, false, regs::X0, regs::X1, 0)),
+        0x5300_7c20
+    );
+    // lsr w0, w1, #1
+    assert_eq!(
+        word(|b| emitter::lsr_imm(b, false, regs::X0, regs::X1, 1)),
+        0x5301_7c20
+    );
+    // lsr w0, w1, #31
+    assert_eq!(
+        word(|b| emitter::lsr_imm(b, false, regs::X0, regs::X1, 31)),
+        0x531f_7c20
+    );
+    // asr x0, x1, #0
+    assert_eq!(
+        word(|b| emitter::asr_imm(b, true, regs::X0, regs::X1, 0)),
+        0x9340_fc20
+    );
+    // asr x0, x1, #1
+    assert_eq!(
+        word(|b| emitter::asr_imm(b, true, regs::X0, regs::X1, 1)),
+        0x9341_fc20
+    );
+    // asr x0, x1, #63
+    assert_eq!(
+        word(|b| emitter::asr_imm(b, true, regs::X0, regs::X1, 63)),
+        0x937f_fc20
+    );
+    // asr w0, w1, #0
+    assert_eq!(
+        word(|b| emitter::asr_imm(b, false, regs::X0, regs::X1, 0)),
+        0x1300_7c20
+    );
+    // asr w0, w1, #1
+    assert_eq!(
+        word(|b| emitter::asr_imm(b, false, regs::X0, regs::X1, 1)),
+        0x1301_7c20
+    );
+    // asr w0, w1, #31
+    assert_eq!(
+        word(|b| emitter::asr_imm(b, false, regs::X0, regs::X1, 31)),
+        0x131f_7c20
+    );
+}
+
+#[test]
+fn test_extr_ror_imm() {
+    // extr x0, x1, x2, #0
+    assert_eq!(
+        word(|b| emitter::extr(b, true, regs::X0, regs::X1, regs::X2, 0)),
+        0x93c2_0020
+    );
+    // extr x0, x1, x2, #63
+    assert_eq!(
+        word(|b| emitter::extr(b, true, regs::X0, regs::X1, regs::X2, 63)),
+        0x93c2_fc20
+    );
+    // extr x30, x1, x2, #32
+    assert_eq!(
+        word(|b| emitter::extr(b, true, regs::X30, regs::X1, regs::X2, 32)),
+        0x93c2_803e
+    );
+    // extr w0, w1, w2, #0
+    assert_eq!(
+        word(|b| emitter::extr(b, false, regs::X0, regs::X1, regs::X2, 0)),
+        0x1382_0020
+    );
+    // extr w0, w1, w2, #31
+    assert_eq!(
+        word(|b| emitter::extr(b, false, regs::X0, regs::X1, regs::X2, 31)),
+        0x1382_7c20
+    );
+    // ror x0, x1, #0
+    assert_eq!(
+        word(|b| emitter::ror_imm(b, true, regs::X0, regs::X1, 0)),
+        0x93c1_0020
+    );
+    // ror x0, x1, #1
+    assert_eq!(
+        word(|b| emitter::ror_imm(b, true, regs::X0, regs::X1, 1)),
+        0x93c1_0420
+    );
+    // ror x0, x1, #63
+    assert_eq!(
+        word(|b| emitter::ror_imm(b, true, regs::X0, regs::X1, 63)),
+        0x93c1_fc20
+    );
+    // ror w0, w1, #0
+    assert_eq!(
+        word(|b| emitter::ror_imm(b, false, regs::X0, regs::X1, 0)),
+        0x1381_0020
+    );
+    // ror w0, w1, #1
+    assert_eq!(
+        word(|b| emitter::ror_imm(b, false, regs::X0, regs::X1, 1)),
+        0x1381_0420
+    );
+    // ror w0, w1, #31
+    assert_eq!(
+        word(|b| emitter::ror_imm(b, false, regs::X0, regs::X1, 31)),
+        0x1381_7c20
+    );
+}
+
+#[test]
+fn test_clz_rbit_rev() {
+    // clz x0, x1
+    assert_eq!(
+        word(|b| emitter::clz(b, true, regs::X0, regs::X1)),
+        0xdac0_1020
+    );
+    // clz w0, w1
+    assert_eq!(
+        word(|b| emitter::clz(b, false, regs::X0, regs::X1)),
+        0x5ac0_1020
+    );
+    // clz x30, x1
+    assert_eq!(
+        word(|b| emitter::clz(b, true, regs::X30, regs::X1)),
+        0xdac0_103e
+    );
+    // rbit x0, x1
+    assert_eq!(
+        word(|b| emitter::rbit(b, true, regs::X0, regs::X1)),
+        0xdac0_0020
+    );
+    // rbit w0, w1
+    assert_eq!(
+        word(|b| emitter::rbit(b, false, regs::X0, regs::X1)),
+        0x5ac0_0020
+    );
+    // rev16 x0, x1
+    assert_eq!(
+        word(|b| emitter::rev16(b, true, regs::X0, regs::X1)),
+        0xdac0_0420
+    );
+    // rev16 w0, w1
+    assert_eq!(
+        word(|b| emitter::rev16(b, false, regs::X0, regs::X1)),
+        0x5ac0_0420
+    );
+    // rev32 x0, x1
+    assert_eq!(word(|b| emitter::rev32(b, regs::X0, regs::X1)), 0xdac0_0820);
+    // rev32 x30, x1
+    assert_eq!(
+        word(|b| emitter::rev32(b, regs::X30, regs::X1)),
+        0xdac0_083e
+    );
+    // rev x0, x1
+    assert_eq!(
+        word(|b| emitter::rev(b, true, regs::X0, regs::X1)),
+        0xdac0_0c20
+    );
+    // rev w0, w1
+    assert_eq!(
+        word(|b| emitter::rev(b, false, regs::X0, regs::X1)),
+        0x5ac0_0820
+    );
+}
+
+#[test]
+fn test_sxt_uxt() {
+    // sxtb x0, w1
+    assert_eq!(
+        word(|b| emitter::sxtb(b, true, regs::X0, regs::X1)),
+        0x9340_1c20
+    );
+    // sxtb w0, w1
+    assert_eq!(
+        word(|b| emitter::sxtb(b, false, regs::X0, regs::X1)),
+        0x1300_1c20
+    );
+    // sxth x0, w1
+    assert_eq!(
+        word(|b| emitter::sxth(b, true, regs::X0, regs::X1)),
+        0x9340_3c20
+    );
+    // sxth w0, w1
+    assert_eq!(
+        word(|b| emitter::sxth(b, false, regs::X0, regs::X1)),
+        0x1300_3c20
+    );
+    // sxtw x0, w1
+    assert_eq!(word(|b| emitter::sxtw(b, regs::X0, regs::X1)), 0x9340_7c20);
+    // uxtb w0, w1
+    assert_eq!(word(|b| emitter::uxtb(b, regs::X0, regs::X1)), 0x5300_1c20);
+    // uxth w0, w1
+    assert_eq!(word(|b| emitter::uxth(b, regs::X0, regs::X1)), 0x5300_3c20);
+}

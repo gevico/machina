@@ -694,3 +694,277 @@ pub fn asrv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
 pub fn rorv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
     buf.emit_u32(data_proc_2src_word(sf, 11, rd, rn, rm));
 }
+
+/// Register width in bits selected by `sf`.
+fn reg_bits(sf: bool) -> u32 {
+    if sf {
+        64
+    } else {
+        32
+    }
+}
+
+/// Bitfield family: SBFM/BFM/UBFM, raw `immr`/`imms` form.
+fn bitfield_word(
+    sf: bool,
+    opc: u32,
+    rd: u8,
+    rn: u8,
+    immr: u32,
+    imms: u32,
+) -> u32 {
+    let size = reg_bits(sf);
+    debug_assert!(immr < size && imms < size);
+    let mut word = 0x1300_0000u32 | (opc << 29);
+    if sf {
+        word |= (1 << 31) | (1 << 22);
+    }
+    word |= immr << 16;
+    word |= imms << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// UBFM `rd, rn, #immr, #imms`: raw unsigned bitfield move.
+pub fn ubfm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    immr: u32,
+    imms: u32,
+) {
+    buf.emit_u32(bitfield_word(sf, 2, rd, rn, immr, imms));
+}
+
+/// SBFM `rd, rn, #immr, #imms`: raw signed bitfield move.
+pub fn sbfm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    immr: u32,
+    imms: u32,
+) {
+    buf.emit_u32(bitfield_word(sf, 0, rd, rn, immr, imms));
+}
+
+/// BFM `rd, rn, #immr, #imms`: raw bitfield move (no extension).
+pub fn bfm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    immr: u32,
+    imms: u32,
+) {
+    buf.emit_u32(bitfield_word(sf, 1, rd, rn, immr, imms));
+}
+
+/// UBFX `rd, rn, #lsb, #width`: extract a bitfield and zero-extend.
+pub fn ubfx(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    lsb: u32,
+    width: u32,
+) {
+    let size = reg_bits(sf);
+    debug_assert!(width >= 1 && lsb < size && lsb + width <= size);
+    ubfm(buf, sf, rd, rn, lsb, lsb + width - 1);
+}
+
+/// SBFX `rd, rn, #lsb, #width`: extract a bitfield and sign-extend.
+pub fn sbfx(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    lsb: u32,
+    width: u32,
+) {
+    let size = reg_bits(sf);
+    debug_assert!(width >= 1 && lsb < size && lsb + width <= size);
+    sbfm(buf, sf, rd, rn, lsb, lsb + width - 1);
+}
+
+/// BFXIL `rd, rn, #lsb, #width`: extract a bitfield into the low
+/// bits of `rd`, leaving the remaining bits of `rd` unchanged.
+pub fn bfxil(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    lsb: u32,
+    width: u32,
+) {
+    let size = reg_bits(sf);
+    debug_assert!(width >= 1 && lsb < size && lsb + width <= size);
+    bfm(buf, sf, rd, rn, lsb, lsb + width - 1);
+}
+
+/// UBFIZ `rd, rn, #lsb, #width`: zero-extend a field of `rn` and
+/// place it at bit `lsb` of `rd`, zeroing the rest of `rd`.
+pub fn ubfiz(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    lsb: u32,
+    width: u32,
+) {
+    let size = reg_bits(sf);
+    debug_assert!(width >= 1 && lsb < size && lsb + width <= size);
+    ubfm(buf, sf, rd, rn, (size - lsb) % size, width - 1);
+}
+
+/// SBFIZ `rd, rn, #lsb, #width`: sign-extend a field of `rn` and
+/// place it at bit `lsb` of `rd`, zeroing the rest of `rd`.
+pub fn sbfiz(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    lsb: u32,
+    width: u32,
+) {
+    let size = reg_bits(sf);
+    debug_assert!(width >= 1 && lsb < size && lsb + width <= size);
+    sbfm(buf, sf, rd, rn, (size - lsb) % size, width - 1);
+}
+
+/// BFI `rd, rn, #lsb, #width`: insert a field of `rn` at bit `lsb`
+/// of `rd`, leaving the remaining bits of `rd` unchanged.
+pub fn bfi(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    lsb: u32,
+    width: u32,
+) {
+    let size = reg_bits(sf);
+    debug_assert!(width >= 1 && lsb < size && lsb + width <= size);
+    bfm(buf, sf, rd, rn, (size - lsb) % size, width - 1);
+}
+
+/// LSL (immediate) `rd, rn, #shift`: UBFM alias.
+pub fn lsl_imm(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, shift: u32) {
+    let size = reg_bits(sf);
+    debug_assert!(shift < size);
+    ubfm(buf, sf, rd, rn, (size - shift) % size, size - 1 - shift);
+}
+
+/// LSR (immediate) `rd, rn, #shift`: UBFM alias.
+pub fn lsr_imm(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, shift: u32) {
+    let size = reg_bits(sf);
+    debug_assert!(shift < size);
+    ubfm(buf, sf, rd, rn, shift, size - 1);
+}
+
+/// ASR (immediate) `rd, rn, #shift`: SBFM alias.
+pub fn asr_imm(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, shift: u32) {
+    let size = reg_bits(sf);
+    debug_assert!(shift < size);
+    sbfm(buf, sf, rd, rn, shift, size - 1);
+}
+
+/// EXTR family: `rd = concat(rn, rm)[shift + size - 1 : shift]`.
+fn extr_word(sf: bool, rd: u8, rn: u8, rm: u8, shift: u32) -> u32 {
+    let size = reg_bits(sf);
+    debug_assert!(shift < size);
+    let mut word = 0x1380_0000u32;
+    if sf {
+        word |= (1 << 31) | (1 << 22);
+    }
+    word |= u32::from(rm) << 16;
+    word |= shift << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// EXTR `rd, rn, rm, #shift`: extract a register pair.
+pub fn extr(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    shift: u32,
+) {
+    buf.emit_u32(extr_word(sf, rd, rn, rm, shift));
+}
+
+/// ROR (immediate) `rd, rn, #shift`: EXTR with `rn` repeated as
+/// `rm`.
+pub fn ror_imm(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, shift: u32) {
+    buf.emit_u32(extr_word(sf, rd, rn, rn, shift));
+}
+
+/// Data-processing (1 source) family: RBIT/REV16/REV32/REV64/CLZ.
+fn data_proc_1src_word(sf: bool, opcode: u32, rd: u8, rn: u8) -> u32 {
+    let mut word = 0x5ac0_0000u32 | (opcode << 10);
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// CLZ `rd, rn`: count leading zero bits.
+pub fn clz(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8) {
+    buf.emit_u32(data_proc_1src_word(sf, 4, rd, rn));
+}
+
+/// RBIT `rd, rn`: reverse the bit order of `rn`.
+pub fn rbit(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8) {
+    buf.emit_u32(data_proc_1src_word(sf, 0, rd, rn));
+}
+
+/// REV16 `rd, rn`: reverse the byte order within each halfword.
+pub fn rev16(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8) {
+    buf.emit_u32(data_proc_1src_word(sf, 1, rd, rn));
+}
+
+/// REV32 `rd, rn` (64-bit only): reverse the byte order within
+/// each word of a doubleword.
+pub fn rev32(buf: &mut CodeBuffer, rd: u8, rn: u8) {
+    buf.emit_u32(data_proc_1src_word(true, 2, rd, rn));
+}
+
+/// REV `rd, rn`: reverse the byte order of the whole register
+/// (REV32 encoding for 32-bit, REV64 encoding for 64-bit).
+pub fn rev(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8) {
+    let opcode = if sf { 3 } else { 2 };
+    buf.emit_u32(data_proc_1src_word(sf, opcode, rd, rn));
+}
+
+/// SXTB `rd, rn`: sign-extend bits [7:0], SBFM alias.
+pub fn sxtb(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8) {
+    sbfm(buf, sf, rd, rn, 0, 7);
+}
+
+/// SXTH `rd, rn`: sign-extend bits [15:0], SBFM alias.
+pub fn sxth(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8) {
+    sbfm(buf, sf, rd, rn, 0, 15);
+}
+
+/// SXTW `xd, wn`: sign-extend bits [31:0] into a 64-bit `xd`,
+/// SBFM alias.
+pub fn sxtw(buf: &mut CodeBuffer, rd: u8, rn: u8) {
+    sbfm(buf, true, rd, rn, 0, 31);
+}
+
+/// UXTB `wd, wn`: zero-extend bits [7:0], UBFM alias.
+pub fn uxtb(buf: &mut CodeBuffer, rd: u8, rn: u8) {
+    ubfm(buf, false, rd, rn, 0, 7);
+}
+
+/// UXTH `wd, wn`: zero-extend bits [15:0], UBFM alias.
+pub fn uxth(buf: &mut CodeBuffer, rd: u8, rn: u8) {
+    ubfm(buf, false, rd, rn, 0, 15);
+}
