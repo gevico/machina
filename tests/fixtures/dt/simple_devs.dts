@@ -28,5 +28,11 @@
             compatible = "sifive,test0";
             reg = <0x2000 0x1000>;
         };
+
+        fw_cfg@3000 {
+            compatible = "qemu,fw-cfg-mmio";
+            dma-coherent;
+            reg = <0x3000 0x18>;
+        };
     };
 };

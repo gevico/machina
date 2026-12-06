@@ -9,6 +9,7 @@ use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
 use machina_hw_core::dt::{DriverRegistry, DtBuild};
+use machina_hw_firmware::keys;
 use machina_hw_riscv::dt::SifiveTestDt;
 use machina_hw_riscv::sifive_test::ShutdownReason;
 use machina_memory::address_space::AddressSpace;
@@ -21,6 +22,8 @@ const PLIC_BASE: u64 = 0x1000_c000;
 const PLIC_PENDING: u64 = 0x1000;
 const RTC_BASE: u64 = 0x1000_1000;
 const FINISHER_BASE: u64 = 0x1000_2000;
+const FW_CFG_BASE: u64 = 0x1000_3000;
+const FW_CFG_SELECTOR: u64 = 0x08;
 const RTC_TIME_LOW: u64 = 0x00;
 const RTC_TIME_HIGH: u64 = 0x04;
 const RTC_ALARM_LOW: u64 = 0x08;
@@ -49,6 +52,9 @@ fn registry() -> DriverRegistry {
     registry
         .add(machina_hw_riscv::dt::dt_drivers())
         .expect("register riscv drivers");
+    registry
+        .add(machina_hw_firmware::dt::dt_drivers())
+        .expect("register fw-cfg driver");
     registry
 }
 
@@ -163,5 +169,31 @@ fn finisher_writes_request_shutdown_and_reset() {
 
         aspace.write(base, 4, 0x002b_3333);
         assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Fail(0x2b)));
+    });
+}
+
+#[test]
+fn fw_cfg_is_mapped_at_the_translated_address() {
+    with_machine(|sysbus, _aspace, _build| {
+        assert!(sysbus.mappings().contains(&SysBusMapping {
+            owner: String::from("fw_cfg@3000"),
+            name: String::from("fw_cfg@3000"),
+            base: GPA::new(FW_CFG_BASE),
+            size: 0x18,
+        }));
+    });
+}
+
+#[test]
+fn fw_cfg_signature_reads_qemu() {
+    with_machine(|_sysbus, aspace, _build| {
+        // Same check as the hand-built reference machine: the signature
+        // item reads back "QEMU" through the data register.
+        aspace.write(
+            GPA::new(FW_CFG_BASE + FW_CFG_SELECTOR),
+            2,
+            u64::from(keys::SIGNATURE),
+        );
+        assert_eq!(aspace.read(GPA::new(FW_CFG_BASE), 4), 0x5145_4d55);
     });
 }
