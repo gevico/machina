@@ -1,7 +1,5 @@
 use std::sync::atomic::Ordering;
 
-use crate::plat::{self, JmpBuf};
-
 use super::{ExecEnv, PerCpuState, SharedState, MIN_CODE_BUF_REMAINING};
 use crate::cpu::{ArchExitAction, GuestCpu};
 use crate::ir::context::Context;
@@ -63,22 +61,7 @@ where
 {
     let mut next_tb_hint: Option<usize> = None;
 
-    // Set up setjmp context for helper longjmp.
-    // Helpers call longjmp(jmp_env, 1) when they need
-    // to abort TB execution (e.g. illegal CSR access).
-    let mut jmp_env: JmpBuf = std::mem::zeroed();
-    let jmp_ptr = &mut jmp_env as *mut JmpBuf;
-    cpu.set_jmp_env(jmp_ptr as u64);
-
     'dispatch: loop {
-        if plat::do_setjmp(jmp_ptr) != 0 {
-            if per_cpu.atomic_lock_held {
-                per_cpu.atomic_lock_held = false;
-                shared.atomic_lock.force_unlock();
-            }
-            // Helper raised an exception via longjmp.
-            next_tb_hint = None;
-        }
         per_cpu.stats.loop_iters += 1;
 
         let stepping = cpu.gdb_single_step();
@@ -170,12 +153,8 @@ where
         }
 
         let raw_exit = if shared.tb_store.get(tb_idx).contains_atomic {
-            let atomic_guard = shared.atomic_lock.lock();
-            per_cpu.atomic_lock_held = true;
-            let raw_exit = cpu_tb_exec(shared, cpu, tb_idx);
-            per_cpu.atomic_lock_held = false;
-            drop(atomic_guard);
-            raw_exit
+            let _atomic_guard = shared.atomic_lock.lock();
+            cpu_tb_exec(shared, cpu, tb_idx)
         } else {
             cpu_tb_exec(shared, cpu, tb_idx)
         };

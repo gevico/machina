@@ -136,8 +136,6 @@ impl<B: HostCodeGen> SharedState<B> {
 
 /// Spin lock used only to serialize translated atomic TB execution.
 ///
-/// It can be force-unlocked after helper longjmp because Rust destructors are
-/// skipped by that control transfer.
 pub struct AtomicTbLock {
     locked: AtomicBool,
 }
@@ -197,7 +195,6 @@ impl Drop for AtomicTbLockGuard<'_> {
 pub struct PerCpuState {
     pub jump_cache: JumpCache,
     pub stats: ExecStats,
-    pub atomic_lock_held: bool,
 }
 
 impl PerCpuState {
@@ -205,7 +202,6 @@ impl PerCpuState {
         Self {
             jump_cache: JumpCache::new(),
             stats: ExecStats::default(),
-            atomic_lock_held: false,
         }
     }
 }
@@ -256,7 +252,6 @@ impl<B: HostCodeGen> ExecEnv<B> {
             per_cpu: PerCpuState {
                 jump_cache: JumpCache::new(),
                 stats: ExecStats::default(),
-                atomic_lock_held: false,
             },
         }
     }

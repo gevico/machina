@@ -256,22 +256,12 @@ fn skip_mrom<B: HostCodeGen>(
     per_cpu: &mut machina_accel::exec::PerCpuState,
     cpu: &mut FullSystemCpu,
 ) {
-    // Set up setjmp for JIT helpers; reuse the platform-aware
-    // buffer and entry point from machina_accel::plat.
-    let mut jmp_env: machina_accel::plat::JmpBuf =
-        unsafe { std::mem::zeroed() };
-    let jmp_ptr = &mut jmp_env as *mut machina_accel::plat::JmpBuf;
-    cpu.set_jmp_env(jmp_ptr as u64);
-
     for _ in 0..10000 {
         if cpu.get_pc() >= machina_hw_riscv::ref_machine::RAM_BASE {
             return;
         }
         if cpu.pending_interrupt() {
             cpu.handle_interrupt();
-        }
-        if unsafe { machina_accel::plat::do_setjmp(jmp_ptr) } != 0 {
-            continue;
         }
         if !exec_one_insn(shared, per_cpu, cpu) {
             eprintln!("difftest: MROM exec failed at {:#x}", cpu.get_pc());
@@ -334,14 +324,6 @@ fn difftest_loop<B: HostCodeGen>(
     // Larger stride = faster but less precise divergence.
     let stride: u64 = 1;
 
-    // Set up setjmp context (needed for JIT helpers); reuse
-    // the platform-aware buffer and entry point from
-    // machina_accel::plat.
-    let mut jmp_env: machina_accel::plat::JmpBuf =
-        unsafe { std::mem::zeroed() };
-    let jmp_ptr = &mut jmp_env as *mut machina_accel::plat::JmpBuf;
-    cpu.set_jmp_env(jmp_ptr as u64);
-
     // Count of non-deterministic CSR resyncs.
     let mut resync_count: u64 = 0;
 
@@ -366,9 +348,6 @@ fn difftest_loop<B: HostCodeGen>(
 
             if cpu.pending_interrupt() {
                 cpu.handle_interrupt();
-            }
-            if unsafe { machina_accel::plat::do_setjmp(jmp_ptr) } != 0 {
-                // longjmp from helper.
             }
             if !exec_one_insn(shared, per_cpu, cpu) {
                 return DifftestResult::Error(format!(

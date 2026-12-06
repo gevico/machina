@@ -66,10 +66,6 @@ pub trait GuestCpu {
         true
     }
 
-    /// Set the jmp_env pointer for longjmp from helpers.
-    fn set_jmp_env(&mut self, _ptr: u64) {}
-    /// Clear the jmp_env pointer.
-    fn clear_jmp_env(&mut self) {}
     fn tlb_flush(&mut self) {}
     fn tlb_flush_page(&mut self, _vpn: u64) {}
 
