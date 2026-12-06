@@ -1,0 +1,12 @@
+&uart0 {
+    status = "disabled";
+};
+
+/ {
+    soc {
+        extra-device@e000 {
+            compatible = "machina,extra";
+            reg = <0xe000 0x10>;
+        };
+    };
+};

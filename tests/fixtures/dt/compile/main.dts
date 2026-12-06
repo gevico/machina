@@ -1,0 +1,13 @@
+/dts-v1/;
+
+#include "board.dtsi"
+
+/ {
+    soc {
+        uart0: serial@9000 {
+            compatible = "ns16550a";
+            reg = <0x9000 0x100>;
+            freq = <FREQ>;
+        };
+    };
+};
