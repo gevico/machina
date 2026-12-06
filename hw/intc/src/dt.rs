@@ -51,6 +51,7 @@ static BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 /// Highest source id of the PLIC specification, which has 10-bit ids.
@@ -232,6 +233,7 @@ static CLINT_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 /// Machine software interrupt cell of a hart controller.

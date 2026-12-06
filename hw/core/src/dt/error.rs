@@ -34,6 +34,11 @@ pub enum DtError {
         /// The compatible string that could not be claimed again.
         compatible: String,
     },
+    /// A `device_type` value is already claimed by another driver.
+    DuplicateDeviceType {
+        /// The `device_type` value that could not be claimed again.
+        device_type: String,
+    },
     /// No driver matches any of the node's compatible strings.
     NoDriver {
         /// Path of the unmatched node.
@@ -88,6 +93,9 @@ impl fmt::Display for DtError {
             }
             Self::DuplicateCompatible { compatible } => {
                 write!(f, "compatible '{compatible}' is already claimed")
+            }
+            Self::DuplicateDeviceType { device_type } => {
+                write!(f, "device_type '{device_type}' is already claimed")
             }
             Self::NoDriver { node, compatible } => {
                 write!(f, "{node}: no driver for compatible {compatible:?}")

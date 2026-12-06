@@ -22,6 +22,7 @@ static SRAM_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 static ROM_BINDING: DtBinding = DtBinding {
@@ -36,6 +37,7 @@ static ROM_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 /// How the guest may access a memory node.

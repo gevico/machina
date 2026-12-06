@@ -51,6 +51,7 @@ static CTRL_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 static DEV_BINDING: DtBinding = DtBinding {
@@ -60,6 +61,7 @@ static DEV_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 struct CtrlDriver {

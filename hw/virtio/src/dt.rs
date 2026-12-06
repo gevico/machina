@@ -47,6 +47,7 @@ static BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 struct VirtioMmioDriver;

@@ -19,20 +19,24 @@ impl DriverRegistry {
         }
     }
 
-    /// Adds drivers, claiming every compatible string exactly once.
+    /// Adds drivers, claiming every compatible string and every
+    /// `device_type` value exactly once.
     ///
     /// # Errors
     ///
     /// Returns [`DtError::DuplicateCompatible`] when a compatible
     /// string is already claimed by a registered driver or appears
-    /// again within `drivers`.
+    /// again within `drivers`, and [`DtError::DuplicateDeviceType`]
+    /// likewise for a `device_type` value.
     pub fn add(
         &mut self,
         drivers: &[&'static dyn DtDriver],
     ) -> Result<(), DtError> {
         let mut fresh: Vec<&str> = Vec::new();
+        let mut fresh_types: Vec<&str> = Vec::new();
         for driver in drivers {
-            for compatible in driver.binding().compatible {
+            let binding = driver.binding();
+            for compatible in binding.compatible {
                 if self.is_claimed(compatible) || fresh.contains(compatible) {
                     return Err(DtError::DuplicateCompatible {
                         compatible: (*compatible).to_string(),
@@ -40,13 +44,29 @@ impl DriverRegistry {
                 }
                 fresh.push(compatible);
             }
+            if let Some(device_type) = binding.device_type {
+                if self.is_type_claimed(device_type)
+                    || fresh_types.contains(&device_type)
+                {
+                    return Err(DtError::DuplicateDeviceType {
+                        device_type: device_type.to_string(),
+                    });
+                }
+                fresh_types.push(device_type);
+            }
         }
         self.drivers.extend_from_slice(drivers);
         Ok(())
     }
 
-    /// Returns the driver matching the node's first claimed compatible
-    /// string, if any.
+    /// Returns the driver bound to a node, if any.
+    ///
+    /// The node's compatible strings are tried first, in the order the
+    /// node lists them, so the most specific claimed string wins. Only
+    /// when none is claimed is the node's `device_type` tried. A driver
+    /// matching by compatible therefore always beats a driver matching
+    /// by `device_type` for the same node, whatever the registration
+    /// order.
     #[must_use]
     pub fn find(
         &self,
@@ -60,16 +80,26 @@ impl DriverRegistry {
                 }
             }
         }
-        None
+        let device_type = tree.get_str(node, "device_type").ok()?;
+        self.drivers
+            .iter()
+            .find(|driver| driver.binding().device_type == Some(device_type))
+            .copied()
     }
 
-    /// Returns every registered binding sorted by first compatible.
+    /// Returns every registered binding sorted by first compatible,
+    /// or by `device_type` for a binding without compatible strings.
     #[must_use]
     pub fn bindings(&self) -> Vec<&'static DtBinding> {
         let mut bindings: Vec<&'static DtBinding> =
             self.drivers.iter().map(|driver| driver.binding()).collect();
         bindings.sort_by_key(|binding| {
-            binding.compatible.first().copied().unwrap_or("")
+            binding
+                .compatible
+                .first()
+                .copied()
+                .or(binding.device_type)
+                .unwrap_or("")
         });
         bindings
     }
@@ -78,6 +108,12 @@ impl DriverRegistry {
         self.drivers
             .iter()
             .any(|driver| driver.binding().compatible.contains(&compatible))
+    }
+
+    fn is_type_claimed(&self, device_type: &str) -> bool {
+        self.drivers
+            .iter()
+            .any(|driver| driver.binding().device_type == Some(device_type))
     }
 }
 
