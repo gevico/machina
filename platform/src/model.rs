@@ -36,12 +36,30 @@ pub struct SocVariant {
 /// Machina-specific extension table of `board.yml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Machina {
-    /// Rule used to resolve the `-smp` selection.
+    /// Rule used to resolve the `-smp` selection. A board without the
+    /// table keeps the first N CPUs of the tree in devicetree order.
     #[serde(default)]
-    pub smp: Option<String>,
+    pub smp: Option<SmpRule>,
     /// Alternative names accepted for the board.
     #[serde(default)]
     pub aliases: Vec<String>,
+}
+
+/// The `machina.smp` table: which CPUs `-smp N` scales.
+///
+/// Without `cluster`, `-smp N` keeps the first N CPUs in devicetree order
+/// across all clusters enabled. With `cluster`, it keeps the first N CPUs
+/// of that `cpu-map` cluster enabled and leaves every other cluster as the
+/// tree has it. `max` caps N below what the tree describes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmpRule {
+    /// Name of the `cpu-map` cluster node that `-smp` grows.
+    #[serde(default)]
+    pub cluster: Option<String>,
+    /// Largest `-smp` value the board accepts.
+    #[serde(default)]
+    pub max: Option<u32>,
 }
 
 /// Root of a `soc.yml` file.

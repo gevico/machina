@@ -5,6 +5,5 @@ board:
   socs:
     - name: ref-rv64
 machina:
-  smp: cpus
   aliases:
     - riscv64

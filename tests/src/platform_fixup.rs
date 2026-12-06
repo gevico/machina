@@ -11,6 +11,7 @@ use machina_platform::BoardFile;
 use machina_platform::CliFixups;
 use machina_platform::HwRoot;
 use machina_platform::PlatformError;
+use machina_platform::SmpRule;
 
 const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
 const FIXUP_DTS: &str = concat!(
@@ -158,6 +159,107 @@ fn smp_above_cpu_count_is_an_error_naming_both_numbers() {
     ));
     let text = err.to_string();
     assert!(text.contains('2') && text.contains('1'), "{text}");
+}
+
+/// The riscv64-ref board with its `machina.smp` table replaced.
+fn board_with_smp(cluster: Option<&str>, max: Option<u32>) -> BoardFile {
+    let mut file = board();
+    let mut machina = file.machina.take().unwrap_or_default();
+    machina.smp = Some(SmpRule {
+        cluster: cluster.map(String::from),
+        max,
+    });
+    file.machina = Some(machina);
+    file
+}
+
+#[test]
+fn smp_on_a_named_cluster_leaves_the_other_clusters_alone() {
+    let rule = board_with_smp(Some("cluster1"), None);
+    let mut tree = fixture();
+    apply(&mut tree, &rule, &smp(1)).expect("apply smp");
+
+    for cpu in ["/cpus/cpu@0", "/cpus/cpu@1", "/cpus/cpu@2"] {
+        assert_eq!(status(&tree, cpu), "okay", "{cpu}");
+    }
+    assert_eq!(status(&tree, "/cpus/cpu@3"), "disabled");
+    assert!(exists(&tree, "/cpus/cpu-map/cluster0/core0"));
+    assert!(exists(&tree, "/cpus/cpu-map/cluster0/core1"));
+    assert!(exists(&tree, "/cpus/cpu-map/cluster1/core0"));
+    assert!(!exists(&tree, "/cpus/cpu-map/cluster1/core1"));
+}
+
+#[test]
+fn smp_on_a_named_cluster_is_bounded_by_that_cluster() {
+    let rule = board_with_smp(Some("cluster1"), None);
+    let mut tree = fixture();
+    let before = tree.to_dtb();
+    let err = apply(&mut tree, &rule, &smp(3)).unwrap_err();
+    assert!(matches!(
+        err,
+        PlatformError::SmpTooLarge {
+            requested: 3,
+            available: 2
+        }
+    ));
+    assert!(tree.to_dtb() == before, "failed -smp edited the tree");
+
+    // Every backend is present so that only -smp could change the tree.
+    let whole = CliFixups {
+        smp: Some(2),
+        drives: BTreeSet::from([0, 1]),
+        netdevs: BTreeSet::from([0]),
+        ..CliFixups::default()
+    };
+    apply(&mut tree, &rule, &whole).expect("whole cluster");
+    assert!(tree.to_dtb() == before, "-smp 2 edited a two-cpu cluster");
+}
+
+#[test]
+fn smp_max_caps_the_value_below_the_cpus_of_the_tree() {
+    let rule = board_with_smp(None, Some(2));
+    let mut tree = fixture();
+    apply(&mut tree, &rule, &smp(2)).expect("apply smp");
+    assert_eq!(status(&tree, "/cpus/cpu@1"), "okay");
+    assert_eq!(status(&tree, "/cpus/cpu@2"), "disabled");
+
+    let mut tree = fixture();
+    let err = apply(&mut tree, &rule, &smp(3)).unwrap_err();
+    assert!(matches!(
+        err,
+        PlatformError::SmpTooLarge {
+            requested: 3,
+            available: 2
+        }
+    ));
+}
+
+#[test]
+fn smp_rule_naming_a_missing_cluster_or_a_zero_max_is_an_error() {
+    let mut tree = fixture();
+    let rule = board_with_smp(Some("cluster9"), None);
+    let err = apply(&mut tree, &rule, &smp(1)).unwrap_err();
+    assert!(matches!(err, PlatformError::InvalidSmpRule { .. }));
+    let text = err.to_string();
+    assert!(text.contains("riscv64-ref"), "{text}");
+    assert!(text.contains("cluster9"), "{text}");
+
+    let rule = board_with_smp(None, Some(0));
+    let err = apply(&mut tree, &rule, &smp(1)).unwrap_err();
+    assert!(matches!(err, PlatformError::InvalidSmpRule { .. }));
+}
+
+#[test]
+fn catalog_boards_state_their_smp_rule() {
+    // riscv64-ref has one CPU and no cpu-map: the default rule applies.
+    assert_eq!(board().machina.and_then(|m| m.smp), None);
+    assert_eq!(
+        la_board().machina.and_then(|m| m.smp),
+        Some(SmpRule {
+            cluster: Some(String::from("cluster0")),
+            max: Some(4),
+        })
+    );
 }
 
 #[test]

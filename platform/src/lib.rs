@@ -15,7 +15,7 @@ pub use embedded::materialise_embedded;
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
 pub use model::{
-    Board, BoardFile, CpuCluster, Machina, SnippetAppend, SnippetFile,
+    Board, BoardFile, CpuCluster, Machina, SmpRule, SnippetAppend, SnippetFile,
     SocEntryDef, SocFamily, SocFile, SocRef, SocSeries, SocVariant,
 };
 pub use registry::{driver_registry, list_compatibles, CompatibleEntry};

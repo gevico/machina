@@ -55,8 +55,8 @@ pub enum PlatformError {
     SmpTooLarge { requested: u32, available: usize },
     /// The devicetree has no `/cpus` node to apply `-smp` to.
     NoCpus,
-    /// The board names a `machina.smp` rule that is not implemented.
-    UnknownSmpRule { board: String, rule: String },
+    /// The `machina.smp` table of the board cannot be applied.
+    InvalidSmpRule { board: String, reason: String },
     /// `-m` was given but the devicetree has no memory node.
     NoMemory { requested: u64 },
     /// `-m` differs from the size of a memory node that cannot be resized.
@@ -167,10 +167,9 @@ impl fmt::Display for PlatformError {
             Self::NoCpus => {
                 write!(f, "-smp: the devicetree has no /cpus node")
             }
-            Self::UnknownSmpRule { board, rule } => write!(
-                f,
-                "board '{board}' has unknown machina.smp rule '{rule}'"
-            ),
+            Self::InvalidSmpRule { board, reason } => {
+                write!(f, "board '{board}': machina.smp: {reason}")
+            }
             Self::NoMemory { requested } => write!(
                 f,
                 "-m {requested:#x}: the devicetree has no memory node"
