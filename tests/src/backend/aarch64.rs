@@ -187,6 +187,308 @@ fn test_mov_sp() {
 }
 
 #[test]
+fn test_and_reg() {
+    // and x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::and_reg(b, true, regs::X0, regs::X1, regs::X2)),
+        0x8a02_0020
+    );
+    // and w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::and_reg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x0a02_0020
+    );
+}
+
+#[test]
+fn test_orr_reg() {
+    // orr x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::orr_reg(b, true, regs::X0, regs::X1, regs::X2)),
+        0xaa02_0020
+    );
+    // orr w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::orr_reg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x2a02_0020
+    );
+}
+
+#[test]
+fn test_eor_reg() {
+    // eor x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::eor_reg(b, true, regs::X0, regs::X1, regs::X2)),
+        0xca02_0020
+    );
+    // eor w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::eor_reg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x4a02_0020
+    );
+}
+
+#[test]
+fn test_ands_reg() {
+    // ands x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::ands_reg(b, true, regs::X0, regs::X1, regs::X2)),
+        0xea02_0020
+    );
+    // ands w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::ands_reg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x6a02_0020
+    );
+}
+
+#[test]
+fn test_bic_reg() {
+    // bic x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::bic_reg(b, true, regs::X0, regs::X1, regs::X2)),
+        0x8a22_0020
+    );
+    // bic w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::bic_reg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x0a22_0020
+    );
+}
+
+#[test]
+fn test_orn_reg() {
+    // orn x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::orn_reg(b, true, regs::X0, regs::X1, regs::X2)),
+        0xaa22_0020
+    );
+    // orn w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::orn_reg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x2a22_0020
+    );
+}
+
+#[test]
+fn test_mvn() {
+    // mvn x0, x1
+    assert_eq!(
+        word(|b| emitter::mvn(b, true, regs::X0, regs::X1)),
+        0xaa21_03e0
+    );
+    // mvn w0, w1
+    assert_eq!(
+        word(|b| emitter::mvn(b, false, regs::X0, regs::X1)),
+        0x2a21_03e0
+    );
+}
+
+#[test]
+fn test_encode_logical_imm() {
+    assert_eq!(emitter::encode_logical_imm(0xff, true), Some((1, 0, 7)));
+    assert_eq!(emitter::encode_logical_imm(0xff00, true), Some((1, 56, 7)));
+    assert_eq!(
+        emitter::encode_logical_imm(0x5555_5555_5555_5555, true),
+        Some((0, 0, 60))
+    );
+    assert_eq!(
+        emitter::encode_logical_imm(0x0f0f_0f0f_0f0f_0f0f, true),
+        Some((0, 0, 51))
+    );
+    assert_eq!(
+        emitter::encode_logical_imm(0x8000_0000_0000_0000, true),
+        Some((1, 1, 0))
+    );
+    assert_eq!(
+        emitter::encode_logical_imm(0x7fff_ffff_ffff_ffff, true),
+        Some((1, 0, 62))
+    );
+    assert_eq!(
+        emitter::encode_logical_imm(0xffff_0000_ffff_0000, true),
+        Some((0, 16, 15))
+    );
+    assert_eq!(
+        emitter::encode_logical_imm(0xffff_fffe, false),
+        Some((0, 31, 30))
+    );
+    assert_eq!(emitter::encode_logical_imm(0x3c, false), Some((0, 30, 3)));
+    assert_eq!(emitter::encode_logical_imm(0, true), None);
+    assert_eq!(emitter::encode_logical_imm(u64::MAX, true), None);
+    assert_eq!(emitter::encode_logical_imm(0x1234_5678, true), None);
+    assert_eq!(emitter::encode_logical_imm(0x1234_5678, false), None);
+}
+
+#[test]
+fn test_and_imm() {
+    // and x0, x1, #0xff
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(b, true, regs::X0, regs::X1, 0xff);
+        }),
+        0x9240_1c20
+    );
+    // and x0, x1, #0xff00
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(b, true, regs::X0, regs::X1, 0xff00);
+        }),
+        0x9278_1c20
+    );
+    // and x0, x1, #0x5555_5555_5555_5555
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                0x5555_5555_5555_5555,
+            );
+        }),
+        0x9200_f020
+    );
+    // and x0, x1, #0x0f0f_0f0f_0f0f_0f0f
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                0x0f0f_0f0f_0f0f_0f0f,
+            );
+        }),
+        0x9200_cc20
+    );
+    // and x0, x1, #0x8000_0000_0000_0000
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                0x8000_0000_0000_0000,
+            );
+        }),
+        0x9241_0020
+    );
+    // and x0, x1, #0x7fff_ffff_ffff_ffff
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                0x7fff_ffff_ffff_ffff,
+            );
+        }),
+        0x9240_f820
+    );
+    // and x0, x1, #0xffff_0000_ffff_0000
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                0xffff_0000_ffff_0000,
+            );
+        }),
+        0x9210_3c20
+    );
+    // and w0, w1, #0xffff_fffe
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(b, false, regs::X0, regs::X1, 0xffff_fffe);
+        }),
+        0x121f_7820
+    );
+    // and w0, w1, #0x3c
+    assert_eq!(
+        word(|b| {
+            emitter::and_imm(b, false, regs::X0, regs::X1, 0x3c);
+        }),
+        0x121e_0c20
+    );
+}
+
+#[test]
+fn test_orr_eor_ands_imm() {
+    // orr x0, x1, #0xff
+    assert_eq!(
+        word(|b| {
+            emitter::orr_imm(b, true, regs::X0, regs::X1, 0xff);
+        }),
+        0xb240_1c20
+    );
+    // eor x0, x1, #0xff
+    assert_eq!(
+        word(|b| {
+            emitter::eor_imm(b, true, regs::X0, regs::X1, 0xff);
+        }),
+        0xd240_1c20
+    );
+    // ands x0, x1, #0xff
+    assert_eq!(
+        word(|b| {
+            emitter::ands_imm(b, true, regs::X0, regs::X1, 0xff);
+        }),
+        0xf240_1c20
+    );
+}
+
+#[test]
+fn test_tst_imm() {
+    // tst x1, #0xff
+    assert_eq!(
+        word(|b| {
+            emitter::tst_imm(b, true, regs::X1, 0xff);
+        }),
+        0xf240_1c3f
+    );
+    // tst w1, #0x3c
+    assert_eq!(
+        word(|b| {
+            emitter::tst_imm(b, false, regs::X1, 0x3c);
+        }),
+        0x721e_0c3f
+    );
+}
+
+#[test]
+fn test_logical_imm_unencodable() {
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    assert!(!emitter::and_imm(&mut buf, true, regs::X0, regs::X1, 0));
+    assert!(!emitter::and_imm(
+        &mut buf,
+        true,
+        regs::X0,
+        regs::X1,
+        u64::MAX
+    ));
+    assert!(!emitter::and_imm(
+        &mut buf,
+        true,
+        regs::X0,
+        regs::X1,
+        0x1234_5678
+    ));
+    assert!(!emitter::and_imm(
+        &mut buf,
+        false,
+        regs::X0,
+        regs::X1,
+        0xffff_ffff
+    ));
+    assert!(!emitter::tst_imm(&mut buf, true, regs::X1, 0x1234_5678));
+    assert_eq!(buf.offset(), 0);
+}
+
+#[test]
 fn test_cond_invert() {
     assert_eq!(emitter::Cond::Eq.invert(), emitter::Cond::Ne);
     assert_eq!(emitter::Cond::Ne.invert(), emitter::Cond::Eq);

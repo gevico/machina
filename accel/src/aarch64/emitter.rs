@@ -199,3 +199,227 @@ pub fn mov_sp(buf: &mut CodeBuffer, rd: u8, rn: u8) {
     let word = add_sub_imm_word(true, false, false, rd, rn, 0, false);
     buf.emit_u32(word);
 }
+
+/// Logical (shifted register) family, shift amount 0.  `base` is
+/// the opcode base word of the 32-bit form.
+fn logical_reg_word(base: u32, sf: bool, rd: u8, rn: u8, rm: u8) -> u32 {
+    let mut word = base;
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= u32::from(rm) << 16;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// AND (shifted register) `rd, rn, rm`.
+pub fn and_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    let word = logical_reg_word(0x0a00_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// ORR (shifted register) `rd, rn, rm`.
+pub fn orr_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    let word = logical_reg_word(0x2a00_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// EOR (shifted register) `rd, rn, rm`.
+pub fn eor_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    let word = logical_reg_word(0x4a00_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// ANDS (shifted register) `rd, rn, rm`.
+pub fn ands_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    let word = logical_reg_word(0x6a00_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// BIC (shifted register) `rd, rn, rm`.
+pub fn bic_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    let word = logical_reg_word(0x0a20_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// ORN (shifted register) `rd, rn, rm`.
+pub fn orn_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    let word = logical_reg_word(0x2a20_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// MVN (shifted register): ORN `rd, XZR, rm`.
+pub fn mvn(buf: &mut CodeBuffer, sf: bool, rd: u8, rm: u8) {
+    let word = logical_reg_word(0x2a20_0000, sf, rd, 31, rm);
+    buf.emit_u32(word);
+}
+
+/// True when `v` is a contiguous run of ones, i.e. of the form
+/// `((1 << len) - 1) << pos`.
+fn is_shifted_mask(v: u64) -> bool {
+    if v == 0 {
+        return false;
+    }
+    let pos = v.trailing_zeros();
+    let len = (v >> pos).trailing_ones();
+    len < 64 && v == ((1u64 << len) - 1) << pos
+}
+
+/// Number of consecutive one bits from the most significant bit.
+fn leading_ones(v: u64) -> u64 {
+    (!v).leading_zeros() as u64
+}
+
+/// Encode a logical immediate value as `(N, immr, imms)`.
+///
+/// Returns `None` when the value has no logical-immediate encoding.
+/// `sf` selects the 64-bit (true) or 32-bit (false) form; 32-bit
+/// all-zero and all-one values have no encoding.
+pub fn encode_logical_imm(value: u64, sf: bool) -> Option<(u32, u32, u32)> {
+    // Duplicate a 32-bit value into both halves so the periodicity
+    // search below runs unchanged and 32-bit all-zero/all-one values
+    // are caught by the zero/`u64::MAX` rejection.
+    let mut v = if sf {
+        value
+    } else {
+        let w = value & 0xffff_ffff;
+        w | (w << 32)
+    };
+    if v == 0 || v == u64::MAX {
+        return None;
+    }
+    // Find the smallest power-of-two period of `v`.
+    let mut size = 64u64;
+    loop {
+        let half = size / 2;
+        let m = (1u64 << half) - 1;
+        if (v & m) != ((v >> half) & m) {
+            break;
+        }
+        size = half;
+        if size == 2 {
+            break;
+        }
+    }
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
+    v &= mask;
+    let (i, cto) = if is_shifted_mask(v) {
+        let i = v.trailing_zeros() as u64;
+        (i, (v >> i).trailing_ones() as u64)
+    } else {
+        // The complement of `v` must be a shifted mask; keep the
+        // bits above the period set so leading ones locate it.
+        v |= !mask;
+        if !is_shifted_mask(!v) {
+            return None;
+        }
+        let clo = leading_ones(v);
+        let cto = clo + v.trailing_ones() as u64 - (64 - size);
+        (64 - clo, cto)
+    };
+    let immr = (size - i) & (size - 1);
+    let nimms = (!(size - 1)) << 1 | (cto - 1);
+    let n = ((nimms >> 6) & 1) ^ 1;
+    let imms = nimms & 0x3f;
+    if !sf && n == 1 {
+        return None;
+    }
+    Some((n as u32, immr as u32, imms as u32))
+}
+
+/// Logical immediate form: sf, opc, N, immr, imms, Rn, Rd.
+fn logical_imm_word(
+    sf: bool,
+    opc: u32,
+    rd: u8,
+    rn: u8,
+    n: u32,
+    immr: u32,
+    imms: u32,
+) -> u32 {
+    let mut word = 0x1200_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= (opc & 3) << 29;
+    word |= (n & 1) << 22;
+    word |= (immr & 0x3f) << 16;
+    word |= (imms & 0x3f) << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// Encode and emit the logical-immediate form.  Returns false
+/// without emitting anything when the value has no encoding.
+fn emit_logical_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    opc: u32,
+    rd: u8,
+    rn: u8,
+    value: u64,
+) -> bool {
+    match encode_logical_imm(value, sf) {
+        Some((n, immr, imms)) => {
+            let word = logical_imm_word(sf, opc, rd, rn, n, immr, imms);
+            buf.emit_u32(word);
+            true
+        }
+        None => false,
+    }
+}
+
+/// AND (immediate) `rd, rn, #value`.
+pub fn and_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    value: u64,
+) -> bool {
+    emit_logical_imm(buf, sf, 0, rd, rn, value)
+}
+
+/// ORR (immediate) `rd, rn, #value`.
+pub fn orr_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    value: u64,
+) -> bool {
+    emit_logical_imm(buf, sf, 1, rd, rn, value)
+}
+
+/// EOR (immediate) `rd, rn, #value`.
+pub fn eor_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    value: u64,
+) -> bool {
+    emit_logical_imm(buf, sf, 2, rd, rn, value)
+}
+
+/// ANDS (immediate) `rd, rn, #value`.
+pub fn ands_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    value: u64,
+) -> bool {
+    emit_logical_imm(buf, sf, 3, rd, rn, value)
+}
+
+/// TST (immediate): ANDS `XZR, rn, #value`.
+pub fn tst_imm(buf: &mut CodeBuffer, sf: bool, rn: u8, value: u64) -> bool {
+    emit_logical_imm(buf, sf, 3, 31, rn, value)
+}
