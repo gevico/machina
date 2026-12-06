@@ -276,27 +276,35 @@ fn gen_branch_asm(test: &BranchTest) -> String {
 /// visible reason, following the oracle tests' convention for
 /// absent external dependencies.
 fn missing_difftest_deps() -> Option<String> {
-    fn in_path(bin: &str) -> bool {
-        std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
-        })
+    fn tool_ok(bin: &str) -> bool {
+        Command::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     }
-    let mut missing = Vec::new();
-    if !in_path("riscv64-linux-gnu-gcc") {
-        missing.push("riscv64-linux-gnu-gcc");
-    }
-    if !in_path("qemu-riscv64") {
-        missing.push("qemu-riscv64");
-    }
-    if missing.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "difftest needs {} (Debian/Ubuntu: gcc-riscv64-linux-gnu, "
-            "qemu-user)",
-            missing.join(" and ")
-        ))
-    }
+    static DEPS: std::sync::OnceLock<Option<String>> =
+        std::sync::OnceLock::new();
+    DEPS.get_or_init(|| {
+        let mut missing = Vec::new();
+        if !tool_ok("riscv64-linux-gnu-gcc") {
+            missing.push("riscv64-linux-gnu-gcc");
+        }
+        if !tool_ok("qemu-riscv64") {
+            missing.push("qemu-riscv64");
+        }
+        if missing.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "difftest needs {} \
+                 (Debian/Ubuntu: gcc-riscv64-linux-gnu, qemu-user)",
+                missing.join(" and ")
+            ))
+        }
+    })
+    .clone()
 }
 
 /// Cross-compile assembly and run under qemu-riscv64.
