@@ -1,10 +1,10 @@
 use machina_core::machine::{Machine, MachineOpts};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
-use machina_hw_riscv::k230::K230Machine;
+use machina_hw_riscv::k230::{K230IrqMap, K230Machine};
 use machina_hw_riscv::k230_dtb::{
     test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
 };
-use machina_hw_riscv::ref_machine::RefMachine;
+use machina_hw_riscv::ref_machine::{RefMachine, REF_IRQMAP};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -132,6 +132,23 @@ fn riscv64_ref_memmap() {
 }
 
 #[test]
+fn riscv64_ref_irq_map() {
+    let mut entries: Vec<(&str, u32)> = vec![
+        ("rtc", REF_IRQMAP.rtc),
+        ("uart0", REF_IRQMAP.uart0),
+        ("virtio_base", REF_IRQMAP.virtio_base),
+        ("virtio_net", REF_IRQMAP.virtio_net),
+    ];
+    entries.sort_unstable_by_key(|&(name, _)| name);
+    let text = entries
+        .iter()
+        .map(|(name, source)| format!("{name} plic_source={source}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    check_golden("riscv64-ref_irq.txt", &(text + "\n"));
+}
+
+#[test]
 fn riscv64_ref_boot_state_sbi() {
     let mut kernel = tempfile::NamedTempFile::new().unwrap();
     kernel.write_all(&[0x6f, 0x00, 0x00, 0x00]).unwrap();
@@ -248,6 +265,53 @@ fn k230_boot_state() {
         "k230_boot_builtin.txt",
         &boot_state_text(&builtin.cpus_lock()),
     );
+}
+
+#[test]
+fn k230_memmap() {
+    let mut machine = K230Machine::new();
+    machine.init(&k230_opts()).expect("init failed");
+    let mut entries: Vec<(u64, u64, String, String)> = machine
+        .sysbus()
+        .mappings()
+        .iter()
+        .map(|map| (map.base.0, map.size, map.owner.clone(), map.name.clone()))
+        .collect();
+    entries.sort();
+    let text = entries
+        .iter()
+        .map(|(base, size, owner, name)| {
+            format!("{base:#018x} {size:#x} {owner} {name}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    check_golden("k230_memmap.txt", &(text + "\n"));
+}
+
+#[test]
+fn k230_irq_map() {
+    // Every device IRQ wired to the PLIC by K230Machine::init, as
+    // declared by the public K230IrqMap constants. The per-hart CPU
+    // sinks (MEI/SEI/MTI/MSI) are not part of this map and are not
+    // publicly readable, so they are not snapshotted here.
+    let mut entries: Vec<(&str, u32)> = vec![
+        ("SD0", K230IrqMap::SD0),
+        ("SD1", K230IrqMap::SD1),
+        ("UART0", K230IrqMap::UART0),
+        ("UART1", K230IrqMap::UART1),
+        ("UART2", K230IrqMap::UART2),
+        ("UART3", K230IrqMap::UART3),
+        ("UART4", K230IrqMap::UART4),
+        ("WDT0", K230IrqMap::WDT0),
+        ("WDT1", K230IrqMap::WDT1),
+    ];
+    entries.sort_unstable_by_key(|&(name, _)| name);
+    let text = entries
+        .iter()
+        .map(|(name, source)| format!("{name} plic_source={source}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    check_golden("k230_irq.txt", &(text + "\n"));
 }
 
 #[test]
