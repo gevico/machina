@@ -11,7 +11,7 @@ use std::sync::Arc;
 use machina_accel::exec::exec_loop::{cpu_exec_loop_env, ExitReason};
 use machina_accel::exec::{ExecEnv, PerCpuState};
 use machina_accel::softmmu::SoftMmuConfig;
-use machina_accel::X86_64CodeGen;
+use machina_accel::{new_host_backend, HostBackend};
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
@@ -53,7 +53,7 @@ fn setup_fullsys(
     ram_size: u64,
     code: &[u8],
 ) -> (
-    ExecEnv<X86_64CodeGen>,
+    ExecEnv<HostBackend>,
     FullSystemCpu,
     Box<AddressSpace>,
     *const u8,
@@ -66,12 +66,12 @@ fn setup_fullsys_with_cpu(
     code: &[u8],
     cpu: RiscvCpu,
 ) -> (
-    ExecEnv<X86_64CodeGen>,
+    ExecEnv<HostBackend>,
     FullSystemCpu,
     Box<AddressSpace>,
     *const u8,
 ) {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.mmio = Some(test_mmu_config());
     let env = ExecEnv::new(backend);
 
@@ -121,7 +121,7 @@ fn setup_fullsys_with_cpu(
 /// Run the exec loop with automatic BufferFull retry
 /// (flush TBs and code buffer, then re-enter).
 unsafe fn run_with_retry(
-    env: &mut ExecEnv<X86_64CodeGen>,
+    env: &mut ExecEnv<HostBackend>,
     cpu: &mut FullSystemCpu,
 ) -> ExitReason {
     let mut per_cpu = PerCpuState::new();
@@ -1795,7 +1795,7 @@ fn test_fullsys_mmio_observable_dispatch() {
     ]);
 
     // Set up with MMIO device at 0x10000000.
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.mmio = Some(test_mmu_config());
     let env = ExecEnv::new(backend);
 

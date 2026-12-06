@@ -1,9 +1,9 @@
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::types::Type;
 use machina_accel::ir::{Context, TempIdx};
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 
 /// Minimal RISC-V CPU state for testing.
 #[repr(C)]
@@ -75,7 +75,7 @@ pub(super) fn run_riscv_tb<S, F>(cpu: &mut S, build: F) -> usize
 where
     F: FnOnce(&mut Context, TempIdx, [TempIdx; 32], TempIdx),
 {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);

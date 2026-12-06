@@ -12,9 +12,9 @@ use std::process::Command;
 
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::Context;
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
@@ -369,7 +369,7 @@ fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
     let guest_base = code.as_ptr();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);

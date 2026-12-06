@@ -3,9 +3,9 @@
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::tb::EXCP_UNDEF;
 use machina_accel::ir::Context;
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
@@ -65,7 +65,7 @@ fn run_zba_cfg(cpu: &mut RiscvCpu, insn: u32, cfg: RiscvCfg) -> usize {
     let code = insn.to_le_bytes();
     let guest_base = code.as_ptr();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);

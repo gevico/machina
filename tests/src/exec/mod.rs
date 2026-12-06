@@ -8,7 +8,7 @@ use machina_accel::exec::exec_loop::{cpu_exec_loop_env, ExitReason};
 use machina_accel::exec::ExecEnv;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::TempIdx;
-use machina_accel::X86_64CodeGen;
+use machina_accel::{new_host_backend, HostBackend};
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::cpu::NEG_ALIGN_OFFSET;
@@ -229,7 +229,7 @@ fn ebreak() -> u32 {
 fn run(insns: &[u32], setup: impl FnOnce(&mut TestCpu)) -> TestCpu {
     let mut t = TestCpu::new(insns);
     setup(&mut t);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(
         r,
@@ -242,10 +242,10 @@ fn run(insns: &[u32], setup: impl FnOnce(&mut TestCpu)) -> TestCpu {
 fn run_env(
     insns: &[u32],
     setup: impl FnOnce(&mut TestCpu),
-) -> (TestCpu, ExecEnv<X86_64CodeGen>) {
+) -> (TestCpu, ExecEnv<HostBackend>) {
     let mut t = TestCpu::new(insns);
     setup(&mut t);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
     (t, env)
@@ -273,7 +273,7 @@ fn test_exec_loop_two_tbs() {
 fn test_exec_loop_cache_hit() {
     let insns = [addi(1, 0, 5), ecall()];
     let mut t = TestCpu::new(&insns);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     let r1 = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(r1, ExitReason::Ecall { priv_level: 0 });
@@ -448,7 +448,7 @@ fn test_riscv_neg_align_breaks_patched_direct_chain() {
     t.cpu.gpr[3] = 32;
     t.cpu.neg_align.store(-1, Ordering::Relaxed);
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.neg_align_off = NEG_ALIGN_OFFSET as i32;
     let mut env = ExecEnv::new(backend);
 
@@ -714,7 +714,7 @@ fn test_ebreak_exit_code() {
     let insns = [addi(1, 0, 77), ebreak(), ecall()];
     let mut t = TestCpu::new(&insns);
     t.cpu.csr.mtvec = 8;
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
     assert_eq!(t.cpu.gpr[1], 77);
@@ -824,7 +824,7 @@ fn sfence_vma(rs1: u32, rs2: u32) -> u32 {
 fn test_exec_loop_mret_continues() {
     let insns = [addi(1, 0, 10), mret(), addi(2, 0, 20), ecall()];
     let mut t = TestCpu::new(&insns);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(
         r,
@@ -843,7 +843,7 @@ fn test_exec_loop_mret_continues() {
 fn test_exec_loop_wfi_halts() {
     let insns = [addi(1, 0, 42), wfi()];
     let mut t = TestCpu::new(&insns);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(r, ExitReason::Halted);
     assert_eq!(t.cpu.gpr[1], 42);
@@ -859,7 +859,7 @@ fn test_exec_loop_wfi_halts() {
 fn test_exec_loop_sfence_vma_continues() {
     let insns = [addi(1, 0, 5), sfence_vma(0, 0), addi(2, 0, 99), ecall()];
     let mut t = TestCpu::new(&insns);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(
         r,
@@ -876,7 +876,7 @@ fn test_exec_loop_sfence_vma_continues() {
 fn test_ecall_priv_level_u_mode() {
     let insns = [addi(1, 0, 1), ecall()];
     let mut t = TestCpu::new(&insns);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut t) };
     assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
 }
@@ -921,7 +921,7 @@ fn test_ecall_from_different_privs() {
         inner: TestCpu::new(&insns),
         priv_level: 0,
     };
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
     assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
 
@@ -929,7 +929,7 @@ fn test_ecall_from_different_privs() {
     cpu.inner = TestCpu::new(&insns);
     cpu.priv_level = 1;
     cpu.inner.cpu.pc = 0;
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
     assert_eq!(r, ExitReason::Ecall { priv_level: 1 });
 
@@ -937,7 +937,7 @@ fn test_ecall_from_different_privs() {
     cpu.inner = TestCpu::new(&insns);
     cpu.priv_level = 3;
     cpu.inner.cpu.pc = 0;
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
     let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
 }
