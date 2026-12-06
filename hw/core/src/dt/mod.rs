@@ -9,6 +9,7 @@
 mod binding;
 mod driver;
 mod error;
+mod registry;
 
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
 pub use driver::{
@@ -16,3 +17,4 @@ pub use driver::{
     IrqDomain,
 };
 pub use error::DtError;
+pub use registry::{validate, DriverRegistry};

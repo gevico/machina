@@ -26,6 +26,11 @@ pub enum DtError {
         /// Why the value was rejected.
         reason: String,
     },
+    /// A compatible string is already claimed by another driver.
+    DuplicateCompatible {
+        /// The compatible string that could not be claimed again.
+        compatible: String,
+    },
     /// No driver matches any of the node's compatible strings.
     NoDriver {
         /// Path of the unmatched node.
@@ -70,6 +75,9 @@ impl fmt::Display for DtError {
             }
             Self::InvalidProperty { node, prop, reason } => {
                 write!(f, "{node}: invalid property '{prop}': {reason}")
+            }
+            Self::DuplicateCompatible { compatible } => {
+                write!(f, "compatible '{compatible}' is already claimed")
             }
             Self::NoDriver { node, compatible } => {
                 write!(f, "{node}: no driver for compatible {compatible:?}")
