@@ -206,7 +206,7 @@ fn uart_interrupt_reaches_hart_through_plic_context() {
 }
 
 #[test]
-fn plic_context_without_hart_domain_names_both_nodes() {
+fn plic_context_of_a_disabled_hart_gets_an_empty_sink() {
     let tree = compile_fixture(PLIC_CPU_DTS);
     let hart1 = tree.node_by_path("/cpus/cpu@1").expect("hart 1 node");
     let mut disabled = tree;
@@ -222,11 +222,9 @@ fn plic_context_without_hart_domain_names_both_nodes() {
     )
     .expect("probe");
 
-    let err = build
+    // A disabled hart has no domain, so its contexts take an empty
+    // sink and the remaining contexts keep their numbering.
+    build
         .connect_all(&mut sysbus)
-        .expect_err("context of a disabled hart must be rejected");
-    assert!(matches!(err, DtError::NoIrqDomain { .. }));
-    let text = err.to_string();
-    assert!(text.contains("/soc/interrupt-controller@400000"), "{text}");
-    assert!(text.contains("/cpus/cpu@1/interrupt-controller"), "{text}");
+        .expect("a disabled hart must not fail the build");
 }

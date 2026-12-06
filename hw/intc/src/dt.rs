@@ -8,7 +8,7 @@ use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
+use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink, SplitIrq};
 use machina_memory::region::MemoryRegion;
 
 use crate::aclint::{Aclint, AclintMmio, MTIME_OFFSET};
@@ -189,9 +189,15 @@ impl DtDriver for PlicDriver {
     }
 }
 
+/// A sink that discards every level change, for an output whose
+/// target hart is disabled.
+fn empty_sink() -> Arc<dyn IrqSink> {
+    Arc::new(SplitIrq::new(Vec::new()))
+}
+
 /// Returns true when the hart controller `intc` sits under no disabled
-/// node. A disabled hart has no controller domain, so its outputs stay
-/// unconnected.
+/// node. A disabled hart has no controller domain, so its outputs get
+/// an empty sink instead of a line into a CPU.
 fn hart_enabled(tree: &DeviceTree, intc: NodeId) -> Result<bool, DtError> {
     let mut node = Some(intc);
     while let Some(id) = node {
@@ -208,10 +214,15 @@ impl DtDevice for PlicDt {
         let specs = ctx.tree.interrupts(ctx.node)?;
         // Entry i of interrupts-extended is the output of context i.
         for (index, spec) in specs.iter().enumerate() {
-            if !hart_enabled(ctx.tree, spec.controller)? {
-                continue;
-            }
-            let line = ctx.irq(index)?;
+            let enabled = hart_enabled(ctx.tree, spec.controller)?;
+            let line = if enabled {
+                ctx.irq(index)?
+            } else {
+                IrqLine::new(
+                    empty_sink(),
+                    spec.cells.first().copied().unwrap_or(0),
+                )
+            };
             let context =
                 u32::try_from(index).map_err(|_| DtError::InvalidProperty {
                     node: ctx.path(),
@@ -360,10 +371,15 @@ impl DtDevice for ClintDt {
             .interrupts(ctx.node)
             .map_err(|err| clint_error(&ctx.path(), err.to_string()))?;
         for (index, spec) in specs.iter().enumerate() {
-            if !hart_enabled(ctx.tree, spec.controller)? {
-                continue;
-            }
-            let line = ctx.irq(index)?;
+            let enabled = hart_enabled(ctx.tree, spec.controller)?;
+            let line = if enabled {
+                ctx.irq(index)?
+            } else {
+                IrqLine::new(
+                    empty_sink(),
+                    spec.cells.first().copied().unwrap_or(0),
+                )
+            };
             let hart = u32::try_from(index / 2).map_err(|_| {
                 clint_error(&ctx.path(), String::from("too many harts"))
             })?;
