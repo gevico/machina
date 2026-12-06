@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use machina_accel::ir::context::Context;
 use machina_accel::GuestCpu;
+use machina_accel::HostCodeGen;
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::csr::*;
 use machina_system::loongarch_cpu::{
@@ -25,6 +26,7 @@ fn gen_code_returns_byte_span_for_normal_tb() {
     let code: [u32; 2] = [0x0340_0000, 0x0340_0000];
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
     let size = cpu.gen_code(&mut ir, 0, 2);
     assert_eq!(size, 8);
 }
@@ -34,6 +36,7 @@ fn gen_code_returns_nonzero_for_illegal_insn() {
     let code: [u32; 1] = [0x0000_0000]; // invalid
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
     let size = cpu.gen_code(&mut ir, 0, 512);
     assert_eq!(size, 4);
 }
@@ -44,6 +47,7 @@ fn task47_gen_code_clamps_large_tbs_to_backend_spill_budget() {
     let code = [0x0340_0000; 128];
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
 
     let size = cpu.gen_code(&mut ir, 0, 512);
 
@@ -55,6 +59,7 @@ fn ir_globals_stable_across_translations() {
     let code: [u32; 2] = [0x0340_0000, 0x0340_0000];
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
 
     cpu.gen_code(&mut ir, 0, 1);
     let globals_after_first = ir.nb_globals();

@@ -1,6 +1,8 @@
 use machina_accel::ir::opcode::Opcode;
 use machina_accel::ir::temp::{TempIdx, TempKind};
 use machina_accel::ir::Context;
+use machina_accel::HostCodeGen;
+use machina_accel::X86_64CodeGen;
 use machina_guest_loongarch::loongarch::cpu::{
     gpr_offset, NUM_GPRS, PC_OFFSET,
 };
@@ -23,6 +25,7 @@ fn task81_translator_loop_registers_foundation_globals_before_locals() {
         LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
     ctx.base.max_insns = 1;
     let mut ir = Context::new();
+    X86_64CodeGen::new().init_context(&mut ir);
 
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 
@@ -69,6 +72,7 @@ fn task81_translator_bind_existing_globals_matches_initialized_global_order() {
     let mut initialized =
         LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
     let mut ir = Context::new();
+    X86_64CodeGen::new().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut initialized, &mut ir);
 
     let mut rebound =
@@ -90,6 +94,7 @@ fn task81_translator_loop_stops_straight_line_tb_with_fallthrough_exit() {
         LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
     ctx.base.max_insns = 1;
     let mut ir = Context::new();
+    X86_64CodeGen::new().init_context(&mut ir);
 
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 

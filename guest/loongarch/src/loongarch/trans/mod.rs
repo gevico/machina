@@ -280,7 +280,7 @@ impl TranslatorOps for LoongArchTranslator {
     type DisasContext = LoongArchDisasContext;
 
     fn init_disas_context(ctx: &mut Self::DisasContext, ir: &mut Context) {
-        ctx.env = ir.new_fixed(Type::I64, 5, "env");
+        ctx.env = ir.new_fixed(Type::I64, ir.env_reg(), "env");
         for i in 0..NUM_GPRS {
             ctx.gpr[i] = ir.new_global(
                 Type::I64,

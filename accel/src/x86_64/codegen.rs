@@ -62,6 +62,7 @@ impl HostCodeGen for X86_64CodeGen {
     fn init_context(&self, ctx: &mut crate::ir::Context) {
         use crate::x86_64::regs;
         ctx.reserved_regs = regs::RESERVED_REGS;
+        ctx.set_env_reg(Reg::Rbp as u8);
         ctx.set_frame(
             Reg::Rsp as u8,
             STATIC_CALL_ARGS_SIZE as i64,

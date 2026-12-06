@@ -565,7 +565,11 @@ impl GuestCpu for FullSystemCpu {
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
-            d.env = ir.new_fixed(machina_accel::ir::types::Type::I64, 5, "env");
+            d.env = ir.new_fixed(
+                machina_accel::ir::types::Type::I64,
+                ir.env_reg(),
+                "env",
+            );
             for i in 0..NUM_GPRS {
                 d.gpr[i] = ir.new_global(
                     machina_accel::ir::types::Type::I64,

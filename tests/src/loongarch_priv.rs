@@ -2262,6 +2262,7 @@ fn task17_translated_idle_at_plv3_raises_ipe_without_halting() {
 #[test]
 fn translated_csrrd_under_plv3_sets_noreturn() {
     use machina_accel::ir::Context;
+    use machina_accel::{HostCodeGen, X86_64CodeGen};
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -2275,6 +2276,7 @@ fn translated_csrrd_under_plv3_sets_noreturn() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
+    X86_64CodeGen::new().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
