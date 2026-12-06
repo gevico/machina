@@ -582,3 +582,181 @@ fn la_interrupt_routing_resolves_to_the_same_controllers() {
     assert_eq!(irqs(&board, uart), [(pic.clone(), vec![2, 4])]);
     assert_eq!(irqs(&board, rtc), [(pic, vec![6, 4])]);
 }
+
+const K230_MEMMAP: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/fixtures/boards/k230_memmap.txt"
+);
+const K230_IRQ: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/boards/k230_irq.txt");
+
+/// Compatible strings of nodes that hold guest memory, not device windows.
+/// The machine snapshot lists only the device mappings of the sysbus.
+const K230_MEMORY_COMPATIBLES: [&str; 2] = ["mmio-sram", "machina,rom"];
+
+fn k230_board_tree() -> DeviceTree {
+    let board = platform_path("boards/canaan/k230/k230.dts");
+    let dts_dir = platform_path("dts");
+    let include = platform_path("dts/include");
+    compile_tree(&board, &[dts_dir.as_path(), include.as_path()])
+}
+
+/// One `base size owner region` line of the machine's memory map.
+struct K230Mapping {
+    base: u64,
+    size: u64,
+    owner: String,
+}
+
+fn parse_hex(text: &str) -> u64 {
+    u64::from_str_radix(text.trim_start_matches("0x"), 16).expect("hex")
+}
+
+fn k230_snapshot_mappings() -> Vec<K230Mapping> {
+    let text = std::fs::read_to_string(K230_MEMMAP).expect("memmap snapshot");
+    text.lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let base = parse_hex(fields.next().expect("base"));
+            let size = parse_hex(fields.next().expect("size"));
+            let owner = fields.next().expect("owner").to_string();
+            K230Mapping { base, size, owner }
+        })
+        .collect()
+}
+
+/// Every enabled device window of the tree as `(addr, size, node path)`,
+/// in root addresses. Guest memory nodes are left out.
+fn k230_windows(tree: &DeviceTree) -> Vec<(u64, u64, String)> {
+    fn walk(
+        tree: &DeviceTree,
+        node: NodeId,
+        out: &mut Vec<(u64, u64, String)>,
+    ) {
+        // The `reg` of a CPU is a hart id, not an address.
+        let is_memory = tree
+            .get_str(node, "device_type")
+            .is_ok_and(|t| t == "memory" || t == "cpu")
+            || tree
+                .compatible(node)
+                .iter()
+                .any(|c| K230_MEMORY_COMPATIBLES.contains(&c.as_str()));
+        if node != tree.root()
+            && !is_memory
+            && tree.is_enabled(node)
+            && tree.property(node, "reg").is_ok()
+        {
+            let path = tree.path(node).expect("node path").to_string();
+            for r in tree.mmio_ranges(node).expect("mmio ranges") {
+                out.push((r.addr, r.size, path.clone()));
+            }
+        }
+        for child in tree.children(node).expect("children") {
+            walk(tree, *child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, tree.root(), &mut out);
+    out
+}
+
+#[test]
+fn k230_board_compiles_and_validates() {
+    let tree = k230_board_tree();
+    machina_platform::validate_memory(&tree).expect("memory layout");
+}
+
+#[test]
+fn k230_every_mapped_device_sits_at_the_machine_base_and_size() {
+    let windows = k230_windows(&k230_board_tree());
+    for map in k230_snapshot_mappings() {
+        assert!(
+            windows
+                .iter()
+                .any(|(addr, size, _)| *addr == map.base && *size == map.size),
+            "{} ({:#x} + {:#x}) is not in the devicetree",
+            map.owner,
+            map.base,
+            map.size
+        );
+    }
+}
+
+#[test]
+fn k230_devicetree_maps_no_device_the_machine_lacks() {
+    let mappings = k230_snapshot_mappings();
+    for (addr, size, path) in k230_windows(&k230_board_tree()) {
+        assert!(
+            mappings.iter().any(|m| m.base == addr && m.size == size),
+            "{path} ({addr:#x} + {size:#x}) is not in the machine memory map"
+        );
+    }
+}
+
+#[test]
+fn k230_device_interrupts_use_the_machine_plic_sources() {
+    let tree = k230_board_tree();
+    let mappings = k230_snapshot_mappings();
+    let windows = k230_windows(&tree);
+    let plic = windows
+        .iter()
+        .find(|w| {
+            let node = tree.node_by_path(&w.2).expect("node");
+            tree.compatible(node)
+                .iter()
+                .any(|c| c == "sifive,plic-1.0.0")
+        })
+        .expect("plic node")
+        .2
+        .clone();
+
+    let text = std::fs::read_to_string(K230_IRQ).expect("irq snapshot");
+    assert!(!text.trim().is_empty(), "empty irq snapshot");
+    for line in text.lines() {
+        let (name, source) = line.split_once(" plic_source=").expect("line");
+        let source: u32 = source.parse().expect("source number");
+        // The machine names the watchdogs `k230-wdt<N>` and the others
+        // after the lower-case IRQ name.
+        let lower = name.to_lowercase();
+        let owner = if lower.starts_with("wdt") {
+            format!("k230-{lower}")
+        } else {
+            lower
+        };
+        let map = mappings
+            .iter()
+            .find(|m| m.owner == owner)
+            .unwrap_or_else(|| panic!("{owner} is not in the memory map"));
+        let (_, _, path) = windows
+            .iter()
+            .find(|(addr, size, _)| *addr == map.base && *size == map.size)
+            .unwrap_or_else(|| panic!("{owner} is not in the devicetree"));
+        let node = tree.node_by_path(path).expect("device node");
+        assert_eq!(
+            irqs(&tree, node),
+            [(plic.clone(), vec![source])],
+            "{name} at {path}"
+        );
+    }
+}
+
+#[test]
+fn k230_has_fixed_memory_and_two_single_cpu_clusters() {
+    let tree = k230_board_tree();
+    let memory = tree.node_by_path("/memory@0").expect("memory node");
+    assert!(!tree.get_bool(memory, "machina,resizable"));
+    let reg = tree.reg(memory).expect("memory reg");
+    assert_eq!(reg.len(), 1);
+    assert_eq!((reg[0].addr, reg[0].size), (0, 0x8000_0000));
+
+    for (cluster, cpu) in
+        [("cluster0", "/cpus/cpu@0"), ("cluster1", "/cpus/cpu@1")]
+    {
+        let core = tree
+            .node_by_path(&format!("/cpus/cpu-map/{cluster}/core0"))
+            .expect("core");
+        let phandle = tree.get_u32(core, "cpu").expect("cpu phandle");
+        let target = tree.node_by_phandle(phandle).expect("cpu node");
+        assert_eq!(tree.path(target).expect("path"), cpu, "{cluster}");
+    }
+}
