@@ -10,8 +10,10 @@ use machina_hw_core::dt::{
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
-use crate::aclint::{Aclint, AclintMmio};
-use crate::plic::{Plic, PlicIrqSink, PlicMmio};
+use crate::aclint::{Aclint, AclintMmio, MTIME_OFFSET};
+use crate::plic::{
+    Plic, PlicIrqSink, PlicMmio, CONTEXT_BASE, CONTEXT_STRIDE, PENDING_BASE,
+};
 
 static BINDING: DtBinding = DtBinding {
     compatible: &["sifive,plic-1.0.0", "riscv,plic0", "thead,c900-plic"],
@@ -122,7 +124,6 @@ impl DtDriver for PlicDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
         let ndev = ctx.u32("riscv,ndev")?;
         if !(1..=MAX_SOURCES).contains(&ndev) {
             return Err(DtError::InvalidProperty {
@@ -154,6 +155,15 @@ impl DtDriver for PlicDriver {
                 ),
             })?;
 
+        // The window must reach the last context, or the pending bits
+        // when the PLIC has no context at all.
+        let min_size = if num_contexts > 0 {
+            CONTEXT_BASE + u64::from(num_contexts) * CONTEXT_STRIDE
+        } else {
+            PENDING_BASE + u64::from(num_sources.div_ceil(32)) * 4
+        };
+        let (base, size) = ctx.mmio_min(0, min_size)?;
+
         let plic = Arc::new(Plic::new_named(&name, num_sources, num_contexts));
         plic.attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
@@ -184,7 +194,11 @@ impl DtDevice for PlicDt {
         for index in 0..ctx.irq_count()? {
             let line = ctx.irq(index)?;
             let context =
-                u32::try_from(index).expect("context count is bounded");
+                u32::try_from(index).map_err(|_| DtError::InvalidProperty {
+                    node: ctx.path(),
+                    prop: String::from("interrupts-extended"),
+                    reason: String::from("too many contexts"),
+                })?;
             let irq = line.irq_num();
             self.plic.connect_context_output(
                 context,
@@ -263,7 +277,6 @@ impl DtDriver for ClintDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
         let specs = ctx
             .tree
             .interrupts(ctx.node)
@@ -293,6 +306,9 @@ impl DtDriver for ClintDriver {
         }
         let num_harts = u32::try_from(specs.len() / 2)
             .map_err(|_| clint_error(&path, String::from("too many harts")))?;
+        // The window must reach the mtime register at the end of the
+        // block.
+        let (base, size) = ctx.mmio_min(0, MTIME_OFFSET + 8)?;
 
         let clint = Arc::new(Aclint::new_named(&name, num_harts));
         clint
@@ -320,7 +336,9 @@ impl DtDevice for ClintDt {
         // hart h.
         for index in 0..ctx.irq_count()? {
             let line = ctx.irq(index)?;
-            let hart = u32::try_from(index / 2).expect("hart count is bounded");
+            let hart = u32::try_from(index / 2).map_err(|_| {
+                clint_error(&ctx.path(), String::from("too many harts"))
+            })?;
             if index % 2 == 0 {
                 self.clint.connect_msi(hart, line);
             } else {

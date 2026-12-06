@@ -175,6 +175,34 @@ impl<'a> DtProbeCtx<'a> {
         Ok((entry.addr, entry.size))
     }
 
+    /// Returns the `index`-th `reg` window like [`Self::mmio`], and
+    /// rejects a window smaller than the `min` bytes of the device's
+    /// register block.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::mmio`], and
+    /// [`DtError::InvalidProperty`] for `reg` when the window is
+    /// smaller than `min`.
+    pub fn mmio_min(
+        &self,
+        index: usize,
+        min: u64,
+    ) -> Result<(u64, u64), DtError> {
+        let (base, size) = self.mmio(index)?;
+        if size < min {
+            return Err(DtError::InvalidProperty {
+                node: self.path(),
+                prop: String::from("reg"),
+                reason: format!(
+                    "window of {size:#x} bytes is smaller than the \
+                     {min:#x} bytes of the register block"
+                ),
+            });
+        }
+        Ok((base, size))
+    }
+
     /// Returns the number of root-translated `reg` windows, or zero
     /// when the node has no `reg` property.
     ///

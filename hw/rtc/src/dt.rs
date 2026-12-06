@@ -47,6 +47,9 @@ impl IrqSink for LineSink {
     }
 }
 
+/// Registers end with RTC_CLEAR_INTERRUPT at 0x1c, a 32-bit register.
+const REG_BLOCK_LEN: u64 = 0x20;
+
 struct GoldfishRtcDriver;
 
 struct GoldfishRtcDt {
@@ -68,7 +71,7 @@ impl DtDriver for GoldfishRtcDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
+        let (base, size) = ctx.mmio_min(0, REG_BLOCK_LEN)?;
 
         let rtc = Arc::new(GoldfishRtc::new_named(&name));
         rtc.attach_to_bus(ctx.sysbus())

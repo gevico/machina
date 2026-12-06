@@ -187,6 +187,9 @@ static SIFIVE_TEST_BINDING: DtBinding = DtBinding {
     device_type: None,
 };
 
+/// The finisher is a single 32-bit register at offset zero.
+const REG_BLOCK_LEN: u64 = 4;
+
 struct SifiveTestDriver;
 
 /// A SiFive test finisher instantiated from a devicetree node.
@@ -202,7 +205,7 @@ impl DtDriver for SifiveTestDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
+        let (base, size) = ctx.mmio_min(0, REG_BLOCK_LEN)?;
         let bus_error = |err: &dyn std::fmt::Display| DtError::Bus {
             node: path.clone(),
             reason: err.to_string(),

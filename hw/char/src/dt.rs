@@ -59,6 +59,9 @@ static BINDING: DtBinding = DtBinding {
     device_type: None,
 };
 
+/// Number of registers of a 16550.
+const REG_COUNT: u64 = 8;
+
 struct Uart16550Driver;
 
 struct Uart16550Dt {
@@ -87,7 +90,6 @@ impl DtDriver for Uart16550Driver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
         let shift = ctx.u32_or("reg-shift", 0)?;
         let shift =
             u8::try_from(shift).ok().filter(|s| *s < 8).ok_or_else(|| {
@@ -99,6 +101,8 @@ impl DtDriver for Uart16550Driver {
                     ),
                 }
             })?;
+        // The eight registers sit 1 << shift bytes apart.
+        let (base, size) = ctx.mmio_min(0, REG_COUNT << shift)?;
 
         let uart = Arc::new(Uart16550::new_named(&name));
         // Not every serial port has a backend; it then stays unattached.

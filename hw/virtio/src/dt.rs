@@ -50,6 +50,9 @@ static BINDING: DtBinding = DtBinding {
     device_type: None,
 };
 
+/// The transport registers end before the device config space at 0x100.
+const REG_BLOCK_LEN: u64 = 0x100;
+
 struct VirtioMmioDriver;
 
 struct VirtioMmioDt {
@@ -113,7 +116,7 @@ impl DtDriver for VirtioMmioDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
+        let (base, size) = ctx.mmio_min(0, REG_BLOCK_LEN)?;
 
         let device: Box<dyn VirtioDevice> =
             match (has_prop(ctx, DRIVE_PROP), has_prop(ctx, NETDEV_PROP)) {
