@@ -12,6 +12,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+pub mod dt;
 pub mod pflash;
 
 /// Typed storage error returned by all backend operations.

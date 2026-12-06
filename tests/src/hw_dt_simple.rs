@@ -24,6 +24,8 @@ const RTC_BASE: u64 = 0x1000_1000;
 const FINISHER_BASE: u64 = 0x1000_2000;
 const FW_CFG_BASE: u64 = 0x1000_3000;
 const FW_CFG_SELECTOR: u64 = 0x08;
+const FLASH_BASE: u64 = 0x1400_0000;
+const FLASH_SIZE: u64 = 0x40_0000;
 const RTC_TIME_LOW: u64 = 0x00;
 const RTC_TIME_HIGH: u64 = 0x04;
 const RTC_ALARM_LOW: u64 = 0x08;
@@ -55,6 +57,9 @@ fn registry() -> DriverRegistry {
     registry
         .add(machina_hw_firmware::dt::dt_drivers())
         .expect("register fw-cfg driver");
+    registry
+        .add(machina_hw_storage::dt::dt_drivers())
+        .expect("register flash driver");
     registry
 }
 
@@ -181,6 +186,36 @@ fn fw_cfg_is_mapped_at_the_translated_address() {
             base: GPA::new(FW_CFG_BASE),
             size: 0x18,
         }));
+    });
+}
+
+#[test]
+fn flash_is_mapped_with_the_size_of_its_window() {
+    with_machine(|sysbus, _aspace, _build| {
+        assert!(sysbus.mappings().contains(&SysBusMapping {
+            owner: String::from("flash@4000000"),
+            name: String::from("flash@4000000"),
+            base: GPA::new(FLASH_BASE),
+            size: FLASH_SIZE,
+        }));
+    });
+}
+
+#[test]
+fn flash_ignores_plain_writes_when_unprogrammed() {
+    with_machine(|_sysbus, aspace, _build| {
+        // Without a program command a data write is not a store: the
+        // device stays in read-array mode and the zeroed backing storage
+        // reads back unchanged.
+        let word = GPA::new(FLASH_BASE + 0x100);
+        assert_eq!(aspace.read(word, 4), 0);
+        aspace.write(word, 4, 0x1234_5678);
+        assert_eq!(aspace.read(word, 4), 0);
+
+        // The last word of the window is reachable as well.
+        let last = GPA::new(FLASH_BASE + FLASH_SIZE - 4);
+        aspace.write(last, 4, 0xffff_ffff);
+        assert_eq!(aspace.read(last, 4), 0);
     });
 }
 

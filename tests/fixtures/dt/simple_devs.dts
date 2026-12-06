@@ -34,5 +34,11 @@
             dma-coherent;
             reg = <0x3000 0x18>;
         };
+
+        flash@4000000 {
+            compatible = "cfi-flash";
+            bank-width = <4>;
+            reg = <0x4000000 0x400000>;
+        };
     };
 };
