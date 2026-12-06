@@ -37,6 +37,8 @@ mod dt_address;
 #[cfg(test)]
 mod dt_compile;
 #[cfg(test)]
+mod dt_edit;
+#[cfg(test)]
 mod dt_irq;
 #[cfg(test)]
 mod dt_tree;
