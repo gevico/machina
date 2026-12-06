@@ -215,7 +215,12 @@ impl HostCodeGen for X86_64CodeGen {
                     emit_jcc(buf, x86c, label.value);
                 } else {
                     emit_opc(buf, OPC_JCC_long + (x86c as u32), 0, 0);
+                    let disp_off = buf.offset();
                     buf.emit_u32(0);
+                    return Some(LabelUse {
+                        offset: disp_off,
+                        kind: LABEL_KIND_REL32,
+                    });
                 }
             }
             Opcode::Ld => {
@@ -686,8 +691,9 @@ impl HostCodeGen for X86_64CodeGen {
                 panic!("tcg_out_op: unhandled {:?}", op.opc,);
             }
         }
-        // Label uses are registered by the caller (regalloc.rs),
-        // which knows the patch offsets for unresolved labels.
+        // Branches to unresolved labels return their LabelUse
+        // to the caller (regalloc.rs), which registers it with
+        // the label.
         None
     }
 
