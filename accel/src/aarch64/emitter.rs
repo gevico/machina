@@ -1684,3 +1684,110 @@ pub fn ldp(
 ) -> bool {
     emit_ldst_pair(buf, sf, true, kind, (rt1, rt2), rn, imm_bytes)
 }
+
+// The encoders below take an explicit vector-register operand,
+// but the backend only ever reserves one: `regs::VTMP0` is the
+// scratch vector register for general-to-vector round trips
+// (e.g. the FMOV/CNT/ADDV population-count sequence), since
+// AArch64 has no general-register popcount instruction.
+
+/// Inner-shareable memory-barrier domain for [`dmb`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierDomain {
+    /// Full inner-shareable barrier (loads and stores).
+    Ish,
+    /// Inner-shareable barrier, loads only.
+    Ishld,
+    /// Inner-shareable barrier, stores only.
+    Ishst,
+}
+
+impl BarrierDomain {
+    /// The `CRm` field value selecting this domain.
+    fn crm(self) -> u32 {
+        match self {
+            BarrierDomain::Ish => 0xb,
+            BarrierDomain::Ishld => 0x9,
+            BarrierDomain::Ishst => 0xa,
+        }
+    }
+}
+
+/// DMB `domain`: data memory barrier.
+pub fn dmb(buf: &mut CodeBuffer, domain: BarrierDomain) {
+    buf.emit_u32(0xd503_3000 | (domain.crm() << 8) | 0xbf);
+}
+
+/// ISB SY: instruction synchronization barrier.
+pub fn isb(buf: &mut CodeBuffer) {
+    buf.emit_u32(0xd503_3fdf);
+}
+
+/// FMOV `rd, vn` (64-bit): move the low 64 bits of vector
+/// register `vn` to general register `rd`.
+pub fn fmov_d_to_x(buf: &mut CodeBuffer, rd: u8, vn: u8) {
+    buf.emit_u32(0x9e66_0000 | (u32::from(vn) << 5) | u32::from(rd));
+}
+
+/// FMOV `vd, rn` (64-bit): move general register `rn` to the
+/// low 64 bits of vector register `vd`.
+pub fn fmov_x_to_d(buf: &mut CodeBuffer, vd: u8, rn: u8) {
+    buf.emit_u32(0x9e67_0000 | (u32::from(rn) << 5) | u32::from(vd));
+}
+
+/// CNT `Vd.8B, Vn.8B`: per-byte population count across 8 bytes.
+pub fn cnt_8b(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    buf.emit_u32(0x0e20_5800 | (u32::from(vn) << 5) | u32::from(vd));
+}
+
+/// ADDV `Bd, Vn.8B`: add the 8 bytes of `vn` into scalar `Bd`.
+pub fn addv_b(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    buf.emit_u32(0x0e31_b800 | (u32::from(vn) << 5) | u32::from(vd));
+}
+
+/// Load/store register, SIMD&FP 64-bit (D register) unsigned
+/// immediate word, with `imm12` already scaled by 8.
+fn ldst_uimm_d_word(opc: u32, vt: u8, rn: u8, imm12: u32) -> u32 {
+    let mut word = 0xfd00_0000u32;
+    word |= opc << 22;
+    word |= (imm12 & 0xfff) << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(vt);
+    word
+}
+
+/// Validate and emit a scaled unsigned 12-bit offset for the
+/// 64-bit D-register load/store forms below: `false` and
+/// nothing emitted when `offset_bytes` is not a multiple of 8
+/// or does not fit the 12-bit scaled field.
+fn emit_ldst_uimm_d(
+    buf: &mut CodeBuffer,
+    opc: u32,
+    vt: u8,
+    rn: u8,
+    offset_bytes: u32,
+) -> bool {
+    if !offset_bytes.is_multiple_of(8) {
+        return false;
+    }
+    let imm12 = offset_bytes / 8;
+    if imm12 > 0xfff {
+        return false;
+    }
+    buf.emit_u32(ldst_uimm_d_word(opc, vt, rn, imm12));
+    true
+}
+
+/// LDR `vt, [rn, #offset_bytes]` (64-bit D register): unsigned
+/// scaled 12-bit offset.  See [`emit_ldst_uimm_d`] for the
+/// `false` case.
+pub fn ldr_d(buf: &mut CodeBuffer, vt: u8, rn: u8, offset_bytes: u32) -> bool {
+    emit_ldst_uimm_d(buf, 1, vt, rn, offset_bytes)
+}
+
+/// STR `vt, [rn, #offset_bytes]` (64-bit D register): unsigned
+/// scaled 12-bit offset.  See [`emit_ldst_uimm_d`] for the
+/// `false` case.
+pub fn str_d(buf: &mut CodeBuffer, vt: u8, rn: u8, offset_bytes: u32) -> bool {
+    emit_ldst_uimm_d(buf, 0, vt, rn, offset_bytes)
+}

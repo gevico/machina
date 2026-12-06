@@ -49,3 +49,6 @@ pub const TMP1: u8 = X17;
 pub const FP: u8 = X29;
 /// Role: link register.
 pub const LR: u8 = X30;
+/// Role: scratch vector register for general-to-vector round
+/// trips, e.g. the FMOV/CNT/ADDV population-count sequence.
+pub const VTMP0: u8 = 0;
