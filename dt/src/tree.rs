@@ -79,7 +79,7 @@ impl DeviceTree {
 
         build_nodes(&self.model, &mut self.nodes, &mut self.by_path);
         build_phandles(&self.model, &self.by_path, &mut self.by_phandle);
-        build_labels(&self.model, &self.by_phandle, &mut self.by_label);
+        build_labels(&self.model, &self.by_path, &mut self.by_label);
     }
 
     /// Returns the root node.
@@ -505,17 +505,21 @@ fn build_phandles(
 }
 
 /// Collects label to node mappings from the `__symbols__` node.
+///
+/// `dtc -@` emits each `__symbols__` property value as a NUL-terminated
+/// path string pointing at the labeled node, so values are resolved
+/// through the path index.
 fn build_labels(
     model: &DtModel,
-    by_phandle: &HashMap<u32, NodeId>,
+    by_path: &HashMap<String, NodeId>,
     by_label: &mut HashMap<String, NodeId>,
 ) {
     let Some(symbols) = model.root.child("__symbols__") else {
         return;
     };
     for prop in symbols.properties() {
-        if let Ok(phandle) = prop.value_as::<u32>() {
-            if let Some(id) = by_phandle.get(&phandle) {
+        if let Ok(path) = prop.value_as::<&str>() {
+            if let Some(id) = by_path.get(path) {
                 by_label.insert(prop.name().to_string(), *id);
             }
         }

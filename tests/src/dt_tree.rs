@@ -8,7 +8,7 @@ use machina_dt::DtsInput;
 const TREE_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/tree.dts");
 
-fn try_compile() -> Result<Vec<u8>, DtError> {
+fn compile_tree() -> DeviceTree {
     let file = std::path::Path::new(TREE_DTS);
     let input = DtsInput {
         file,
@@ -16,29 +16,7 @@ fn try_compile() -> Result<Vec<u8>, DtError> {
         include_dirs: &[],
         defines: &[],
     };
-    compile(&input)
-}
-
-fn compile_tree() -> DeviceTree {
-    let dtb = match try_compile() {
-        Ok(dtb) => dtb,
-        // macOS: the system cpp is a clang driver that cannot preprocess
-        // stdin with `-x assembler-with-cpp`; fall back to a GNU cpp.
-        Err(DtError::ToolFailed { tool, .. }) if tool == "cpp" => {
-            for candidate in [
-                "/opt/homebrew/bin/cpp-16",
-                "/usr/local/bin/cpp-16",
-                "/usr/bin/cpp-16",
-            ] {
-                if std::path::Path::new(candidate).exists() {
-                    std::env::set_var("MACHINA_CPP", candidate);
-                    break;
-                }
-            }
-            try_compile().expect("compile fixtures/dt/tree.dts")
-        }
-        Err(err) => panic!("compile fixtures/dt/tree.dts: {err}"),
-    };
+    let dtb = compile(&input).expect("compile fixtures/dt/tree.dts");
     DeviceTree::from_dtb(&dtb).expect("parse compiled tree")
 }
 

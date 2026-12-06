@@ -1,6 +1,6 @@
 //! DTS compilation and overlay application.
 //!
-//! Compilation runs the external `cpp` and `dtc` tools as a pipe without
+//! Compilation runs the external `cc -E` and `dtc` tools as a pipe without
 //! temporary files. The tools can be overridden with the `MACHINA_CPP` and
 //! `MACHINA_DTC` environment variables.
 
@@ -37,7 +37,7 @@ pub struct DtsInput<'a> {
 ///
 /// An in-memory wrapper source includes the main file and every fragment,
 /// then runs through
-/// `cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp` and
+/// `cc -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp` and
 /// `dtc -I dts -O dtb -@ -o - -`. No temporary files are written.
 ///
 /// # Errors
@@ -56,10 +56,13 @@ pub fn compile(input: &DtsInput<'_>) -> Result<Vec<u8>, DtError> {
         wrapper.push_str("\"\n");
     }
 
-    let (cpp, cpp_env) = resolve_tool(CPP_ENV_VAR, "cpp");
+    let (cpp, cpp_env) = resolve_tool(CPP_ENV_VAR, "cc");
     let (dtc, dtc_env) = resolve_tool(DTC_ENV_VAR, "dtc");
 
+    // `-E` stops the C compiler driver after preprocessing, which works
+    // with both clang and gcc.
     let mut cpp_args: Vec<OsString> = vec![
+        OsString::from("-E"),
         OsString::from("-nostdinc"),
         OsString::from("-undef"),
         OsString::from("-D__DTS__"),
