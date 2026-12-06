@@ -342,6 +342,7 @@ fn memory_size_resizes_the_last_range_of_a_multi_range_node() {
 #[test]
 fn memory_size_equal_to_the_total_of_a_multi_range_node_is_a_no_op() {
     let mut tree = loongarch64_ref();
+    apply(&mut tree, &la_board(), &smp(1)).expect("one cpu");
     let before = tree.to_dtb();
     apply(&mut tree, &la_board(), &memory(LA_DEFAULT_TOTAL)).expect("same");
     assert_eq!(tree.to_dtb(), before);
@@ -359,6 +360,7 @@ fn memory_size_just_above_the_fixed_ranges_leaves_one_byte_in_the_last() {
 fn memory_size_not_above_the_fixed_ranges_is_an_error() {
     for asked in [LA_FIXED_TOTAL, 0x1000, 0] {
         let mut tree = loongarch64_ref();
+        apply(&mut tree, &la_board(), &smp(1)).expect("one cpu");
         let before = tree.to_dtb();
         let err = apply(&mut tree, &la_board(), &memory(asked)).unwrap_err();
         assert!(

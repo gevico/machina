@@ -101,7 +101,7 @@ fn open_root() -> HwRoot {
 }
 
 /// The `-smp harts` fixup. The board describes eight harts and `-smp`
-/// picks how many stay enabled; the command line defaults to one.
+/// picks how many stay enabled; without it one hart stays enabled.
 fn smp_fixups(harts: u32) -> CliFixups {
     CliFixups {
         smp: Some(harts),
@@ -112,7 +112,6 @@ fn smp_fixups(harts: u32) -> CliFixups {
 fn options(kernel: &Path) -> MachineOptions {
     MachineOptions {
         kernel: Some(kernel.to_path_buf()),
-        fixups: smp_fixups(1),
         ..MachineOptions::default()
     }
 }
@@ -486,11 +485,8 @@ fn a_machine_without_a_kernel_reports_the_missing_kernel() {
 fn dump_dts_prints_the_board_without_starting_it() {
     let root = open_root();
     let target = root.resolve_target("riscv64-ref").expect("target");
-    let one_hart = MachineOptions {
-        fixups: smp_fixups(1),
-        ..MachineOptions::default()
-    };
-    let text = dump_dts(&root, &target, &one_hart).expect("dump dts");
+    let text =
+        dump_dts(&root, &target, &MachineOptions::default()).expect("dump dts");
     assert!(text.contains("machina,riscv64-ref"), "{text}");
     assert!(text.contains("ns16550a"), "{text}");
     assert!(text.contains("memory@80000000"), "{text}");

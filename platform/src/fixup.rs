@@ -21,10 +21,14 @@ const DRIVE: &str = "machina,drive";
 /// Property naming the netdev index a node needs a backend for.
 const NETDEV: &str = "machina,netdev";
 
+/// CPUs kept enabled when `-smp` is absent. A board source describes its
+/// whole CPU complement and a plain run starts a single CPU.
+const DEFAULT_SMP: u32 = 1;
+
 /// Command-line options that edit the devicetree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliFixups {
-    /// `-smp N`: number of CPUs to keep enabled.
+    /// `-smp N`: number of CPUs to keep enabled; one CPU when absent.
     pub smp: Option<u32>,
     /// `-m SIZE`: RAM size in bytes.
     pub memory_size: Option<u64>,
@@ -51,20 +55,24 @@ fn node_err(path: &str, source: DtError) -> PlatformError {
 /// Applies the command-line options to the devicetree.
 ///
 /// The steps run in a fixed order: `-smp`, then `-m`, then the backends of
-/// `machina,drive` and `machina,netdev` nodes. Applying the same fixups a
-/// second time leaves the tree unchanged.
+/// `machina,drive` and `machina,netdev` nodes. An absent `-smp` keeps a
+/// single CPU enabled in a tree that has `/cpus`. Applying the same fixups a second time leaves the
+/// tree unchanged.
 ///
 /// # Errors
 ///
 /// Returns an error naming the option value or the node path when `-smp`
-/// exceeds the CPUs the `machina.smp` rule of the board scales, when `-m` conflicts with a fixed memory
-/// node, or when the tree cannot be edited.
+/// exceeds the CPUs the `machina.smp` rule of the board scales, when `-m`
+/// conflicts with a fixed memory node, or when the tree cannot be edited.
 pub fn apply(
     tree: &mut DeviceTree,
     board: &BoardFile,
     fixups: &CliFixups,
 ) -> Result<(), PlatformError> {
-    if let Some(smp) = fixups.smp {
+    // The default only trims a tree that has CPUs; an explicit `-smp`
+    // against a tree without `/cpus` stays an error.
+    let has_cpus = tree.node_by_path("/cpus").is_some();
+    if let Some(smp) = fixups.smp.or(has_cpus.then_some(DEFAULT_SMP)) {
         apply_smp(tree, board, smp)?;
     }
     if let Some(size) = fixups.memory_size {
