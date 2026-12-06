@@ -1,0 +1,11 @@
+board:
+  name: k230
+  full_name: Canaan Kendryte K230
+  vendor: canaan
+  socs:
+    - name: k230
+machina:
+  # -smp N keeps the first N CPUs in devicetree order across both clusters:
+  # the little core first, then the big core.
+  smp:
+    max: 2

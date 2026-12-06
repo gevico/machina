@@ -28,7 +28,7 @@ use machina_memory::region::MmioOps;
 
 const MSIP_BASE: u64 = 0x0000;
 const MTIMECMP_BASE: u64 = 0x4000;
-const MTIME_OFFSET: u64 = 0xBFF8;
+pub(crate) const MTIME_OFFSET: u64 = 0xBFF8;
 const TIMER_WORKER_POLL: Duration = Duration::from_millis(1);
 const TIMER_DISABLED: u64 = u64::MAX;
 
@@ -190,6 +190,23 @@ impl Aclint {
         if (hart as usize) < outputs.len() {
             outputs[hart as usize] = Some(irq);
         }
+    }
+
+    /// Number of harts this ACLINT was built with.
+    pub fn num_harts(&self) -> u32 {
+        self.num_harts
+    }
+
+    /// Downstream input number driven by the MTI of `hart`.
+    pub fn mti_output_irq(&self, hart: u32) -> Option<u32> {
+        let outputs = self.mti_outputs.lock();
+        outputs.get(hart as usize)?.as_ref().map(IrqLine::irq_num)
+    }
+
+    /// Downstream input number driven by the MSI of `hart`.
+    pub fn msi_output_irq(&self, hart: u32) -> Option<u32> {
+        let outputs = self.msi_outputs.lock();
+        outputs.get(hart as usize)?.as_ref().map(IrqLine::irq_num)
     }
 
     /// Register an exit-request callback for a hart so timer

@@ -1,0 +1,8 @@
+family:
+  - name: machina-ref
+    series:
+      - name: ref
+        socs:
+          - name: ref-rv64
+            cpuclusters:
+              - name: cluster0

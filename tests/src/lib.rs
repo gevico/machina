@@ -59,6 +59,30 @@ mod hw_clock;
 #[cfg(test)]
 mod hw_dma;
 #[cfg(test)]
+mod hw_dt_build;
+#[cfg(test)]
+mod hw_dt_clint;
+#[cfg(test)]
+mod hw_dt_cpu;
+#[cfg(test)]
+mod hw_dt_memory;
+#[cfg(test)]
+mod hw_dt_plan;
+#[cfg(test)]
+mod hw_dt_plic;
+#[cfg(test)]
+mod hw_dt_probe_ctx;
+#[cfg(test)]
+mod hw_dt_registry;
+#[cfg(test)]
+mod hw_dt_simple;
+#[cfg(test)]
+mod hw_dt_uart;
+#[cfg(test)]
+mod hw_dt_virtio;
+#[cfg(test)]
+mod hw_dt_window;
+#[cfg(test)]
 mod hw_eiointc;
 #[cfg(test)]
 mod hw_fdt;
@@ -170,6 +194,24 @@ mod memory_region;
 mod monitor;
 #[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod platform_boot;
+#[cfg(test)]
+mod platform_build;
+#[cfg(test)]
+mod platform_catalog;
+#[cfg(test)]
+mod platform_dts;
+#[cfg(test)]
+mod platform_fixup;
+#[cfg(test)]
+mod platform_registry;
+#[cfg(test)]
+mod platform_roots;
+#[cfg(test)]
+mod platform_serial;
+#[cfg(test)]
+mod platform_validate;
 #[cfg(test)]
 mod riscv_cpu_model;
 #[cfg(test)]

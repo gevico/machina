@@ -1,0 +1,10 @@
+board:
+  name: variant-board
+  full_name: Catalog fixture with two SoCs and variants
+  vendor: test
+  socs:
+    - name: soc-a
+      variants:
+        - name: smp
+        - name: lite
+    - name: soc-b

@@ -1,0 +1,5 @@
+name: extra-uart
+append:
+  overlays:
+    - extra-uart.overlay
+    - extra-uart.dtbo

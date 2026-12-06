@@ -1,3 +1,4 @@
+pub mod aarch64;
 pub mod code_buffer;
 pub mod constraint;
 pub mod cpu;
@@ -19,8 +20,6 @@ pub use cpu::{ArchExitAction, GuestCpu};
 pub use jit::{jit_abi, TbEntryFn};
 pub use x86_64::X86_64CodeGen;
 
-// The AArch64 HostBackend/new_host_backend come with the AArch64 backend.
-
 /// Host backend type for the current target architecture.
 #[cfg(target_arch = "x86_64")]
 pub type HostBackend = X86_64CodeGen;
@@ -30,6 +29,9 @@ pub type HostBackend = X86_64CodeGen;
 pub fn new_host_backend() -> HostBackend {
     X86_64CodeGen::new()
 }
+
+// The AArch64 definitions arrive with the AArch64 backend; until then
+// this crate still builds there, only without a HostBackend.
 
 /// Trait for host architecture code generators.
 ///

@@ -1,5 +1,6 @@
 use machina_core::address::GPA;
 use machina_core::machine::{Machine, MachineOpts};
+use machina_core::MObject;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_hw_loongarch::virt_machine::{LoongArchVirtMachine, VIRT_RAM_BASE};
 use machina_hw_riscv::k230::{K230IrqMap, K230Machine};
@@ -7,6 +8,7 @@ use machina_hw_riscv::k230_dtb::{
     test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
 };
 use machina_hw_riscv::ref_machine::{RefMachine, REF_IRQMAP};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -316,6 +318,72 @@ fn k230_irq_map() {
     check_golden("k230_irq.txt", &(text + "\n"));
 }
 
+// Interrupt delivery paths: device -> PLIC source -> CPU input bit.
+// The PLIC context outputs and ACLINT lines are read from the wired
+// machine; device-to-PLIC sources come from the machine IRQ maps.
+fn irq_paths_text(
+    devices: &[(&str, u32)],
+    plic: &machina_hw_intc::plic::Plic,
+    aclint: &machina_hw_intc::aclint::Aclint,
+) -> String {
+    let mut lines = Vec::new();
+    for hart in 0..aclint.num_harts() {
+        for ctx in [2 * hart, 2 * hart + 1] {
+            let bit = plic
+                .context_output_irq(ctx)
+                .expect("PLIC context wired to a CPU input");
+            for &(name, source) in devices {
+                lines.push(format!(
+                    "{name} -> plic:{source} -> hart{hart}:{ctx}:{bit}"
+                ));
+            }
+        }
+        let mti = aclint.mti_output_irq(hart).expect("MTI wired");
+        let msi = aclint.msi_output_irq(hart).expect("MSI wired");
+        lines.push(format!("aclint -> hart{hart}:{mti}"));
+        lines.push(format!("aclint -> hart{hart}:{msi}"));
+    }
+    lines.sort();
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn riscv64_ref_irq_paths() {
+    let mut opts = default_opts();
+    opts.cpu_count = 2;
+    let mut m = RefMachine::new();
+    m.init(&opts).expect("init failed");
+    let devices = [
+        ("rtc", REF_IRQMAP.rtc),
+        ("uart0", REF_IRQMAP.uart0),
+        ("virtio_base", REF_IRQMAP.virtio_base),
+        ("virtio_net", REF_IRQMAP.virtio_net),
+    ];
+    let text = irq_paths_text(&devices, m.plic(), m.aclint());
+    check_golden("riscv64-ref_irq_paths.txt", &text);
+}
+
+#[test]
+fn k230_irq_paths() {
+    let mut opts = k230_opts();
+    opts.cpu_count = 2;
+    let mut m = K230Machine::new();
+    m.init(&opts).expect("init failed");
+    let devices = [
+        ("sd0", K230IrqMap::SD0),
+        ("sd1", K230IrqMap::SD1),
+        ("uart0", K230IrqMap::UART0),
+        ("uart1", K230IrqMap::UART1),
+        ("uart2", K230IrqMap::UART2),
+        ("uart3", K230IrqMap::UART3),
+        ("uart4", K230IrqMap::UART4),
+        ("wdt0", K230IrqMap::WDT0),
+        ("wdt1", K230IrqMap::WDT1),
+    ];
+    let text = irq_paths_text(&devices, m.plic(), m.aclint());
+    check_golden("k230_irq_paths.txt", &text);
+}
+
 #[test]
 fn riscv64_ref_smp2_dtb() {
     let mut m = RefMachine::new();
@@ -328,10 +396,20 @@ fn riscv64_ref_smp2_dtb() {
 
 // loongarch64-ref direct kernel boot places the boot-parameter window
 // at the end of guest RAM and writes the FDT at BOOT_FDT_OFFSET (0x2000)
-// from the window base; the machine does not keep the blob, so the
-// golden tests read it back from guest RAM (hw/loongarch/src/boot.rs).
+// from the window base; the EFI boot memmap lands at BOOT_MEMMAP_OFFSET
+// (0x1_2000). The machine does not keep the blobs, so the golden tests
+// read them back from guest RAM (hw/loongarch/src/boot.rs).
 const LOONGARCH_BOOT_PARAM_WINDOW_SIZE: u64 = 0x2_0000;
 const LOONGARCH_BOOT_FDT_OFFSET: u64 = 0x2000;
+const LOONGARCH_BOOT_MEMMAP_OFFSET: u64 = 0x1_2000;
+const LOONGARCH_EFI_SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
+const LOONGARCH_EFI_CONFIG_TABLE_SIZE: u64 = 24;
+const LOONGARCH_EFI_BOOT_MEMMAP_SIZE: usize = 40;
+const LOONGARCH_EFI_MEMORY_DESC_SIZE: usize = 40;
+const LOONGARCH_DEVICE_TREE_GUID: [u8; 16] = [
+    0xd5, 0x21, 0xb6, 0xb1, 0x9c, 0xf1, 0xa5, 0x41, 0x83, 0x0b, 0xd9, 0x15,
+    0x2c, 0x69, 0xaa, 0xe0,
+];
 
 fn loongarch_opts() -> MachineOpts {
     MachineOpts {
@@ -362,23 +440,37 @@ fn boot_loongarch64_ref(opts: &mut MachineOpts) -> LoongArchVirtMachine {
     machine
 }
 
+fn read_loongarch64_ref_bytes(
+    machine: &LoongArchVirtMachine,
+    addr: u64,
+    len: usize,
+) -> Vec<u8> {
+    (0..len)
+        .map(|offset| {
+            machine
+                .address_space()
+                .read(GPA::new(addr + offset as u64), 1) as u8
+        })
+        .collect()
+}
+
+/// Boot-parameter addresses are handed to the kernel as physical (low)
+/// addresses; reading guest RAM needs the VIRT_RAM_BASE offset back.
+fn loongarch64_ref_boot_guest_addr(addr: u64) -> u64 {
+    if addr < VIRT_RAM_BASE {
+        VIRT_RAM_BASE + addr
+    } else {
+        addr
+    }
+}
+
 fn read_loongarch64_ref_fdt(
     machine: &LoongArchVirtMachine,
     ram_size: u64,
 ) -> Vec<u8> {
     let fdt_addr = VIRT_RAM_BASE + ram_size - LOONGARCH_BOOT_PARAM_WINDOW_SIZE
         + LOONGARCH_BOOT_FDT_OFFSET;
-    let read = |addr: u64, len: usize| -> Vec<u8> {
-        (0..len)
-            .map(|offset| {
-                machine
-                    .address_space()
-                    .read(GPA::new(addr + offset as u64), 1)
-                    as u8
-            })
-            .collect()
-    };
-    let header = read(fdt_addr, 8);
+    let header = read_loongarch64_ref_bytes(machine, fdt_addr, 8);
     assert_eq!(
         u32::from_be_bytes(header[..4].try_into().unwrap()),
         0xd00d_feed,
@@ -386,7 +478,7 @@ fn read_loongarch64_ref_fdt(
     );
     let totalsize =
         u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
-    let mut blob = read(fdt_addr, totalsize);
+    let mut blob = read_loongarch64_ref_bytes(machine, fdt_addr, totalsize);
     // The FDT carries a random rng-seed in /chosen; zero it so the
     // golden snapshots stay deterministic.
     zero_fdt_prop(&mut blob, b"rng-seed");
@@ -466,4 +558,181 @@ fn loongarch64_ref_initrd_dtb() {
     let machine = boot_loongarch64_ref(&mut opts);
     let blob = read_loongarch64_ref_fdt(&machine, opts.ram_size);
     check_golden("loongarch64-ref_initrd.dts", &dtb_to_dts(&blob));
+}
+
+#[test]
+fn loongarch64_ref_boot_handoff() {
+    let mut opts = loongarch_opts();
+    opts.cpu_count = 4;
+    let machine = boot_loongarch64_ref(&mut opts);
+    let mut out = String::new();
+    for cpu_id in 0..opts.cpu_count as usize {
+        let cpu = machine.cpu_at(cpu_id);
+        let cpu = cpu.lock().unwrap();
+        for (key, value) in [
+            ("pc", cpu.pc()),
+            ("crmd", cpu.crmd()),
+            ("gpr4", cpu.read_gpr(4)),
+            ("gpr5", cpu.read_gpr(5)),
+            ("gpr6", cpu.read_gpr(6)),
+        ] {
+            out += &format!("cpu{cpu_id} {key}={value:#x}\n");
+        }
+    }
+    check_golden("loongarch64-ref_boot_handoff.txt", &out);
+}
+
+#[test]
+fn loongarch64_ref_efi_memmap() {
+    let mut opts = loongarch_opts();
+    let machine = boot_loongarch64_ref(&mut opts);
+    let base = VIRT_RAM_BASE + opts.ram_size - LOONGARCH_BOOT_PARAM_WINDOW_SIZE;
+
+    // CPU0 receives the EFI system table address in gpr6.
+    let cpu = machine.cpu();
+    let system_table_addr = cpu.lock().unwrap().read_gpr(6);
+    drop(cpu);
+
+    // Walk the EFI config table for the DEVICE_TREE_GUID entry.
+    let system_table = read_loongarch64_ref_bytes(
+        &machine,
+        loongarch64_ref_boot_guest_addr(system_table_addr),
+        120,
+    );
+    assert_eq!(
+        u64::from_le_bytes(system_table[0..8].try_into().unwrap()),
+        LOONGARCH_EFI_SYSTEM_TABLE_SIGNATURE,
+        "bad EFI system table signature at {system_table_addr:#x}"
+    );
+    let nr_tables =
+        u64::from_le_bytes(system_table[104..112].try_into().unwrap());
+    let config_table_addr =
+        u64::from_le_bytes(system_table[112..120].try_into().unwrap());
+    let mut device_tree_ptr = None;
+    for index in 0..nr_tables {
+        let entry = loongarch64_ref_boot_guest_addr(
+            config_table_addr + index * LOONGARCH_EFI_CONFIG_TABLE_SIZE,
+        );
+        let data = read_loongarch64_ref_bytes(&machine, entry, 24);
+        if data[0..16] == LOONGARCH_DEVICE_TREE_GUID {
+            device_tree_ptr =
+                Some(u64::from_le_bytes(data[16..24].try_into().unwrap()));
+        }
+    }
+    let device_tree_ptr =
+        device_tree_ptr.expect("missing DEVICE_TREE_GUID config table entry");
+
+    // Decode the memory map written at BOOT_MEMMAP_OFFSET in the boot
+    // window (hw/loongarch/src/boot.rs build_boot_memmap).
+    let memmap_addr = base + LOONGARCH_BOOT_MEMMAP_OFFSET;
+    let header = read_loongarch64_ref_bytes(
+        &machine,
+        memmap_addr,
+        LOONGARCH_EFI_BOOT_MEMMAP_SIZE,
+    );
+    let desc_size =
+        u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize;
+    let map_size =
+        u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+    assert_eq!(
+        desc_size, LOONGARCH_EFI_MEMORY_DESC_SIZE,
+        "unexpected EFI memory descriptor size"
+    );
+    let body = read_loongarch64_ref_bytes(
+        &machine,
+        memmap_addr + LOONGARCH_EFI_BOOT_MEMMAP_SIZE as u64,
+        map_size,
+    );
+    let mut out = String::new();
+    for desc in body.chunks(desc_size) {
+        let ty = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+        let phys = u64::from_le_bytes(desc[8..16].try_into().unwrap());
+        let pages = u64::from_le_bytes(desc[24..32].try_into().unwrap());
+        let attr = u64::from_le_bytes(desc[32..40].try_into().unwrap());
+        out += &format!(
+            "type={ty} phys={phys:#x} pages={pages:#x} attr={attr:#x}\n"
+        );
+    }
+    out += &format!("system_table={system_table_addr:#x}\n");
+    out += &format!("device_tree_guid={device_tree_ptr:#x}\n");
+    check_golden("loongarch64-ref_efi_memmap.txt", &out);
+}
+
+// Walks MOM child links from every root. Returns the sorted,
+// de-duplicated object paths reached.
+fn walk_mom_paths(
+    roots: Vec<String>,
+    children_of: impl Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue = roots;
+    while let Some(path) = queue.pop() {
+        if seen.insert(path.clone()) {
+            queue.extend(children_of(&path));
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn mom_paths_text(paths: &[String]) -> String {
+    paths.iter().map(|path| format!("{path}\n")).collect()
+}
+
+#[test]
+fn riscv64_ref_mom_paths() {
+    let mut m = RefMachine::new();
+    m.init(&default_opts()).expect("init failed");
+    let root = m.machine_state().object();
+    let root_path = root.object_path().expect("machine root path").to_string();
+    let sysbus_path = m
+        .sysbus()
+        .object_info()
+        .object_path
+        .expect("sysbus object path");
+    let paths = walk_mom_paths(vec![root_path.clone(), sysbus_path], |path| {
+        if path == root_path {
+            root.child_paths().to_vec()
+        } else {
+            m.lookup_object_by_path(path)
+                .unwrap_or_else(|| panic!("no MOM entry for {path}"))
+                .child_paths
+        }
+    });
+    check_golden("riscv64-ref_mom.txt", &mom_paths_text(&paths));
+}
+
+#[test]
+fn k230_mom_paths() {
+    let mut m = K230Machine::new();
+    m.init(&k230_opts()).expect("init failed");
+    let mut paths: Vec<String> = m
+        .mom_object_infos()
+        .into_iter()
+        .filter_map(|info| info.object_path)
+        .collect();
+    paths.sort();
+    check_golden("k230_mom.txt", &mom_paths_text(&paths));
+}
+
+#[test]
+fn loongarch64_ref_mom_paths() {
+    let mut m = LoongArchVirtMachine::new();
+    m.init(&loongarch_opts()).expect("init failed");
+    // LoongArch exposes no MOM lookup, so the walk reads child links
+    // from the machine root and the sysbus root only.
+    let root = m.machine_state().object();
+    let root_path = root.object_path().expect("machine root path").to_string();
+    let sysbus = m.sysbus().object_info();
+    let sysbus_path = sysbus.object_path.clone().expect("sysbus object path");
+    let paths =
+        walk_mom_paths(vec![root_path.clone(), sysbus_path.clone()], |path| {
+            if path == root_path {
+                root.child_paths().to_vec()
+            } else if path == sysbus_path {
+                sysbus.child_paths.clone()
+            } else {
+                Vec::new()
+            }
+        });
+    check_golden("loongarch64-ref_mom.txt", &mom_paths_text(&paths));
 }

@@ -1,0 +1,51 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    device@1000 {
+        compatible = "vendor,new", "vendor,old";
+        reg = <0x1000 0x100>;
+    };
+
+    device@2000 {
+        compatible = "vendor,unclaimed";
+        reg = <0x2000 0x100>;
+    };
+
+    missing@3000 {
+        compatible = "vendor,check";
+    };
+
+    wide@4000 {
+        compatible = "vendor,check";
+        reg = <0x4000 0x100>;
+        width = <0x01020304 0x05060708>;
+    };
+
+    badph@5000 {
+        compatible = "vendor,check";
+        reg = <0x5000 0x100>;
+        clock = <0xdead>;
+    };
+
+    strs@6000 {
+        compatible = "vendor,check";
+        reg = <0x6000 0x100>;
+        names = "alpha", "beta";
+    };
+
+    flag@7000 {
+        compatible = "vendor,check";
+        reg = <0x7000 0x100>;
+        flag = <1>;
+    };
+
+    ok@8000 {
+        compatible = "vendor,check";
+        reg = <0x8000 0x100>;
+        names = "alpha", "beta";
+        flag;
+    };
+};

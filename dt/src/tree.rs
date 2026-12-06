@@ -146,6 +146,19 @@ impl DeviceTree {
             .children)
     }
 
+    /// Returns the names of all properties of a node in devicetree order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::NodeNotFound`] for an out-of-range identifier.
+    pub fn property_names(&self, node: NodeId) -> Result<Vec<&str>, DtError> {
+        Ok(self
+            .model_node(node)?
+            .properties()
+            .map(|prop| prop.name())
+            .collect())
+    }
+
     /// Returns the raw value bytes of a property.
     ///
     /// # Errors
