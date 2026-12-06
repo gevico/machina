@@ -299,6 +299,11 @@ const LA_CPUS: u32 = 4;
 /// draws it at random on every boot; the board source cannot carry it.
 const LA_RNG_SEED: &str = "rng-seed";
 
+/// The CPU interrupt controller node and the property the board source
+/// gives it so its driver can find the CPUs it serves.
+const LA_CPUIC: &str = "/cpuic";
+const LA_CPUIC_CPUS: &str = "cpus";
+
 /// Subtree the board source adds for `-smp` to prune. The snapshots, taken
 /// from the old machine, have no `cpu-map`.
 const LA_CPU_MAP: &str = "/cpus/cpu-map";
@@ -474,6 +479,32 @@ fn la_board_only_nodes_and_properties_are_asserted() {
 }
 
 #[test]
+fn la_cpuic_cpu_list_exists_only_in_the_board_tree() {
+    // Deliberate difference: the board source lists every CPU node, enabled
+    // or not, in /cpuic `cpus` so the driver is probed after them. The old
+    // machine's snapshot has no such property.
+    for smp in LA_SMP_CASES {
+        let board = la_board_tree(smp);
+        let snapshot = la_snapshot_tree(smp);
+        let b = board.node_by_path(LA_CPUIC).expect("board cpuic");
+        let s = snapshot.node_by_path(LA_CPUIC).expect("snapshot cpuic");
+        assert!(snapshot.property(s, LA_CPUIC_CPUS).is_err(), "smp {smp}");
+        let listed: Vec<String> = board
+            .get_u32_list(b, LA_CPUIC_CPUS)
+            .expect("board cpus")
+            .into_iter()
+            .map(|phandle| {
+                let id = board.node_by_phandle(phandle).expect("cpu phandle");
+                board.path(id).expect("cpu path").to_string()
+            })
+            .collect();
+        let expected: Vec<String> =
+            (0..LA_CPUS).map(|i| format!("/cpus/cpu@{i}")).collect();
+        assert_eq!(listed, expected, "smp {smp}");
+    }
+}
+
+#[test]
 fn la_rng_seed_is_excluded_explicitly() {
     // The snapshot holds the zeroed placeholder; the board source holds no
     // seed because the machine generates one per boot.
@@ -527,9 +558,13 @@ fn la_every_property_matches_the_snapshot() {
             let b = board.node_by_path(&path).expect("board node");
             let s = snapshot.node_by_path(&path).expect("snapshot node");
 
-            let names = compared_names_without(&snapshot, s, &[LA_RNG_SEED]);
+            let mut skipped = vec![LA_RNG_SEED];
+            if path == LA_CPUIC {
+                skipped.push(LA_CPUIC_CPUS);
+            }
+            let names = compared_names_without(&snapshot, s, &skipped);
             assert_eq!(
-                compared_names_without(&board, b, &[LA_RNG_SEED]),
+                compared_names_without(&board, b, &skipped),
                 names,
                 "{path} property set (smp {smp})"
             );

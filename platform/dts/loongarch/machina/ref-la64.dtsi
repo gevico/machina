@@ -58,6 +58,7 @@
 
 	cpuic: cpuic {
 		compatible = "loongson,cpu-interrupt-controller";
+		cpus = <&cpu0 &cpu1 &cpu2 &cpu3>;
 		interrupt-controller;
 		#interrupt-cells = <1>;
 	};

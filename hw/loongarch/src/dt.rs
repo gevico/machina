@@ -5,8 +5,11 @@ use std::sync::{Arc, Mutex};
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtProbeCtx, DtPropKind,
-    DtPropSpec,
+    DtPropSpec, IrqDomain,
 };
+use machina_hw_core::irq::{IrqLine, IrqSink};
+
+use crate::interrupt::{LoongArchCpuHwiSink, LoongArchInterruptCascade};
 
 static CPU_BINDING: DtBinding = DtBinding {
     compatible: &["loongarch,la464", "loongson,la464"],
@@ -89,8 +92,166 @@ impl DtDriver for LoongArchCpuDriver {
     }
 }
 
+static CPUIC_BINDING: DtBinding = DtBinding {
+    compatible: &["loongson,cpu-interrupt-controller"],
+    description: "LoongArch CPU interrupt controller",
+    properties: &[
+        DtPropSpec {
+            name: "cpus",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "Phandles of the CPUs the controller serves",
+        },
+        DtPropSpec {
+            name: "interrupt-controller",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Marks the node as an interrupt controller",
+        },
+        DtPropSpec {
+            name: "#interrupt-cells",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Cells of an interrupt specifier",
+        },
+    ],
+    phandle_deps: &["cpus"],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+/// Hardware interrupt pins of a CPU, `HWI0` to `HWI7`.
+const HWI_COUNT: u32 = 8;
+
+struct LoongArchCpuIcDriver;
+
+/// The CPU interrupt controller of a devicetree machine.
+///
+/// A real LoongArch device tree has one controller node for all cores,
+/// because the target core of an external interrupt is chosen at run
+/// time by the EIOINTC, not by the tree.
+pub struct LoongArchCpuIcDt {
+    /// Enabled CPUs by core id, in ascending order.
+    cpus: Vec<(u32, Arc<Mutex<LoongArchCpu>>)>,
+}
+
+impl LoongArchCpuIcDt {
+    /// Returns the core ids of the CPUs the controller serves.
+    #[must_use]
+    pub fn cpu_ids(&self) -> Vec<u32> {
+        self.cpus.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Connects hardware interrupt pin `hwi` of every CPU to the
+    /// outputs of the EIOINTC in `cascade`, which then picks the
+    /// target core from its coremap.
+    pub fn connect_cascade(
+        &self,
+        cascade: &LoongArchInterruptCascade,
+        hwi: u8,
+    ) {
+        for (cpu_id, cpu) in &self.cpus {
+            cascade.connect_cpu_hwi(*cpu_id, hwi, Arc::clone(cpu));
+        }
+    }
+}
+
+impl DtDevice for LoongArchCpuIcDt {}
+
+/// Maps the single interrupt cell to a hardware interrupt pin of the
+/// boot CPU, the lowest core id, for devices wired straight to the
+/// CPU pins. Interrupts the EIOINTC routes use [`connect_cascade`].
+///
+/// [`connect_cascade`]: LoongArchCpuIcDt::connect_cascade
+struct CpuIcDomain {
+    path: String,
+    boot_cpu: Arc<Mutex<LoongArchCpu>>,
+}
+
+impl IrqDomain for CpuIcDomain {
+    fn map(&self, cells: &[u32]) -> Result<IrqLine, DtError> {
+        let invalid = |reason: String| DtError::InvalidProperty {
+            node: self.path.clone(),
+            prop: String::from("interrupts"),
+            reason,
+        };
+        let [hwi] = cells else {
+            return Err(invalid(format!(
+                "expected 1 interrupt cell, found {}",
+                cells.len()
+            )));
+        };
+        if *hwi >= HWI_COUNT {
+            return Err(invalid(format!(
+                "hardware interrupt {hwi} is out of range"
+            )));
+        }
+        let sink: Arc<dyn IrqSink> =
+            Arc::new(LoongArchCpuHwiSink::new(Arc::clone(&self.boot_cpu)));
+        Ok(IrqLine::new(sink, *hwi))
+    }
+}
+
+impl DtDriver for LoongArchCpuIcDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &CPUIC_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let cells = ctx.u32_or("#interrupt-cells", 1)?;
+        if cells != 1 {
+            return Err(DtError::InvalidProperty {
+                node: ctx.path(),
+                prop: String::from("#interrupt-cells"),
+                reason: format!("expected 1 cell, found {cells}"),
+            });
+        }
+
+        let mut cpus: Vec<(u32, Arc<Mutex<LoongArchCpu>>)> = Vec::new();
+        for node in ctx.phandle_nodes("cpus")? {
+            // `-smp` disables the CPUs it does not run; they have no
+            // device and nothing to serve.
+            if !ctx.tree.is_enabled(node) {
+                continue;
+            }
+            let cpu = ctx.device_as::<LoongArchCpuDt>(node)?;
+            if cpus.iter().any(|(id, _)| *id == cpu.cpu_id()) {
+                return Err(DtError::InvalidProperty {
+                    node: ctx.path(),
+                    prop: String::from("cpus"),
+                    reason: format!(
+                        "{} lists core {} twice",
+                        ctx.tree.path(node)?,
+                        cpu.cpu_id()
+                    ),
+                });
+            }
+            cpus.push((cpu.cpu_id(), cpu.cpu()));
+        }
+        cpus.sort_by_key(|(id, _)| *id);
+        let Some((_, boot_cpu)) = cpus.first() else {
+            return Err(DtError::InvalidProperty {
+                node: ctx.path(),
+                prop: String::from("cpus"),
+                reason: String::from("no enabled CPU"),
+            });
+        };
+
+        ctx.register_irq_domain(Arc::new(CpuIcDomain {
+            path: ctx.path(),
+            boot_cpu: Arc::clone(boot_cpu),
+        }))?;
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(LoongArchCpuIcDt { cpus }),
+        })
+    }
+}
+
 static CPU_DRIVER: LoongArchCpuDriver = LoongArchCpuDriver;
-static DRIVERS: [&dyn DtDriver; 1] = [&CPU_DRIVER];
+static CPUIC_DRIVER: LoongArchCpuIcDriver = LoongArchCpuIcDriver;
+static DRIVERS: [&dyn DtDriver; 2] = [&CPU_DRIVER, &CPUIC_DRIVER];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]
