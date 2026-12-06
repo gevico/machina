@@ -1,0 +1,9 @@
+/dts-v1/;
+
+#include "missing-board.dtsi"
+
+/ {
+    device {
+        compatible = "machina,device";
+    };
+};
