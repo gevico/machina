@@ -43,8 +43,24 @@ pub struct TbStore {
     /// Serializes every change to chaining state: the generation
     /// check of a destination TB, the edge lists, and the patching
     /// of the branch instruction.  Held across all of them so that
-    /// `chain` and `invalidate` cannot interleave.  The per-TB
-    /// `jmp` mutexes are leaf locks taken one at a time under it.
+    /// `chain` and `invalidate` cannot interleave.
+    ///
+    /// Lock order, outermost first:
+    ///
+    /// 1. `SharedState::translate_lock`, when the caller holds it
+    ///    (translation, and the buffer flush that follows
+    ///    `BufferFull`).  `chain` never takes it.
+    /// 2. `chain_lock`.
+    /// 3. A per-TB `jmp` mutex, one at a time; never two at once and
+    ///    never held while taking `chain_lock`.
+    ///
+    /// `hash` and `page_heads` are never held across a `chain_lock`
+    /// acquisition and never taken inside it: `invalidate` leaves the
+    /// critical section before it unlinks the TB, and
+    /// `invalidate_phys_page` copies the page list out before it
+    /// invalidates anything.  The `atomic_lock` spin lock is held only
+    /// while a TB runs, never while `chain_lock` is held.  The order
+    /// therefore has no cycle.
     chain_lock: Mutex<()>,
 }
 
