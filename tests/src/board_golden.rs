@@ -106,6 +106,75 @@ fn riscv64_ref_bios_builtin_dtb() {
 }
 
 #[test]
+fn riscv64_ref_memmap() {
+    let mut m = RefMachine::new();
+    m.init(&default_opts()).expect("init failed");
+    let mut entries: Vec<(u64, u64, String, String)> = m
+        .sysbus()
+        .mappings()
+        .iter()
+        .map(|map| (map.base.0, map.size, map.owner.clone(), map.name.clone()))
+        .collect();
+    entries.sort();
+    let text = entries
+        .iter()
+        .map(|(base, size, owner, name)| {
+            format!("{base:#018x} {size:#x} {owner} {name}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    check_golden("riscv64-ref_memmap.txt", &(text + "\n"));
+}
+
+#[test]
+fn riscv64_ref_boot_state_sbi() {
+    let mut kernel = tempfile::NamedTempFile::new().unwrap();
+    kernel.write_all(&[0x6f, 0x00, 0x00, 0x00]).unwrap();
+
+    let mut m = RefMachine::new();
+    let mut opts = default_opts();
+    opts.cpu_count = 2;
+    opts.kernel = Some(kernel.path().to_path_buf());
+    opts.bios_builtin = true;
+    m.init(&opts).expect("init failed");
+    m.boot().expect("boot failed");
+    check_golden("riscv64-ref_boot_sbi.txt", &boot_state_text(&m));
+}
+
+#[test]
+fn riscv64_ref_boot_state_mrom() {
+    let mut m = RefMachine::new();
+    let mut opts = default_opts();
+    opts.cpu_count = 2;
+    opts.bios = Some("none".into());
+    m.init(&opts).expect("init failed");
+    m.boot().expect("boot failed");
+    check_golden("riscv64-ref_boot_mrom.txt", &boot_state_text(&m));
+}
+
+fn boot_state_text(m: &RefMachine) -> String {
+    let cpus = m.cpus_lock();
+    let mut out = String::new();
+    for (i, cpu) in cpus.iter().enumerate() {
+        let cpu = cpu.as_ref().expect("cpu present");
+        for (key, value) in [
+            ("pc", cpu.pc as u64),
+            ("priv_level", cpu.priv_level as u8 as u64),
+            ("a0", cpu.gpr[10]),
+            ("a1", cpu.gpr[11]),
+            ("pmpcfg0", cpu.csr.pmpcfg[0]),
+            ("pmpaddr0", cpu.csr.pmpaddr[0]),
+            ("mstatus", cpu.csr.mstatus),
+            ("medeleg", cpu.csr.medeleg),
+            ("mideleg", cpu.csr.mideleg),
+        ] {
+            out += &format!("cpu{i} {key}={value:#x}\n");
+        }
+    }
+    out
+}
+
+#[test]
 fn riscv64_ref_smp2_dtb() {
     let mut m = RefMachine::new();
     let mut opts = default_opts();
