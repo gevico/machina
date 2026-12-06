@@ -8,16 +8,24 @@ use machina_dt::DtsInput;
 const TREE_DTS: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/tree.dts");
 
-fn compile_tree() -> DeviceTree {
-    let file = std::path::Path::new(TREE_DTS);
+const EMPTY_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/empty.dts");
+const ADDRESS_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/address.dts");
+
+fn compile_fixture(path: &str) -> DeviceTree {
     let input = DtsInput {
-        file,
+        file: std::path::Path::new(path),
         fragments: &[],
         include_dirs: &[],
         defines: &[],
     };
-    let dtb = compile(&input).expect("compile fixtures/dt/tree.dts");
+    let dtb = compile(&input).expect("compile fixture");
     DeviceTree::from_dtb(&dtb).expect("parse compiled tree")
+}
+
+fn compile_tree() -> DeviceTree {
+    compile_fixture(TREE_DTS)
 }
 
 #[test]
@@ -107,6 +115,55 @@ fn is_enabled_status_cases() {
     assert!(tree.is_enabled(cpu));
     assert!(tree.is_enabled(clk));
     assert!(!tree.is_enabled(gpio));
+}
+
+#[test]
+fn property_names_lists_every_property_in_order() {
+    let tree = compile_tree();
+    let cpu = tree.node_by_path("/cpus/cpu@0").expect("cpu node");
+    let misc = tree.node_by_path("/misc").expect("misc node");
+    let uart = tree.node_by_path("/uart@9000").expect("uart node");
+
+    assert_eq!(
+        tree.property_names(cpu).unwrap(),
+        ["device_type", "reg", "status"]
+    );
+    assert_eq!(tree.property_names(misc).unwrap(), ["big", "names", "flag"]);
+    // A labelled node also carries the phandle that dtc assigns.
+    assert_eq!(
+        tree.property_names(uart).unwrap(),
+        ["compatible", "reg", "clocks", "status", "phandle"]
+    );
+}
+
+#[test]
+fn property_names_of_a_node_without_properties() {
+    let tree = compile_fixture(EMPTY_DTS);
+    let node = tree.node_by_path("/bare").expect("bare node");
+    assert!(tree.property_names(node).unwrap().is_empty());
+}
+
+#[test]
+fn property_names_of_the_root() {
+    let tree = compile_tree();
+    assert_eq!(
+        tree.property_names(tree.root()).unwrap(),
+        ["#address-cells", "#size-cells", "compatible"]
+    );
+}
+
+#[test]
+fn property_names_rejects_an_invalid_node() {
+    // An identifier taken from the larger tree is out of range for the
+    // smaller one.
+    let small = compile_fixture(EMPTY_DTS);
+    let big = compile_fixture(ADDRESS_DTS);
+    let foreign = *big.children(big.root()).unwrap().last().unwrap();
+    assert!(foreign.index() >= 2, "foreign id must be out of range");
+    assert!(matches!(
+        small.property_names(foreign),
+        Err(DtError::NodeNotFound(_))
+    ));
 }
 
 #[test]

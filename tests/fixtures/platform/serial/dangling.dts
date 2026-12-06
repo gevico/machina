@@ -1,0 +1,17 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "machina,serial-dangling-test";
+
+	aliases {
+		serial0 = "/soc/serial@20000000";
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+};

@@ -1,0 +1,129 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
+#include <dt-bindings/machina/ref-la64.h>
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <0>;
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <1>;
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <2>;
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "loongarch,la464";
+			reg = <3>;
+		};
+
+		/* -smp N disables the CPUs past N and prunes their cores. */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+
+				core1 {
+					cpu = <&cpu1>;
+				};
+
+				core2 {
+					cpu = <&cpu2>;
+				};
+
+				core3 {
+					cpu = <&cpu3>;
+				};
+			};
+		};
+	};
+
+	cpuic: cpuic {
+		compatible = "loongson,cpu-interrupt-controller";
+		interrupt-controller;
+		#interrupt-cells = <1>;
+	};
+
+	ipi: ipi@1000000 {
+		compatible = "loongson,ipi";
+		reg = <0x0 0x01000000 0x0 0x100>;
+	};
+
+	eiointc: eiointc@2000000 {
+		compatible = "loongson,ls2k2000-eiointc", "loongson,htvec-1.0";
+		reg = <0x0 0x02000000 0x0 0x10000>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-parent = <&cpuic>;
+		interrupts = <REF_LA64_EIOINTC_HWI>;
+	};
+
+	pch_pic: platic@10000000 {
+		compatible = "loongson,pch-pic-1.0";
+		reg = <0x0 0x10000000 0x0 0x400>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&eiointc>;
+		loongson,pic-base-vec = <0>;
+	};
+
+	pch_msi: msi@2ff00000 {
+		compatible = "loongson,pch-msi-1.0";
+		reg = <0x0 0x2ff00000 0x0 0x8>;
+		msi-controller;
+		interrupt-parent = <&eiointc>;
+	};
+
+	isa@8000 {
+		compatible = "isa";
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges = <1 0 0 0x8000 0x10000>;
+	};
+
+	rtc: rtc@100d0100 {
+		compatible = "loongson,ls7a-rtc";
+		reg = <0x0 0x100d0100 0x0 0x100>;
+		interrupt-parent = <&pch_pic>;
+		interrupts = <REF_LA64_PCH_PIC_IRQ_RTC REF_LA64_IRQ_LEVEL_HIGH>;
+	};
+
+	uart0: serial@1fe001e0 {
+		compatible = "ns16550a";
+		reg = <0x0 0x1fe001e0 0x0 0x8>;
+		clock-frequency = <100000000>;
+		interrupt-parent = <&pch_pic>;
+		interrupts = <REF_LA64_PCH_PIC_IRQ_UART0 REF_LA64_IRQ_LEVEL_HIGH>;
+	};
+
+	fw_cfg: fw_cfg@1e020000 {
+		compatible = "qemu,fw-cfg-mmio";
+		reg = <0x0 0x1e020000 0x0 0x18>;
+		dma-coherent;
+	};
+
+	flash: flash@1c000000 {
+		compatible = "cfi-flash";
+		reg = <0x0 0x1c000000 0x0 0x1000000>,
+		      <0x0 0x1d000000 0x0 0x1000000>;
+		bank-width = <4>;
+	};
+};

@@ -1,3 +1,4 @@
+pub mod aarch64;
 pub mod code_buffer;
 pub mod constraint;
 pub mod cpu;
@@ -29,8 +30,8 @@ pub fn new_host_backend() -> HostBackend {
     X86_64CodeGen::new()
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("machina has no JIT backend for this host architecture yet");
+// The AArch64 definitions arrive with the AArch64 backend; until then
+// this crate still builds there, only without a HostBackend.
 
 /// Trait for host architecture code generators.
 ///

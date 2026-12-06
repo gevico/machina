@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use machina_dt::DtError;
+
 /// Failure while loading the catalog or resolving a board target.
 #[derive(Debug)]
 pub enum PlatformError {
@@ -9,10 +11,19 @@ pub enum PlatformError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// The user has no cache directory to hold the embedded catalog.
+    NoCacheDir,
     /// A catalog yml file failed to parse.
     Parse {
         path: PathBuf,
         source: serde_yaml_ng::Error,
+    },
+    /// Two catalog roots define the same name.
+    DuplicateName {
+        kind: &'static str,
+        name: String,
+        first: PathBuf,
+        second: PathBuf,
     },
     /// The target string is syntactically invalid.
     InvalidTarget {
@@ -36,6 +47,59 @@ pub enum PlatformError {
     },
     /// The board declares no SoC to select by default.
     NoSoc { target: String, path: PathBuf },
+    /// A devicetree operation failed while applying command-line options.
+    Devicetree { node: String, source: DtError },
+    /// `-smp` asked for no CPU.
+    SmpZero,
+    /// `-smp` asked for more CPUs than the devicetree describes.
+    SmpTooLarge { requested: u32, available: usize },
+    /// The devicetree has no `/cpus` node to apply `-smp` to.
+    NoCpus,
+    /// The board names a `machina.smp` rule that is not implemented.
+    UnknownSmpRule { board: String, rule: String },
+    /// `-m` was given but the devicetree has no memory node.
+    NoMemory { requested: u64 },
+    /// `-m` differs from the size of a memory node that cannot be resized.
+    MemoryNotResizable {
+        node: String,
+        tree_size: u64,
+        requested: u64,
+    },
+    /// `-m` does not fit the size cells of the memory node.
+    MemorySizeOverflow { node: String, requested: u64 },
+    /// `-m` leaves no room in the last range of a multi-range memory node
+    /// once the fixed ranges before it are kept.
+    MemoryTooSmall {
+        node: String,
+        requested: u64,
+        fixed: u64,
+    },
+    /// A memory range overlaps another memory range or a device window.
+    MemoryOverlap {
+        memory: String,
+        other: String,
+        start: u64,
+        end: u64,
+    },
+    /// A `-serial` spec is not `stdio`, `null`, `file:<path>` or
+    /// `pipe:<path>`.
+    InvalidSerialSpec { spec: String, reason: &'static str },
+    /// More `-serial` specs were given than `/aliases/serialN` entries.
+    TooManySerials { specs: usize, aliases: usize },
+    /// `/aliases/<alias>` names a path that has no node.
+    SerialAliasDangling { alias: String, path: String },
+    /// A serial backend could not be opened.
+    SerialBackend { node: String, reason: String },
+    /// The board has no source for the selected target.
+    BoardSourceMissing { board: String, path: PathBuf },
+    /// No snippet with this name exists in the catalog.
+    UnknownSnippet { name: String },
+    /// An overlay file does not exist.
+    OverlayMissing { path: PathBuf },
+    /// An overlay file has an extension that is not a known overlay kind.
+    OverlayKind { path: PathBuf },
+    /// Compiling a source or applying an overlay failed.
+    DtCompile { path: PathBuf, source: DtError },
 }
 
 impl fmt::Display for PlatformError {
@@ -44,9 +108,24 @@ impl fmt::Display for PlatformError {
             Self::Io { path, source } => {
                 write!(f, "cannot read {}: {source}", path.display())
             }
+            Self::NoCacheDir => write!(
+                f,
+                "no user cache directory to hold the embedded board catalog"
+            ),
             Self::Parse { path, source } => {
                 write!(f, "cannot parse {}: {source}", path.display())
             }
+            Self::DuplicateName {
+                kind,
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "{kind} '{name}' is defined in both {} and {}",
+                first.display(),
+                second.display()
+            ),
             Self::InvalidTarget { target, reason } => {
                 write!(f, "invalid board target '{target}': {reason}")
             }
@@ -73,6 +152,95 @@ impl fmt::Display for PlatformError {
                 "board in {} lists no soc, cannot resolve target '{target}'",
                 path.display()
             ),
+            Self::Devicetree { node, source } => {
+                write!(f, "devicetree node {node}: {source}")
+            }
+            Self::SmpZero => write!(f, "-smp 0: at least one cpu is needed"),
+            Self::SmpTooLarge {
+                requested,
+                available,
+            } => write!(
+                f,
+                "-smp {requested}: the devicetree describes only \
+                 {available} cpus"
+            ),
+            Self::NoCpus => {
+                write!(f, "-smp: the devicetree has no /cpus node")
+            }
+            Self::UnknownSmpRule { board, rule } => write!(
+                f,
+                "board '{board}' has unknown machina.smp rule '{rule}'"
+            ),
+            Self::NoMemory { requested } => write!(
+                f,
+                "-m {requested:#x}: the devicetree has no memory node"
+            ),
+            Self::MemoryNotResizable {
+                node,
+                tree_size,
+                requested,
+            } => write!(
+                f,
+                "-m {requested:#x}: memory node {node} is fixed at \
+                 {tree_size:#x} (no machina,resizable)"
+            ),
+            Self::MemorySizeOverflow { node, requested } => write!(
+                f,
+                "-m {requested:#x}: size does not fit the size cells of \
+                 memory node {node}"
+            ),
+            Self::MemoryTooSmall {
+                node,
+                requested,
+                fixed,
+            } => write!(
+                f,
+                "-m {requested:#x}: memory node {node} keeps {fixed:#x} \
+                 bytes in its fixed ranges, so -m must exceed that"
+            ),
+            Self::MemoryOverlap {
+                memory,
+                other,
+                start,
+                end,
+            } => write!(
+                f,
+                "memory {memory} overlaps {other} at {start:#x}..{end:#x}"
+            ),
+            Self::InvalidSerialSpec { spec, reason } => {
+                write!(f, "-serial '{spec}': {reason}")
+            }
+            Self::TooManySerials { specs, aliases } => write!(
+                f,
+                "-serial given {specs} times but the devicetree has only \
+                 {aliases} serial aliases"
+            ),
+            Self::SerialAliasDangling { alias, path } => write!(
+                f,
+                "/aliases/{alias} points at '{path}', which is not a node"
+            ),
+            Self::SerialBackend { node, reason } => {
+                write!(f, "serial backend of {node}: {reason}")
+            }
+            Self::BoardSourceMissing { board, path } => write!(
+                f,
+                "board '{board}' has no devicetree source {}",
+                path.display()
+            ),
+            Self::UnknownSnippet { name } => {
+                write!(f, "unknown snippet '{name}'")
+            }
+            Self::OverlayMissing { path } => {
+                write!(f, "overlay file {} does not exist", path.display())
+            }
+            Self::OverlayKind { path } => write!(
+                f,
+                "overlay file {} is not .dts, .dtsi, .overlay or .dtbo",
+                path.display()
+            ),
+            Self::DtCompile { path, source } => {
+                write!(f, "devicetree {}: {source}", path.display())
+            }
         }
     }
 }
@@ -82,6 +250,8 @@ impl std::error::Error for PlatformError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
+            Self::Devicetree { source, .. } => Some(source),
+            Self::DtCompile { source, .. } => Some(source),
             _ => None,
         }
     }

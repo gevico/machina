@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
+/dts-v1/;
+
+#include <loongarch/machina/ref-la64.dtsi>
+
+/ {
+	compatible = "machina,loongarch64-ref";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		bootargs = "";
+		stdout-path = &uart0;
+	};
+
+	/* RAM minus the windows the device models claim inside it. */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x00000000 0x0 0x00008000>,
+		      <0x0 0x00018000 0x0 0x00fe8000>,
+		      <0x0 0x01001000 0x0 0x00fff000>,
+		      <0x0 0x02010000 0x0 0x01ff0000>;
+		machina,resizable;
+	};
+};

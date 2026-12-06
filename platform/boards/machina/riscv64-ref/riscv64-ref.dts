@@ -8,6 +8,10 @@
 	model = "Machina RISC-V Reference Platform";
 	compatible = "machina,riscv64-ref";
 
+	aliases {
+		serial0 = &uart0;
+	};
+
 	chosen {
 		stdout-path = &uart0;
 	};
@@ -15,5 +19,6 @@
 	memory@80000000 {
 		device_type = "memory";
 		reg = <0x0 0x80000000 0x0 0x8000000>;
+		machina,resizable;
 	};
 };

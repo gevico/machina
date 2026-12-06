@@ -1,0 +1,4 @@
+name: boot-quiet
+append:
+  overlays:
+    - boot-quiet.overlay
