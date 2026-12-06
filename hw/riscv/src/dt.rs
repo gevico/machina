@@ -7,13 +7,13 @@ use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
-    DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
+    DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain, PowerRequest,
 };
 use machina_hw_core::irq::{IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
 use crate::ref_machine::RiscvCpuIrqSink;
-use crate::sifive_test::SifiveTest;
+use crate::sifive_test::{ShutdownReason, SifiveTest};
 
 static BINDING: DtBinding = DtBinding {
     compatible: &["riscv"],
@@ -188,16 +188,8 @@ static SIFIVE_TEST_BINDING: DtBinding = DtBinding {
 struct SifiveTestDriver;
 
 /// A SiFive test finisher instantiated from a devicetree node.
-pub struct SifiveTestDt {
+struct SifiveTestDt {
     device: Arc<SifiveTest>,
-}
-
-impl SifiveTestDt {
-    /// Returns the finisher model, e.g. to install its shutdown handler.
-    #[must_use]
-    pub fn device(&self) -> &Arc<SifiveTest> {
-        &self.device
-    }
 }
 
 impl DtDriver for SifiveTestDriver {
@@ -214,9 +206,15 @@ impl DtDriver for SifiveTestDriver {
             reason: err.to_string(),
         };
 
-        // The shutdown handler is installed by the machine through
-        // `SifiveTestDt::device()`; the framework has no machine hook yet.
+        let power = ctx.power()?;
         let device = Arc::new(SifiveTest::new_named(&name));
+        device.set_shutdown_handler(Box::new(move |reason| {
+            power(match reason {
+                ShutdownReason::Pass => PowerRequest::Shutdown,
+                ShutdownReason::Reset => PowerRequest::Reset,
+                ShutdownReason::Fail(code) => PowerRequest::Fail(code),
+            });
+        }));
         device
             .attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(&e))?;

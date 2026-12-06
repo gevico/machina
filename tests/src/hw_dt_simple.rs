@@ -1,6 +1,5 @@
 //! Tests for the devicetree drivers of the simple MMIO devices.
 
-use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use machina_core::address::GPA;
@@ -13,10 +12,9 @@ use machina_hw_core::bus::{SysBus, SysBusMapping};
 use machina_hw_core::chardev::CharFrontend;
 use machina_hw_core::dt::{
     DriverRegistry, DtBackends, DtBuild, DtError, NoBackends, PowerHandle,
+    PowerRequest,
 };
 use machina_hw_firmware::keys;
-use machina_hw_riscv::dt::SifiveTestDt;
-use machina_hw_riscv::sifive_test::ShutdownReason;
 use machina_hw_storage::MemBackend;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
@@ -72,20 +70,34 @@ fn registry() -> DriverRegistry {
     registry
 }
 
-fn finisher<'a>(build: &'a DtBuild<'_>) -> &'a SifiveTestDt {
-    build
-        .instances()
-        .iter()
-        .find_map(|instance| {
-            let device: &dyn Any = &*instance.device;
-            device.downcast_ref::<SifiveTestDt>()
-        })
-        .expect("finisher instance")
+/// Embedder that only records the power requests of the guest.
+#[derive(Default)]
+struct PowerLog {
+    requests: Arc<Mutex<Vec<PowerRequest>>>,
+}
+
+impl DtBackends for PowerLog {
+    fn drive(&self, _index: u32) -> Option<Arc<dyn BlockBackend>> {
+        None
+    }
+
+    fn netdev(&self, _index: u32) -> Option<NetdevOpts> {
+        None
+    }
+
+    fn chardev(&self, _path: &str) -> Option<CharFrontend> {
+        None
+    }
+
+    fn power(&self) -> Option<PowerHandle> {
+        let requests = Arc::clone(&self.requests);
+        Some(Arc::new(move |req| requests.lock().unwrap().push(req)))
+    }
 }
 
 /// Runs all three build phases on the fixture and hands the machine to `f`.
 fn with_machine(f: impl FnOnce(&SysBus, &AddressSpace, &DtBuild<'_>)) {
-    with_backends(SIMPLE_DTS, &NoBackends, f);
+    with_backends(SIMPLE_DTS, &PowerLog::default(), f);
 }
 
 /// Like `with_machine`, for the fixture `source` and the given backends.
@@ -170,29 +182,43 @@ fn finisher_is_mapped_at_the_translated_address() {
 
 #[test]
 fn finisher_writes_request_shutdown_and_reset() {
-    with_machine(|_sysbus, aspace, build| {
-        let device = finisher(build).device();
-        let reason = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&reason);
-        device.set_shutdown_handler(Box::new(move |value| {
-            *seen.lock().unwrap() = Some(value);
-        }));
+    let backends = PowerLog::default();
+    let requests = Arc::clone(&backends.requests);
+    with_backends(SIMPLE_DTS, &backends, |_sysbus, aspace, _build| {
         let base = GPA::new(FINISHER_BASE);
+        let last = || requests.lock().unwrap().last().copied();
 
         // Reads have no side effects.
         assert_eq!(aspace.read(base, 4), 0);
-        assert!(!device.is_triggered());
+        assert_eq!(last(), None);
 
         aspace.write(base, 4, 0x002a_5555);
-        assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Pass));
-        assert!(device.is_triggered());
+        assert_eq!(last(), Some(PowerRequest::Shutdown));
 
         aspace.write(base, 4, 0x0000_7777);
-        assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Reset));
+        assert_eq!(last(), Some(PowerRequest::Reset));
 
         aspace.write(base, 4, 0x002b_3333);
-        assert_eq!(*reason.lock().unwrap(), Some(ShutdownReason::Fail(0x2b)));
+        assert_eq!(last(), Some(PowerRequest::Fail(0x2b)));
+        assert_eq!(requests.lock().unwrap().len(), 3);
     });
+}
+
+#[test]
+fn finisher_without_a_power_handle_names_the_node() {
+    let tree = compile_fixture(SIMPLE_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+    let err = match DtBuild::probe_all(
+        &tree,
+        &registry(),
+        &mut sysbus,
+        &NoBackends,
+    ) {
+        Ok(_) => panic!("a finisher needs the power handle"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, DtError::MissingBackend { .. }));
+    assert!(err.to_string().contains("/soc/test@2000"));
 }
 
 #[test]
