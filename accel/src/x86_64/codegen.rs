@@ -52,7 +52,9 @@ impl HostCodeGen for X86_64CodeGen {
             (i32::MIN as i64..=i32::MAX as i64).contains(&disp),
             "jump displacement out of i32 range"
         );
-        buf.patch_u32(jump_offset + 1, disp as u32);
+        buf.patch_scope(jump_offset + 1, 4, |buf| {
+            buf.patch_u32(jump_offset + 1, disp as u32)
+        });
     }
 
     fn epilogue_offset(&self) -> usize {
@@ -733,7 +735,9 @@ impl HostCodeGen for X86_64CodeGen {
         target: usize,
     ) {
         let disp = (target as i64) - (u.offset as i64 + 4);
-        buf.patch_u32(u.offset, disp as u32);
+        buf.patch_scope(u.offset, 4, |buf| {
+            buf.patch_u32(u.offset, disp as u32)
+        });
     }
 
     fn emit_mb(&self, buf: &mut CodeBuffer, _bar: u32) {
