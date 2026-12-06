@@ -998,7 +998,7 @@ fn test_gdb_memory_access_uses_configured_ram_base() {
 
 use std::process::{Child, Command, Stdio};
 
-use crate::target_bin::{bin_path, ensure_machina_built, project_root};
+use crate::target_bin::{ensure_machina_built, machina_bin, project_root};
 
 fn sifive_pass_bin() -> std::path::PathBuf {
     project_root().join("tests/firmware/sifive_pass.bin")
@@ -1077,7 +1077,7 @@ fn test_gdb_production_integration() {
 
     // Spawn machina: -S (freeze) -gdb tcp::PORT
     // -bios none -kernel sifive_pass.bin -nographic
-    let mut child = Command::new(bin_path("machina"))
+    let mut child = Command::new(machina_bin())
         .args([
             "-M",
             "riscv64-ref",

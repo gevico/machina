@@ -62,5 +62,9 @@ test-x86_64:
 clippy-linux:
     cargo clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -A clippy::pedantic -A clippy::nursery
 
+# Check-only clippy run for the Windows x86_64 (GNU) target
+clippy-windows:
+    cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings -A clippy::pedantic -A clippy::nursery
+
 # Full pre-submit gate: fmt-check, clippy, test
 check: fmt-check clippy test
