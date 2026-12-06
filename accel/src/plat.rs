@@ -160,15 +160,17 @@ pub fn page_size() -> usize {
 
 /// Opaque buffer for [`do_setjmp`] / [`do_longjmp`].
 ///
-/// On Unix x86-64 this holds `sigjmp_buf` (200 bytes, 8-byte
-/// aligned).  On Windows x64 this holds the 9 non-volatile
-/// integer registers (RBP, RBX, RDI, RSI, RSP, R12-R15), the
-/// return address (RIP), and the 10 non-volatile XMM registers
+/// On Unix this must be large enough for the platform's
+/// `sigjmp_buf`; 512 bytes with 16-byte alignment covers every
+/// supported unix (glibc x86-64/aarch64 and macOS both use less).
+/// On Windows x64 this holds the 9 non-volatile integer
+/// registers (RBP, RBX, RDI, RSI, RSP, R12-R15), the return
+/// address (RIP), and the 10 non-volatile XMM registers
 /// (XMM6-XMM15) required by the Win64 ABI (240 bytes, 16-byte
 /// aligned).
 #[cfg(unix)]
-#[repr(C, align(8))]
-pub struct JmpBuf([u8; 200]);
+#[repr(C, align(16))]
+pub struct JmpBuf([u8; 512]);
 
 #[cfg(windows)]
 #[repr(C, align(16))]
@@ -184,7 +186,10 @@ pub struct JmpBuf([u8; 240]);
 #[inline(always)]
 pub unsafe fn do_setjmp(env: *mut JmpBuf) -> i32 {
     unsafe extern "C" {
-        #[link_name = "__sigsetjmp"]
+        // glibc exports the signal-mask-saving entry point as
+        // __sigsetjmp (sigsetjmp is a macro there); macOS
+        // libSystem exports a real sigsetjmp symbol instead.
+        #[cfg_attr(target_os = "linux", link_name = "__sigsetjmp")]
         fn sigsetjmp(env: *mut JmpBuf, savemask: i32) -> i32;
     }
     unsafe { sigsetjmp(env, 0) }

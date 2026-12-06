@@ -19,6 +19,29 @@ const DEFAULT_SETTLE_DELAY: Duration = Duration::from_millis(500);
 const RETRY_SETTLE_DELAY: Duration = Duration::from_secs(3);
 const RESPONSE_COUNT_MISMATCH: &str = "qtest response count mismatch";
 
+/// Some descriptors pass `/bin/true` as a dummy kernel/BIOS
+/// payload because QEMU only needs *some* loadable file while
+/// the probe pokes registers over qtest. `/bin/true` does not
+/// exist on macOS, so when the path is missing, substitute a
+/// materialized zero-filled placeholder instead. Linux hosts
+/// keep using the real `/bin/true` unchanged.
+fn substitute_dummy_payload(arg: &str) -> String {
+    if arg != "/bin/true" || std::path::Path::new("/bin/true").exists() {
+        return arg.to_string();
+    }
+    static DUMMY: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let path = DUMMY.get_or_init(|| {
+        let file = std::env::temp_dir().join(format!(
+            "machina-qemu-dummy-payload-{}.bin",
+            std::process::id()
+        ));
+        // 1 MiB of zeros loads fine as a dummy BIOS payload.
+        let _ = std::fs::write(&file, vec![0u8; 1024 * 1024]);
+        file
+    });
+    path.to_string_lossy().into_owned()
+}
+
 /// A running QEMU instance controlled via qtest protocol.
 ///
 /// Commands are buffered in stdin and flushed together.  QEMU stdout/stderr
@@ -54,10 +77,12 @@ impl QemuProbe {
             .lock()
             .expect("QEMU probe lock poisoned");
 
-        let mut child = Command::new(qemu_bin)
-            .arg("-M")
-            .arg(machine)
-            .args(extra_args)
+        let mut child = Command::new(qemu_bin);
+        child.arg("-M").arg(machine);
+        for arg in extra_args {
+            child.arg(substitute_dummy_payload(arg));
+        }
+        let mut child = child
             .arg("-nodefaults")
             .arg("-nographic")
             .arg("-display")

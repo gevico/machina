@@ -998,36 +998,10 @@ fn test_gdb_memory_access_uses_configured_ram_base() {
 
 use std::process::{Child, Command, Stdio};
 
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
-fn bin_path(name: &str) -> std::path::PathBuf {
-    let base = project_root().join("target").join("debug").join(name);
-    if cfg!(windows) {
-        base.with_extension("exe")
-    } else {
-        base
-    }
-}
+use crate::target_bin::{bin_path, ensure_machina_built, project_root};
 
 fn sifive_pass_bin() -> std::path::PathBuf {
     project_root().join("tests/firmware/sifive_pass.bin")
-}
-
-fn ensure_machina_built() {
-    // Serialise concurrent builds: on Windows multiple linkers
-    // cannot write the same .exe simultaneously.
-    use std::sync::{Mutex, OnceLock};
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK.get_or_init(Mutex::default).lock().unwrap();
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "machina-emu"])
-        .current_dir(project_root())
-        .status()
-        .expect("cargo build machina-emu failed");
-    assert!(status.success(), "cargo build machina-emu failed");
 }
 
 /// RSP recv that tolerates connection close (process exit).

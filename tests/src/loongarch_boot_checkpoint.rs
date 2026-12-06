@@ -539,7 +539,7 @@ fn machina_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_machina") {
         return PathBuf::from(path);
     }
-    workspace_path(PathBuf::from("target/debug/machina"))
+    crate::target_bin::machina_bin()
 }
 
 fn workspace_path(path: PathBuf) -> PathBuf {

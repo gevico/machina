@@ -181,6 +181,8 @@ mod source_cleanliness;
 #[cfg(test)]
 mod system_cpu_manager;
 #[cfg(test)]
+mod target_bin;
+#[cfg(test)]
 mod tools;
 #[cfg(test)]
 mod trace;

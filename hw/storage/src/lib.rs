@@ -271,6 +271,15 @@ pub struct MemBackend {
 }
 
 impl MemBackend {
+    /// Maximum addressable size of the in-memory backend (1 GiB).
+    ///
+    /// Writes extending the backend beyond this limit are
+    /// rejected instead of attempted: on overcommitting hosts
+    /// (macOS) a multi-TiB `try_reserve` "succeeds" and the
+    /// following zero-fill then hangs the process, while Linux
+    /// overcommit accounting rejects it with an allocation error.
+    pub const MAX_SIZE: usize = 1024 * 1024 * 1024;
+
     /// Create a new in-memory backend pre-filled with `data`.
     pub fn new(data: Vec<u8>, readonly: bool) -> Self {
         Self {
@@ -323,6 +332,16 @@ impl BlockBackend for MemBackend {
             return Err(StorageError::Overflow);
         }
         let end = start.checked_add(buf.len()).ok_or(StorageError::Overflow)?;
+        // Reject runaway growth before reserving; backends
+        // pre-filled beyond MAX_SIZE may still grow within their
+        // existing length.
+        let limit = Self::MAX_SIZE.max(data.len());
+        if end > limit {
+            return Err(StorageError::Backend(format!(
+                "write past MemBackend size limit: end {} > limit {}",
+                end, limit
+            )));
+        }
         if end > data.len() {
             let extra = end - data.len();
             data.try_reserve(extra).map_err(|e| {

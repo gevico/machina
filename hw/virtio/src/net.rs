@@ -1,4 +1,5 @@
-// VirtIO network device with TAP and pipe backends.
+// VirtIO network device with TAP (Linux only) and pipe
+// backends.
 
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,12 +35,19 @@ pub trait NetBackend: Send + Sync {
 }
 
 // ── TAP backend ────────────────────────────────────────
+//
+// The TAP backend depends on Linux-specific APIs
+// (/dev/net/tun plus the TUNSETIFF ioctl), so it is only
+// compiled on Linux. Other hosts must reject `-netdev tap`
+// with a clear error before reaching this code.
 
 /// Linux TAP device backend.
+#[cfg(target_os = "linux")]
 pub struct TapBackend {
     fd: RawFd,
 }
 
+#[cfg(target_os = "linux")]
 impl TapBackend {
     /// Open (or create) a TAP device with `ifname`.
     pub fn new(ifname: &str) -> std::io::Result<Self> {
@@ -84,6 +92,7 @@ impl TapBackend {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl NetBackend for TapBackend {
     fn fd(&self) -> RawFd {
         self.fd
@@ -123,6 +132,7 @@ impl NetBackend for TapBackend {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for TapBackend {
     fn drop(&mut self) {
         // SAFETY: closing an fd we exclusively own.

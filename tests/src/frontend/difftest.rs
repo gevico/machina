@@ -269,6 +269,35 @@ fn gen_branch_asm(test: &BranchTest) -> String {
     asm
 }
 
+/// External tools the QEMU side of difftests needs: a RISC-V
+/// cross compiler and qemu-riscv64 user-mode emulation. CI
+/// installs both on Linux (see `.github/workflows/
+/// machina-tests.yml`); hosts missing them skip difftests with a
+/// visible reason, following the oracle tests' convention for
+/// absent external dependencies.
+fn missing_difftest_deps() -> Option<String> {
+    fn in_path(bin: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+        })
+    }
+    let mut missing = Vec::new();
+    if !in_path("riscv64-linux-gnu-gcc") {
+        missing.push("riscv64-linux-gnu-gcc");
+    }
+    if !in_path("qemu-riscv64") {
+        missing.push("qemu-riscv64");
+    }
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "difftest needs {} (Debian/Ubuntu: gcc-riscv64-linux-gnu, qemu-user)",
+            missing.join(" and ")
+        ))
+    }
+}
+
 /// Cross-compile assembly and run under qemu-riscv64.
 /// Returns the 32-element register array.
 fn run_qemu(asm_src: &str) -> [u64; 32] {
@@ -371,6 +400,10 @@ fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
 /// Run an ALU difftest: compare tcg-rs vs QEMU for one
 /// instruction.
 fn difftest_alu(test: &AluTest) {
+    if let Some(reason) = missing_difftest_deps() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
     let asm = gen_alu_asm(test);
     let qemu_regs = run_qemu(&asm);
     let cpu = run_tcgrs(&test.init, &[test.insn]);
@@ -386,6 +419,10 @@ fn difftest_alu(test: &AluTest) {
 /// QEMU side uses assembly with taken/not-taken paths.
 /// tcg-rs side runs just the branch and checks the PC.
 fn difftest_branch(test: &BranchTest) {
+    if let Some(reason) = missing_difftest_deps() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
     let asm = gen_branch_asm(test);
     let qemu_regs = run_qemu(&asm);
     let qemu_taken = qemu_regs[7]; // x7 = t2

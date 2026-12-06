@@ -2,36 +2,9 @@
 //! rejected with a clear error instead of silently letting the later
 //! value override the earlier one.
 
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
-fn machina_bin() -> PathBuf {
-    let base = project_root().join("target").join("debug").join("machina");
-    if cfg!(windows) {
-        base.with_extension("exe")
-    } else {
-        base
-    }
-}
-
-fn ensure_machina_built() {
-    // Serialise concurrent builds: on Windows multiple linkers cannot
-    // write the same .exe simultaneously.
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK.get_or_init(Mutex::default).lock().unwrap();
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "machina-emu"])
-        .current_dir(project_root())
-        .status()
-        .expect("cargo build machina-emu failed");
-    assert!(status.success(), "cargo build machina-emu failed");
-}
+use crate::target_bin::{ensure_machina_built, machina_bin};
 
 fn assert_repeated_bios_rejected(args: &[&str]) {
     ensure_machina_built();

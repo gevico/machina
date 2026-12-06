@@ -904,7 +904,7 @@ pub fn regalloc_and_codegen(
                 let offset = buf.offset();
                 let label = ctx.label_mut(label_id);
                 label.set_value(offset);
-                let uses: Vec<_> = label.uses.drain(..).collect();
+                let uses = std::mem::take(&mut label.uses);
                 for u in uses {
                     match u.kind {
                         RelocKind::Rel32 => {

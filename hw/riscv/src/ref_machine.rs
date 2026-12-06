@@ -1065,9 +1065,11 @@ impl Machine for RefMachine {
             self.virtio_mmio = Some(virtio_mmio);
         }
 
-        // VirtIO net device (if -netdev configured,
-        // Unix only: TAP requires POSIX sockets).
-        #[cfg(unix)]
+        // VirtIO net device (if -netdev configured). The TAP
+        // backend needs Linux /dev/net/tun, so this path only
+        // exists on Linux; other hosts reject -netdev earlier
+        // with a clear error.
+        #[cfg(target_os = "linux")]
         if let Some(ref netdev) = opts.netdev {
             use machina_hw_virtio::net::{
                 parse_mac, TapBackend, VirtioNet, DEFAULT_MAC,
@@ -1089,6 +1091,12 @@ impl Machine for RefMachine {
                 &mut sysbus,
                 None,
             )?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if opts.netdev.is_some() {
+            return Err("-netdev tap requires a Linux host (the TAP \
+                 backend uses /dev/net/tun)"
+                .into());
         }
 
         // UART IRQ source -> PLIC.

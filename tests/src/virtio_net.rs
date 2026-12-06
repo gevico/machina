@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
 use machina_hw_virtio::net::{
-    parse_mac, NetBackend, PipeBackend, TapBackend, VirtioNet, DEFAULT_MAC,
+    parse_mac, NetBackend, PipeBackend, VirtioNet, DEFAULT_MAC,
     VIRTIO_NET_HDR_SIZE_BASE, VIRTIO_NET_HDR_SIZE_MRG,
 };
 use machina_hw_virtio::VirtioDevice;
 
 // ── TapBackend error ─────────────────────────────────
+// TapBackend only exists on Linux (/dev/net/tun + TUNSETIFF).
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_tap_backend_invalid_ifname() {
+    use machina_hw_virtio::net::TapBackend;
     let result = TapBackend::new("nonexistent_xyz99");
     assert!(result.is_err());
 }

@@ -256,15 +256,11 @@ fn skip_mrom<B: HostCodeGen>(
     per_cpu: &mut machina_accel::exec::PerCpuState,
     cpu: &mut FullSystemCpu,
 ) {
-    // Set up setjmp for JIT helpers.
-    #[repr(C, align(8))]
-    struct SigJmpBuf([u8; 200]);
-    unsafe extern "C" {
-        #[link_name = "__sigsetjmp"]
-        fn sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
-    }
-    let mut jmp_env: SigJmpBuf = unsafe { std::mem::zeroed() };
-    let jmp_ptr = &mut jmp_env as *mut SigJmpBuf;
+    // Set up setjmp for JIT helpers; reuse the platform-aware
+    // buffer and entry point from machina_accel::plat.
+    let mut jmp_env: machina_accel::plat::JmpBuf =
+        unsafe { std::mem::zeroed() };
+    let jmp_ptr = &mut jmp_env as *mut machina_accel::plat::JmpBuf;
     cpu.set_jmp_env(jmp_ptr as u64);
 
     for _ in 0..10000 {
@@ -274,7 +270,7 @@ fn skip_mrom<B: HostCodeGen>(
         if cpu.pending_interrupt() {
             cpu.handle_interrupt();
         }
-        if unsafe { sigsetjmp(jmp_ptr, 0) } != 0 {
+        if unsafe { machina_accel::plat::do_setjmp(jmp_ptr) } != 0 {
             continue;
         }
         if !exec_one_insn(shared, per_cpu, cpu) {
@@ -338,15 +334,12 @@ fn difftest_loop<B: HostCodeGen>(
     // Larger stride = faster but less precise divergence.
     let stride: u64 = 1;
 
-    // Set up setjmp context (needed for JIT helpers).
-    #[repr(C, align(8))]
-    struct SigJmpBuf([u8; 200]);
-    unsafe extern "C" {
-        #[link_name = "__sigsetjmp"]
-        fn sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
-    }
-    let mut jmp_env: SigJmpBuf = unsafe { std::mem::zeroed() };
-    let jmp_ptr = &mut jmp_env as *mut SigJmpBuf;
+    // Set up setjmp context (needed for JIT helpers); reuse
+    // the platform-aware buffer and entry point from
+    // machina_accel::plat.
+    let mut jmp_env: machina_accel::plat::JmpBuf =
+        unsafe { std::mem::zeroed() };
+    let jmp_ptr = &mut jmp_env as *mut machina_accel::plat::JmpBuf;
     cpu.set_jmp_env(jmp_ptr as u64);
 
     // Count of non-deterministic CSR resyncs.
@@ -374,7 +367,7 @@ fn difftest_loop<B: HostCodeGen>(
             if cpu.pending_interrupt() {
                 cpu.handle_interrupt();
             }
-            if unsafe { sigsetjmp(jmp_ptr, 0) } != 0 {
+            if unsafe { machina_accel::plat::do_setjmp(jmp_ptr) } != 0 {
                 // longjmp from helper.
             }
             if !exec_one_insn(shared, per_cpu, cpu) {

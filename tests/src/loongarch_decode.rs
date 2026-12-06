@@ -1452,9 +1452,16 @@ fn test_all_atomic_handlers_set_contains_atomic() {
 fn test_privacy_fixture_fails_to_compile() {
     let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/loongarch_privacy_fail");
-    let output = std::process::Command::new("cargo")
-        .args(["check", "--manifest-path"])
-        .arg(fixture_dir.join("Cargo.toml"))
+    // Check the fixture for this harness's target: a host build
+    // fails on Apple Silicon until an AArch64 JIT backend exists,
+    // which would mask the expected private-field error.
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["check", "--manifest-path"])
+        .arg(fixture_dir.join("Cargo.toml"));
+    if let Some(triple) = crate::target_bin::target_triple() {
+        cmd.arg("--target").arg(triple);
+    }
+    let output = cmd
         .output()
         .expect("failed to run cargo check on privacy fixture");
 
