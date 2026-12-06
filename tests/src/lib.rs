@@ -187,6 +187,8 @@ mod platform_catalog;
 #[cfg(test)]
 mod platform_dts;
 #[cfg(test)]
+mod platform_fixup;
+#[cfg(test)]
 mod riscv_cpu_model;
 #[cfg(test)]
 mod riscv_csr;

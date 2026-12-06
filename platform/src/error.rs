@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use machina_dt::DtError;
+
 /// Failure while loading the catalog or resolving a board target.
 #[derive(Debug)]
 pub enum PlatformError {
@@ -36,6 +38,26 @@ pub enum PlatformError {
     },
     /// The board declares no SoC to select by default.
     NoSoc { target: String, path: PathBuf },
+    /// A devicetree operation failed while applying command-line options.
+    Devicetree { node: String, source: DtError },
+    /// `-smp` asked for no CPU.
+    SmpZero,
+    /// `-smp` asked for more CPUs than the devicetree describes.
+    SmpTooLarge { requested: u32, available: usize },
+    /// The devicetree has no `/cpus` node to apply `-smp` to.
+    NoCpus,
+    /// The board names a `machina.smp` rule that is not implemented.
+    UnknownSmpRule { board: String, rule: String },
+    /// `-m` was given but the devicetree has no memory node.
+    NoMemory { requested: u64 },
+    /// `-m` differs from the size of a memory node that cannot be resized.
+    MemoryNotResizable {
+        node: String,
+        tree_size: u64,
+        requested: u64,
+    },
+    /// `-m` does not fit the size cells of the memory node.
+    MemorySizeOverflow { node: String, requested: u64 },
 }
 
 impl fmt::Display for PlatformError {
@@ -73,6 +95,43 @@ impl fmt::Display for PlatformError {
                 "board in {} lists no soc, cannot resolve target '{target}'",
                 path.display()
             ),
+            Self::Devicetree { node, source } => {
+                write!(f, "devicetree node {node}: {source}")
+            }
+            Self::SmpZero => write!(f, "-smp 0: at least one cpu is needed"),
+            Self::SmpTooLarge {
+                requested,
+                available,
+            } => write!(
+                f,
+                "-smp {requested}: the devicetree describes only \
+                 {available} cpus"
+            ),
+            Self::NoCpus => {
+                write!(f, "-smp: the devicetree has no /cpus node")
+            }
+            Self::UnknownSmpRule { board, rule } => write!(
+                f,
+                "board '{board}' has unknown machina.smp rule '{rule}'"
+            ),
+            Self::NoMemory { requested } => write!(
+                f,
+                "-m {requested:#x}: the devicetree has no memory node"
+            ),
+            Self::MemoryNotResizable {
+                node,
+                tree_size,
+                requested,
+            } => write!(
+                f,
+                "-m {requested:#x}: memory node {node} is fixed at \
+                 {tree_size:#x} (no machina,resizable)"
+            ),
+            Self::MemorySizeOverflow { node, requested } => write!(
+                f,
+                "-m {requested:#x}: size does not fit the size cells of \
+                 memory node {node}"
+            ),
         }
     }
 }
@@ -82,6 +141,7 @@ impl std::error::Error for PlatformError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
+            Self::Devicetree { source, .. } => Some(source),
             _ => None,
         }
     }
