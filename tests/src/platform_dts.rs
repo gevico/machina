@@ -20,6 +20,10 @@ const SYMBOL_NODES: [&str; 1] = ["/__symbols__"];
 /// Properties whose value dtc assigns, so the two trees may differ.
 const DTC_ASSIGNED: [&str; 2] = ["phandle", "linux,phandle"];
 
+/// Properties the board source adds on top of the generator snapshot. They
+/// steer command-line fixups and carry no hardware.
+const BOARD_ONLY: [&str; 1] = ["machina,resizable"];
+
 /// Properties that hold phandle numbers. dtc numbers the two trees
 /// differently (the PLIC and the hart interrupt controller swap), so these
 /// are equivalent rather than byte-identical and are compared with every
@@ -168,7 +172,9 @@ fn compared_names(tree: &DeviceTree, node: NodeId) -> Vec<String> {
         .property_names(node)
         .expect("property names")
         .into_iter()
-        .filter(|name| !DTC_ASSIGNED.contains(name))
+        .filter(|name| {
+            !DTC_ASSIGNED.contains(name) && !BOARD_ONLY.contains(name)
+        })
         .map(str::to_string)
         .collect();
     names.sort();

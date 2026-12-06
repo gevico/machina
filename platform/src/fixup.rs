@@ -202,16 +202,42 @@ fn memory_nodes(tree: &DeviceTree) -> Result<Vec<NodeId>, PlatformError> {
     Ok(nodes)
 }
 
+/// Builds the error for a memory node that `-m` may not resize.
+fn not_resizable(tree: &DeviceTree, node: NodeId, size: u64) -> PlatformError {
+    let path = tree
+        .path(node)
+        .map_or_else(|_| String::from("?"), str::to_string);
+    match tree.reg(node) {
+        Ok(regs) => match regs.first() {
+            Some(first) => PlatformError::MemoryNotResizable {
+                node: path,
+                tree_size: first.size,
+                requested: size,
+            },
+            None => node_err(
+                &path,
+                DtError::PropertyNotFound {
+                    node: path.clone(),
+                    name: String::from("reg"),
+                },
+            ),
+        },
+        Err(e) => node_err(&path, e),
+    }
+}
+
 fn apply_memory(tree: &mut DeviceTree, size: u64) -> Result<(), PlatformError> {
     let nodes = memory_nodes(tree)?;
-    // The first resizable node takes the size; otherwise the first memory
-    // node is the RAM the option has to match.
-    let target = nodes
-        .iter()
-        .copied()
-        .find(|n| tree.get_bool(*n, RESIZABLE))
-        .or_else(|| nodes.first().copied())
-        .ok_or(PlatformError::NoMemory { requested: size })?;
+    if nodes.is_empty() {
+        return Err(PlatformError::NoMemory { requested: size });
+    }
+    // Only a node marked resizable takes the size. A tree without one has
+    // fixed memory, which `-m` must not touch.
+    let Some(target) =
+        nodes.iter().copied().find(|n| tree.get_bool(*n, RESIZABLE))
+    else {
+        return Err(not_resizable(tree, nodes[0], size));
+    };
     let path = tree
         .path(target)
         .map_err(|e| dt_err(tree, target, e))?
@@ -226,16 +252,6 @@ fn apply_memory(tree: &mut DeviceTree, size: u64) -> Result<(), PlatformError> {
             },
         )
     })?;
-    if !tree.get_bool(target, RESIZABLE) {
-        if first.size != size {
-            return Err(PlatformError::MemoryNotResizable {
-                node: path,
-                tree_size: first.size,
-                requested: size,
-            });
-        }
-        return Ok(());
-    }
     if first.size == size {
         return Ok(());
     }

@@ -17,6 +17,10 @@ const FIXUP_DTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/fixtures/platform/fixup/fixup.dts"
 );
+const FIXED_MEMORY_DTS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/fixtures/platform/fixup/fixed-memory.dts"
+);
 
 fn board() -> BoardFile {
     HwRoot::open(PLATFORM)
@@ -39,6 +43,10 @@ fn compile_tree(file: &Path, include_dirs: &[&Path]) -> DeviceTree {
 
 fn fixture() -> DeviceTree {
     compile_tree(Path::new(FIXUP_DTS), &[])
+}
+
+fn fixed_memory() -> DeviceTree {
+    compile_tree(Path::new(FIXED_MEMORY_DTS), &[])
 }
 
 fn riscv64_ref() -> DeviceTree {
@@ -149,8 +157,21 @@ fn resizing_a_resizable_node_survives_a_dtb_round_trip() {
 }
 
 #[test]
-fn resizing_a_fixed_node_is_an_error() {
+fn resizing_the_reference_board_memory_survives_a_dtb_round_trip() {
     let mut tree = riscv64_ref();
+    apply(&mut tree, &board(), &memory(0x4000_0000)).expect("resize");
+
+    let tree = DeviceTree::from_dtb(&tree.to_dtb()).expect("reparse");
+    let node = tree.node_by_path("/memory@80000000").expect("memory");
+    let reg = tree.reg(node).expect("reg");
+    assert_eq!(reg.len(), 1);
+    assert_eq!(reg[0].addr, 0x8000_0000);
+    assert_eq!(reg[0].size, 0x4000_0000);
+}
+
+#[test]
+fn resizing_a_fixed_node_is_an_error() {
+    let mut tree = fixed_memory();
     let before = tree.to_dtb();
     let err = apply(&mut tree, &board(), &memory(0x1000_0000)).unwrap_err();
     assert!(matches!(
@@ -166,8 +187,9 @@ fn resizing_a_fixed_node_is_an_error() {
     assert!(text.contains("0x8000000") && text.contains("0x10000000"));
     assert_eq!(tree.to_dtb(), before);
 
-    // The size the tree already has is accepted.
-    apply(&mut tree, &board(), &memory(0x800_0000)).expect("same size");
+    // Memory that is not resizable rejects every size, the current one too.
+    let err = apply(&mut tree, &board(), &memory(0x800_0000)).unwrap_err();
+    assert!(matches!(err, PlatformError::MemoryNotResizable { .. }));
     assert_eq!(tree.to_dtb(), before);
 }
 
