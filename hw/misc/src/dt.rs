@@ -1,4 +1,4 @@
-//! Devicetree drivers for on-chip SRAM and ROM memory regions.
+//! Devicetree drivers for SRAM, ROM and system memory regions.
 
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +38,21 @@ static ROM_BINDING: DtBinding = DtBinding {
     on_bus: None,
     provides_bus: None,
     device_type: None,
+};
+
+static MEMORY_BINDING: DtBinding = DtBinding {
+    compatible: &[],
+    description: "System memory, matched by device_type = \"memory\"",
+    properties: &[DtPropSpec {
+        name: "reg",
+        kind: DtPropKind::U32List,
+        required: true,
+        description: "Windows of the memory, one RAM region per entry",
+    }],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: Some("memory"),
 };
 
 /// How the guest may access a memory node.
@@ -127,7 +142,12 @@ static ROM_DRIVER: MemoryDriver = MemoryDriver {
     binding: &ROM_BINDING,
     access: Access::ReadOnly,
 };
-static DRIVERS: [&dyn DtDriver; 2] = [&SRAM_DRIVER, &ROM_DRIVER];
+static MEMORY_DRIVER: MemoryDriver = MemoryDriver {
+    binding: &MEMORY_BINDING,
+    access: Access::ReadWrite,
+};
+static DRIVERS: [&dyn DtDriver; 3] =
+    [&SRAM_DRIVER, &ROM_DRIVER, &MEMORY_DRIVER];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

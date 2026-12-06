@@ -1,4 +1,4 @@
-//! Tests for the devicetree drivers of SRAM and ROM memory nodes.
+//! Tests for the devicetree drivers of SRAM, ROM and `/memory` nodes.
 
 use machina_core::address::GPA;
 use machina_dt::compile;
@@ -18,6 +18,10 @@ const SRAM1_BASE: u64 = 0x2010_0000;
 const SRAM1_SIZE: u64 = 0x2000;
 const ROM_BASE: u64 = 0x1000;
 const ROM_SIZE: u64 = 0x2000;
+const MEM0_BASE: u64 = 0x8000_0000;
+const MEM0_SIZE: u64 = 0x4000;
+const MEM1_BASE: u64 = 0x9000_0000;
+const MEM1_SIZE: u64 = 0x8000;
 
 fn compile_fixture(source: &str) -> DeviceTree {
     let input = DtsInput {
@@ -67,6 +71,45 @@ fn every_sram_entry_is_ram() {
 }
 
 #[test]
+fn every_memory_entry_is_ram() {
+    with_machine(|aspace, _build| {
+        for (base, size) in [(MEM0_BASE, MEM0_SIZE), (MEM1_BASE, MEM1_SIZE)] {
+            assert!(aspace.is_mapped(GPA::new(base), 4));
+            round_trip(aspace, base);
+            round_trip(aspace, base + size - 4);
+        }
+    });
+}
+
+#[test]
+fn memory_entries_do_not_alias_each_other() {
+    with_machine(|aspace, _build| {
+        // Same offset inside each entry, different values.
+        for offset in [0, MEM0_SIZE - 4] {
+            aspace.write(GPA::new(MEM0_BASE + offset), 4, 0x1111_1111);
+            aspace.write(GPA::new(MEM1_BASE + offset), 4, 0x2222_2222);
+        }
+        for offset in [0, MEM0_SIZE - 4] {
+            assert_eq!(
+                aspace.read(GPA::new(MEM0_BASE + offset), 4),
+                0x1111_1111
+            );
+            assert_eq!(
+                aspace.read(GPA::new(MEM1_BASE + offset), 4),
+                0x2222_2222
+            );
+        }
+        // The tail of the larger entry has no counterpart in the first.
+        aspace.write(GPA::new(MEM1_BASE + MEM1_SIZE - 4), 4, 0x3333_3333);
+        assert_eq!(
+            aspace.read(GPA::new(MEM1_BASE + MEM1_SIZE - 4), 4),
+            0x3333_3333
+        );
+        assert_eq!(aspace.read(GPA::new(MEM0_BASE), 4), 0x1111_1111);
+    });
+}
+
+#[test]
 fn reads_outside_every_window_are_unmapped() {
     with_machine(|aspace, _build| {
         for addr in [
@@ -77,6 +120,10 @@ fn reads_outside_every_window_are_unmapped() {
             SRAM0_BASE + SRAM0_SIZE,
             SRAM1_BASE - 4,
             SRAM1_BASE + SRAM1_SIZE,
+            MEM0_BASE - 4,
+            MEM0_BASE + MEM0_SIZE,
+            MEM1_BASE - 4,
+            MEM1_BASE + MEM1_SIZE,
         ] {
             assert!(!aspace.is_mapped(GPA::new(addr), 4), "{addr:#x}");
             aspace.write(GPA::new(addr), 4, 0xffff_ffff);
