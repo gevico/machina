@@ -1,0 +1,26 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+
+        orphan: interrupt-controller@100 {
+            interrupt-controller;
+            #interrupt-cells = <1>;
+            reg = <0x100 0x100>;
+        };
+
+        dev@400 {
+            compatible = "test,build-dev";
+            reg = <0x400 0x10>;
+            interrupt-parent = <&orphan>;
+            interrupts = <5>;
+        };
+    };
+};

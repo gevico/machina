@@ -59,6 +59,18 @@ mod hw_clock;
 #[cfg(test)]
 mod hw_dma;
 #[cfg(test)]
+mod hw_dt_build;
+#[cfg(test)]
+mod hw_dt_plan;
+#[cfg(test)]
+mod hw_dt_plic;
+#[cfg(test)]
+mod hw_dt_probe_ctx;
+#[cfg(test)]
+mod hw_dt_registry;
+#[cfg(test)]
+mod hw_dt_uart;
+#[cfg(test)]
 mod hw_eiointc;
 #[cfg(test)]
 mod hw_fdt;
