@@ -1731,3 +1731,786 @@ fn test_patch_branch_round_trip() {
     });
     assert_eq!(ws, [0xd503_201f, 0x37fb_ffe4, 0xd503_201f]);
 }
+
+#[test]
+fn test_ldr_str_uimm() {
+    use emitter::MemSize;
+
+    // ldrb w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldr(b, MemSize::B, regs::X0, regs::X1, 0);
+        }),
+        0x3940_0020
+    );
+    // ldrb w0, [x1, #4095]: maximum encodable byte offset
+    assert_eq!(
+        word(|b| {
+            emitter::ldr(b, MemSize::B, regs::X0, regs::X1, 4095);
+        }),
+        0x397f_fc20
+    );
+    // strb w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::str_(b, MemSize::B, regs::X0, regs::X1, 0);
+        }),
+        0x3900_0020
+    );
+    // strb w0, [x1, #4095]
+    assert_eq!(
+        word(|b| {
+            emitter::str_(b, MemSize::B, regs::X0, regs::X1, 4095);
+        }),
+        0x393f_fc20
+    );
+    // ldrh w0, [x1, #8190]: maximum encodable halfword offset
+    assert_eq!(
+        word(|b| {
+            emitter::ldr(b, MemSize::H, regs::X0, regs::X1, 8190);
+        }),
+        0x797f_fc20
+    );
+    // strh w0, [x1, #8190]
+    assert_eq!(
+        word(|b| {
+            emitter::str_(b, MemSize::H, regs::X0, regs::X1, 8190);
+        }),
+        0x793f_fc20
+    );
+    // ldr w0, [x1, #16380]: maximum encodable word offset
+    assert_eq!(
+        word(|b| {
+            emitter::ldr(b, MemSize::W, regs::X0, regs::X1, 16380);
+        }),
+        0xb97f_fc20
+    );
+    // str w0, [x1, #16380]
+    assert_eq!(
+        word(|b| {
+            emitter::str_(b, MemSize::W, regs::X0, regs::X1, 16380);
+        }),
+        0xb93f_fc20
+    );
+    // ldr x0, [x1, #32760]: maximum encodable doubleword offset
+    assert_eq!(
+        word(|b| {
+            emitter::ldr(b, MemSize::X, regs::X0, regs::X1, 32760);
+        }),
+        0xf97f_fc20
+    );
+    // str x0, [x1, #32760]
+    assert_eq!(
+        word(|b| {
+            emitter::str_(b, MemSize::X, regs::X0, regs::X1, 32760);
+        }),
+        0xf93f_fc20
+    );
+}
+
+#[test]
+fn test_ldr_str_uimm_unencodable() {
+    use emitter::MemSize;
+
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    // One past the maximum byte offset.
+    assert!(!emitter::ldr(
+        &mut buf,
+        MemSize::B,
+        regs::X0,
+        regs::X1,
+        4096
+    ));
+    // Not a multiple of the halfword access width.
+    assert!(!emitter::ldr(&mut buf, MemSize::H, regs::X0, regs::X1, 1));
+    // One past the maximum doubleword offset.
+    assert!(!emitter::str_(
+        &mut buf,
+        MemSize::X,
+        regs::X0,
+        regs::X1,
+        32768
+    ));
+    assert_eq!(buf.offset(), 0);
+}
+
+#[test]
+fn test_ldrs_uimm() {
+    use emitter::MemSize;
+
+    // ldrsb w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::B, false, regs::X0, regs::X1, 0);
+        }),
+        0x39c0_0020
+    );
+    // ldrsb w0, [x1, #4095]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::B, false, regs::X0, regs::X1, 4095);
+        }),
+        0x39ff_fc20
+    );
+    // ldrsb x0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::B, true, regs::X0, regs::X1, 0);
+        }),
+        0x3980_0020
+    );
+    // ldrsb x0, [x1, #4095]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::B, true, regs::X0, regs::X1, 4095);
+        }),
+        0x39bf_fc20
+    );
+    // ldrsh w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::H, false, regs::X0, regs::X1, 0);
+        }),
+        0x79c0_0020
+    );
+    // ldrsh w0, [x1, #8190]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::H, false, regs::X0, regs::X1, 8190);
+        }),
+        0x79ff_fc20
+    );
+    // ldrsh x0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::H, true, regs::X0, regs::X1, 0);
+        }),
+        0x7980_0020
+    );
+    // ldrsh x0, [x1, #8190]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::H, true, regs::X0, regs::X1, 8190);
+        }),
+        0x79bf_fc20
+    );
+    // ldrsw x0, [x1]: LDRSW only has the 64-bit form.
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::W, true, regs::X0, regs::X1, 0);
+        }),
+        0xb980_0020
+    );
+    // ldrsw x0, [x1, #16380]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs(b, MemSize::W, true, regs::X0, regs::X1, 16380);
+        }),
+        0xb9bf_fc20
+    );
+}
+
+#[test]
+fn test_ldur_stur() {
+    use emitter::MemSize;
+
+    // ldurb w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldur(b, MemSize::B, regs::X0, regs::X1, 0);
+        }),
+        0x3840_0020
+    );
+    // ldurb w0, [x1, #255]: maximum encodable unscaled offset
+    assert_eq!(
+        word(|b| {
+            emitter::ldur(b, MemSize::B, regs::X0, regs::X1, 255);
+        }),
+        0x384f_f020
+    );
+    // ldurb w0, [x1, #-256]: minimum encodable unscaled offset
+    assert_eq!(
+        word(|b| {
+            emitter::ldur(b, MemSize::B, regs::X0, regs::X1, -256);
+        }),
+        0x3850_0020
+    );
+    // sturb w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::stur(b, MemSize::B, regs::X0, regs::X1, 0);
+        }),
+        0x3800_0020
+    );
+    // sturb w0, [x1, #255]
+    assert_eq!(
+        word(|b| {
+            emitter::stur(b, MemSize::B, regs::X0, regs::X1, 255);
+        }),
+        0x380f_f020
+    );
+    // ldurh w0, [x1, #255]
+    assert_eq!(
+        word(|b| {
+            emitter::ldur(b, MemSize::H, regs::X0, regs::X1, 255);
+        }),
+        0x784f_f020
+    );
+    // sturh w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::stur(b, MemSize::H, regs::X0, regs::X1, 0);
+        }),
+        0x7800_0020
+    );
+    // ldur w0, [x1, #-256]
+    assert_eq!(
+        word(|b| {
+            emitter::ldur(b, MemSize::W, regs::X0, regs::X1, -256);
+        }),
+        0xb850_0020
+    );
+    // stur w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::stur(b, MemSize::W, regs::X0, regs::X1, 0);
+        }),
+        0xb800_0020
+    );
+    // ldur x0, [x1, #255]
+    assert_eq!(
+        word(|b| {
+            emitter::ldur(b, MemSize::X, regs::X0, regs::X1, 255);
+        }),
+        0xf84f_f020
+    );
+    // stur x0, [x1, #-256]
+    assert_eq!(
+        word(|b| {
+            emitter::stur(b, MemSize::X, regs::X0, regs::X1, -256);
+        }),
+        0xf810_0020
+    );
+}
+
+#[test]
+fn test_ldur_stur_unencodable() {
+    use emitter::MemSize;
+
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    // One past the maximum unscaled offset.
+    assert!(!emitter::ldur(
+        &mut buf,
+        MemSize::X,
+        regs::X0,
+        regs::X1,
+        256
+    ));
+    // One past the minimum unscaled offset.
+    assert!(!emitter::stur(
+        &mut buf,
+        MemSize::X,
+        regs::X0,
+        regs::X1,
+        -257
+    ));
+    assert_eq!(buf.offset(), 0);
+}
+
+#[test]
+fn test_ldurs_unscaled() {
+    use emitter::MemSize;
+
+    // ldursb w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldurs(b, MemSize::B, false, regs::X0, regs::X1, 0);
+        }),
+        0x38c0_0020
+    );
+    // ldursb x0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldurs(b, MemSize::B, true, regs::X0, regs::X1, 0);
+        }),
+        0x3880_0020
+    );
+    // ldursh w0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldurs(b, MemSize::H, false, regs::X0, regs::X1, 0);
+        }),
+        0x78c0_0020
+    );
+    // ldursh x0, [x1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldurs(b, MemSize::H, true, regs::X0, regs::X1, 0);
+        }),
+        0x7880_0020
+    );
+    // ldursw x0, [x1]: LDURSW only has the 64-bit form.
+    assert_eq!(
+        word(|b| {
+            emitter::ldurs(b, MemSize::W, true, regs::X0, regs::X1, 0);
+        }),
+        0xb880_0020
+    );
+}
+
+#[test]
+fn test_ldr_str_reg_offset() {
+    use emitter::MemSize;
+
+    // ldrb w0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(
+                b,
+                MemSize::B,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0x3862_6820
+    );
+    // strb w0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::str_reg(
+                b,
+                MemSize::B,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0x3822_6820
+    );
+    // ldrh w0, [x1, x2]: no shift
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(
+                b,
+                MemSize::H,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0x7862_6820
+    );
+    // ldrh w0, [x1, x2, lsl #1]: shifted by the access scale
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(b, MemSize::H, regs::X0, regs::X1, regs::X2, true);
+        }),
+        0x7862_7820
+    );
+    // ldr w0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(
+                b,
+                MemSize::W,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0xb862_6820
+    );
+    // ldr w0, [x1, x2, lsl #2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(b, MemSize::W, regs::X0, regs::X1, regs::X2, true);
+        }),
+        0xb862_7820
+    );
+    // str w0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::str_reg(
+                b,
+                MemSize::W,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0xb822_6820
+    );
+    // ldr x0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(
+                b,
+                MemSize::X,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0xf862_6820
+    );
+    // ldr x0, [x1, x2, lsl #3]
+    assert_eq!(
+        word(|b| {
+            emitter::ldr_reg(b, MemSize::X, regs::X0, regs::X1, regs::X2, true);
+        }),
+        0xf862_7820
+    );
+    // str x0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::str_reg(
+                b,
+                MemSize::X,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0xf822_6820
+    );
+    // str x0, [x1, x2, lsl #3]
+    assert_eq!(
+        word(|b| {
+            emitter::str_reg(b, MemSize::X, regs::X0, regs::X1, regs::X2, true);
+        }),
+        0xf822_7820
+    );
+}
+
+#[test]
+fn test_ldrs_reg_offset() {
+    use emitter::MemSize;
+
+    // ldrsb w0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs_reg(
+                b,
+                MemSize::B,
+                false,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0x38e2_6820
+    );
+    // ldrsb x0, [x1, x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs_reg(
+                b,
+                MemSize::B,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                false,
+            );
+        }),
+        0x38a2_6820
+    );
+    // ldrsh w0, [x1, x2, lsl #1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs_reg(
+                b,
+                MemSize::H,
+                false,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                true,
+            );
+        }),
+        0x78e2_7820
+    );
+    // ldrsh x0, [x1, x2, lsl #1]
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs_reg(
+                b,
+                MemSize::H,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                true,
+            );
+        }),
+        0x78a2_7820
+    );
+    // ldrsw x0, [x1, x2, lsl #2]: LDRSW only has the 64-bit form.
+    assert_eq!(
+        word(|b| {
+            emitter::ldrs_reg(
+                b,
+                MemSize::W,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                true,
+            );
+        }),
+        0xb8a2_7820
+    );
+}
+
+#[test]
+fn test_stp_ldp() {
+    use emitter::PairKind;
+
+    // stp w0, w1, [x2]
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                false,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                0,
+                PairKind::SignedOffset,
+            );
+        }),
+        0x2900_0440
+    );
+    // stp w0, w1, [x2, #252]: maximum encodable 32-bit offset
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                false,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                252,
+                PairKind::SignedOffset,
+            );
+        }),
+        0x291f_8440
+    );
+    // stp w0, w1, [x2, #-256]: minimum encodable 32-bit offset
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                false,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                -256,
+                PairKind::SignedOffset,
+            );
+        }),
+        0x2920_0440
+    );
+    // stp x0, x1, [x2]
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                0,
+                PairKind::SignedOffset,
+            );
+        }),
+        0xa900_0440
+    );
+    // stp x0, x1, [x2, #504]: maximum encodable 64-bit offset
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                504,
+                PairKind::SignedOffset,
+            );
+        }),
+        0xa91f_8440
+    );
+    // stp x0, x1, [x2, #-512]: minimum encodable 64-bit offset
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                -512,
+                PairKind::SignedOffset,
+            );
+        }),
+        0xa920_0440
+    );
+    // ldp w0, w1, [x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldp(
+                b,
+                false,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                0,
+                PairKind::SignedOffset,
+            );
+        }),
+        0x2940_0440
+    );
+    // ldp x0, x1, [x2]
+    assert_eq!(
+        word(|b| {
+            emitter::ldp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                0,
+                PairKind::SignedOffset,
+            );
+        }),
+        0xa940_0440
+    );
+    // stp x0, x1, [x2, #16]!: pre-index
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                16,
+                PairKind::PreIndex,
+            );
+        }),
+        0xa981_0440
+    );
+    // ldp x0, x1, [x2], #-16: post-index, negative immediate
+    assert_eq!(
+        word(|b| {
+            emitter::ldp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                -16,
+                PairKind::PostIndex,
+            );
+        }),
+        0xa8ff_0440
+    );
+    // stp x0, x1, [x2, #-16]!: pre-index, negative immediate
+    assert_eq!(
+        word(|b| {
+            emitter::stp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                -16,
+                PairKind::PreIndex,
+            );
+        }),
+        0xa9bf_0440
+    );
+    // ldp x0, x1, [x2], #16: post-index
+    assert_eq!(
+        word(|b| {
+            emitter::ldp(
+                b,
+                true,
+                regs::X0,
+                regs::X1,
+                regs::X2,
+                16,
+                PairKind::PostIndex,
+            );
+        }),
+        0xa8c1_0440
+    );
+}
+
+#[test]
+fn test_stp_ldp_unencodable() {
+    use emitter::PairKind;
+
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    // One past the maximum 32-bit scaled offset.
+    assert!(!emitter::stp(
+        &mut buf,
+        false,
+        regs::X0,
+        regs::X1,
+        regs::X2,
+        256,
+        PairKind::SignedOffset,
+    ));
+    // Not a multiple of the 64-bit access width.
+    assert!(!emitter::ldp(
+        &mut buf,
+        true,
+        regs::X0,
+        regs::X1,
+        regs::X2,
+        4,
+        PairKind::SignedOffset,
+    ));
+    assert_eq!(buf.offset(), 0);
+}
+
+#[test]
+fn test_frame_prologue_epilogue() {
+    use emitter::PairKind;
+
+    // Backend prologue/epilogue frame sequence:
+    //   stp x29, x30, [sp, #-16]!
+    //   ldp x29, x30, [sp], #16
+    let ws = words(|b| {
+        emitter::stp(
+            b,
+            true,
+            regs::FP,
+            regs::LR,
+            regs::SP,
+            -16,
+            PairKind::PreIndex,
+        );
+        emitter::ldp(
+            b,
+            true,
+            regs::FP,
+            regs::LR,
+            regs::SP,
+            16,
+            PairKind::PostIndex,
+        );
+    });
+    assert_eq!(ws, [0xa9bf_7bfd, 0xa8c1_7bfd]);
+}

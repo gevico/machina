@@ -1325,3 +1325,362 @@ pub fn patch_branch(
     let old = buf.read_u32(at);
     buf.patch_u32(at, (old & !mask) | field);
 }
+
+// -- Loads and stores --
+//
+// Every `offset_bytes`/`imm_bytes` argument below is a plain byte
+// count; the immediate field actually encoded into the
+// instruction is scaled by the access width, so callers never do
+// that scaling themselves.
+
+/// Access width for the load/store register family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemSize {
+    B,
+    H,
+    W,
+    X,
+}
+
+impl MemSize {
+    /// Access width in bytes.
+    pub fn bytes(self) -> u32 {
+        1 << self.scale()
+    }
+
+    /// log2 of the access width; also the instruction's `size`
+    /// field value.
+    pub fn scale(self) -> u32 {
+        match self {
+            MemSize::B => 0,
+            MemSize::H => 1,
+            MemSize::W => 2,
+            MemSize::X => 3,
+        }
+    }
+}
+
+/// Load/store register (unsigned immediate) word, with `imm12`
+/// already scaled by the access width.
+fn ldst_uimm_word(size: MemSize, opc: u32, rt: u8, rn: u8, imm12: u32) -> u32 {
+    let mut word = 0x3900_0000u32;
+    word |= size.scale() << 30;
+    word |= opc << 22;
+    word |= (imm12 & 0xfff) << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rt);
+    word
+}
+
+/// Validate and emit a scaled unsigned 12-bit offset: `false` and
+/// nothing emitted when `offset_bytes` is not a multiple of
+/// `size`'s width or does not fit the 12-bit scaled field, so the
+/// caller can fall back to a computed address.
+fn emit_ldst_uimm(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    opc: u32,
+    rt: u8,
+    rn: u8,
+    offset_bytes: u32,
+) -> bool {
+    let width = size.bytes();
+    if !offset_bytes.is_multiple_of(width) {
+        return false;
+    }
+    let imm12 = offset_bytes / width;
+    if imm12 > 0xfff {
+        return false;
+    }
+    buf.emit_u32(ldst_uimm_word(size, opc, rt, rn, imm12));
+    true
+}
+
+/// LDR `rt, [rn, #offset_bytes]`: unsigned scaled 12-bit offset,
+/// zero-extended.  See [`emit_ldst_uimm`] for the `false` case.
+pub fn ldr(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    rt: u8,
+    rn: u8,
+    offset_bytes: u32,
+) -> bool {
+    emit_ldst_uimm(buf, size, 1, rt, rn, offset_bytes)
+}
+
+/// STR `rt, [rn, #offset_bytes]`: unsigned scaled 12-bit offset.
+/// See [`emit_ldst_uimm`] for the `false` case.
+pub fn str_(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    rt: u8,
+    rn: u8,
+    offset_bytes: u32,
+) -> bool {
+    emit_ldst_uimm(buf, size, 0, rt, rn, offset_bytes)
+}
+
+/// LDRSB/LDRSH/LDRSW `rt, [rn, #offset_bytes]`: unsigned scaled
+/// 12-bit offset, sign-extended.  `sf` picks a 32- or 64-bit
+/// destination; `size` must be `B`, `H`, or `W`, and `LDRSW` (`W`)
+/// only has the 64-bit form, so `sf` must be `true` when `size` is
+/// `W`.  See [`emit_ldst_uimm`] for the `false` case.
+pub fn ldrs(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    sf: bool,
+    rt: u8,
+    rn: u8,
+    offset_bytes: u32,
+) -> bool {
+    debug_assert!(size != MemSize::X);
+    debug_assert!(size != MemSize::W || sf);
+    let opc = if sf { 2 } else { 3 };
+    emit_ldst_uimm(buf, size, opc, rt, rn, offset_bytes)
+}
+
+/// Load/store register (unscaled immediate) word.
+fn ldst_unscaled_word(
+    size: MemSize,
+    opc: u32,
+    rt: u8,
+    rn: u8,
+    imm9: i32,
+) -> u32 {
+    let mut word = 0x3800_0000u32;
+    word |= size.scale() << 30;
+    word |= opc << 22;
+    word |= ((imm9 as u32) & 0x1ff) << 12;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rt);
+    word
+}
+
+/// Validate and emit an unscaled signed 9-bit offset: `false` and
+/// nothing emitted when `offset_bytes` is outside `[-256, 255]`.
+fn emit_ldst_unscaled(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    opc: u32,
+    rt: u8,
+    rn: u8,
+    offset_bytes: i32,
+) -> bool {
+    if !(-256..256).contains(&offset_bytes) {
+        return false;
+    }
+    buf.emit_u32(ldst_unscaled_word(size, opc, rt, rn, offset_bytes));
+    true
+}
+
+/// LDUR `rt, [rn, #offset_bytes]`: unscaled signed 9-bit offset,
+/// zero-extended.  See [`emit_ldst_unscaled`] for the `false` case.
+pub fn ldur(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    rt: u8,
+    rn: u8,
+    offset_bytes: i32,
+) -> bool {
+    emit_ldst_unscaled(buf, size, 1, rt, rn, offset_bytes)
+}
+
+/// STUR `rt, [rn, #offset_bytes]`: unscaled signed 9-bit offset.
+/// See [`emit_ldst_unscaled`] for the `false` case.
+pub fn stur(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    rt: u8,
+    rn: u8,
+    offset_bytes: i32,
+) -> bool {
+    emit_ldst_unscaled(buf, size, 0, rt, rn, offset_bytes)
+}
+
+/// LDURSB/LDURSH/LDURSW `rt, [rn, #offset_bytes]`: unscaled signed
+/// 9-bit offset, sign-extended.  Same `size`/`sf` constraints as
+/// [`ldrs`]; see [`emit_ldst_unscaled`] for the `false` case.
+pub fn ldurs(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    sf: bool,
+    rt: u8,
+    rn: u8,
+    offset_bytes: i32,
+) -> bool {
+    debug_assert!(size != MemSize::X);
+    debug_assert!(size != MemSize::W || sf);
+    let opc = if sf { 2 } else { 3 };
+    emit_ldst_unscaled(buf, size, opc, rt, rn, offset_bytes)
+}
+
+/// Load/store register (register offset) word, the LSL/no-extend
+/// form (`option = 0b011`) clang emits for a 64-bit index register
+/// in `[rn, rm]` and `[rn, rm, lsl #n]`.  `scaled` sets the shift
+/// amount to the access size's log2 scale; otherwise the shift is
+/// 0.
+fn ldst_reg_word(
+    size: MemSize,
+    opc: u32,
+    rt: u8,
+    rn: u8,
+    rm: u8,
+    scaled: bool,
+) -> u32 {
+    let mut word = 0x3820_0800u32;
+    word |= size.scale() << 30;
+    word |= opc << 22;
+    word |= u32::from(rm) << 16;
+    word |= 0b011 << 13;
+    if scaled {
+        word |= 1 << 12;
+    }
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rt);
+    word
+}
+
+/// LDR `rt, [rn, rm]`, or `[rn, rm, lsl #n]` when `scaled` (`n` is
+/// the access size's log2 scale); zero-extended.
+pub fn ldr_reg(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    rt: u8,
+    rn: u8,
+    rm: u8,
+    scaled: bool,
+) {
+    buf.emit_u32(ldst_reg_word(size, 1, rt, rn, rm, scaled));
+}
+
+/// STR `rt, [rn, rm]`, or `[rn, rm, lsl #n]` when `scaled`.
+pub fn str_reg(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    rt: u8,
+    rn: u8,
+    rm: u8,
+    scaled: bool,
+) {
+    buf.emit_u32(ldst_reg_word(size, 0, rt, rn, rm, scaled));
+}
+
+/// LDRSB/LDRSH/LDRSW `rt, [rn, rm]`, or `[rn, rm, lsl #n]` when
+/// `scaled`; sign-extended.  Same `size`/`sf` constraints as
+/// [`ldrs`].
+pub fn ldrs_reg(
+    buf: &mut CodeBuffer,
+    size: MemSize,
+    sf: bool,
+    rt: u8,
+    rn: u8,
+    rm: u8,
+    scaled: bool,
+) {
+    debug_assert!(size != MemSize::X);
+    debug_assert!(size != MemSize::W || sf);
+    let opc = if sf { 2 } else { 3 };
+    buf.emit_u32(ldst_reg_word(size, opc, rt, rn, rm, scaled));
+}
+
+/// Addressing mode for [`stp`]/[`ldp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairKind {
+    /// `[rn, #imm]`: base register unchanged.
+    SignedOffset,
+    /// `[rn, #imm]!`: base register updated before the access.
+    PreIndex,
+    /// `[rn], #imm`: base register updated after the access.
+    PostIndex,
+}
+
+impl PairKind {
+    fn mode(self) -> u32 {
+        match self {
+            PairKind::SignedOffset => 0b010,
+            PairKind::PreIndex => 0b011,
+            PairKind::PostIndex => 0b001,
+        }
+    }
+}
+
+/// Load/store pair of general registers word, with `imm7` already
+/// scaled by the access width.
+fn ldst_pair_word(
+    sf: bool,
+    l: bool,
+    kind: PairKind,
+    (rt1, rt2): (u8, u8),
+    rn: u8,
+    imm7: u32,
+) -> u32 {
+    let mut word = 0x2800_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= kind.mode() << 23;
+    if l {
+        word |= 1 << 22;
+    }
+    word |= (imm7 & 0x7f) << 15;
+    word |= u32::from(rt2) << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rt1);
+    word
+}
+
+/// Validate and emit a pair load/store: `false` and nothing
+/// emitted when `imm_bytes` is not a multiple of the pair's access
+/// width (4 for 32-bit, 8 for 64-bit) or does not fit the signed
+/// 7-bit scaled field, so the caller can fall back to a computed
+/// address.
+fn emit_ldst_pair(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    l: bool,
+    kind: PairKind,
+    rt: (u8, u8),
+    rn: u8,
+    imm_bytes: i32,
+) -> bool {
+    let width = if sf { 8 } else { 4 };
+    if imm_bytes % width != 0 {
+        return false;
+    }
+    let scaled = imm_bytes / width;
+    if !(-64..64).contains(&scaled) {
+        return false;
+    }
+    let imm7 = (scaled as u32) & 0x7f;
+    buf.emit_u32(ldst_pair_word(sf, l, kind, rt, rn, imm7));
+    true
+}
+
+/// STP `rt1, rt2, [rn{, #imm_bytes}]` per `kind`.  `imm_bytes` is
+/// in bytes; the encoded field is scaled by the pair's access
+/// width (4 or 8 bytes).  See [`emit_ldst_pair`] for the `false`
+/// case.
+pub fn stp(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rt1: u8,
+    rt2: u8,
+    rn: u8,
+    imm_bytes: i32,
+    kind: PairKind,
+) -> bool {
+    emit_ldst_pair(buf, sf, false, kind, (rt1, rt2), rn, imm_bytes)
+}
+
+/// LDP `rt1, rt2, [rn{, #imm_bytes}]`, same shape as [`stp`].
+pub fn ldp(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rt1: u8,
+    rt2: u8,
+    rn: u8,
+    imm_bytes: i32,
+    kind: PairKind,
+) -> bool {
+    emit_ldst_pair(buf, sf, true, kind, (rt1, rt2), rn, imm_bytes)
+}
