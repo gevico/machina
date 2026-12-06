@@ -7,8 +7,8 @@ Available skills:
 
 - `machina-code-explorer`: navigate the Rust workspace and map QEMU-style
   concepts to Machina modules.
-- `machina-build`: build or check the workspace with the repository `make`
-  targets.
+- `machina-build`: build or check the workspace with the repository `just`
+  recipes.
 - `machina-testing`: choose and run the right tests from the centralized
   `machina-tests` crate.
 - `machina-code-reviewer`: inspect GitHub PRs, local diffs, and mailing-list
@@ -17,4 +17,4 @@ Available skills:
 - `machina-qemu-oracle`: compare Machina behavior against QEMU and the
   oracle tooling.
 
-Validate skill metadata with `make check-agent-skills`.
+Validate skill metadata with `just check-agent-skills`.

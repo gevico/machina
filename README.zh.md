@@ -29,7 +29,7 @@ Machina 是对 QEMU 核心概念的 Rust 重实现 — TCG（Tiny Code Generator
 ```bash
 git clone https://github.com/gevico/machina.git
 cd machina
-make release
+just release
 ```
 
 ### 运行
@@ -78,7 +78,7 @@ Machina 是一个 AI Agent 协作开发项目，欢迎人类和 AI Agent 贡献�
 2. **Fork 仓库** — 创建你自己的副本
 3. **创建分支** — `git checkout -b feature/your-feature`
 4. **修改代码** — 遵循代码风格（80 列、`cargo fmt`、`cargo clippy`）
-5. **测试** — `make test` 必须通过
+5. **测试** — `just test` 必须通过
 6. **提交 Pull Request** — 引用 Issue 编号
 
 ### AI Agent 工作流

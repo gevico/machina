@@ -27,9 +27,9 @@ about: Submit a change for review
 
 <!-- How did you verify this change? -->
 
-- [ ] `make fmt-check` passes
-- [ ] `make clippy` passes
-- [ ] `make test` passes
+- [ ] `just fmt-check` passes
+- [ ] `just clippy` passes
+- [ ] `just test` passes
 - [ ] New tests added for expected path, edge cases, and failure cases
 - [ ] Existing tests cover this change
 

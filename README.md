@@ -29,7 +29,7 @@ Machina is a Rust reimplementation of core QEMU concepts — TCG (Tiny Code Gene
 ```bash
 git clone https://github.com/gevico/machina.git
 cd machina
-make release
+just release
 ```
 
 ### Run
@@ -81,7 +81,7 @@ Machina is an AI-agent collaborative development project. Contributions are welc
 2. **Fork the repository** — create your own copy
 3. **Create a branch** — `git checkout -b feature/your-feature`
 4. **Make changes** — follow the coding style (80-column, `cargo fmt`, `cargo clippy`)
-5. **Test** — `make test` must pass
+5. **Test** — `just test` must pass
 6. **Submit a Pull Request** — reference the issue number
 
 ### AI Agent Workflow

@@ -44,7 +44,7 @@ Use these specialized skills for common tasks:
 Validate skill metadata with:
 
 ```bash
-make check-agent-skills
+just check-agent-skills
 ```
 
 ## Source Code Layout
@@ -67,14 +67,14 @@ make check-agent-skills
 ## Quick Start
 
 ```bash
-make build          # build all crates (debug)
-make release        # build all crates (release)
-make test           # run all tests
-make clippy         # lint with -D warnings
-make fmt            # auto-format
-make fmt-check      # check formatting
-make docs           # generate rustdocs
-make clean          # clean build artifacts
+just build          # build all crates (debug)
+just release        # build all crates (release)
+just test           # run all tests
+just clippy         # lint with -D warnings
+just fmt            # auto-format
+just fmt-check      # check formatting
+just docs           # generate rustdocs
+just clean          # clean build artifacts
 ```
 
 ## Boundary Constraints
@@ -161,8 +161,8 @@ Full testing guide:
 
 Before submitting any change:
 
-1. `make fmt-check` passes.
-2. `make clippy` passes.
-3. `make test` passes.
-4. `make check-agent-skills` passes when `.agents/` changes.
+1. `just fmt-check` passes.
+2. `just clippy` passes.
+3. `just test` passes.
+4. `just check-agent-skills` passes when `.agents/` changes.
 5. Relevant documentation is updated.

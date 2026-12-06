@@ -17,11 +17,14 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install just
+        uses: extractions/setup-just@v3
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
       - name: Build documentation
-        run: make docs
+        run: just docs
 
       - name: Upload docs artifact
         uses: actions/upload-artifact@v4
