@@ -543,3 +543,265 @@ fn test_mov_imm() {
         assert_eq!(got, expected, "mov_imm words for {value:#x}");
     }
 }
+
+#[test]
+fn test_madd_msub_mul_mneg() {
+    // Expected words from clang; see `.wp-logs/t34.s`.
+    // madd x0, x1, x2, x3
+    assert_eq!(
+        word(|b| emitter::madd(
+            b,
+            true,
+            regs::X0,
+            regs::X1,
+            regs::X2,
+            regs::X3
+        )),
+        0x9b02_0c20
+    );
+    // madd w0, w1, w2, w3
+    assert_eq!(
+        word(|b| emitter::madd(
+            b,
+            false,
+            regs::X0,
+            regs::X1,
+            regs::X2,
+            regs::X3
+        )),
+        0x1b02_0c20
+    );
+    // madd x30, x1, x2, x3
+    assert_eq!(
+        word(|b| emitter::madd(
+            b,
+            true,
+            regs::X30,
+            regs::X1,
+            regs::X2,
+            regs::X3
+        )),
+        0x9b02_0c3e
+    );
+    // msub x0, x1, x2, x3
+    assert_eq!(
+        word(|b| emitter::msub(
+            b,
+            true,
+            regs::X0,
+            regs::X1,
+            regs::X2,
+            regs::X3
+        )),
+        0x9b02_8c20
+    );
+    // msub w0, w1, w2, w3
+    assert_eq!(
+        word(|b| emitter::msub(
+            b,
+            false,
+            regs::X0,
+            regs::X1,
+            regs::X2,
+            regs::X3
+        )),
+        0x1b02_8c20
+    );
+    // msub x30, x1, x2, x3
+    assert_eq!(
+        word(|b| emitter::msub(
+            b,
+            true,
+            regs::X30,
+            regs::X1,
+            regs::X2,
+            regs::X3
+        )),
+        0x9b02_8c3e
+    );
+    // mul x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::mul(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9b02_7c20
+    );
+    // mul w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::mul(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1b02_7c20
+    );
+    // mul x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::mul(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9b02_7c3e
+    );
+    // mul xzr, x1, x2
+    assert_eq!(
+        word(|b| emitter::mul(b, true, regs::XZR, regs::X1, regs::X2)),
+        0x9b02_7c3f
+    );
+    // mneg x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::mneg(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9b02_fc20
+    );
+    // mneg w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::mneg(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1b02_fc20
+    );
+    // mneg x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::mneg(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9b02_fc3e
+    );
+    // mneg xzr, x1, x2
+    assert_eq!(
+        word(|b| emitter::mneg(b, true, regs::XZR, regs::X1, regs::X2)),
+        0x9b02_fc3f
+    );
+}
+
+#[test]
+fn test_smulh_umulh_smull_umull() {
+    // Expected words from clang; see `.wp-logs/t34.s`.
+    // smulh x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::smulh(b, regs::X0, regs::X1, regs::X2)),
+        0x9b42_7c20
+    );
+    // smulh x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::smulh(b, regs::X30, regs::X1, regs::X2)),
+        0x9b42_7c3e
+    );
+    // umulh x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::umulh(b, regs::X0, regs::X1, regs::X2)),
+        0x9bc2_7c20
+    );
+    // umulh x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::umulh(b, regs::X30, regs::X1, regs::X2)),
+        0x9bc2_7c3e
+    );
+    // smull x0, w1, w2
+    assert_eq!(
+        word(|b| emitter::smull(b, regs::X0, regs::X1, regs::X2)),
+        0x9b22_7c20
+    );
+    // smull x30, w1, w2
+    assert_eq!(
+        word(|b| emitter::smull(b, regs::X30, regs::X1, regs::X2)),
+        0x9b22_7c3e
+    );
+    // umull x0, w1, w2
+    assert_eq!(
+        word(|b| emitter::umull(b, regs::X0, regs::X1, regs::X2)),
+        0x9ba2_7c20
+    );
+    // umull x30, w1, w2
+    assert_eq!(
+        word(|b| emitter::umull(b, regs::X30, regs::X1, regs::X2)),
+        0x9ba2_7c3e
+    );
+}
+
+#[test]
+fn test_sdiv_udiv() {
+    // Expected words from clang; see `.wp-logs/t34.s`.
+    // sdiv x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::sdiv(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9ac2_0c20
+    );
+    // sdiv w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::sdiv(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1ac2_0c20
+    );
+    // sdiv x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::sdiv(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9ac2_0c3e
+    );
+    // udiv x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::udiv(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9ac2_0820
+    );
+    // udiv w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::udiv(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1ac2_0820
+    );
+    // udiv x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::udiv(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9ac2_083e
+    );
+}
+
+#[test]
+fn test_lslv_lsrv_asrv_rorv() {
+    // Expected words from clang; see `.wp-logs/t34.s`.
+    // lslv x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::lslv(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9ac2_2020
+    );
+    // lslv w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::lslv(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1ac2_2020
+    );
+    // lslv x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::lslv(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9ac2_203e
+    );
+    // lsrv x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::lsrv(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9ac2_2420
+    );
+    // lsrv w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::lsrv(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1ac2_2420
+    );
+    // lsrv x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::lsrv(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9ac2_243e
+    );
+    // asrv x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::asrv(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9ac2_2820
+    );
+    // asrv w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::asrv(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1ac2_2820
+    );
+    // asrv x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::asrv(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9ac2_283e
+    );
+    // rorv x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::rorv(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9ac2_2c20
+    );
+    // rorv w0, w1, w2
+    assert_eq!(
+        word(|b| emitter::rorv(b, false, regs::X0, regs::X1, regs::X2)),
+        0x1ac2_2c20
+    );
+    // rorv x30, x1, x2
+    assert_eq!(
+        word(|b| emitter::rorv(b, true, regs::X30, regs::X1, regs::X2)),
+        0x9ac2_2c3e
+    );
+}

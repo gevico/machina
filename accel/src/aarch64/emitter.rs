@@ -572,3 +572,125 @@ pub fn mov_imm(buf: &mut CodeBuffer, sf: bool, rd: u8, value: u64) -> usize {
     }
     count
 }
+
+/// Data-processing (3 source) family: MADD/MSUB and their
+/// 64-bit-only relatives SMULH/UMULH/SMULL/UMULL.  `op31` selects
+/// the variant and `o0` distinguishes add/sub within a variant.
+fn data_proc_3src_word(
+    sf: bool,
+    op31: u32,
+    o0: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    ra: u8,
+) -> u32 {
+    let mut word = 0x1b00_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= (op31 & 7) << 21;
+    word |= u32::from(rm) << 16;
+    if o0 {
+        word |= 1 << 15;
+    }
+    word |= u32::from(ra) << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// MADD `rd, rn, rm, ra`: `rd = ra + rn * rm`.
+pub fn madd(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8, ra: u8) {
+    buf.emit_u32(data_proc_3src_word(sf, 0, false, rd, rn, rm, ra));
+}
+
+/// MSUB `rd, rn, rm, ra`: `rd = ra - rn * rm`.
+pub fn msub(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8, ra: u8) {
+    buf.emit_u32(data_proc_3src_word(sf, 0, true, rd, rn, rm, ra));
+}
+
+/// MUL `rd, rn, rm`: MADD with `ra` set to XZR.
+pub fn mul(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    madd(buf, sf, rd, rn, rm, 31);
+}
+
+/// MNEG `rd, rn, rm`: MSUB with `ra` set to XZR.
+pub fn mneg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    msub(buf, sf, rd, rn, rm, 31);
+}
+
+/// SMULH `rd, rn, rm` (64-bit only): the high 64 bits of the signed
+/// 128-bit product of `rn` and `rm`.
+pub fn smulh(buf: &mut CodeBuffer, rd: u8, rn: u8, rm: u8) {
+    let word = data_proc_3src_word(true, 2, false, rd, rn, rm, 31);
+    buf.emit_u32(word);
+}
+
+/// UMULH `rd, rn, rm` (64-bit only): the high 64 bits of the
+/// unsigned 128-bit product of `rn` and `rm`.
+pub fn umulh(buf: &mut CodeBuffer, rd: u8, rn: u8, rm: u8) {
+    let word = data_proc_3src_word(true, 6, false, rd, rn, rm, 31);
+    buf.emit_u32(word);
+}
+
+/// SMULL `rd, rn, rm`: `Xd = Wn * Wm` with a signed extension of
+/// the 32-bit source registers.
+pub fn smull(buf: &mut CodeBuffer, rd: u8, rn: u8, rm: u8) {
+    let word = data_proc_3src_word(true, 1, false, rd, rn, rm, 31);
+    buf.emit_u32(word);
+}
+
+/// UMULL `rd, rn, rm`: `Xd = Wn * Wm` with a zero extension of the
+/// 32-bit source registers.
+pub fn umull(buf: &mut CodeBuffer, rd: u8, rn: u8, rm: u8) {
+    let word = data_proc_3src_word(true, 5, false, rd, rn, rm, 31);
+    buf.emit_u32(word);
+}
+
+/// Data-processing (2 source) family: SDIV/UDIV and the
+/// variable-shift instructions LSLV/LSRV/ASRV/RORV.
+fn data_proc_2src_word(sf: bool, opcode: u32, rd: u8, rn: u8, rm: u8) -> u32 {
+    let mut word = 0x1ac0_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    word |= u32::from(rm) << 16;
+    word |= (opcode & 0x3f) << 10;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// SDIV `rd, rn, rm`: signed division, truncated towards zero.
+pub fn sdiv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(data_proc_2src_word(sf, 3, rd, rn, rm));
+}
+
+/// UDIV `rd, rn, rm`: unsigned division, truncated towards zero.
+pub fn udiv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(data_proc_2src_word(sf, 2, rd, rn, rm));
+}
+
+/// LSLV `rd, rn, rm`: logical shift left by `rm` mod the register
+/// width.
+pub fn lslv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(data_proc_2src_word(sf, 8, rd, rn, rm));
+}
+
+/// LSRV `rd, rn, rm`: logical shift right by `rm` mod the register
+/// width.
+pub fn lsrv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(data_proc_2src_word(sf, 9, rd, rn, rm));
+}
+
+/// ASRV `rd, rn, rm`: arithmetic shift right by `rm` mod the
+/// register width.
+pub fn asrv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(data_proc_2src_word(sf, 10, rd, rn, rm));
+}
+
+/// RORV `rd, rn, rm`: rotate right by `rm` mod the register width.
+pub fn rorv(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(data_proc_2src_word(sf, 11, rd, rn, rm));
+}
