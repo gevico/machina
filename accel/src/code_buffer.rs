@@ -153,11 +153,14 @@ impl CodeBuffer {
     ///
     /// All writes to the code buffer after creation must happen
     /// inside a scope; use this for back-patching emitted code.
+    /// Takes `&self`: TB chaining patches the shared code buffer
+    /// through `&self` from several vCPU threads, and the scope
+    /// depth/range bookkeeping is thread-local state.
     pub fn patch_scope<R>(
-        &mut self,
+        &self,
         offset: usize,
         len: usize,
-        f: impl FnOnce(&mut CodeBuffer) -> R,
+        f: impl FnOnce(&CodeBuffer) -> R,
     ) -> R {
         let end = offset + len;
         write_scope_enter(offset, end);

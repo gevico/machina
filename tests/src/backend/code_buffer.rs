@@ -77,18 +77,15 @@ fn test_patch_scope_runs_closure_and_patches() {
 #[test]
 fn test_nested_scopes_write_and_execute() {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    // write_scope containing a patch_scope and a nested
-    // write_scope; both nesting orders must work and leave the
-    // per-thread scope depth at zero.
+    // write_scope containing a patch_scope; nesting must work
+    // and leave the per-thread scope depth at zero.
     let value = buf.write_scope(|b| {
         b.emit_u8(0xb8); // mov eax, imm32
         b.emit_u32(0);
         b.emit_u8(0xc3); // ret
         b.patch_scope(1, 4, |inner| {
-            inner.write_scope(|innermost| {
-                innermost.patch_u32(1, 0x00005678);
-                3
-            })
+            inner.patch_u32(1, 0x00005678);
+            3
         })
     });
     assert_eq!(value, 3);
