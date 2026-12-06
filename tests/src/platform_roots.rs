@@ -95,7 +95,7 @@ fn extra_root_boards_are_listed_and_resolvable() {
     root.add_root(extra.path()).unwrap();
     assert_eq!(
         names(&root),
-        ["loongarch64-ref", "riscv64-ref", "acme-board"]
+        ["k230", "loongarch64-ref", "riscv64-ref", "acme-board"]
     );
     let board = root.board("acme-board").unwrap();
     assert!(board.dir.starts_with(extra.path()));
@@ -140,7 +140,13 @@ fn board_root_env_adds_each_listed_root() {
     added.unwrap();
     assert_eq!(
         names(&root),
-        ["loongarch64-ref", "riscv64-ref", "board-one", "board-two"]
+        [
+            "k230",
+            "loongarch64-ref",
+            "riscv64-ref",
+            "board-one",
+            "board-two"
+        ]
     );
 }
 

@@ -1,0 +1,406 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
+#include <dt-bindings/interrupt-controller/riscv-cpu-intc.h>
+#include <dt-bindings/canaan/k230.h>
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <27000000>;
+
+		/* The little core. */
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "thead,c908", "riscv";
+			reg = <0>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zicbom_zicboz_zicsr_zifencei_zba_zbb_zbc_zbs_sscofpmf_sstc_svinval_svnapot_svpbmt";
+
+			cpu0_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		/* The big core. */
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "thead,c908", "riscv";
+			reg = <1>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zicbom_zicboz_zicsr_zifencei_zba_zbb_zbc_zbs_sscofpmf_sstc_svinval_svnapot_svpbmt";
+
+			cpu1_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		/* cluster0 is the little core and cluster1 the big core. */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu1>;
+				};
+			};
+		};
+	};
+
+	soc: soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		kpu: kpu@80000000 {
+			compatible = "machina,k230-kpu";
+			reg = <0x0 0x80000000 0x0 0x00200000>,
+			      <0x0 0x80400000 0x0 0x00000800>;
+			reg-names = "l2-cache", "cfg";
+		};
+
+		sram: sram@80200000 {
+			compatible = "mmio-sram";
+			reg = <0x0 0x80200000 0x0 0x00200000>;
+		};
+
+		fft: fft@80400800 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x80400800 0x0 0x400>;
+		};
+
+		ai2d: ai2d@80400c00 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x80400c00 0x0 0x800>;
+		};
+
+		gzip_dma: dma@80800000 {
+			compatible = "machina,k230-gzip-dma";
+			reg = <0x0 0x80800000 0x0 0xc000>;
+		};
+
+		non_ai2d: non-ai2d@8080c000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x8080c000 0x0 0x4000>;
+		};
+
+		isp: isp@90000000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90000000 0x0 0x8000>;
+		};
+
+		dewarp: dewarp@90008000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90008000 0x0 0x1000>;
+		};
+
+		rx_csi: rx-csi@90009000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90009000 0x0 0x2000>;
+		};
+
+		vpu: vpu@90400000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90400000 0x0 0x10000>;
+		};
+
+		gpu: gpu@90800000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90800000 0x0 0x40000>;
+		};
+
+		vo: vo@90840000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90840000 0x0 0x10000>;
+		};
+
+		vo_cfg: vo-cfg@90850000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90850000 0x0 0x1000>;
+		};
+
+		engine3d: engine3d@90a00000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x90a00000 0x0 0x800>;
+		};
+
+		pmu: pmu@91000000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91000000 0x0 0xc00>;
+		};
+
+		rtc: rtc@91000c00 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91000c00 0x0 0x400>;
+		};
+
+		cmu: cmu@91100000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91100000 0x0 0x1000>;
+		};
+
+		rmu: rmu@91101000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91101000 0x0 0x1000>;
+		};
+
+		boot: boot@91102000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91102000 0x0 0x1000>;
+		};
+
+		pwr: pwr@91103000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91103000 0x0 0x1000>;
+		};
+
+		ipcm: ipcm@91104000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91104000 0x0 0x1000>;
+		};
+
+		iomux: iomux@91105000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91105000 0x0 0x800>;
+		};
+
+		timer: timer@91105800 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91105800 0x0 0x800>;
+		};
+
+		wdt0: watchdog@91106000 {
+			compatible = "machina,k230-wdt";
+			reg = <0x0 0x91106000 0x0 0x100>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_WDT0>;
+		};
+
+		wdt1: watchdog@91106800 {
+			compatible = "machina,k230-wdt";
+			reg = <0x0 0x91106800 0x0 0x100>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_WDT1>;
+		};
+
+		ts: ts@91107000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91107000 0x0 0x800>;
+		};
+
+		hdi: hdi@91107800 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91107800 0x0 0x800>;
+		};
+
+		stc: stc@91108000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91108000 0x0 0x800>;
+		};
+
+		bootrom: rom@91200000 {
+			compatible = "machina,rom";
+			reg = <0x0 0x91200000 0x0 0x10000>;
+		};
+
+		pufs: pufs@91210000 {
+			compatible = "machina,k230-pufs";
+			reg = <0x0 0x91210000 0x0 0x8000>;
+		};
+
+		noc: noc@91300000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91300000 0x0 0x4000>;
+		};
+
+		uart0: serial@91400000 {
+			compatible = "snps,dw-apb-uart";
+			reg = <0x0 0x91400000 0x0 0x1000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_UART0>;
+		};
+
+		uart1: serial@91401000 {
+			compatible = "snps,dw-apb-uart";
+			reg = <0x0 0x91401000 0x0 0x1000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_UART1>;
+		};
+
+		uart2: serial@91402000 {
+			compatible = "snps,dw-apb-uart";
+			reg = <0x0 0x91402000 0x0 0x1000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_UART2>;
+		};
+
+		uart3: serial@91403000 {
+			compatible = "snps,dw-apb-uart";
+			reg = <0x0 0x91403000 0x0 0x1000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_UART3>;
+		};
+
+		uart4: serial@91404000 {
+			compatible = "snps,dw-apb-uart";
+			reg = <0x0 0x91404000 0x0 0x1000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_UART4>;
+		};
+
+		i2c0: i2c@91405000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91405000 0x0 0x1000>;
+		};
+
+		i2c1: i2c@91406000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91406000 0x0 0x1000>;
+		};
+
+		i2c2: i2c@91407000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91407000 0x0 0x1000>;
+		};
+
+		i2c3: i2c@91408000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91408000 0x0 0x1000>;
+		};
+
+		i2c4: i2c@91409000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91409000 0x0 0x1000>;
+		};
+
+		pwm: pwm@9140a000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x9140a000 0x0 0x1000>;
+		};
+
+		gpio0: gpio@9140b000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x9140b000 0x0 0x1000>;
+		};
+
+		gpio1: gpio@9140c000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x9140c000 0x0 0x1000>;
+		};
+
+		adc: adc@9140d000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x9140d000 0x0 0x1000>;
+		};
+
+		codec: codec@9140e000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x9140e000 0x0 0x1000>;
+		};
+
+		i2s: i2s@9140f000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x9140f000 0x0 0x1000>;
+		};
+
+		usb0: usb@91500000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91500000 0x0 0x10000>;
+		};
+
+		usb1: usb@91540000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91540000 0x0 0x10000>;
+		};
+
+		sd0: mmc@91580000 {
+			compatible = "snps,dwcmshc-sdhci";
+			reg = <0x0 0x91580000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_SD0>;
+		};
+
+		sd1: mmc@91581000 {
+			compatible = "snps,dwcmshc-sdhci";
+			reg = <0x0 0x91581000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <K230_PLIC_IRQ_SD1>;
+		};
+
+		qspi0: spi@91582000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91582000 0x0 0x1000>;
+		};
+
+		qspi1: spi@91583000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91583000 0x0 0x1000>;
+		};
+
+		spi: spi@91584000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91584000 0x0 0x1000>;
+		};
+
+		hi_sys_cfg: syscon@91585000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x91585000 0x0 0x400>;
+		};
+
+		ddrc_cfg: ddrc@98000000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0x98000000 0x0 0x2000000>;
+		};
+
+		/* The machine maps the flash window as an unimplemented device. */
+		flash: flash@c0000000 {
+			compatible = "machina,unimplemented-device";
+			reg = <0x0 0xc0000000 0x0 0x8000000>;
+		};
+
+		plic: plic@f00000000 {
+			compatible = "thead,c900-plic", "sifive,plic-1.0.0";
+			reg = <0xf 0x00000000 0x0 0x400000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupts-extended = <&cpu0_intc RISCV_IRQ_M_EXT>,
+					      <&cpu0_intc RISCV_IRQ_S_EXT>,
+					      <&cpu1_intc RISCV_IRQ_M_EXT>,
+					      <&cpu1_intc RISCV_IRQ_S_EXT>;
+			riscv,ndev = <K230_PLIC_NDEV>;
+		};
+
+		clint: clint@f04000000 {
+			compatible = "thead,c900-clint", "riscv,clint0";
+			reg = <0xf 0x04000000 0x0 0x400000>;
+			interrupts-extended = <&cpu0_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu0_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu1_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu1_intc RISCV_IRQ_M_SOFT>;
+		};
+	};
+};

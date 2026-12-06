@@ -5,6 +5,8 @@ board:
   socs:
     - name: ref-la64
 machina:
-  smp: cpus
+  smp:
+    cluster: cluster0
+    max: 4
   aliases:
     - loongarch64

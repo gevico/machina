@@ -197,6 +197,8 @@ mod monitor;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]
+mod platform_boot;
+#[cfg(test)]
 mod platform_build;
 #[cfg(test)]
 mod platform_catalog;
@@ -204,6 +206,8 @@ mod platform_catalog;
 mod platform_dts;
 #[cfg(test)]
 mod platform_fixup;
+#[cfg(test)]
+mod platform_machine;
 #[cfg(test)]
 mod platform_registry;
 #[cfg(test)]

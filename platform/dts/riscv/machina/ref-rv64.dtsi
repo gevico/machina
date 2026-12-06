@@ -26,6 +26,148 @@
 				#interrupt-cells = <1>;
 			};
 		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <1>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu1_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <2>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu2_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <3>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu3_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		cpu4: cpu@4 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <4>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu4_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		cpu5: cpu@5 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <5>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu5_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		cpu6: cpu@6 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <6>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu6_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		cpu7: cpu@7 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <7>;
+			status = "okay";
+			mmu-type = "riscv,sv39";
+			riscv,isa = "rv64imafdc_zba_zbb_zbc_zbs_zicsr_zifencei";
+
+			cpu7_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		/* -smp N disables the harts past N and prunes their cores. */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+
+				core1 {
+					cpu = <&cpu1>;
+				};
+
+				core2 {
+					cpu = <&cpu2>;
+				};
+
+				core3 {
+					cpu = <&cpu3>;
+				};
+
+				core4 {
+					cpu = <&cpu4>;
+				};
+
+				core5 {
+					cpu = <&cpu5>;
+				};
+
+				core6 {
+					cpu = <&cpu6>;
+				};
+
+				core7 {
+					cpu = <&cpu7>;
+				};
+			};
+		};
 	};
 
 	soc: soc {
@@ -50,7 +192,21 @@
 			compatible = "riscv,clint0";
 			reg = <0x0 0x02000000 0x0 0x10000>;
 			interrupts-extended = <&cpu0_intc RISCV_IRQ_M_TIMER>,
-					      <&cpu0_intc RISCV_IRQ_M_SOFT>;
+					      <&cpu0_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu1_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu1_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu2_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu2_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu3_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu3_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu4_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu4_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu5_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu5_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu6_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu6_intc RISCV_IRQ_M_SOFT>,
+					      <&cpu7_intc RISCV_IRQ_M_TIMER>,
+					      <&cpu7_intc RISCV_IRQ_M_SOFT>;
 		};
 
 		plic: plic@c000000 {
@@ -59,7 +215,21 @@
 			interrupt-controller;
 			#interrupt-cells = <1>;
 			interrupts-extended = <&cpu0_intc RISCV_IRQ_M_EXT>,
-					      <&cpu0_intc RISCV_IRQ_S_EXT>;
+					      <&cpu0_intc RISCV_IRQ_S_EXT>,
+					      <&cpu1_intc RISCV_IRQ_M_EXT>,
+					      <&cpu1_intc RISCV_IRQ_S_EXT>,
+					      <&cpu2_intc RISCV_IRQ_M_EXT>,
+					      <&cpu2_intc RISCV_IRQ_S_EXT>,
+					      <&cpu3_intc RISCV_IRQ_M_EXT>,
+					      <&cpu3_intc RISCV_IRQ_S_EXT>,
+					      <&cpu4_intc RISCV_IRQ_M_EXT>,
+					      <&cpu4_intc RISCV_IRQ_S_EXT>,
+					      <&cpu5_intc RISCV_IRQ_M_EXT>,
+					      <&cpu5_intc RISCV_IRQ_S_EXT>,
+					      <&cpu6_intc RISCV_IRQ_M_EXT>,
+					      <&cpu6_intc RISCV_IRQ_S_EXT>,
+					      <&cpu7_intc RISCV_IRQ_M_EXT>,
+					      <&cpu7_intc RISCV_IRQ_S_EXT>;
 			riscv,ndev = <REF_RV64_PLIC_NDEV>;
 		};
 

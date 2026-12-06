@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use machina_core::address::GPA;
+use machina_dt::{DeviceTree, NodeId};
 use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
+use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink, SplitIrq};
 use machina_memory::region::MemoryRegion;
 
 use crate::aclint::{Aclint, AclintMmio, MTIME_OFFSET};
@@ -188,11 +189,40 @@ impl DtDriver for PlicDriver {
     }
 }
 
+/// A sink that discards every level change, for an output whose
+/// target hart is disabled.
+fn empty_sink() -> Arc<dyn IrqSink> {
+    Arc::new(SplitIrq::new(Vec::new()))
+}
+
+/// Returns true when the hart controller `intc` sits under no disabled
+/// node. A disabled hart has no controller domain, so its outputs get
+/// an empty sink instead of a line into a CPU.
+fn hart_enabled(tree: &DeviceTree, intc: NodeId) -> Result<bool, DtError> {
+    let mut node = Some(intc);
+    while let Some(id) = node {
+        if !tree.is_enabled(id) {
+            return Ok(false);
+        }
+        node = tree.parent(id)?;
+    }
+    Ok(true)
+}
+
 impl DtDevice for PlicDt {
     fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        let specs = ctx.tree.interrupts(ctx.node)?;
         // Entry i of interrupts-extended is the output of context i.
-        for index in 0..ctx.irq_count()? {
-            let line = ctx.irq(index)?;
+        for (index, spec) in specs.iter().enumerate() {
+            let enabled = hart_enabled(ctx.tree, spec.controller)?;
+            let line = if enabled {
+                ctx.irq(index)?
+            } else {
+                IrqLine::new(
+                    empty_sink(),
+                    spec.cells.first().copied().unwrap_or(0),
+                )
+            };
             let context =
                 u32::try_from(index).map_err(|_| DtError::InvalidProperty {
                     node: ctx.path(),
@@ -293,11 +323,13 @@ impl DtDriver for ClintDriver {
         }
         for (hart, pair) in specs.chunks(2).enumerate() {
             let cells = [pair[0].cells.as_slice(), pair[1].cells.as_slice()];
-            if cells != [&[IRQ_MSI][..], &[IRQ_MTI][..]] {
+            let swapped = [cells[1], cells[0]];
+            let wanted: [&[u32]; 2] = [&[IRQ_MSI], &[IRQ_MTI]];
+            if cells != wanted && swapped != wanted {
                 return Err(clint_error(
                     &path,
                     format!(
-                        "hart {hart} must list interrupts {IRQ_MSI} then \
+                        "hart {hart} must list interrupts {IRQ_MSI} and \
                          {IRQ_MTI}, found {:?} and {:?}",
                         cells[0], cells[1]
                     ),
@@ -333,13 +365,25 @@ impl DtDriver for ClintDriver {
 impl DtDevice for ClintDt {
     fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
         // Entries 2h and 2h + 1 are the software and timer outputs of
-        // hart h.
-        for index in 0..ctx.irq_count()? {
-            let line = ctx.irq(index)?;
+        // hart h, in either order; the interrupt number tells them apart.
+        let specs = ctx
+            .tree
+            .interrupts(ctx.node)
+            .map_err(|err| clint_error(&ctx.path(), err.to_string()))?;
+        for (index, spec) in specs.iter().enumerate() {
+            let enabled = hart_enabled(ctx.tree, spec.controller)?;
+            let line = if enabled {
+                ctx.irq(index)?
+            } else {
+                IrqLine::new(
+                    empty_sink(),
+                    spec.cells.first().copied().unwrap_or(0),
+                )
+            };
             let hart = u32::try_from(index / 2).map_err(|_| {
                 clint_error(&ctx.path(), String::from("too many harts"))
             })?;
-            if index % 2 == 0 {
+            if spec.cells == [IRQ_MSI] {
                 self.clint.connect_msi(hart, line);
             } else {
                 self.clint.connect_mti(hart, line);
