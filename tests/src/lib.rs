@@ -113,6 +113,8 @@ mod hw_watchdog;
 #[cfg(test)]
 mod integration;
 #[cfg(test)]
+mod jit_abi;
+#[cfg(test)]
 mod loongarch_atomic;
 #[cfg(test)]
 mod loongarch_boot;

@@ -16,7 +16,7 @@ pub mod x86_64;
 pub use code_buffer::CodeBuffer;
 pub use constraint::{ArgConstraint, OpConstraint};
 pub use cpu::{ArchExitAction, GuestCpu};
-pub use jit::TbEntryFn;
+pub use jit::{jit_abi, TbEntryFn};
 pub use x86_64::X86_64CodeGen;
 
 /// Host backend type for the current target architecture.

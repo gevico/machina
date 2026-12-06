@@ -65,14 +65,14 @@ pub const CALLEE_SAVED: &[Reg] =
 /// TB entry argument registers.
 ///
 /// Generated TBs are entered through the host JIT ABI (SysV on
-/// x86_64, see `machina_accel::jit_fn!`), so even on Windows the
+/// x86_64, see `machina_accel::jit_abi`), so even on Windows the
 /// prologue always receives `(env, tb_ptr)` in RDI/RSI.
 pub const TB_ENTRY_ARG_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi];
 
 /// JIT helper function argument registers.
 ///
 /// All helpers called from generated code use the host JIT ABI
-/// (`machina_accel::jit_fn!`), so translated code can use one
+/// (`machina_accel::jit_abi`), so translated code can use one
 /// stable register convention on every host.
 pub const CALL_ARG_REGS: &[Reg] =
     &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];

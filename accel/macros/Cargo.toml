@@ -1,0 +1,19 @@
+[package]
+name = "machina-accel-macros"
+version.workspace = true
+edition.workspace = true
+description = "Proc macros for Machina JIT helper ABI"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true
