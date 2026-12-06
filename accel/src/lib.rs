@@ -1,3 +1,4 @@
+pub mod aarch64;
 pub mod code_buffer;
 pub mod constraint;
 pub mod cpu;
