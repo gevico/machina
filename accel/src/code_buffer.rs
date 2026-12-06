@@ -8,10 +8,16 @@ use crate::plat;
 thread_local! {
     /// Nesting depth of write/patch scopes on this thread.
     static WRITE_DEPTH: Cell<usize> = const { Cell::new(0) };
-    /// Union `[start, end)` of offsets seen by the outermost
-    /// scope; only meaningful while `WRITE_DEPTH > 0`.
-    static WRITE_RANGE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// Union `[start, end)` of the byte ranges of every scope
+    /// nested under the outermost one; `WRITE_RANGE_EMPTY` while
+    /// nothing has been recorded.  Only meaningful while
+    /// `WRITE_DEPTH > 0`.
+    static WRITE_RANGE: Cell<(usize, usize)> =
+        const { Cell::new(WRITE_RANGE_EMPTY) };
 }
+
+/// Value of `WRITE_RANGE` before any non-empty range is recorded.
+const WRITE_RANGE_EMPTY: (usize, usize) = (usize::MAX, 0);
 
 /// Default code buffer size: 16 MiB.
 const DEFAULT_CODE_BUF_SIZE: usize = 16 * 1024 * 1024;
@@ -140,10 +146,9 @@ impl CodeBuffer {
         f: impl FnOnce(&mut CodeBuffer) -> R,
     ) -> R {
         let start = self.offset();
-        write_scope_enter(start, start);
+        let mut guard = ScopeGuard::enter(self.ptr, start, start);
         let result = f(self);
-        let end = self.offset();
-        self.write_scope_leave(start.min(end), start.max(end));
+        guard.widen(start, self.offset());
         result
     }
 
@@ -162,31 +167,9 @@ impl CodeBuffer {
         f: impl FnOnce(&CodeBuffer) -> R,
     ) -> R {
         let end = offset + len;
-        write_scope_enter(offset, end);
-        let result = f(self);
-        self.write_scope_leave(offset, end);
-        result
-    }
-
-    /// Leave a write scope: widen the recorded union by `[lo, hi)`
-    /// and, for the outermost scope, call [`plat::jit_write_end`].
-    fn write_scope_leave(&self, lo: usize, hi: usize) {
-        let outer = WRITE_DEPTH.with(|d| {
-            let depth = d.get() - 1;
-            d.set(depth);
-            depth == 0
-        });
-        if outer {
-            WRITE_RANGE.with(|r| {
-                let (ulo, uhi) = r.get();
-                let lo = ulo.min(lo);
-                let hi = uhi.max(hi);
-                r.set((lo, hi));
-                // ptr_at asserts lo <= size; hi <= size because
-                // every recorded offset was bounds-checked.
-                plat::jit_write_end(self.ptr_at(lo), hi - lo);
-            });
-        }
+        assert!(end <= self.size, "patch scope past the code buffer");
+        let _guard = ScopeGuard::enter(self.ptr, offset, end);
+        f(self)
     }
 
     /// Check whether the write cursor has passed the
@@ -206,6 +189,7 @@ impl CodeBuffer {
 
     #[inline]
     pub fn emit_u8(&mut self, val: u8) {
+        debug_assert_in_write_scope();
         debug_assert!(self.offset < self.size, "code buffer overflow");
         unsafe { self.ptr.add(self.offset).write(val) };
         self.offset += 1;
@@ -213,6 +197,7 @@ impl CodeBuffer {
 
     #[inline]
     pub fn emit_u16(&mut self, val: u16) {
+        debug_assert_in_write_scope();
         debug_assert!(self.offset + 2 <= self.size, "code buffer overflow");
         unsafe { (self.ptr.add(self.offset) as *mut u16).write_unaligned(val) };
         self.offset += 2;
@@ -220,6 +205,7 @@ impl CodeBuffer {
 
     #[inline]
     pub fn emit_u32(&mut self, val: u32) {
+        debug_assert_in_write_scope();
         debug_assert!(self.offset + 4 <= self.size, "code buffer overflow");
         unsafe { (self.ptr.add(self.offset) as *mut u32).write_unaligned(val) };
         self.offset += 4;
@@ -227,6 +213,7 @@ impl CodeBuffer {
 
     #[inline]
     pub fn emit_u64(&mut self, val: u64) {
+        debug_assert_in_write_scope();
         debug_assert!(self.offset + 8 <= self.size, "code buffer overflow");
         unsafe { (self.ptr.add(self.offset) as *mut u64).write_unaligned(val) };
         self.offset += 8;
@@ -234,6 +221,7 @@ impl CodeBuffer {
 
     #[inline]
     pub fn emit_bytes(&mut self, data: &[u8]) {
+        debug_assert_in_write_scope();
         assert!(
             self.offset + data.len() <= self.size,
             "code buffer overflow"
@@ -252,6 +240,7 @@ impl CodeBuffer {
     /// jumps).
     #[inline]
     pub fn patch_u8(&self, offset: usize, val: u8) {
+        debug_assert_in_write_scope();
         assert!(offset < self.size);
         unsafe { self.ptr.add(offset).write(val) };
     }
@@ -265,6 +254,7 @@ impl CodeBuffer {
     /// unaligned patches).
     #[inline]
     pub fn patch_u32(&self, offset: usize, val: u32) {
+        debug_assert_in_write_scope();
         assert!(offset + 4 <= self.size);
         let ptr = unsafe { self.ptr.add(offset) };
         if (ptr as usize).is_multiple_of(4) {
@@ -305,18 +295,96 @@ impl CodeBuffer {
     }
 }
 
-/// Enter a write scope over `[start, end)`; the outermost scope
-/// records the union range and calls [`plat::jit_write_begin`].
-fn write_scope_enter(start: usize, end: usize) {
-    let outer = WRITE_DEPTH.with(|d| {
-        let depth = d.get();
-        d.set(depth + 1);
-        depth == 0
-    });
-    if outer {
-        WRITE_RANGE.with(|r| r.set((start, end)));
-        plat::jit_write_begin();
+/// One live write scope on this thread.
+///
+/// Entering records `[lo, hi)` in the thread's union range; the
+/// outermost scope calls [`plat::jit_write_begin`].  Dropping the
+/// guard widens the union by the guard's own range and, for the
+/// outermost scope, calls [`plat::jit_write_end`] over the union of
+/// every nested scope.  Running the exit from `Drop` restores the
+/// thread's execute permission even when the scope body panics.
+struct ScopeGuard {
+    base: *const u8,
+    lo: usize,
+    hi: usize,
+}
+
+impl ScopeGuard {
+    fn enter(base: *const u8, lo: usize, hi: usize) -> Self {
+        let outer = WRITE_DEPTH.with(|d| {
+            let depth = d.get();
+            d.set(depth + 1);
+            depth == 0
+        });
+        if outer {
+            WRITE_RANGE.with(|r| r.set(WRITE_RANGE_EMPTY));
+            plat::jit_write_begin();
+        }
+        widen_write_range(lo, hi);
+        Self { base, lo, hi }
     }
+
+    /// Extend this scope's range to cover `[lo, hi)` as well; the
+    /// bounds may be given in either order.
+    fn widen(&mut self, lo: usize, hi: usize) {
+        self.lo = self.lo.min(lo).min(hi);
+        self.hi = self.hi.max(lo).max(hi);
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        widen_write_range(self.lo, self.hi);
+        let outer = WRITE_DEPTH.with(|d| {
+            let depth = d.get() - 1;
+            d.set(depth);
+            depth == 0
+        });
+        if outer {
+            let (lo, hi) = WRITE_RANGE.with(Cell::get);
+            // Every recorded offset was bounds-checked against the
+            // buffer size, so the pointer stays inside the mapping.
+            if lo < hi {
+                plat::jit_write_end(self.base.wrapping_add(lo), hi - lo);
+            } else {
+                plat::jit_write_end(self.base, 0);
+            }
+        }
+    }
+}
+
+/// Nesting depth of write scopes on the calling thread.
+pub fn write_scope_depth() -> usize {
+    WRITE_DEPTH.with(Cell::get)
+}
+
+/// Union of the byte ranges covered by the outermost write scope
+/// that is running, or most recently ran, on the calling thread;
+/// `None` when that scope covered no bytes.
+pub fn write_scope_range() -> Option<(usize, usize)> {
+    let (lo, hi) = WRITE_RANGE.with(Cell::get);
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Widen the thread's union range by `[lo, hi)`; an empty range
+/// records nothing.
+fn widen_write_range(lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    WRITE_RANGE.with(|r| {
+        let (ulo, uhi) = r.get();
+        r.set((ulo.min(lo), uhi.max(hi)));
+    });
+}
+
+/// Assert that the calling thread is inside a write scope.
+#[inline]
+fn debug_assert_in_write_scope() {
+    debug_assert!(
+        WRITE_DEPTH.with(Cell::get) > 0,
+        "code buffer written outside a write scope"
+    );
 }
 
 impl Drop for CodeBuffer {

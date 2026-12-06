@@ -1334,8 +1334,10 @@ pub fn patch_branch(
         BranchKind::Imm19 => (0x00ff_ffe0u32, (rel_insns & 0x0007_ffff) << 5),
         BranchKind::Imm14 => (0x0007_ffe0u32, (rel_insns & 0x0000_3fff) << 5),
     };
-    let old = buf.read_u32(at);
-    buf.patch_u32(at, (old & !mask) | field);
+    buf.patch_scope(at, 4, |buf| {
+        let old = buf.read_u32(at);
+        buf.patch_u32(at, (old & !mask) | field);
+    });
 }
 
 // -- Loads and stores --

@@ -3,8 +3,10 @@ use machina_accel::code_buffer::CodeBuffer;
 #[test]
 fn test_emit_and_read() {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    buf.emit_u8(0x90); // NOP
-    buf.emit_u32(0xDEADBEEF);
+    buf.write_scope(|b| {
+        b.emit_u8(0x90); // NOP
+        b.emit_u32(0xDEADBEEF);
+    });
     assert_eq!(buf.offset(), 5);
     assert_eq!(buf.as_slice()[0], 0x90);
     assert_eq!(buf.read_u32(1), 0xDEADBEEF);
@@ -13,8 +15,8 @@ fn test_emit_and_read() {
 #[test]
 fn test_patch() {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    buf.emit_u32(0);
-    buf.patch_u32(0, 0x12345678);
+    buf.write_scope(|b| b.emit_u32(0));
+    buf.patch_scope(0, 4, |b| b.patch_u32(0, 0x12345678));
     assert_eq!(buf.read_u32(0), 0x12345678);
 }
 
@@ -64,7 +66,7 @@ fn test_write_scope_offset_may_move_backwards() {
 #[test]
 fn test_patch_scope_runs_closure_and_patches() {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    buf.emit_u32(0);
+    buf.write_scope(|b| b.emit_u32(0));
     let value = buf.patch_scope(0, 4, |b| {
         b.patch_u32(0, 0x12345678);
         7
@@ -124,9 +126,11 @@ fn code_buffer_reuse_across_threads_runs_fresh_code() {
                 for iter in 0..ITERS {
                     let imm = (tid as u32) << 16 | iter as u32;
                     let mut buf = CodeBuffer::new(4096).unwrap();
-                    buf.emit_u8(0xb8); // mov eax, imm32
-                    buf.emit_u32(imm);
-                    buf.emit_u8(0xc3); // ret
+                    buf.write_scope(|b| {
+                        b.emit_u8(0xb8); // mov eax, imm32
+                        b.emit_u32(imm);
+                        b.emit_u8(0xc3); // ret
+                    });
                     buf.set_executable().unwrap();
                     // SAFETY: the buffer holds exactly the bytes
                     // emitted above (mov eax, imm32; ret), is
@@ -144,4 +148,56 @@ fn code_buffer_reuse_across_threads_runs_fresh_code() {
             });
         }
     });
+}
+
+#[test]
+fn test_nested_patch_range_is_part_of_the_scope_union() {
+    use machina_accel::code_buffer::{write_scope_depth, write_scope_range};
+
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.write_scope(|b| b.emit_u64(0));
+    // The outer scope appends [8, 12); the nested patch rewrites
+    // [0, 4).  The finished union must cover both.
+    buf.write_scope(|b| {
+        b.emit_u32(0);
+        b.patch_scope(0, 4, |inner| inner.patch_u32(0, 1));
+        assert_eq!(write_scope_depth(), 1);
+    });
+    assert_eq!(write_scope_depth(), 0);
+    assert_eq!(write_scope_range(), Some((0, 12)));
+}
+
+#[test]
+fn test_scope_depth_is_restored_after_a_panic() {
+    use machina_accel::code_buffer::write_scope_depth;
+
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        buf.write_scope(|b| {
+            b.emit_u32(0);
+            panic!("scope body failed");
+        })
+    }));
+    assert!(r.is_err());
+    assert_eq!(write_scope_depth(), 0);
+    // The thread can open a fresh scope afterwards.
+    buf.write_scope(|b| b.emit_u32(0x1234_5678));
+    assert_eq!(buf.read_u32(4), 0x1234_5678);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "outside a write scope")]
+fn test_emit_outside_a_scope_is_rejected() {
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.emit_u8(0x90);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "outside a write scope")]
+fn test_patch_outside_a_scope_is_rejected() {
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.write_scope(|b| b.emit_u32(0));
+    buf.patch_u32(0, 1);
 }
