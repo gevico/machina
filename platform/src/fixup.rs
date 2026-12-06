@@ -232,11 +232,18 @@ fn apply_memory(tree: &mut DeviceTree, size: u64) -> Result<(), PlatformError> {
         return Err(PlatformError::NoMemory { requested: size });
     }
     // Only a node marked resizable takes the size. A tree without one has
-    // fixed memory, which `-m` must not touch.
+    // fixed memory: `-m` may repeat its size but must not change it.
     let Some(target) =
         nodes.iter().copied().find(|n| tree.get_bool(*n, RESIZABLE))
     else {
-        return Err(not_resizable(tree, nodes[0], size));
+        return match not_resizable(tree, nodes[0], size) {
+            PlatformError::MemoryNotResizable { tree_size, .. }
+                if tree_size == size =>
+            {
+                Ok(())
+            }
+            err => Err(err),
+        };
     };
     let path = tree
         .path(target)

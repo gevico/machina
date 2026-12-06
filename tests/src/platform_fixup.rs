@@ -186,10 +186,13 @@ fn resizing_a_fixed_node_is_an_error() {
     assert!(text.contains("/memory@80000000"), "{text}");
     assert!(text.contains("0x8000000") && text.contains("0x10000000"));
     assert_eq!(tree.to_dtb(), before);
+}
 
-    // Memory that is not resizable rejects every size, the current one too.
-    let err = apply(&mut tree, &board(), &memory(0x800_0000)).unwrap_err();
-    assert!(matches!(err, PlatformError::MemoryNotResizable { .. }));
+#[test]
+fn repeating_the_size_of_a_fixed_node_is_a_no_op() {
+    let mut tree = fixed_memory();
+    let before = tree.to_dtb();
+    apply(&mut tree, &board(), &memory(0x800_0000)).expect("same size");
     assert_eq!(tree.to_dtb(), before);
 }
 

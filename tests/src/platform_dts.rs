@@ -110,6 +110,22 @@ fn symbols_are_the_only_extra_node() {
 }
 
 #[test]
+fn board_only_properties_sit_on_the_memory_node() {
+    // Deliberate difference: the board source marks the memory node
+    // resizable for `-m`. The generator snapshot has no such property, so
+    // the property comparison excludes it after this explicit check.
+    let board = board_tree();
+    let snapshot = snapshot_tree();
+    let path = "/memory@80000000";
+    let b = board.node_by_path(path).expect("board memory");
+    let s = snapshot.node_by_path(path).expect("snapshot memory");
+    for name in BOARD_ONLY {
+        assert!(board.property(b, name).is_ok(), "{name} on board");
+        assert!(snapshot.property(s, name).is_err(), "{name} in snapshot");
+    }
+}
+
+#[test]
 fn every_node_matches_the_snapshot() {
     let board = board_tree();
     let snapshot = snapshot_tree();
