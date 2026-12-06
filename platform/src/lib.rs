@@ -5,6 +5,7 @@ mod build;
 mod embedded;
 mod error;
 mod fixup;
+mod machine;
 mod model;
 mod registry;
 mod root;
@@ -20,6 +21,7 @@ pub use build::build_devicetree;
 pub use embedded::materialise_embedded;
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
+pub use machine::{build_machine, dump_dts, Machine, MachineOptions};
 pub use model::{
     Board, BoardFile, CpuCluster, Machina, SmpRule, SnippetAppend, SnippetFile,
     SocEntryDef, SocFamily, SocFile, SocRef, SocSeries, SocVariant,

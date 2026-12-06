@@ -205,6 +205,8 @@ mod platform_dts;
 #[cfg(test)]
 mod platform_fixup;
 #[cfg(test)]
+mod platform_machine;
+#[cfg(test)]
 mod platform_registry;
 #[cfg(test)]
 mod platform_roots;

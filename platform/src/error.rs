@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use machina_dt::DtError;
+use machina_hw_core::dt::DtError as DriverError;
 
 /// Failure while loading the catalog or resolving a board target.
 #[derive(Debug)]
@@ -122,6 +123,14 @@ pub enum PlatformError {
         address: u64,
         end: u64,
     },
+    /// A device driver failed while the machine of a board was built.
+    Driver {
+        board: String,
+        phase: &'static str,
+        source: DriverError,
+    },
+    /// The driver registry cannot be built.
+    Registry { source: DriverError },
 }
 
 impl fmt::Display for PlatformError {
@@ -297,6 +306,14 @@ impl fmt::Display for PlatformError {
                  memory range",
                 file.display()
             ),
+            Self::Driver {
+                board,
+                phase,
+                source,
+            } => write!(f, "board '{board}': {phase}: {source}"),
+            Self::Registry { source } => {
+                write!(f, "device driver registry: {source}")
+            }
         }
     }
 }
@@ -308,6 +325,9 @@ impl std::error::Error for PlatformError {
             Self::Parse { source, .. } => Some(source),
             Self::Devicetree { source, .. } => Some(source),
             Self::DtCompile { source, .. } => Some(source),
+            Self::Driver { source, .. } | Self::Registry { source } => {
+                Some(source)
+            }
             _ => None,
         }
     }
