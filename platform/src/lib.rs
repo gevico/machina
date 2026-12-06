@@ -8,6 +8,7 @@ mod model;
 mod registry;
 mod root;
 mod serial;
+mod validate;
 
 pub use build::build_devicetree;
 pub use embedded::materialise_embedded;
@@ -24,3 +25,4 @@ pub use root::{
 pub use serial::{
     parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
 };
+pub use validate::{validate_memory, SkippedNode, ValidationReport};

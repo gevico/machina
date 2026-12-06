@@ -14,6 +14,7 @@ use machina_dt::DtsInput;
 use crate::error::PlatformError;
 use crate::fixup::{apply, CliFixups};
 use crate::root::{HwRoot, ResolvedTarget};
+use crate::validate::validate_memory;
 
 /// An overlay file split by how it joins the board tree.
 #[derive(Default)]
@@ -69,13 +70,15 @@ fn board_source(target: &ResolvedTarget) -> Result<PathBuf, PlatformError> {
 /// `extra_overlays` are caller files (the `-dt-overlay` option) applied
 /// after them. A `.dts`, `.dtsi` or `.overlay` file is compiled together
 /// with the board source and a `.dtbo` file is applied to the compiled
-/// tree, both in list order. The command-line `fixups` run last.
+/// tree, both in list order. The command-line `fixups` run last, and the
+/// finished tree is checked for memory that overlaps a device window.
 ///
 /// # Errors
 ///
 /// Returns an error naming the board source, snippet or overlay file at
 /// fault when it is missing, has an unsupported extension or fails to
-/// compile or apply, and any error of the fixups.
+/// compile or apply, any error of the fixups, and the overlap error of
+/// [`validate_memory`](crate::validate_memory).
 pub fn build_devicetree(
     root: &HwRoot,
     target: &ResolvedTarget,
@@ -127,5 +130,6 @@ pub fn build_devicetree(
     let mut tree =
         DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(&board, e))?;
     apply(&mut tree, &target.board.file, fixups)?;
+    validate_memory(&tree)?;
     Ok(tree)
 }

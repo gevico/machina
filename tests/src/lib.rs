@@ -197,6 +197,8 @@ mod platform_roots;
 #[cfg(test)]
 mod platform_serial;
 #[cfg(test)]
+mod platform_validate;
+#[cfg(test)]
 mod riscv_cpu_model;
 #[cfg(test)]
 mod riscv_csr;

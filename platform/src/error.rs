@@ -74,6 +74,13 @@ pub enum PlatformError {
         requested: u64,
         fixed: u64,
     },
+    /// A memory range overlaps another memory range or a device window.
+    MemoryOverlap {
+        memory: String,
+        other: String,
+        start: u64,
+        end: u64,
+    },
     /// A `-serial` spec is not `stdio`, `null`, `file:<path>` or
     /// `pipe:<path>`.
     InvalidSerialSpec { spec: String, reason: &'static str },
@@ -190,6 +197,15 @@ impl fmt::Display for PlatformError {
                 f,
                 "-m {requested:#x}: memory node {node} keeps {fixed:#x} \
                  bytes in its fixed ranges, so -m must exceed that"
+            ),
+            Self::MemoryOverlap {
+                memory,
+                other,
+                start,
+                end,
+            } => write!(
+                f,
+                "memory {memory} overlaps {other} at {start:#x}..{end:#x}"
             ),
             Self::InvalidSerialSpec { spec, reason } => {
                 write!(f, "-serial '{spec}': {reason}")

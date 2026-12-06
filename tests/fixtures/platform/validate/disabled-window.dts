@@ -1,0 +1,44 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "machina,validate-test";
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x8000000>;
+	};
+
+	/* Sits inside RAM but is disabled, so it is not a window. */
+	serial@80001000 {
+		compatible = "ns16550a";
+		reg = <0x0 0x80001000 0x0 0x100>;
+		status = "disabled";
+	};
+
+	/* A bus without ranges: its children cannot be translated. */
+	bus {
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		timer@80002000 {
+			compatible = "machina,timer";
+			reg = <0x80002000 0x100>;
+		};
+	};
+
+	/* A disabled bus hides the window of its child. */
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "disabled";
+
+		serial@80003000 {
+			compatible = "ns16550a";
+			reg = <0x80003000 0x100>;
+		};
+	};
+};
