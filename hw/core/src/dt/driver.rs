@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use machina_core::mobject::MObjectInfo;
 use machina_dt::{DeviceTree, NodeId};
+use machina_memory::address_space::AddressSpace;
 
 use super::{DtBinding, DtError};
 use crate::bus::SysBus;
@@ -243,19 +244,135 @@ fn node_path(tree: &DeviceTree, node: NodeId) -> String {
 }
 
 /// Context handed to a device during the connect phase.
+///
+/// Wraps the device node with the system bus and the interrupt domain
+/// registry so a driver can realize itself onto the bus and translate
+/// its `interrupts` specifiers into IRQ lines.
 pub struct DtConnectCtx<'a> {
     /// Device tree the device was instantiated from.
     pub tree: &'a DeviceTree,
     /// Node the device was instantiated from.
     pub node: NodeId,
+    /// System bus the device is realized onto.
+    sysbus: &'a mut SysBus,
+    /// Interrupt domains registered during probe, keyed by
+    /// controller node.
+    irq_domains: &'a IrqDomainMap,
+}
+
+impl<'a> DtConnectCtx<'a> {
+    /// Creates a connect context for `node`.
+    pub fn new(
+        tree: &'a DeviceTree,
+        node: NodeId,
+        sysbus: &'a mut SysBus,
+        irq_domains: &'a IrqDomainMap,
+    ) -> Self {
+        Self {
+            tree,
+            node,
+            sysbus,
+            irq_domains,
+        }
+    }
+
+    /// Returns the full device tree path of the connected node.
+    #[must_use]
+    pub fn path(&self) -> String {
+        node_path(self.tree, self.node)
+    }
+
+    /// Returns the number of `interrupts` specifiers of the connected
+    /// node, or zero when the node has no usable `interrupts` property.
+    #[must_use]
+    pub fn irq_count(&self) -> usize {
+        self.tree
+            .interrupts(self.node)
+            .map_or(0, |specs| specs.len())
+    }
+
+    /// Returns the system bus the device is realized onto.
+    pub fn sysbus(&mut self) -> &mut SysBus {
+        self.sysbus
+    }
+
+    /// Returns the IRQ line of the `index`-th `interrupts` specifier
+    /// of the connected node.
+    ///
+    /// # Errors
+    ///
+    /// Wraps tree errors in [`DtError::Tree`], returns
+    /// [`DtError::InvalidProperty`] for `interrupts` when `index` is
+    /// out of range, and [`DtError::NoIrqDomain`] when no domain is
+    /// registered for the specifier's controller.
+    pub fn irq(&self, index: usize) -> Result<IrqLine, DtError> {
+        let specs = self.tree.interrupts(self.node).map_err(DtError::Tree)?;
+        let spec =
+            specs.get(index).ok_or_else(|| DtError::InvalidProperty {
+                node: self.path(),
+                prop: String::from("interrupts"),
+                reason: format!(
+                    "index {index} is out of range for {} interrupt entries",
+                    specs.len()
+                ),
+            })?;
+        let domain =
+            self.irq_domains.get(&spec.controller).ok_or_else(|| {
+                DtError::NoIrqDomain {
+                    node: self.path(),
+                    controller: node_path(self.tree, spec.controller),
+                }
+            })?;
+        domain.map(&spec.cells)
+    }
 }
 
 /// Context handed to a device during the post-build phase.
+///
+/// Wraps the device node with the system bus and the address space so
+/// a driver can finalize wiring once the whole machine is built.
 pub struct DtPostBuildCtx<'a> {
     /// Device tree the device was instantiated from.
     pub tree: &'a DeviceTree,
     /// Node the device was instantiated from.
     pub node: NodeId,
+    /// System bus the device is realized onto.
+    sysbus: &'a mut SysBus,
+    /// Address space the device is mapped into.
+    address_space: &'a mut AddressSpace,
+}
+
+impl<'a> DtPostBuildCtx<'a> {
+    /// Creates a post-build context for `node`.
+    pub fn new(
+        tree: &'a DeviceTree,
+        node: NodeId,
+        sysbus: &'a mut SysBus,
+        address_space: &'a mut AddressSpace,
+    ) -> Self {
+        Self {
+            tree,
+            node,
+            sysbus,
+            address_space,
+        }
+    }
+
+    /// Returns the full device tree path of the post-build node.
+    #[must_use]
+    pub fn path(&self) -> String {
+        node_path(self.tree, self.node)
+    }
+
+    /// Returns the system bus the device is realized onto.
+    pub fn sysbus(&mut self) -> &mut SysBus {
+        self.sysbus
+    }
+
+    /// Returns the address space the device is mapped into.
+    pub fn address_space(&mut self) -> &mut AddressSpace {
+        self.address_space
+    }
 }
 
 /// A device type that can be instantiated from a device tree node.
