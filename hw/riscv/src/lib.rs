@@ -1,4 +1,5 @@
 pub mod boot;
+pub mod dt;
 pub mod k230;
 pub mod k230_boot;
 pub mod k230_dtb;

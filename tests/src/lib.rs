@@ -61,6 +61,8 @@ mod hw_dma;
 #[cfg(test)]
 mod hw_dt_build;
 #[cfg(test)]
+mod hw_dt_cpu;
+#[cfg(test)]
 mod hw_dt_plan;
 #[cfg(test)]
 mod hw_dt_plic;
