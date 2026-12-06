@@ -201,3 +201,28 @@ fn test_patch_outside_a_scope_is_rejected() {
     buf.write_scope(|b| b.emit_u32(0));
     buf.patch_u32(0, 1);
 }
+
+#[test]
+fn test_cache_lines_cover_a_range_that_crosses_a_line_boundary() {
+    use machina_accel::plat::cache_line_starts;
+
+    let lines = |start, len, line| -> Vec<usize> {
+        cache_line_starts(start, len, line).collect()
+    };
+    // Aligned range inside one line.
+    assert_eq!(lines(64, 4, 64), [64]);
+    // Starts inside a line and ends inside the next one: both
+    // lines must be maintained.
+    assert_eq!(lines(124, 8, 64), [64, 128]);
+    // Starts mid-line, stays within it.
+    assert_eq!(lines(100, 8, 64), [64]);
+    // Ends exactly on a boundary: the next line is untouched.
+    assert_eq!(lines(120, 8, 64), [64]);
+    // One byte into the following line.
+    assert_eq!(lines(120, 9, 64), [64, 128]);
+    // A long range covers every line.
+    assert_eq!(lines(1, 200, 64), [0, 64, 128, 192]);
+    // Smaller instruction-cache line size.
+    assert_eq!(lines(60, 8, 16), [48, 64]);
+    assert!(lines(64, 0, 64).is_empty());
+}

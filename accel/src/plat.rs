@@ -145,6 +145,25 @@ pub fn page_size() -> usize {
 
 // ── W^X write-scope hooks ──────────────────────────────────────────
 
+/// Start address of every cache line of `line` bytes that overlaps
+/// `[start, start + len)`.
+///
+/// `dc cvau` and `ic ivau` act on the whole line containing their
+/// operand, so the walk begins at the line holding `start` rather
+/// than at `start` itself; otherwise a range that begins inside a
+/// line and ends in the next one leaves the second line stale.
+/// `line` must be a power of two.
+pub fn cache_line_starts(
+    start: usize,
+    len: usize,
+    line: usize,
+) -> impl Iterator<Item = usize> {
+    debug_assert!(line.is_power_of_two());
+    let first = start & !(line - 1);
+    let end = if len == 0 { first } else { start + len };
+    (first..end).step_by(line)
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" {
     // libSystem exports sys_icache_invalidate; the libc crate does
@@ -202,23 +221,20 @@ pub fn jit_write_end(ptr: *const u8, len: usize) {
     unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr) };
     let dline = 4usize << ((ctr >> 16) & 0xf);
     let iline = 4usize << (ctr & 0xf);
-    let end = ptr as usize + len;
-    let mut addr = ptr as usize;
-    while addr < end {
-        // SAFETY: dc cvau cleans the data-cache line at addr; addr
-        // is inside the live code buffer written by this thread.
+    for addr in cache_line_starts(ptr as usize, len, dline) {
+        // SAFETY: dc cvau cleans the data-cache line containing
+        // addr; every line returned overlaps the live code buffer
+        // range written by this thread.
         unsafe { core::arch::asm!("dc cvau, {}", in(reg) addr) };
-        addr += dline;
     }
     // SAFETY: dsb ish orders the cache cleans before the
     // invalidations below.
     unsafe { core::arch::asm!("dsb ish") };
-    let mut addr = ptr as usize;
-    while addr < end {
-        // SAFETY: ic ivau invalidates the instruction-cache line at
-        // addr inside the live code buffer.
+    for addr in cache_line_starts(ptr as usize, len, iline) {
+        // SAFETY: ic ivau invalidates the instruction-cache line
+        // containing addr; every line returned overlaps the live
+        // code buffer range.
         unsafe { core::arch::asm!("ic ivau, {}", in(reg) addr) };
-        addr += iline;
     }
     // SAFETY: dsb ish + isb complete the invalidations and
     // synchronize context before the code runs.
