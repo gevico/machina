@@ -10,7 +10,7 @@ use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_dt::PropValue;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
-use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
@@ -52,8 +52,8 @@ fn uart_interrupt_reaches_plic_source() {
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build =
-        DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe");
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe");
     // The PLIC is probed before the UART that names it as parent.
     let names: Vec<String> = build
         .instances()
@@ -105,7 +105,12 @@ fn plic_rejects_source_count_outside_the_specification() {
             .expect("set riscv,ndev");
         let mut sysbus = SysBus::new("sysbus0");
 
-        let err = match DtBuild::probe_all(&tree, &registry(), &mut sysbus) {
+        let err = match DtBuild::probe_all(
+            &tree,
+            &registry(),
+            &mut sysbus,
+            &NoBackends,
+        ) {
             Ok(_) => panic!("ndev {ndev} must be rejected"),
             Err(err) => err,
         };
@@ -126,8 +131,9 @@ fn plic_rejects_interrupt_source_outside_its_range() {
         .expect("set interrupts");
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build = DtBuild::probe_all(&tree, &registry(), &mut sysbus)
-        .expect("probe does not map interrupts");
+    let build =
+        DtBuild::probe_all(&tree, &registry(), &mut sysbus, &NoBackends)
+            .expect("probe does not map interrupts");
     let err = build
         .connect_all(&mut sysbus)
         .expect_err("source 32 must be rejected");
@@ -170,8 +176,8 @@ fn uart_interrupt_reaches_hart_through_plic_context() {
     let tree = compile_fixture(PLIC_CPU_DTS);
     let registry = cpu_registry();
     let mut sysbus = SysBus::new("sysbus0");
-    let build =
-        DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe");
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe");
     build.connect_all(&mut sysbus).expect("connect");
     let root = MemoryRegion::container("root", 0x1_0000_0000);
     let mut aspace = AddressSpace::new(root);
@@ -208,8 +214,13 @@ fn plic_context_without_hart_domain_names_both_nodes() {
         .set_prop(hart1, "status", PropValue::Str(String::from("disabled")))
         .expect("disable hart 1");
     let mut sysbus = SysBus::new("sysbus0");
-    let build = DtBuild::probe_all(&disabled, &cpu_registry(), &mut sysbus)
-        .expect("probe");
+    let build = DtBuild::probe_all(
+        &disabled,
+        &cpu_registry(),
+        &mut sysbus,
+        &NoBackends,
+    )
+    .expect("probe");
 
     let err = build
         .connect_all(&mut sysbus)

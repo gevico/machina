@@ -7,7 +7,7 @@ use std::sync::Arc;
 use machina_core::address::GPA;
 use machina_dt::{compile, DeviceTree, DtsInput};
 use machina_hw_core::bus::SysBus;
-use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
@@ -67,8 +67,8 @@ fn clint_drives_software_and_timer_bits_of_each_hart() {
     let tree = compile_fixture(CLINT_CPU_DTS);
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
-    let build =
-        DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe");
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe");
     build.connect_all(&mut sysbus).expect("connect");
     let root = MemoryRegion::container("root", 0x1_0000_0000);
     let mut aspace = AddressSpace::new(root);
@@ -100,7 +100,12 @@ fn clint_with_odd_entry_count_names_the_node() {
     let tree = compile_fixture(CLINT_ODD_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let err = match DtBuild::probe_all(&tree, &registry(), &mut sysbus) {
+    let err = match DtBuild::probe_all(
+        &tree,
+        &registry(),
+        &mut sysbus,
+        &NoBackends,
+    ) {
         Ok(_) => panic!("odd interrupts-extended must be rejected"),
         Err(err) => err,
     };

@@ -7,8 +7,12 @@ use machina_core::mobject::MObjectInfo;
 use machina_dt::{DeviceTree, NodeId};
 use machina_memory::address_space::AddressSpace;
 
-use super::{DtBinding, DtError};
+use machina_core::machine::NetdevOpts;
+
+use super::{DtBackends, DtBinding, DtError, PowerHandle};
+use crate::block::BlockBackend;
 use crate::bus::SysBus;
+use crate::chardev::CharFrontend;
 use crate::irq::IrqLine;
 
 /// Interrupt domains keyed by the controller node they serve.
@@ -28,6 +32,8 @@ pub struct DtProbeCtx<'a> {
     sysbus: &'a mut SysBus,
     /// Interrupt domains registered so far, keyed by controller node.
     irq_domains: &'a mut IrqDomainMap,
+    /// Host-side resources the embedder supplies.
+    backends: &'a dyn DtBackends,
 }
 
 impl<'a> DtProbeCtx<'a> {
@@ -37,12 +43,14 @@ impl<'a> DtProbeCtx<'a> {
         node: NodeId,
         sysbus: &'a mut SysBus,
         irq_domains: &'a mut IrqDomainMap,
+        backends: &'a dyn DtBackends,
     ) -> Self {
         Self {
             tree,
             node,
             sysbus,
             irq_domains,
+            backends,
         }
     }
 
@@ -207,6 +215,89 @@ impl<'a> DtProbeCtx<'a> {
     /// Returns the system bus the probed device is realized onto.
     pub fn sysbus(&mut self) -> &mut SysBus {
         self.sysbus
+    }
+
+    /// Returns the block backend named by `machina,drive`.
+    ///
+    /// Returns `None` when the node has no `machina,drive` property.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] when the property is
+    /// malformed and [`DtError::MissingBackend`] when the property
+    /// names a drive the embedder does not supply.
+    pub fn drive(&self) -> Result<Option<Arc<dyn BlockBackend>>, DtError> {
+        let Some(index) = self.optional_index("machina,drive")? else {
+            return Ok(None);
+        };
+        self.backends
+            .drive(index)
+            .map(Some)
+            .ok_or_else(|| self.missing_backend(format!("drive {index}")))
+    }
+
+    /// Returns the network backend named by `machina,netdev`.
+    ///
+    /// Returns `None` when the node has no `machina,netdev` property.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] when the property is
+    /// malformed and [`DtError::MissingBackend`] when the property
+    /// names a netdev the embedder does not supply.
+    pub fn netdev(&self) -> Result<Option<NetdevOpts>, DtError> {
+        let Some(index) = self.optional_index("machina,netdev")? else {
+            return Ok(None);
+        };
+        self.backends
+            .netdev(index)
+            .map(Some)
+            .ok_or_else(|| self.missing_backend(format!("netdev {index}")))
+    }
+
+    /// Takes the character backend of the probed serial node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::MissingBackend`] when the embedder has no
+    /// backend for the node, or has already handed it out.
+    pub fn chardev(&self) -> Result<CharFrontend, DtError> {
+        let path = self.path();
+        self.backends
+            .chardev(&path)
+            .ok_or_else(|| self.missing_backend(String::from("chardev")))
+    }
+
+    /// Returns the handle for requesting a guest power state change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::MissingBackend`] when the embedder cannot
+    /// act on power requests.
+    pub fn power(&self) -> Result<PowerHandle, DtError> {
+        self.backends
+            .power()
+            .ok_or_else(|| self.missing_backend(String::from("power")))
+    }
+
+    /// Reads an optional `u32` index property of the probed node.
+    fn optional_index(
+        &self,
+        prop: &'static str,
+    ) -> Result<Option<u32>, DtError> {
+        match self.u32(prop) {
+            Ok(index) => Ok(Some(index)),
+            Err(DtError::MissingProperty { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Builds the error for a host resource the embedder lacks.
+    fn missing_backend(&self, resource: String) -> DtError {
+        DtError::MissingBackend {
+            node: self.path(),
+            resource,
+        }
     }
 
     /// Registers `domain` as the interrupt domain of the probed node.

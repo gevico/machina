@@ -60,6 +60,13 @@ pub enum DtError {
         /// Why the bus attachment failed.
         reason: String,
     },
+    /// The embedder cannot supply a host resource the node asks for.
+    MissingBackend {
+        /// Path of the node asking for the resource.
+        node: String,
+        /// The resource that is missing, e.g. `drive 0`.
+        resource: String,
+    },
     /// Building the device failed.
     Device {
         /// Path of the node being built.
@@ -98,6 +105,9 @@ impl fmt::Display for DtError {
             }
             Self::Bus { node, reason } => {
                 write!(f, "{node}: bus error: {reason}")
+            }
+            Self::MissingBackend { node, resource } => {
+                write!(f, "{node}: no host backend for {resource}")
             }
             Self::Device { node, reason } => {
                 write!(f, "{node}: device error: {reason}")

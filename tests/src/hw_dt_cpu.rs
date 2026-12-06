@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use machina_dt::{compile, DeviceTree, DtsInput};
 use machina_hw_core::bus::SysBus;
-use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
 use machina_hw_riscv::dt::RiscvHartDt;
 
 const CPUS_DTS: &str =
@@ -42,7 +42,8 @@ fn hart_interrupts_reach_their_own_mip_word() {
     let tree = compile_fixture(CPUS_DTS);
     let mut sysbus = SysBus::new("sysbus0");
     let build =
-        DtBuild::probe_all(&tree, &registry(), &mut sysbus).expect("probe");
+        DtBuild::probe_all(&tree, &registry(), &mut sysbus, &NoBackends)
+            .expect("probe");
 
     assert_eq!(build.instances().len(), 2);
     let (hart0, hart1) = (hart(&build, 0), hart(&build, 1));
@@ -81,7 +82,8 @@ fn hart_domain_rejects_malformed_specifiers() {
     let tree = compile_fixture(CPUS_DTS);
     let mut sysbus = SysBus::new("sysbus0");
     let build =
-        DtBuild::probe_all(&tree, &registry(), &mut sysbus).expect("probe");
+        DtBuild::probe_all(&tree, &registry(), &mut sysbus, &NoBackends)
+            .expect("probe");
     let intc = tree
         .node_by_path("/cpus/cpu@0/interrupt-controller")
         .expect("cpu-intc node");
@@ -98,7 +100,12 @@ fn hart_without_interrupt_controller_fails_probe() {
     let tree = compile_fixture(CPUS_NO_INTC_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let err = match DtBuild::probe_all(&tree, &registry(), &mut sysbus) {
+    let err = match DtBuild::probe_all(
+        &tree,
+        &registry(),
+        &mut sysbus,
+        &NoBackends,
+    ) {
         Ok(_) => panic!("hart without cpu-intc must fail"),
         Err(err) => err,
     };

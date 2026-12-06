@@ -5,7 +5,7 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
-use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 
@@ -39,8 +39,8 @@ fn uart_is_mapped_at_the_translated_address() {
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build =
-        DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe uart");
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe uart");
     assert_eq!(build.instances().len(), 1);
     build.connect_all(&mut sysbus).expect("connect uart");
     let root = MemoryRegion::container("root", 0x1_0000_0000);
@@ -66,10 +66,11 @@ fn uart_without_reg_fails_validation() {
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
 
-    let err = match DtBuild::probe_all(&tree, &registry, &mut sysbus) {
-        Ok(_) => panic!("probe must fail without reg"),
-        Err(err) => err,
-    };
+    let err =
+        match DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends) {
+            Ok(_) => panic!("probe must fail without reg"),
+            Err(err) => err,
+        };
     assert!(matches!(err, DtError::MissingProperty { prop: "reg", .. }));
     assert!(err.to_string().contains("/soc/serial@2000"));
 }

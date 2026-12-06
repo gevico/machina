@@ -8,7 +8,7 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
-use machina_hw_core::dt::{DriverRegistry, DtBuild};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, NoBackends};
 use machina_hw_firmware::keys;
 use machina_hw_riscv::dt::SifiveTestDt;
 use machina_hw_riscv::sifive_test::ShutdownReason;
@@ -79,8 +79,8 @@ fn with_machine(f: impl FnOnce(&SysBus, &AddressSpace, &DtBuild<'_>)) {
     let tree = compile_fixture(SIMPLE_DTS);
     let registry = registry();
     let mut sysbus = SysBus::new("sysbus0");
-    let build =
-        DtBuild::probe_all(&tree, &registry, &mut sysbus).expect("probe");
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe");
     build.connect_all(&mut sysbus).expect("connect");
     let root = MemoryRegion::container("root", 0x1_0000_0000);
     let mut aspace = AddressSpace::new(root);
