@@ -558,6 +558,9 @@ where
         if rc == -2 {
             // Overflow: reset code buffer cursor and
             // retry with fewer instructions.
+            // longjmp skipped the write-scope exit hooks;
+            // close them before retrying.
+            shared.code_buf().abort_write_scopes();
             unsafe {
                 shared.code_buf_mut().jmp_trans = std::ptr::null_mut();
                 shared.code_buf_mut().set_offset(saved_offset);

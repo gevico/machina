@@ -15,7 +15,7 @@ pub fn translate(
     optimize(ctx);
     liveness_analysis(ctx);
     let tb_start = buf.offset();
-    regalloc_and_codegen(ctx, backend, buf);
+    buf.write_scope(|buf| regalloc_and_codegen(ctx, backend, buf));
     tb_start
 }
 
@@ -30,7 +30,7 @@ pub unsafe fn translate_and_execute(
     buf: &mut CodeBuffer,
     env: *mut u8,
 ) -> usize {
-    // Buffer is RWX, no permission switch needed.
+    // Code emission happens inside a write scope.
     let tb_start = translate(ctx, backend, buf);
 
     // Prologue signature (host JIT ABI):

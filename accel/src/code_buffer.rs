@@ -190,6 +190,27 @@ impl CodeBuffer {
         }
     }
 
+    /// Close write scopes abandoned by a longjmp that
+    /// skipped their exit hooks: end the write phase over
+    /// the bytes emitted so far and reset the depth to zero.
+    pub fn abort_write_scopes(&self) {
+        let open = WRITE_DEPTH.with(|d| {
+            let depth = d.get() > 0;
+            d.set(0);
+            depth
+        });
+        if open {
+            WRITE_RANGE.with(|r| {
+                let (ulo, uhi) = r.get();
+                let hi = uhi.max(self.offset());
+                // ptr_at bounds-checks ulo; hi <= size
+                // because every recorded offset was
+                // bounds-checked.
+                plat::jit_write_end(self.ptr_at(ulo), hi - ulo);
+            });
+        }
+    }
+
     /// Check whether the write cursor has passed the
     /// highwater mark.  Called after emitting each guest
     /// instruction's host code.  If exceeded and
