@@ -92,6 +92,13 @@ impl DtDriver for MemoryDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let name = ctx.tree.name(ctx.node)?.to_string();
         let count = ctx.mmio_count()?;
+        if count == 0 {
+            return Err(DtError::InvalidProperty {
+                node: ctx.path(),
+                prop: String::from("reg"),
+                reason: String::from("no memory window is listed"),
+            });
+        }
         let mut pending = Vec::with_capacity(count);
         let mut blocks = Vec::with_capacity(count);
         for index in 0..count {

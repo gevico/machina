@@ -5,7 +5,7 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_hw_core::bus::SysBus;
-use machina_hw_core::dt::{DriverRegistry, DtBuild, NoBackends};
+use machina_hw_core::dt::{DriverRegistry, DtBuild, DtError, NoBackends};
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 
@@ -142,4 +142,47 @@ fn rom_ignores_guest_writes() {
             assert_eq!(aspace.read(GPA::new(addr), 4), before);
         }
     });
+}
+
+/// Probes the `memory_bad` fixture with `reg` set to `value`.
+fn probe_bad_reg(value: &str) -> DtError {
+    let define = format!("REG={value}");
+    let input = DtsInput {
+        file: std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/dt/memory_bad.dts"
+        )),
+        fragments: &[],
+        include_dirs: &[],
+        defines: &[define.as_str()],
+    };
+    let dtb = compile(&input).expect("compile memory_bad fixture");
+    let tree = DeviceTree::from_dtb(&dtb).expect("parse compiled tree");
+    let mut registry = DriverRegistry::new();
+    registry
+        .add(machina_hw_misc::dt::dt_drivers())
+        .expect("register memory drivers");
+    let mut sysbus = SysBus::new("sysbus0");
+    match DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends) {
+        Ok(_) => panic!("reg = {value} must be rejected"),
+        Err(err) => err,
+    }
+}
+
+#[test]
+fn memory_node_without_a_window_is_rejected() {
+    let err = probe_bad_reg("<>");
+    assert!(
+        matches!(&err, DtError::InvalidProperty { prop, .. } if prop == "reg")
+    );
+    assert!(err.to_string().contains("/sram@1000"));
+}
+
+#[test]
+fn memory_window_of_zero_size_is_rejected() {
+    let err = probe_bad_reg("<0x0 0x1000 0x0 0x0>");
+    assert!(
+        matches!(&err, DtError::InvalidProperty { prop, .. } if prop == "reg")
+    );
+    assert!(err.to_string().contains("/sram@1000"));
 }
