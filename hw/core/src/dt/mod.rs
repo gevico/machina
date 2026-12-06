@@ -7,12 +7,14 @@
 //! runs after every device is built, once the whole machine is linked.
 
 mod binding;
+mod build;
 mod driver;
 mod error;
 mod plan;
 mod registry;
 
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
+pub use build::DtBuild;
 pub use driver::{
     DtConnectCtx, DtDevice, DtDriver, DtInstance, DtPostBuildCtx, DtProbeCtx,
     IrqDomain, IrqDomainMap,
