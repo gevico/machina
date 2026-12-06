@@ -1,0 +1,10 @@
+board:
+  name: loongarch64-ref
+  full_name: Machina LoongArch 64-bit reference board
+  vendor: machina
+  socs:
+    - name: ref-la64
+machina:
+  smp: cpus
+  aliases:
+    - loongarch64

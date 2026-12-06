@@ -93,7 +93,10 @@ fn extra_root_boards_are_listed_and_resolvable() {
     write_board(extra.path(), "acme", "acme-board");
     let mut root = HwRoot::open(REAL_ROOT).unwrap();
     root.add_root(extra.path()).unwrap();
-    assert_eq!(names(&root), ["riscv64-ref", "acme-board"]);
+    assert_eq!(
+        names(&root),
+        ["loongarch64-ref", "riscv64-ref", "acme-board"]
+    );
     let board = root.board("acme-board").unwrap();
     assert!(board.dir.starts_with(extra.path()));
     let target = root.resolve_target("acme-board/soc-x").unwrap();
@@ -135,7 +138,10 @@ fn board_root_env_adds_each_listed_root() {
         None => std::env::remove_var(machina_platform::BOARD_ROOT_ENV),
     }
     added.unwrap();
-    assert_eq!(names(&root), ["riscv64-ref", "board-one", "board-two"]);
+    assert_eq!(
+        names(&root),
+        ["loongarch64-ref", "riscv64-ref", "board-one", "board-two"]
+    );
 }
 
 #[test]
