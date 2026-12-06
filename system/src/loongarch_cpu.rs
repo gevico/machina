@@ -566,12 +566,9 @@ fn split_page_access(gva: u64, size: u32) -> Option<(u32, u64, u32)> {
 
 /// # Safety
 /// `env` must point to a valid `LoongArchCpu` for the duration of the call.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn loongarch_mem_read(
-    env: *mut u8,
-    gva: u64,
-    size: u32,
-) -> u64 {
+pub unsafe fn loongarch_mem_read(env: *mut u8, gva: u64, size: u32) -> u64 {
     let cpu = &mut *(env as *mut LoongArchCpu);
     let Some(pa) = translate_for_helper(cpu, gva, mmu::AccessType::Load, size)
     else {
@@ -597,13 +594,9 @@ pub unsafe extern "sysv64" fn loongarch_mem_read(
 
 /// # Safety
 /// `env` must point to a valid `LoongArchCpu` for the duration of the call.
+#[machina_accel::jit_abi]
 #[no_mangle]
-pub unsafe extern "sysv64" fn loongarch_mem_write(
-    env: *mut u8,
-    gva: u64,
-    val: u64,
-    size: u32,
-) {
+pub unsafe fn loongarch_mem_write(env: *mut u8, gva: u64, val: u64, size: u32) {
     let cpu = &mut *(env as *mut LoongArchCpu);
     let Some(pa) = translate_for_helper(cpu, gva, mmu::AccessType::Store, size)
     else {

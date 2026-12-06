@@ -676,11 +676,10 @@ where
     let tb_ptr = shared.code_buf().ptr_at(tb.host_offset);
     let env_ptr = cpu.env_ptr();
 
-    // The JIT prologue always uses SysV AMD64 ABI
-    // (RDI/RSI arguments), regardless of host OS, so
-    // we must declare it as "sysv64" — not "C" — to
-    // get the correct register mapping on Windows.
-    let prologue_fn: unsafe extern "sysv64" fn(*mut u8, *const u8) -> usize =
+    // The JIT prologue uses the host JIT ABI declared by
+    // `TbEntryFn`: SysV on x86_64 regardless of host OS,
+    // so Windows keeps the SysV register mapping.
+    let prologue_fn: crate::TbEntryFn =
         core::mem::transmute(shared.code_buf().base_ptr());
     prologue_fn(env_ptr, tb_ptr)
 }

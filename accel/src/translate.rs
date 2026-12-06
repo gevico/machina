@@ -33,11 +33,10 @@ pub unsafe fn translate_and_execute(
     // Buffer is RWX, no permission switch needed.
     let tb_start = translate(ctx, backend, buf);
 
-    // Prologue signature:
+    // Prologue signature (host JIT ABI):
     //   fn(env: *mut u8, tb_ptr: *const u8) -> usize
-    // RDI = env, RSI = TB code pointer, returns RAX
-    let prologue_fn: unsafe extern "sysv64" fn(*mut u8, *const u8) -> usize =
-        core::mem::transmute(buf.base_ptr());
+    // SysV on x86_64 (RDI/RSI args, RAX result), C elsewhere.
+    let prologue_fn: crate::TbEntryFn = core::mem::transmute(buf.base_ptr());
     let tb_ptr = buf.ptr_at(tb_start);
     let raw = prologue_fn(env, tb_ptr);
     // Decode: strip the encoded TB index, return only the
