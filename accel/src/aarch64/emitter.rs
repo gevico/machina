@@ -968,3 +968,196 @@ pub fn uxtb(buf: &mut CodeBuffer, rd: u8, rn: u8) {
 pub fn uxth(buf: &mut CodeBuffer, rd: u8, rn: u8) {
     ubfm(buf, false, rd, rn, 0, 15);
 }
+
+/// Conditional-select family, base word for `op2 = 00` (CSEL) at
+/// `sf = 0`.  `op` selects CSEL/CSINC (0) vs CSINV/CSNEG (1);
+/// `op2` selects the plain (0) vs incremented/negated (1) form.
+fn cond_select_word(
+    sf: bool,
+    op: bool,
+    op2: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    cond: Cond,
+) -> u32 {
+    let mut word = 0x1a80_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    if op {
+        word |= 1 << 30;
+    }
+    if op2 {
+        word |= 1 << 10;
+    }
+    word |= u32::from(rm) << 16;
+    word |= (cond as u32) << 12;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// CSEL `rd, rn, rm, cond`.
+pub fn csel(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    cond: Cond,
+) {
+    buf.emit_u32(cond_select_word(sf, false, false, rd, rn, rm, cond));
+}
+
+/// CSINC `rd, rn, rm, cond`.
+pub fn csinc(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    cond: Cond,
+) {
+    buf.emit_u32(cond_select_word(sf, false, true, rd, rn, rm, cond));
+}
+
+/// CSINV `rd, rn, rm, cond`.
+pub fn csinv(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    cond: Cond,
+) {
+    buf.emit_u32(cond_select_word(sf, true, false, rd, rn, rm, cond));
+}
+
+/// CSNEG `rd, rn, rm, cond`.
+pub fn csneg(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    cond: Cond,
+) {
+    buf.emit_u32(cond_select_word(sf, true, true, rd, rn, rm, cond));
+}
+
+/// CSET `rd, cond`: CSINC `rd, XZR, XZR, invert(cond)`.
+pub fn cset(buf: &mut CodeBuffer, sf: bool, rd: u8, cond: Cond) {
+    csinc(buf, sf, rd, 31, 31, cond.invert());
+}
+
+/// CSETM `rd, cond`: CSINV `rd, XZR, XZR, invert(cond)`.
+pub fn csetm(buf: &mut CodeBuffer, sf: bool, rd: u8, cond: Cond) {
+    csinv(buf, sf, rd, 31, 31, cond.invert());
+}
+
+/// CINC `rd, rn, cond`: CSINC `rd, rn, rn, invert(cond)`.
+pub fn cinc(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, cond: Cond) {
+    csinc(buf, sf, rd, rn, rn, cond.invert());
+}
+
+/// CNEG `rd, rn, cond`: CSNEG `rd, rn, rn, invert(cond)`.
+pub fn cneg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, cond: Cond) {
+    csneg(buf, sf, rd, rn, rn, cond.invert());
+}
+
+/// CMP (shifted register) `rn, rm`: SUBS `XZR, rn, rm`.
+pub fn cmp_reg(buf: &mut CodeBuffer, sf: bool, rn: u8, rm: u8) {
+    subs_reg(buf, sf, 31, rn, rm);
+}
+
+/// CMP (immediate) `rn, #imm12[, lsl #12]`: SUBS `XZR, rn, #imm12`.
+pub fn cmp_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rn: u8,
+    imm12: u32,
+    lsl12: bool,
+) {
+    subs_imm(buf, sf, 31, rn, imm12, lsl12);
+}
+
+/// CMN (shifted register) `rn, rm`: ADDS `XZR, rn, rm`.
+pub fn cmn_reg(buf: &mut CodeBuffer, sf: bool, rn: u8, rm: u8) {
+    adds_reg(buf, sf, 31, rn, rm);
+}
+
+/// CMN (immediate) `rn, #imm12[, lsl #12]`: ADDS `XZR, rn, #imm12`.
+pub fn cmn_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rn: u8,
+    imm12: u32,
+    lsl12: bool,
+) {
+    adds_imm(buf, sf, 31, rn, imm12, lsl12);
+}
+
+/// TST (shifted register) `rn, rm`: ANDS `XZR, rn, rm`.
+pub fn tst_reg(buf: &mut CodeBuffer, sf: bool, rn: u8, rm: u8) {
+    ands_reg(buf, sf, 31, rn, rm);
+}
+
+/// Add/subtract-with-carry family.  Same operand layout as
+/// `add_sub_reg_word`, but with no shift-amount field.
+fn adc_sbc_word(
+    sf: bool,
+    sub: bool,
+    setflags: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+) -> u32 {
+    let mut word = 0x1a00_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    if sub {
+        word |= 1 << 30;
+    }
+    if setflags {
+        word |= 1 << 29;
+    }
+    word |= u32::from(rm) << 16;
+    word |= u32::from(rn) << 5;
+    word |= u32::from(rd);
+    word
+}
+
+/// ADC `rd, rn, rm`: add with carry-in, flags unchanged.
+pub fn adc(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(adc_sbc_word(sf, false, false, rd, rn, rm));
+}
+
+/// ADCS `rd, rn, rm`: add with carry-in, flags set from the result.
+pub fn adcs(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(adc_sbc_word(sf, false, true, rd, rn, rm));
+}
+
+/// SBC `rd, rn, rm`: subtract with borrow-in, flags unchanged.
+pub fn sbc(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(adc_sbc_word(sf, true, false, rd, rn, rm));
+}
+
+/// SBCS `rd, rn, rm`: subtract with borrow-in, flags set from the
+/// result.
+pub fn sbcs(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
+    buf.emit_u32(adc_sbc_word(sf, true, true, rd, rn, rm));
+}
+
+/// Set up C = 1 for a following carry-chain ADC: `cmp xzr, xzr`.
+/// The next `adc`/`adcs` then behaves like a plain add.
+pub fn set_carry(buf: &mut CodeBuffer) {
+    cmp_reg(buf, true, 31, 31);
+}
+
+/// Set up C = 0 for a following borrow-chain SBC: `cmn xzr, xzr`.
+/// The next `sbc`/`sbcs` then behaves like a plain subtract.
+pub fn clear_carry(buf: &mut CodeBuffer) {
+    cmn_reg(buf, true, 31, 31);
+}

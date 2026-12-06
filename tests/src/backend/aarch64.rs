@@ -1335,3 +1335,217 @@ fn test_sxt_uxt() {
     // uxth w0, w1
     assert_eq!(word(|b| emitter::uxth(b, regs::X0, regs::X1)), 0x5300_3c20);
 }
+
+#[test]
+fn test_csel_csinc_csinv_csneg() {
+    use emitter::Cond;
+
+    // csel x0, x1, x2, eq
+    assert_eq!(
+        word(|b| emitter::csel(
+            b,
+            true,
+            regs::X0,
+            regs::X1,
+            regs::X2,
+            Cond::Eq
+        )),
+        0x9a82_0020
+    );
+    // csel w0, w1, w2, ne
+    assert_eq!(
+        word(|b| emitter::csel(
+            b,
+            false,
+            regs::X0,
+            regs::X1,
+            regs::X2,
+            Cond::Ne
+        )),
+        0x1a82_1020
+    );
+    // csinc x3, x4, x5, ge
+    assert_eq!(
+        word(|b| emitter::csinc(
+            b,
+            true,
+            regs::X3,
+            regs::X4,
+            regs::X5,
+            Cond::Ge
+        )),
+        0x9a85_a483
+    );
+    // csinv x6, x7, x8, lt
+    assert_eq!(
+        word(|b| emitter::csinv(
+            b,
+            true,
+            regs::X6,
+            regs::X7,
+            regs::X8,
+            Cond::Lt
+        )),
+        0xda88_b0e6
+    );
+    // csneg x9, x10, x11, al
+    assert_eq!(
+        word(|b| emitter::csneg(
+            b,
+            true,
+            regs::X9,
+            regs::X10,
+            regs::X11,
+            Cond::Al
+        )),
+        0xda8b_e549
+    );
+}
+
+#[test]
+fn test_cset_csetm_cinc_cneg() {
+    use emitter::Cond;
+
+    // cset x12, eq
+    assert_eq!(
+        word(|b| emitter::cset(b, true, regs::X12, Cond::Eq)),
+        0x9a9f_17ec
+    );
+    // cset w13, ne
+    assert_eq!(
+        word(|b| emitter::cset(b, false, regs::X13, Cond::Ne)),
+        0x1a9f_07ed
+    );
+    // csetm x14, ge
+    assert_eq!(
+        word(|b| emitter::csetm(b, true, regs::X14, Cond::Ge)),
+        0xda9f_b3ee
+    );
+    // csetm w15, lt
+    assert_eq!(
+        word(|b| emitter::csetm(b, false, regs::X15, Cond::Lt)),
+        0x5a9f_a3ef
+    );
+    // cinc x16, x17, eq
+    assert_eq!(
+        word(|b| emitter::cinc(b, true, regs::X16, regs::X17, Cond::Eq)),
+        0x9a91_1630
+    );
+    // cinc w18, w19, ne
+    assert_eq!(
+        word(|b| emitter::cinc(b, false, regs::X18, regs::X19, Cond::Ne)),
+        0x1a93_0672
+    );
+    // cneg x20, x21, ge
+    assert_eq!(
+        word(|b| emitter::cneg(b, true, regs::X20, regs::X21, Cond::Ge)),
+        0xda95_b6b4
+    );
+    // cneg w22, w23, lt
+    assert_eq!(
+        word(|b| emitter::cneg(b, false, regs::X22, regs::X23, Cond::Lt)),
+        0x5a97_a6f6
+    );
+}
+
+#[test]
+fn test_cmp_cmn_tst_aliases() {
+    // cmp x0, x1
+    assert_eq!(
+        word(|b| emitter::cmp_reg(b, true, regs::X0, regs::X1)),
+        0xeb01_001f
+    );
+    // cmp w2, w3
+    assert_eq!(
+        word(|b| emitter::cmp_reg(b, false, regs::X2, regs::X3)),
+        0x6b03_005f
+    );
+    // cmp x4, #100
+    assert_eq!(
+        word(|b| emitter::cmp_imm(b, true, regs::X4, 100, false)),
+        0xf101_909f
+    );
+    // cmp x5, #1, lsl #12
+    assert_eq!(
+        word(|b| emitter::cmp_imm(b, true, regs::X5, 1, true)),
+        0xf140_04bf
+    );
+    // cmn x6, x7
+    assert_eq!(
+        word(|b| emitter::cmn_reg(b, true, regs::X6, regs::X7)),
+        0xab07_00df
+    );
+    // cmn w8, w9
+    assert_eq!(
+        word(|b| emitter::cmn_reg(b, false, regs::X8, regs::X9)),
+        0x2b09_011f
+    );
+    // cmn x10, #50
+    assert_eq!(
+        word(|b| emitter::cmn_imm(b, true, regs::X10, 50, false)),
+        0xb100_c95f
+    );
+    // cmn x11, #2, lsl #12
+    assert_eq!(
+        word(|b| emitter::cmn_imm(b, true, regs::X11, 2, true)),
+        0xb140_097f
+    );
+    // tst x12, x13
+    assert_eq!(
+        word(|b| emitter::tst_reg(b, true, regs::X12, regs::X13)),
+        0xea0d_019f
+    );
+    // tst w14, w15
+    assert_eq!(
+        word(|b| emitter::tst_reg(b, false, regs::X14, regs::X15)),
+        0x6a0f_01df
+    );
+}
+
+#[test]
+fn test_adc_sbc_and_carry_helpers() {
+    // adc x0, x1, x2
+    assert_eq!(
+        word(|b| emitter::adc(b, true, regs::X0, regs::X1, regs::X2)),
+        0x9a02_0020
+    );
+    // adc w3, w4, w5
+    assert_eq!(
+        word(|b| emitter::adc(b, false, regs::X3, regs::X4, regs::X5)),
+        0x1a05_0083
+    );
+    // adcs x6, x7, x8
+    assert_eq!(
+        word(|b| emitter::adcs(b, true, regs::X6, regs::X7, regs::X8)),
+        0xba08_00e6
+    );
+    // adcs w9, w10, w11
+    assert_eq!(
+        word(|b| emitter::adcs(b, false, regs::X9, regs::X10, regs::X11)),
+        0x3a0b_0149
+    );
+    // sbc x12, x13, x14
+    assert_eq!(
+        word(|b| emitter::sbc(b, true, regs::X12, regs::X13, regs::X14)),
+        0xda0e_01ac
+    );
+    // sbc w15, w16, w17
+    assert_eq!(
+        word(|b| emitter::sbc(b, false, regs::X15, regs::X16, regs::X17)),
+        0x5a11_020f
+    );
+    // sbcs x18, x19, x20
+    assert_eq!(
+        word(|b| emitter::sbcs(b, true, regs::X18, regs::X19, regs::X20)),
+        0xfa14_0272
+    );
+    // sbcs w21, w22, w23
+    assert_eq!(
+        word(|b| emitter::sbcs(b, false, regs::X21, regs::X22, regs::X23)),
+        0x7a17_02d5
+    );
+    // set_carry: cmp xzr, xzr, leaves C = 1
+    assert_eq!(word(|b| emitter::set_carry(b)), 0xeb1f_03ff);
+    // clear_carry: cmn xzr, xzr, leaves C = 0
+    assert_eq!(word(|b| emitter::clear_carry(b)), 0xab1f_03ff);
+}
