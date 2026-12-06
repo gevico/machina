@@ -1549,3 +1549,185 @@ fn test_adc_sbc_and_carry_helpers() {
     // clear_carry: cmn xzr, xzr, leaves C = 0
     assert_eq!(word(|b| emitter::clear_carry(b)), 0xab1f_03ff);
 }
+
+#[test]
+fn test_b() {
+    // b . + 0
+    assert_eq!(word(|b| emitter::b(b, 0)), 0x1400_0000);
+    // b . + 4
+    assert_eq!(word(|b| emitter::b(b, 1)), 0x1400_0001);
+    // b . - 4
+    assert_eq!(word(|b| emitter::b(b, -1)), 0x17ff_ffff);
+    // b . + 134217724 (max positive imm26)
+    assert_eq!(word(|b| emitter::b(b, 33_554_431)), 0x15ff_ffff);
+    // b . - 134217728 (min negative imm26)
+    assert_eq!(word(|b| emitter::b(b, -33_554_432)), 0x1600_0000);
+}
+
+#[test]
+fn test_bl() {
+    // bl . + 0
+    assert_eq!(word(|b| emitter::bl(b, 0)), 0x9400_0000);
+    // bl . + 4
+    assert_eq!(word(|b| emitter::bl(b, 1)), 0x9400_0001);
+    // bl . - 4
+    assert_eq!(word(|b| emitter::bl(b, -1)), 0x97ff_ffff);
+    // bl . + 134217724 (max positive imm26)
+    assert_eq!(word(|b| emitter::bl(b, 33_554_431)), 0x95ff_ffff);
+    // bl . - 134217728 (min negative imm26)
+    assert_eq!(word(|b| emitter::bl(b, -33_554_432)), 0x9600_0000);
+}
+
+#[test]
+fn test_b_cond() {
+    use emitter::Cond;
+    // b.eq . + 0
+    assert_eq!(word(|b| emitter::b_cond(b, Cond::Eq, 0)), 0x5400_0000);
+    // b.eq . + 4
+    assert_eq!(word(|b| emitter::b_cond(b, Cond::Eq, 1)), 0x5400_0020);
+    // b.eq . - 4
+    assert_eq!(word(|b| emitter::b_cond(b, Cond::Eq, -1)), 0x54ff_ffe0);
+    // b.eq . + 1048572 (max positive imm19)
+    assert_eq!(word(|b| emitter::b_cond(b, Cond::Eq, 262_143)), 0x547f_ffe0);
+    // b.eq . - 1048576 (min negative imm19)
+    assert_eq!(
+        word(|b| emitter::b_cond(b, Cond::Eq, -262_144)),
+        0x5480_0000
+    );
+    // b.ne . + 4
+    assert_eq!(word(|b| emitter::b_cond(b, Cond::Ne, 1)), 0x5400_0021);
+}
+
+#[test]
+fn test_cbz_cbnz() {
+    // cbz x0, . + 0
+    assert_eq!(word(|b| emitter::cbz(b, true, regs::X0, 0)), 0xb400_0000);
+    // cbz x0, . + 4
+    assert_eq!(word(|b| emitter::cbz(b, true, regs::X0, 1)), 0xb400_0020);
+    // cbz x0, . - 4
+    assert_eq!(word(|b| emitter::cbz(b, true, regs::X0, -1)), 0xb4ff_ffe0);
+    // cbz x3, . + 1048572 (max positive imm19)
+    assert_eq!(
+        word(|b| emitter::cbz(b, true, regs::X3, 262_143)),
+        0xb47f_ffe3
+    );
+    // cbz x3, . - 1048576 (min negative imm19)
+    assert_eq!(
+        word(|b| emitter::cbz(b, true, regs::X3, -262_144)),
+        0xb480_0003
+    );
+    // cbz w7, . + 4
+    assert_eq!(word(|b| emitter::cbz(b, false, regs::X7, 1)), 0x3400_0027);
+    // cbnz x0, . + 0
+    assert_eq!(word(|b| emitter::cbnz(b, true, regs::X0, 0)), 0xb500_0000);
+    // cbnz x0, . + 4
+    assert_eq!(word(|b| emitter::cbnz(b, true, regs::X0, 1)), 0xb500_0020);
+    // cbnz x0, . - 4
+    assert_eq!(word(|b| emitter::cbnz(b, true, regs::X0, -1)), 0xb5ff_ffe0);
+    // cbnz x5, . + 1048572 (max positive imm19)
+    assert_eq!(
+        word(|b| emitter::cbnz(b, true, regs::X5, 262_143)),
+        0xb57f_ffe5
+    );
+    // cbnz x5, . - 1048576 (min negative imm19)
+    assert_eq!(
+        word(|b| emitter::cbnz(b, true, regs::X5, -262_144)),
+        0xb580_0005
+    );
+    // cbnz w9, . + 4
+    assert_eq!(word(|b| emitter::cbnz(b, false, regs::X9, 1)), 0x3500_0029);
+}
+
+#[test]
+fn test_tbz_tbnz() {
+    // tbz x2, #0, . + 0
+    assert_eq!(word(|b| emitter::tbz(b, regs::X2, 0, 0)), 0x3600_0002);
+    // tbz x2, #0, . + 4
+    assert_eq!(word(|b| emitter::tbz(b, regs::X2, 0, 1)), 0x3600_0022);
+    // tbz x2, #0, . - 4
+    assert_eq!(word(|b| emitter::tbz(b, regs::X2, 0, -1)), 0x3607_ffe2);
+    // tbz x4, #31, . + 32764 (max positive imm14)
+    assert_eq!(word(|b| emitter::tbz(b, regs::X4, 31, 8191)), 0x36fb_ffe4);
+    // tbz x6, #63, . - 32768 (min negative imm14)
+    assert_eq!(word(|b| emitter::tbz(b, regs::X6, 63, -8192)), 0xb6fc_0006);
+    // tbnz x2, #0, . + 0
+    assert_eq!(word(|b| emitter::tbnz(b, regs::X2, 0, 0)), 0x3700_0002);
+    // tbnz x2, #0, . + 4
+    assert_eq!(word(|b| emitter::tbnz(b, regs::X2, 0, 1)), 0x3700_0022);
+    // tbnz x2, #0, . - 4
+    assert_eq!(word(|b| emitter::tbnz(b, regs::X2, 0, -1)), 0x3707_ffe2);
+    // tbnz x4, #31, . + 32764 (max positive imm14)
+    assert_eq!(word(|b| emitter::tbnz(b, regs::X4, 31, 8191)), 0x37fb_ffe4);
+    // tbnz x6, #63, . - 32768 (min negative imm14)
+    assert_eq!(word(|b| emitter::tbnz(b, regs::X6, 63, -8192)), 0xb7fc_0006);
+}
+
+#[test]
+fn test_branch_register_forms() {
+    // br x0
+    assert_eq!(word(|b| emitter::br(b, regs::X0)), 0xd61f_0000);
+    // br x5
+    assert_eq!(word(|b| emitter::br(b, regs::X5)), 0xd61f_00a0);
+    // blr x0
+    assert_eq!(word(|b| emitter::blr(b, regs::X0)), 0xd63f_0000);
+    // blr x7
+    assert_eq!(word(|b| emitter::blr(b, regs::X7)), 0xd63f_00e0);
+    // ret
+    assert_eq!(word(|b| emitter::ret(b, regs::X30)), 0xd65f_03c0);
+    // ret x9
+    assert_eq!(word(|b| emitter::ret(b, regs::X9)), 0xd65f_0120);
+    // ret_lr: ret with the implicit x30 operand
+    assert_eq!(word(|b| emitter::ret_lr(b)), 0xd65f_03c0);
+    // nop
+    assert_eq!(word(|b| emitter::nop(b)), 0xd503_201f);
+}
+
+#[test]
+fn test_branch_range() {
+    use emitter::BranchKind;
+    assert_eq!(
+        emitter::branch_range(BranchKind::Imm26),
+        (-134_217_728, 134_217_724)
+    );
+    assert_eq!(
+        emitter::branch_range(BranchKind::Imm19),
+        (-1_048_576, 1_048_572)
+    );
+    assert_eq!(emitter::branch_range(BranchKind::Imm14), (-32_768, 32_764));
+}
+
+#[test]
+fn test_patch_branch_round_trip() {
+    use emitter::BranchKind;
+
+    // Imm26 (B): emit a placeholder, surrounded by NOPs, then patch
+    // it to the same +134217724 displacement used in test_b, and
+    // check the NOPs around it are untouched.
+    let ws = words(|b| {
+        emitter::nop(b);
+        emitter::b(b, 0);
+        emitter::nop(b);
+        emitter::patch_branch(b, 4, BranchKind::Imm26, 4 + 134_217_724);
+    });
+    assert_eq!(ws, [0xd503_201f, 0x15ff_ffff, 0xd503_201f]);
+
+    // Imm19 (CBZ): patch to the +1048572 displacement used in
+    // test_cbz_cbnz, checking neighboring NOPs stay untouched.
+    let ws = words(|b| {
+        emitter::nop(b);
+        emitter::cbz(b, true, regs::X3, 0);
+        emitter::nop(b);
+        emitter::patch_branch(b, 4, BranchKind::Imm19, 4 + 1_048_572);
+    });
+    assert_eq!(ws, [0xd503_201f, 0xb47f_ffe3, 0xd503_201f]);
+
+    // Imm14 (TBNZ): patch to the +32764 displacement used in
+    // test_tbz_tbnz, checking neighboring NOPs stay untouched.
+    let ws = words(|b| {
+        emitter::nop(b);
+        emitter::tbnz(b, regs::X4, 31, 0);
+        emitter::nop(b);
+        emitter::patch_branch(b, 4, BranchKind::Imm14, 4 + 32_764);
+    });
+    assert_eq!(ws, [0xd503_201f, 0x37fb_ffe4, 0xd503_201f]);
+}

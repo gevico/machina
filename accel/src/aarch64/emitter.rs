@@ -1161,3 +1161,167 @@ pub fn set_carry(buf: &mut CodeBuffer) {
 pub fn clear_carry(buf: &mut CodeBuffer) {
     cmn_reg(buf, true, 31, 31);
 }
+
+// -- Branches --
+//
+// Every `rel_insns` argument below counts *instructions* (4-byte
+// units) from the branch to its target, matching the field layout
+// of the immediate it is encoded into.  `patch_branch`, used for
+// forward references, instead takes raw *byte* offsets into the
+// `CodeBuffer`, matching `CodeBuffer::offset`/`patch_u32`.
+
+/// B/BL (imm26) `base | (rel_insns & 0x03ff_ffff)`.
+fn b_bl_word(base: u32, rel_insns: i32) -> u32 {
+    debug_assert!((-(1 << 25)..1 << 25).contains(&rel_insns));
+    base | (rel_insns as u32 & 0x03ff_ffff)
+}
+
+/// B `.+ rel_insns * 4`.
+pub fn b(buf: &mut CodeBuffer, rel_insns: i32) {
+    buf.emit_u32(b_bl_word(0x1400_0000, rel_insns));
+}
+
+/// BL `.+ rel_insns * 4`.
+pub fn bl(buf: &mut CodeBuffer, rel_insns: i32) {
+    buf.emit_u32(b_bl_word(0x9400_0000, rel_insns));
+}
+
+/// B.cond `.+ rel_insns * 4`.
+pub fn b_cond(buf: &mut CodeBuffer, cond: Cond, rel_insns: i32) {
+    debug_assert!((-(1 << 18)..1 << 18).contains(&rel_insns));
+    let mut word = 0x5400_0000u32;
+    word |= (rel_insns as u32 & 0x0007_ffff) << 5;
+    word |= u32::from(cond as u8);
+    buf.emit_u32(word);
+}
+
+/// CBZ/CBNZ (imm19) shared encoding.  `op` selects CBNZ (bit 24).
+fn cbz_cbnz_word(sf: bool, op: bool, rt: u8, rel_insns: i32) -> u32 {
+    debug_assert!((-(1 << 18)..1 << 18).contains(&rel_insns));
+    let mut word = 0x3400_0000u32;
+    if sf {
+        word |= 1 << 31;
+    }
+    if op {
+        word |= 1 << 24;
+    }
+    word |= (rel_insns as u32 & 0x0007_ffff) << 5;
+    word |= u32::from(rt);
+    word
+}
+
+/// CBZ `rt, .+ rel_insns * 4`.
+pub fn cbz(buf: &mut CodeBuffer, sf: bool, rt: u8, rel_insns: i32) {
+    buf.emit_u32(cbz_cbnz_word(sf, false, rt, rel_insns));
+}
+
+/// CBNZ `rt, .+ rel_insns * 4`.
+pub fn cbnz(buf: &mut CodeBuffer, sf: bool, rt: u8, rel_insns: i32) {
+    buf.emit_u32(cbz_cbnz_word(sf, true, rt, rel_insns));
+}
+
+/// TBZ/TBNZ (imm14) shared encoding.  `op` selects TBNZ (bit 24);
+/// the bit number is split into `b5` (bit 31) and `b40` ([23:19]).
+fn tbz_tbnz_word(op: bool, rt: u8, bit: u32, rel_insns: i32) -> u32 {
+    debug_assert!(bit < 64);
+    debug_assert!((-(1 << 13)..1 << 13).contains(&rel_insns));
+    let mut word = 0x3600_0000u32;
+    if bit & 0x20 != 0 {
+        word |= 1 << 31;
+    }
+    if op {
+        word |= 1 << 24;
+    }
+    word |= (bit & 0x1f) << 19;
+    word |= (rel_insns as u32 & 0x0000_3fff) << 5;
+    word |= u32::from(rt);
+    word
+}
+
+/// TBZ `rt, #bit, .+ rel_insns * 4`.
+pub fn tbz(buf: &mut CodeBuffer, rt: u8, bit: u32, rel_insns: i32) {
+    buf.emit_u32(tbz_tbnz_word(false, rt, bit, rel_insns));
+}
+
+/// TBNZ `rt, #bit, .+ rel_insns * 4`.
+pub fn tbnz(buf: &mut CodeBuffer, rt: u8, bit: u32, rel_insns: i32) {
+    buf.emit_u32(tbz_tbnz_word(true, rt, bit, rel_insns));
+}
+
+/// Unconditional branch (register) family: BR/BLR/RET share this
+/// layout, differing only in the `opc` field.
+fn branch_reg_word(opc: u32, rn: u8) -> u32 {
+    0xd600_0000 | (opc << 21) | (0x1f << 16) | (u32::from(rn) << 5)
+}
+
+/// BR `rn`.
+pub fn br(buf: &mut CodeBuffer, rn: u8) {
+    buf.emit_u32(branch_reg_word(0, rn));
+}
+
+/// BLR `rn`.
+pub fn blr(buf: &mut CodeBuffer, rn: u8) {
+    buf.emit_u32(branch_reg_word(1, rn));
+}
+
+/// RET `rn`.
+pub fn ret(buf: &mut CodeBuffer, rn: u8) {
+    buf.emit_u32(branch_reg_word(2, rn));
+}
+
+/// RET with the implicit X30 (LR) operand.
+pub fn ret_lr(buf: &mut CodeBuffer) {
+    ret(buf, 30);
+}
+
+/// NOP.
+pub fn nop(buf: &mut CodeBuffer) {
+    buf.emit_u32(0xd503_201f);
+}
+
+/// Which immediate field a forward-referenced branch uses, for
+/// `patch_branch` and `branch_range`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchKind {
+    /// B/BL: bits [25:0], instruction-offset units.
+    Imm26,
+    /// B.cond/CBZ/CBNZ: bits [23:5], instruction-offset units.
+    Imm19,
+    /// TBZ/TBNZ: bits [18:5], instruction-offset units.
+    Imm14,
+}
+
+/// Inclusive byte-displacement bounds a branch of `kind` can reach.
+pub fn branch_range(kind: BranchKind) -> (i64, i64) {
+    match kind {
+        BranchKind::Imm26 => (-(1i64 << 27), (1i64 << 27) - 4),
+        BranchKind::Imm19 => (-(1i64 << 20), (1i64 << 20) - 4),
+        BranchKind::Imm14 => (-(1i64 << 15), (1i64 << 15) - 4),
+    }
+}
+
+/// Patch the offset field of the branch already emitted at byte
+/// offset `at` so that its target becomes byte offset `target`.
+/// Only the immediate field named by `kind` changes; the opcode,
+/// register and condition bits stay as originally emitted.  Used by
+/// the register allocator to resolve a label use recorded before
+/// the label was bound.
+pub fn patch_branch(
+    buf: &CodeBuffer,
+    at: usize,
+    kind: BranchKind,
+    target: usize,
+) {
+    let disp = target as i64 - at as i64;
+    debug_assert!(disp % 4 == 0, "branch target not insn-aligned");
+    let (lo, hi) = branch_range(kind);
+    debug_assert!((lo..=hi).contains(&disp), "branch target out of range");
+    let rel_insns = (disp / 4) as u32;
+    let (mask, field) = match kind {
+        BranchKind::Imm26 => (0x03ff_ffffu32, rel_insns & 0x03ff_ffff),
+        BranchKind::Imm19 => (0x00ff_ffe0u32, (rel_insns & 0x0007_ffff) << 5),
+        BranchKind::Imm14 => (0x0007_ffe0u32, (rel_insns & 0x0000_3fff) << 5),
+    };
+    let old = buf.read_u32(at);
+    buf.patch_u32(at, (old & !mask) | field);
+}
