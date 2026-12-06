@@ -1,5 +1,6 @@
 //! Board and SoC catalog modelled on Zephyr's hardware model v2.
 
+mod boot;
 mod build;
 mod embedded;
 mod error;
@@ -10,6 +11,11 @@ mod root;
 mod serial;
 mod validate;
 
+pub use boot::{
+    boot_protocol, enabled_cpus, run_boot, select_boot_cpu, BootOptions,
+    BootPrivilege, BootProtocol, BootProtocolId, BootState, CpuBootState,
+    CpuPower, CpuRef,
+};
 pub use build::build_devicetree;
 pub use embedded::materialise_embedded;
 pub use error::PlatformError;

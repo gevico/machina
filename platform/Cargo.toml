@@ -12,6 +12,7 @@ machina-dt = { workspace = true }
 machina-hw-char = { workspace = true }
 machina-hw-core = { workspace = true }
 machina-hw-intc = { workspace = true }
+machina-memory = { workspace = true }
 dirs = { workspace = true }
 include_dir = { workspace = true }
 serde = { workspace = true }

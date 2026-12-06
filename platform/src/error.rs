@@ -100,6 +100,16 @@ pub enum PlatformError {
     OverlayKind { path: PathBuf },
     /// Compiling a source or applying an overlay failed.
     DtCompile { path: PathBuf, source: DtError },
+    /// `/chosen/machina,boot-protocol` names a protocol machina lacks.
+    UnknownBootProtocol { value: String },
+    /// The boot protocol is known but has no implementation yet.
+    BootProtocolUnavailable { protocol: &'static str },
+    /// The devicetree has no enabled CPU to boot.
+    NoBootCpu,
+    /// `/chosen/machina,boot-cpu` does not reference a CPU of `/cpus`.
+    UnknownBootCpu { reference: String },
+    /// `/chosen/machina,boot-cpu` references a disabled CPU.
+    DisabledBootCpu { node: String },
 }
 
 impl fmt::Display for PlatformError {
@@ -239,6 +249,26 @@ impl fmt::Display for PlatformError {
             ),
             Self::DtCompile { path, source } => {
                 write!(f, "devicetree {}: {source}", path.display())
+            }
+            Self::UnknownBootProtocol { value } => write!(
+                f,
+                "/chosen/machina,boot-protocol: unknown boot protocol \
+                 '{value}' (known: {})",
+                crate::boot::BootProtocolId::known()
+            ),
+            Self::BootProtocolUnavailable { protocol } => {
+                write!(f, "boot protocol '{protocol}' is not implemented yet")
+            }
+            Self::NoBootCpu => {
+                write!(f, "the devicetree has no enabled cpu to boot")
+            }
+            Self::UnknownBootCpu { reference } => write!(
+                f,
+                "/chosen/machina,boot-cpu: {reference} is not a cpu node \
+                 of /cpus"
+            ),
+            Self::DisabledBootCpu { node } => {
+                write!(f, "/chosen/machina,boot-cpu: cpu {node} is disabled")
             }
         }
     }
