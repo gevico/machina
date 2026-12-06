@@ -9,7 +9,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use machina_accel::exec::{cpu_exec_loop_env, ExecEnv, ExitReason};
 use machina_accel::ir::tb::EXCP_LOONGARCH_WFI;
-use machina_accel::{ArchExitAction, GuestCpu, X86_64CodeGen};
+use machina_accel::{new_host_backend, ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
 use machina_core::machine::{Machine, MachineOpts};
 use machina_guest_loongarch::loongarch::cpu::{
@@ -304,7 +304,7 @@ fn task85_timer_advances_once_from_executed_tb_not_fault_polling() {
         )
     };
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
@@ -372,7 +372,7 @@ fn task47_long_kernel_tb_does_not_overflow_spill_area_for_cp3() {
     machine.init(&opts).unwrap();
     machine.boot().unwrap();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();

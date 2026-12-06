@@ -974,7 +974,7 @@ fn test_translator_dispatch_valid_insn() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
-    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1002,7 +1002,7 @@ fn test_translator_dispatch_invalid_insn() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
-    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1028,7 +1028,7 @@ fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
-    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
+    machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     let ops_before = ir.ops().len();
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1051,7 +1051,7 @@ fn translate_one_ir(insn: u32) -> machina_accel::ir::Context {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
-    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
+    machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
     LoongArchTranslator::translate_insn(&mut ctx, &mut ir);
@@ -1312,7 +1312,7 @@ fn test_translator_tb_stop_emits_goto_and_exit() {
     let mut ctx =
         LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
     let mut ir = Context::new();
-    machina_accel::X86_64CodeGen::new().init_context(&mut ir);
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);

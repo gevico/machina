@@ -3,7 +3,9 @@ use machina_accel::exec::{cpu_exec_loop_env, ExecEnv, ExitReason};
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{ArchExitAction, GuestCpu, HostCodeGen, X86_64CodeGen};
+use machina_accel::{
+    new_host_backend, ArchExitAction, GuestCpu, HostBackend, HostCodeGen,
+};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET,
 };
@@ -208,7 +210,7 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
         insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
 
     let mut codebuf = CodeBuffer::new(16 * 1024).unwrap();
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.emit_prologue(&mut codebuf);
     backend.emit_epilogue(&mut codebuf);
@@ -329,10 +331,7 @@ impl GuestCpu for FpuExecLoopCpu {
     }
 }
 
-fn run_fpu_exec_loop(
-    env: &mut ExecEnv<X86_64CodeGen>,
-    cpu: &mut FpuExecLoopCpu,
-) {
+fn run_fpu_exec_loop(env: &mut ExecEnv<HostBackend>, cpu: &mut FpuExecLoopCpu) {
     let r = unsafe { cpu_exec_loop_env(env, cpu) };
     assert_eq!(r, ExitReason::Halted);
 }
@@ -1812,7 +1811,7 @@ fn task30_exec_loop_fbranches_patch_taken_and_fallthrough_paths() {
         code15(OP_IDLE, 0),           // pc 24: halt through exec loop
     ];
     let mut cpu = FpuExecLoopCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_fbranch(3, 1);
     run_fpu_exec_loop(&mut env, &mut cpu);
@@ -1832,7 +1831,7 @@ fn task30_exec_loop_fbranches_patch_taken_and_fallthrough_paths() {
         code15(OP_IDLE, 0),           // pc 24: halt through exec loop
     ];
     let mut cpu = FpuExecLoopCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_fbranch(4, 1);
     run_fpu_exec_loop(&mut env, &mut cpu);
