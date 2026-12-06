@@ -1,0 +1,25 @@
+/dts-v1/;
+
+/memreserve/	0x0000000008200000 0x0000000000100000;
+/ {
+	#address-cells = <0x02>;
+	#size-cells = <0x02>;
+
+	chosen {
+		bootargs = "console=ttyS0,115200 root=/dev/mmcblk0p2 rw";
+	};
+
+	soc {
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		ranges;
+
+		sdhci0@91580000 {
+			status = "okay";
+		};
+
+		sdhci1@91581000 {
+			status = "okay";
+		};
+	};
+};

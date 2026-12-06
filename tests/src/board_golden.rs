@@ -1,4 +1,9 @@
 use machina_core::machine::{Machine, MachineOpts};
+use machina_guest_riscv::riscv::cpu::RiscvCpu;
+use machina_hw_riscv::k230::K230Machine;
+use machina_hw_riscv::k230_dtb::{
+    test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
+};
 use machina_hw_riscv::ref_machine::RefMachine;
 use std::fs;
 use std::io::Write;
@@ -138,7 +143,7 @@ fn riscv64_ref_boot_state_sbi() {
     opts.bios_builtin = true;
     m.init(&opts).expect("init failed");
     m.boot().expect("boot failed");
-    check_golden("riscv64-ref_boot_sbi.txt", &boot_state_text(&m));
+    check_golden("riscv64-ref_boot_sbi.txt", &boot_state_text(&m.cpus_lock()));
 }
 
 #[test]
@@ -149,11 +154,13 @@ fn riscv64_ref_boot_state_mrom() {
     opts.bios = Some("none".into());
     m.init(&opts).expect("init failed");
     m.boot().expect("boot failed");
-    check_golden("riscv64-ref_boot_mrom.txt", &boot_state_text(&m));
+    check_golden(
+        "riscv64-ref_boot_mrom.txt",
+        &boot_state_text(&m.cpus_lock()),
+    );
 }
 
-fn boot_state_text(m: &RefMachine) -> String {
-    let cpus = m.cpus_lock();
+fn boot_state_text(cpus: &[Option<RiscvCpu>]) -> String {
     let mut out = String::new();
     for (i, cpu) in cpus.iter().enumerate() {
         let cpu = cpu.as_ref().expect("cpu present");
@@ -172,6 +179,75 @@ fn boot_state_text(m: &RefMachine) -> String {
         }
     }
     out
+}
+
+fn k230_opts() -> MachineOpts {
+    MachineOpts {
+        ram_size: 0x8000_0000,
+        cpu_count: 1,
+        kernel: None,
+        bios: Some("none".into()),
+        bios_builtin: false,
+        append: None,
+        nographic: false,
+        drive: None,
+        initrd: None,
+        dtb: None,
+        loaders: Vec::new(),
+        netdev: None,
+    }
+}
+
+fn sdk_input_dtb() -> Vec<u8> {
+    test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations(
+        "console=ttyS0,115200 root=/dev/mmcblk0p2 rw",
+        &[FdtReservation {
+            address: 0x0820_0000,
+            size: 0x0010_0000,
+        }],
+    )
+}
+
+#[test]
+fn k230_sdk_dtb_fixup() {
+    let mut dtb = tempfile::NamedTempFile::new().unwrap();
+    dtb.write_all(&sdk_input_dtb()).unwrap();
+
+    let mut machine = K230Machine::new();
+    let mut opts = k230_opts();
+    opts.dtb = Some(dtb.path().to_path_buf());
+    machine.init(&opts).expect("init failed");
+    machine.boot().expect("boot failed");
+
+    let blob = machine.dtb_blob().expect("fixed-up dtb present");
+    check_golden("k230_sdk_fixup.dts", &dtb_to_dts(blob));
+}
+
+#[test]
+fn k230_boot_state() {
+    let mut dtb = tempfile::NamedTempFile::new().unwrap();
+    dtb.write_all(&sdk_input_dtb()).unwrap();
+
+    let mut machine = K230Machine::new();
+    let mut opts = k230_opts();
+    opts.dtb = Some(dtb.path().to_path_buf());
+    machine.init(&opts).expect("init failed");
+    machine.boot().expect("boot failed");
+    check_golden("k230_boot.txt", &boot_state_text(&machine.cpus_lock()));
+
+    let mut kernel = tempfile::NamedTempFile::new().unwrap();
+    kernel.write_all(&[0x6f, 0x00, 0x00, 0x00]).unwrap();
+    let mut builtin = K230Machine::new();
+    let mut opts = k230_opts();
+    opts.kernel = Some(kernel.path().to_path_buf());
+    opts.bios = None;
+    opts.bios_builtin = true;
+    builtin.init(&opts).expect("init failed");
+    builtin.boot().expect("boot failed");
+    check_golden(
+        "k230_boot_builtin.txt",
+        &boot_state_text(&builtin.cpus_lock()),
+    );
 }
 
 #[test]
