@@ -1,5 +1,7 @@
+use machina_core::address::GPA;
 use machina_core::machine::{Machine, MachineOpts};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
+use machina_hw_loongarch::virt_machine::{LoongArchVirtMachine, VIRT_RAM_BASE};
 use machina_hw_riscv::k230::{K230IrqMap, K230Machine};
 use machina_hw_riscv::k230_dtb::{
     test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
@@ -322,4 +324,146 @@ fn riscv64_ref_smp2_dtb() {
     m.init(&opts).expect("init failed");
     let blob = m.fdt_blob();
     check_golden("riscv64-ref_smp2.dts", &dtb_to_dts(blob));
+}
+
+// loongarch64-ref direct kernel boot places the boot-parameter window
+// at the end of guest RAM and writes the FDT at BOOT_FDT_OFFSET (0x2000)
+// from the window base; the machine does not keep the blob, so the
+// golden tests read it back from guest RAM (hw/loongarch/src/boot.rs).
+const LOONGARCH_BOOT_PARAM_WINDOW_SIZE: u64 = 0x2_0000;
+const LOONGARCH_BOOT_FDT_OFFSET: u64 = 0x2000;
+
+fn loongarch_opts() -> MachineOpts {
+    MachineOpts {
+        ram_size: 64 * 1024 * 1024, // 64 MiB
+        cpu_count: 1,
+        kernel: None,
+        bios: None,
+        bios_builtin: false,
+        append: None,
+        nographic: false,
+        drive: None,
+        initrd: None,
+        dtb: None,
+        loaders: Vec::new(),
+        netdev: None,
+    }
+}
+
+fn boot_loongarch64_ref(opts: &mut MachineOpts) -> LoongArchVirtMachine {
+    // Smallest kernel image the loongarch boot tests use: a raw image.
+    let mut kernel = tempfile::NamedTempFile::new().unwrap();
+    kernel.write_all(&[0x11, 0x22, 0x33, 0x44, 0x55]).unwrap();
+    opts.kernel = Some(kernel.path().to_path_buf());
+
+    let mut machine = LoongArchVirtMachine::new();
+    machine.init(opts).expect("init loongarch ref");
+    machine.boot().expect("boot loongarch ref");
+    machine
+}
+
+fn read_loongarch64_ref_fdt(
+    machine: &LoongArchVirtMachine,
+    ram_size: u64,
+) -> Vec<u8> {
+    let fdt_addr = VIRT_RAM_BASE + ram_size - LOONGARCH_BOOT_PARAM_WINDOW_SIZE
+        + LOONGARCH_BOOT_FDT_OFFSET;
+    let read = |addr: u64, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|offset| {
+                machine
+                    .address_space()
+                    .read(GPA::new(addr + offset as u64), 1)
+                    as u8
+            })
+            .collect()
+    };
+    let header = read(fdt_addr, 8);
+    assert_eq!(
+        u32::from_be_bytes(header[..4].try_into().unwrap()),
+        0xd00d_feed,
+        "FDT magic missing at {fdt_addr:#x}"
+    );
+    let totalsize =
+        u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+    let mut blob = read(fdt_addr, totalsize);
+    // The FDT carries a random rng-seed in /chosen; zero it so the
+    // golden snapshots stay deterministic.
+    zero_fdt_prop(&mut blob, b"rng-seed");
+    blob
+}
+
+/// Zero the data of every FDT property whose name matches `target`.
+fn zero_fdt_prop(blob: &mut [u8], target: &[u8]) {
+    fn be32(data: &[u8], offset: usize) -> u32 {
+        u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap())
+    }
+    assert_eq!(be32(blob, 0), 0xd00d_feed, "bad FDT magic");
+    let off_struct = be32(blob, 8) as usize;
+    let off_strings = be32(blob, 12) as usize;
+
+    let mut offset = off_struct;
+    loop {
+        match be32(blob, offset) {
+            0x1 => {
+                // FDT_BEGIN_NODE: skip the NUL-terminated node name.
+                offset += 4;
+                let end = blob[offset..]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .expect("unterminated node name")
+                    + offset
+                    + 1;
+                offset = (end + 3) & !3;
+            }
+            0x2 | 0x4 => offset += 4, // FDT_END_NODE / FDT_NOP
+            0x3 => {
+                // FDT_PROP: len and nameoff precede the property data.
+                let len = be32(blob, offset + 4) as usize;
+                let nameoff = be32(blob, offset + 8) as usize;
+                let name_end = blob[off_strings + nameoff..]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .expect("unterminated property name")
+                    + off_strings
+                    + nameoff;
+                if &blob[off_strings + nameoff..name_end] == target {
+                    blob[offset + 12..offset + 12 + len].fill(0);
+                }
+                offset += 12 + len;
+                offset = (offset + 3) & !3;
+            }
+            0x9 => break, // FDT_END
+            other => panic!("unexpected FDT token {other:#x}"),
+        }
+    }
+}
+
+#[test]
+fn loongarch64_ref_smp1_dtb() {
+    let mut opts = loongarch_opts();
+    let machine = boot_loongarch64_ref(&mut opts);
+    let blob = read_loongarch64_ref_fdt(&machine, opts.ram_size);
+    check_golden("loongarch64-ref_smp1.dts", &dtb_to_dts(&blob));
+}
+
+#[test]
+fn loongarch64_ref_smp4_dtb() {
+    let mut opts = loongarch_opts();
+    opts.cpu_count = 4;
+    let machine = boot_loongarch64_ref(&mut opts);
+    let blob = read_loongarch64_ref_fdt(&machine, opts.ram_size);
+    check_golden("loongarch64-ref_smp4.dts", &dtb_to_dts(&blob));
+}
+
+#[test]
+fn loongarch64_ref_initrd_dtb() {
+    let mut initrd = tempfile::NamedTempFile::new().unwrap();
+    initrd.write_all(&[0x33, 0x44, 0x55, 0x66]).unwrap();
+
+    let mut opts = loongarch_opts();
+    opts.initrd = Some(initrd.path().to_path_buf());
+    let machine = boot_loongarch64_ref(&mut opts);
+    let blob = read_loongarch64_ref_fdt(&machine, opts.ram_size);
+    check_golden("loongarch64-ref_initrd.dts", &dtb_to_dts(&blob));
 }
