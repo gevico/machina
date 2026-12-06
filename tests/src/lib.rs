@@ -5,6 +5,8 @@ mod arch_exit;
 #[cfg(test)]
 mod backend;
 #[cfg(test)]
+mod board_golden;
+#[cfg(test)]
 mod cli_bios;
 #[cfg(test)]
 mod cli_device;
