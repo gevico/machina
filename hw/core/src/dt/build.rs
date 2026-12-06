@@ -63,7 +63,8 @@ impl<'t> DtBuild<'t> {
                 sysbus,
                 &mut irq_domains,
                 backends,
-            );
+            )
+            .with_instances(&instances);
             instances.push(driver.probe(&mut ctx)?);
         }
         Ok(Self {

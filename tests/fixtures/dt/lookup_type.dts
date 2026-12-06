@@ -1,0 +1,15 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    user {
+        compatible = "test,lookup-user";
+        peer = <&other>;
+    };
+
+    other: other {
+        compatible = "test,lookup-other";
+    };
+};

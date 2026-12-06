@@ -34,10 +34,13 @@ pub struct DtProbeCtx<'a> {
     irq_domains: &'a mut IrqDomainMap,
     /// Host-side resources the embedder supplies.
     backends: &'a dyn DtBackends,
+    /// Instances probed before this node, in plan order.
+    instances: &'a [DtInstance],
 }
 
 impl<'a> DtProbeCtx<'a> {
-    /// Creates a probe context for `node`.
+    /// Creates a probe context for `node` that sees no probed
+    /// instances.
     pub fn new(
         tree: &'a DeviceTree,
         node: NodeId,
@@ -51,7 +54,91 @@ impl<'a> DtProbeCtx<'a> {
             sysbus,
             irq_domains,
             backends,
+            instances: &[],
         }
+    }
+
+    /// Makes the instances probed so far visible to
+    /// [`Self::device`] and [`Self::device_as`].
+    #[must_use]
+    pub fn with_instances(mut self, instances: &'a [DtInstance]) -> Self {
+        self.instances = instances;
+        self
+    }
+
+    /// Returns the device already probed for `node`.
+    ///
+    /// A driver may only look up a node it depends on, since the
+    /// planner probes anything else in no particular order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::Device`] naming the probed node and `node`
+    /// when `node` has no instance yet.
+    pub fn device(&self, node: NodeId) -> Result<Arc<dyn DtDevice>, DtError> {
+        self.instances
+            .iter()
+            .find(|instance| instance.node == node)
+            .map(|instance| Arc::clone(&instance.device))
+            .ok_or_else(|| DtError::Device {
+                node: self.path(),
+                reason: format!(
+                    "{} has no probed device; a driver may only look up \
+                     a node it depends on",
+                    node_path(self.tree, node)
+                ),
+            })
+    }
+
+    /// Returns the device already probed for `node` as its concrete
+    /// type `T`. The same dependency rule as [`Self::device`] applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::device`], and
+    /// [`DtError::Device`] naming the probed node and `node` when the
+    /// device is not a `T`.
+    pub fn device_as<T: DtDevice>(
+        &self,
+        node: NodeId,
+    ) -> Result<Arc<T>, DtError> {
+        let device = self.device(node)?;
+        let any: Arc<dyn std::any::Any + Send + Sync> = device;
+        any.downcast::<T>().map_err(|_| DtError::Device {
+            node: self.path(),
+            reason: format!(
+                "the device of {} is not a {}",
+                node_path(self.tree, node),
+                std::any::type_name::<T>()
+            ),
+        })
+    }
+
+    /// Returns the nodes named by a property of phandles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::MissingProperty`] when the property is
+    /// absent and [`DtError::InvalidProperty`] when it is malformed or
+    /// holds a phandle that does not resolve.
+    pub fn phandle_nodes(
+        &self,
+        prop: &'static str,
+    ) -> Result<Vec<NodeId>, DtError> {
+        self.u32_list(prop)?
+            .into_iter()
+            .map(|phandle| {
+                self.tree.node_by_phandle(phandle).ok_or_else(|| {
+                    DtError::InvalidProperty {
+                        node: self.path(),
+                        prop: String::from(prop),
+                        reason: format!(
+                            "phandle {phandle:#x} does not resolve"
+                        ),
+                    }
+                })
+            })
+            .collect()
     }
 
     /// Returns the full device tree path of the probed node.
