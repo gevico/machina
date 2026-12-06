@@ -27,7 +27,8 @@ impl DeviceTree {
     /// Returns the `reg` windows of a node in bus-local addresses.
     ///
     /// The cell widths come from the parent bus's `#address-cells` and
-    /// `#size-cells`, both defaulting to one when absent.
+    /// `#size-cells`, both defaulting to one when absent. A parent with
+    /// `#size-cells = <0>` gives its children windows of implicit size 0.
     ///
     /// # Errors
     ///
@@ -43,7 +44,7 @@ impl DeviceTree {
         let scells = cell_bytes(self.size_cells(parent));
         let raw = self.property(node, "reg")?;
         let entry = acells + scells;
-        if acells == 0 || scells == 0 || !raw.len().is_multiple_of(entry) {
+        if acells == 0 || !raw.len().is_multiple_of(entry) {
             return Err(DtError::InvalidValue {
                 node: self.path(node)?.to_string(),
                 name: String::from("reg"),
@@ -59,22 +60,26 @@ impl DeviceTree {
         let node_path = self.path(node)?.to_string();
         raw.chunks(entry)
             .map(|chunk| {
-                let addr =
-                    cells_to_u64(&chunk[..acells * 4]).ok_or_else(|| {
-                        DtError::InvalidValue {
-                            node: node_path.clone(),
-                            name: String::from("reg"),
-                            reason: "address cells exceed two u32".to_string(),
-                        }
-                    })?;
-                let size =
-                    cells_to_u64(&chunk[acells * 4..]).ok_or_else(|| {
+                let addr = cells_to_u64(&chunk[..acells]).ok_or_else(|| {
+                    DtError::InvalidValue {
+                        node: node_path.clone(),
+                        name: String::from("reg"),
+                        reason: "address cells exceed two u32".to_string(),
+                    }
+                })?;
+                // A zero-size parent bus encodes no size cells; the
+                // window size is implicitly zero.
+                let size = if scells == 0 {
+                    0
+                } else {
+                    cells_to_u64(&chunk[acells..]).ok_or_else(|| {
                         DtError::InvalidValue {
                             node: node_path.clone(),
                             name: String::from("reg"),
                             reason: "size cells exceed two u32".to_string(),
                         }
-                    })?;
+                    })?
+                };
                 Ok(RegEntry { addr, size })
             })
             .collect()
