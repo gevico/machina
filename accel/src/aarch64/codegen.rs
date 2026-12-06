@@ -45,6 +45,100 @@ fn branch_kind_from_label_kind(kind: u8) -> BranchKind {
     }
 }
 
+/// Callee-saved pairs the prologue pushes after FP/LR and the
+/// epilogue pops in reverse: X19 (ENV) through X28 (GUEST_BASE),
+/// the full AAPCS64 callee-saved GPR range this backend uses.
+const FRAME_SAVE_PAIRS: [(u8, u8); 5] = [
+    (regs::ENV, regs::X20),
+    (regs::X21, regs::X22),
+    (regs::X23, regs::X24),
+    (regs::X25, regs::X26),
+    (regs::X27, regs::GUEST_BASE),
+];
+
+/// Stack bytes reserved below the callee-saved pairs for the
+/// outgoing helper-call argument area and the CPU temp buffer,
+/// rounded up to 16-byte alignment (mirrors the x86-64 backend's
+/// `STACK_ADDEND` derivation).
+const STACK_ADDEND: usize = {
+    let raw = STATIC_CALL_ARGS_SIZE + CPU_TEMP_BUF_NLONGS * 8;
+    (raw + 15) & !15
+};
+
+/// STP `r1, r2, [sp, #-16]!`: push one callee-saved pair.
+fn push_pair(buf: &mut CodeBuffer, r1: u8, r2: u8) {
+    let fits = emitter::stp(
+        buf,
+        true,
+        r1,
+        r2,
+        regs::SP,
+        -16,
+        emitter::PairKind::PreIndex,
+    );
+    debug_assert!(fits, "pair push offset must fit the imm7 field");
+}
+
+/// LDP `r1, r2, [sp], #16`: pop one callee-saved pair.
+fn pop_pair(buf: &mut CodeBuffer, r1: u8, r2: u8) {
+    let fits = emitter::ldp(
+        buf,
+        true,
+        r1,
+        r2,
+        regs::SP,
+        16,
+        emitter::PairKind::PostIndex,
+    );
+    debug_assert!(fits, "pair pop offset must fit the imm7 field");
+}
+
+/// Adjust SP by `amount` bytes: subtract when `sub`, else add.
+/// Splits into a high (`lsl #12`) instruction and a low
+/// instruction when `amount` exceeds a single imm12 field, per
+/// the plan's `sub sp, sp, #STACK_ADDEND` note.
+fn emit_sp_adjust(buf: &mut CodeBuffer, sub: bool, amount: usize) {
+    debug_assert!(
+        amount < (1 << 24),
+        "stack adjustment does not fit two imm12 instructions"
+    );
+    let hi = (amount >> 12) as u32;
+    let lo = (amount & 0xfff) as u32;
+    if hi != 0 {
+        if sub {
+            emitter::sub_imm(buf, true, regs::SP, regs::SP, hi, true);
+        } else {
+            emitter::add_imm(buf, true, regs::SP, regs::SP, hi, true);
+        }
+    }
+    if lo != 0 || hi == 0 {
+        if sub {
+            emitter::sub_imm(buf, true, regs::SP, regs::SP, lo, false);
+        } else {
+            emitter::add_imm(buf, true, regs::SP, regs::SP, lo, false);
+        }
+    }
+}
+
+/// Load `[base, #offset]` into `dst`, using the scaled-immediate
+/// encoding when it fits and otherwise materialising `offset`
+/// into TMP0 and falling back to register-offset addressing.
+fn emit_load_offset(
+    buf: &mut CodeBuffer,
+    size: emitter::MemSize,
+    dst: u8,
+    base: u8,
+    offset: i64,
+) {
+    if let Ok(off) = u32::try_from(offset) {
+        if emitter::ldr(buf, size, dst, base, off) {
+            return;
+        }
+    }
+    emitter::mov_imm(buf, true, regs::TMP0, offset as u64);
+    emitter::ldr_reg(buf, size, dst, base, regs::TMP0, false);
+}
+
 /// AArch64 backend code generator.
 pub struct Aarch64CodeGen {
     pub prologue_offset: usize,
@@ -79,12 +173,37 @@ impl Default for Aarch64CodeGen {
 }
 
 impl HostCodeGen for Aarch64CodeGen {
-    fn emit_prologue(&mut self, _buf: &mut CodeBuffer) {
-        unimplemented!("aarch64 emit_prologue: not implemented yet")
+    fn emit_prologue(&mut self, buf: &mut CodeBuffer) {
+        self.prologue_offset = buf.offset();
+        push_pair(buf, regs::FP, regs::LR);
+        for &(r1, r2) in &FRAME_SAVE_PAIRS {
+            push_pair(buf, r1, r2);
+        }
+        emit_sp_adjust(buf, true, STACK_ADDEND);
+        // TB entry: X0 is env, X1 is the TB code pointer to jump
+        // to once the frame and ENV/GUEST_BASE are set up.
+        emitter::mov_reg(buf, true, regs::ENV, regs::X0);
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::GUEST_BASE,
+            regs::ENV,
+            i64::from(self.guest_base_offset),
+        );
+        emitter::br(buf, regs::X1);
+        self.code_gen_start = buf.offset();
     }
 
-    fn emit_epilogue(&mut self, _buf: &mut CodeBuffer) {
-        unimplemented!("aarch64 emit_epilogue: not implemented yet")
+    fn emit_epilogue(&mut self, buf: &mut CodeBuffer) {
+        self.epilogue_return_zero_offset = buf.offset();
+        emitter::mov_imm(buf, true, regs::X0, 0);
+        self.tb_ret_offset = buf.offset();
+        emit_sp_adjust(buf, false, STACK_ADDEND);
+        for &(r1, r2) in FRAME_SAVE_PAIRS.iter().rev() {
+            pop_pair(buf, r1, r2);
+        }
+        pop_pair(buf, regs::FP, regs::LR);
+        emitter::ret_lr(buf);
     }
 
     fn patch_jump(
