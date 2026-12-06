@@ -14,8 +14,8 @@ use machina_accel::ir::context::Context;
 use machina_accel::ir::dump::dump_ops_with;
 use machina_accel::ir::serialize;
 use machina_accel::ir::TempIdx;
+use machina_accel::new_host_backend;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 use machina_guest_riscv::riscv::cpu::NUM_GPRS;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
@@ -319,7 +319,7 @@ fn main() {
     };
 
     let mut ir = Context::new();
-    X86_64CodeGen::new().init_context(&mut ir);
+    new_host_backend().init_context(&mut ir);
     let mut pc = start_pc;
     let mut tb_count = 0usize;
 

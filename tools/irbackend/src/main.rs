@@ -12,7 +12,7 @@ use std::process;
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::serialize;
 use machina_accel::translate::translate;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 
 struct Args {
     ir_path: String,
@@ -130,7 +130,7 @@ fn main() {
 
     eprintln!("loaded {} TB(s)", contexts.len());
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(64 * 1024).expect("mmap failed");
 
     // Emit prologue + epilogue first (ExitTb needs

@@ -20,9 +20,6 @@ pub use jit::{jit_abi, TbEntryFn};
 pub use x86_64::X86_64CodeGen;
 
 /// Host backend type for the current target architecture.
-///
-/// Only x86_64 has a backend so far; the AArch64 backend lands
-/// with WP3.
 #[cfg(target_arch = "x86_64")]
 pub type HostBackend = X86_64CodeGen;
 
@@ -31,6 +28,9 @@ pub type HostBackend = X86_64CodeGen;
 pub fn new_host_backend() -> HostBackend {
     X86_64CodeGen::new()
 }
+
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("machina has no JIT backend for this host architecture yet");
 
 /// Trait for host architecture code generators.
 ///
