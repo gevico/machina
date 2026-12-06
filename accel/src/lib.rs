@@ -14,6 +14,7 @@ pub mod timer;
 pub mod translate;
 pub mod x86_64;
 
+pub use aarch64::Aarch64CodeGen;
 pub use code_buffer::CodeBuffer;
 pub use constraint::{ArgConstraint, OpConstraint};
 pub use cpu::{ArchExitAction, GuestCpu};
@@ -30,8 +31,15 @@ pub fn new_host_backend() -> HostBackend {
     X86_64CodeGen::new()
 }
 
-// The AArch64 definitions arrive with the AArch64 backend; until then
-// this crate still builds there, only without a HostBackend.
+/// Host backend type for the current target architecture.
+#[cfg(target_arch = "aarch64")]
+pub type HostBackend = Aarch64CodeGen;
+
+/// Construct the host backend for the current target.
+#[cfg(target_arch = "aarch64")]
+pub fn new_host_backend() -> HostBackend {
+    Aarch64CodeGen::new()
+}
 
 /// Trait for host architecture code generators.
 ///
