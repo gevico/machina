@@ -228,6 +228,7 @@ impl<B: HostCodeGen> ExecEnv<B> {
     }
 
     pub fn with_code_buffer_size(mut backend: B, size: usize) -> Self {
+        let size = size.min(backend.max_code_buffer_size());
         let mut code_buf = CodeBuffer::new(size).expect("mmap failed");
         code_buf.write_scope(|buf| {
             backend.emit_prologue(buf);

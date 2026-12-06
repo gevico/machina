@@ -59,6 +59,17 @@ pub trait HostCodeGen {
         target_offset: usize,
     );
 
+    /// Largest code buffer, in bytes, this backend can address.
+    ///
+    /// `ExecEnv` clamps its code buffer to this value.  A backend
+    /// whose direct branch has a limited reach (AArch64 `B imm26`
+    /// reaches +/-128 MiB) returns that reach here so that any
+    /// branch inside the buffer is always encodable.  The default
+    /// is no limit.
+    fn max_code_buffer_size(&self) -> usize {
+        usize::MAX
+    }
+
     /// Return the offset of the TB return path.
     fn epilogue_offset(&self) -> usize;
 
