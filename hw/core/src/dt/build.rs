@@ -102,13 +102,13 @@ impl<'t> DtBuild<'t> {
         address_space: &mut AddressSpace,
     ) -> Result<(), DtError> {
         for instance in &self.instances {
-            let ctx = DtPostBuildCtx::new(
+            let mut ctx = DtPostBuildCtx::new(
                 self.tree,
                 instance.node,
                 sysbus,
                 address_space,
             );
-            instance.device.post_build(&ctx)?;
+            instance.device.post_build(&mut ctx)?;
         }
         Ok(())
     }

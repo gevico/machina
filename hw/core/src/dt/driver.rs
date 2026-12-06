@@ -373,6 +373,12 @@ impl<'a> DtPostBuildCtx<'a> {
     pub fn address_space(&mut self) -> &mut AddressSpace {
         self.address_space
     }
+
+    /// Returns the system bus and the address space together, for
+    /// calls that need both mutably at once.
+    pub fn bus_and_space(&mut self) -> (&mut SysBus, &mut AddressSpace) {
+        (self.sysbus, self.address_space)
+    }
 }
 
 /// A device type that can be instantiated from a device tree node.
@@ -392,7 +398,7 @@ pub trait DtDevice: Send + Sync + std::any::Any {
     }
 
     /// Finalize the device once the whole machine is built.
-    fn post_build(&self, _ctx: &DtPostBuildCtx<'_>) -> Result<(), DtError> {
+    fn post_build(&self, _ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         Ok(())
     }
 

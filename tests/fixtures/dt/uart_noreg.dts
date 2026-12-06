@@ -1,0 +1,16 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+
+        serial@2000 {
+            compatible = "ns16550a";
+        };
+    };
+};

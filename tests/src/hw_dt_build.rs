@@ -129,7 +129,7 @@ impl DtDevice for Dev {
         Ok(())
     }
 
-    fn post_build(&self, ctx: &DtPostBuildCtx<'_>) -> Result<(), DtError> {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         self.log
             .lock()
             .unwrap()
