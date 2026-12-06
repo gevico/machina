@@ -120,6 +120,17 @@ fn emit_sp_adjust(buf: &mut CodeBuffer, sub: bool, amount: usize) {
     }
 }
 
+/// Access width for a spill load/store of IR type `ty`: the full
+/// register for `I64`, otherwise the 32-bit word (matching the
+/// x86-64 backend's `rexw = ty == Type::I64` convention).
+fn ld_st_size(ty: Type) -> emitter::MemSize {
+    if ty == Type::I64 {
+        emitter::MemSize::X
+    } else {
+        emitter::MemSize::W
+    }
+}
+
 /// Load `[base, #offset]` into `dst`, using the scaled-immediate
 /// encoding when it fits and otherwise materialising `offset`
 /// into TMP0 and falling back to register-offset addressing.
@@ -137,6 +148,24 @@ fn emit_load_offset(
     }
     emitter::mov_imm(buf, true, regs::TMP0, offset as u64);
     emitter::ldr_reg(buf, size, dst, base, regs::TMP0, false);
+}
+
+/// Store `src` into `[base, #offset]`, same fallback as
+/// [`emit_load_offset`].
+fn emit_store_offset(
+    buf: &mut CodeBuffer,
+    size: emitter::MemSize,
+    src: u8,
+    base: u8,
+    offset: i64,
+) {
+    if let Ok(off) = u32::try_from(offset) {
+        if emitter::str_(buf, size, src, base, off) {
+            return;
+        }
+    }
+    emitter::mov_imm(buf, true, regs::TMP0, offset as u64);
+    emitter::str_reg(buf, size, src, base, regs::TMP0, false);
 }
 
 /// AArch64 backend code generator.
@@ -240,36 +269,32 @@ impl HostCodeGen for Aarch64CodeGen {
         emitter::mov_reg(buf, ty == Type::I64, dst, src);
     }
 
-    fn tcg_out_movi(
-        &self,
-        _buf: &mut CodeBuffer,
-        _ty: Type,
-        _dst: u8,
-        _val: u64,
-    ) {
-        unimplemented!("aarch64 tcg_out_movi: not implemented yet")
+    fn tcg_out_movi(&self, buf: &mut CodeBuffer, ty: Type, dst: u8, val: u64) {
+        emitter::mov_imm(buf, ty == Type::I64, dst, val);
     }
 
     fn tcg_out_ld(
         &self,
-        _buf: &mut CodeBuffer,
-        _ty: Type,
-        _dst: u8,
-        _base: u8,
-        _offset: i64,
+        buf: &mut CodeBuffer,
+        ty: Type,
+        dst: u8,
+        base: u8,
+        offset: i64,
     ) {
-        unimplemented!("aarch64 tcg_out_ld: not implemented yet")
+        let size = ld_st_size(ty);
+        emit_load_offset(buf, size, dst, base, offset);
     }
 
     fn tcg_out_st(
         &self,
-        _buf: &mut CodeBuffer,
-        _ty: Type,
-        _src: u8,
-        _base: u8,
-        _offset: i64,
+        buf: &mut CodeBuffer,
+        ty: Type,
+        src: u8,
+        base: u8,
+        offset: i64,
     ) {
-        unimplemented!("aarch64 tcg_out_st: not implemented yet")
+        let size = ld_st_size(ty);
+        emit_store_offset(buf, size, src, base, offset);
     }
 
     fn tcg_out_op(
