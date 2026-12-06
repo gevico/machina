@@ -46,6 +46,7 @@ members = [
     "tools/difftest",
     "softfloat",
     "dt",
+    "platform",
 ]
 resolver = "2"
 
@@ -85,6 +86,7 @@ machina-hw-misc     = { version = "0.1.2", path = "hw/misc" }
 machina-hw-gpio     = { version = "0.1.2", path = "hw/gpio" }
 machina-hw-rtc      = { version = "0.1.2", path = "hw/rtc" }
 machina-dt          = { version = "0.1.2", path = "dt" }
+machina-platform    = { version = "0.1.2", path = "platform" }
 machina-oracle      = { version = "0.1.2", path = "tools/oracle" }
 machina-tests       = { version = "0.1.2", path = "tests" }
 machina-mtest       = { version = "0.1.2", path = "tests/mtest" }
@@ -103,6 +105,8 @@ sha2        = "0.10"
 proc-macro2 = "1"
 quote       = "1"
 syn         = "2"
+serde       = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
 
 [package]
 name = "machina-emu"

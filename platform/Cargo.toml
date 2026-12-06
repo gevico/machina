@@ -1,0 +1,16 @@
+[package]
+name = "machina-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Board and SoC catalog for Machina"
+
+[dependencies]
+machina-dt = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+
+[lints]
+workspace = true
