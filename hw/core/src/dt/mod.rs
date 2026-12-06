@@ -14,7 +14,7 @@ mod registry;
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
 pub use driver::{
     DtConnectCtx, DtDevice, DtDriver, DtInstance, DtPostBuildCtx, DtProbeCtx,
-    IrqDomain,
+    IrqDomain, IrqDomainMap,
 };
 pub use error::DtError;
 pub use registry::{validate, DriverRegistry};

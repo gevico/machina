@@ -1,19 +1,245 @@
 //! Driver and device traits of the devicetree driver framework.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use machina_core::mobject::MObjectInfo;
 use machina_dt::{DeviceTree, NodeId};
 
 use super::{DtBinding, DtError};
+use crate::bus::SysBus;
 use crate::irq::IrqLine;
 
+/// Interrupt domains keyed by the controller node they serve.
+pub type IrqDomainMap = HashMap<NodeId, Arc<dyn IrqDomain>>;
+
 /// Context handed to a driver during the probe phase.
+///
+/// Wraps the probed node with the system bus and the interrupt domain
+/// registry so a driver can read its properties, claim MMIO windows
+/// and register interrupt domains while building the device.
 pub struct DtProbeCtx<'a> {
     /// Device tree being instantiated from.
     pub tree: &'a DeviceTree,
     /// Node currently being probed.
     pub node: NodeId,
+    /// System bus the probed device is realized onto.
+    sysbus: &'a mut SysBus,
+    /// Interrupt domains registered so far, keyed by controller node.
+    irq_domains: &'a mut IrqDomainMap,
+}
+
+impl<'a> DtProbeCtx<'a> {
+    /// Creates a probe context for `node`.
+    pub fn new(
+        tree: &'a DeviceTree,
+        node: NodeId,
+        sysbus: &'a mut SysBus,
+        irq_domains: &'a mut IrqDomainMap,
+    ) -> Self {
+        Self {
+            tree,
+            node,
+            sysbus,
+            irq_domains,
+        }
+    }
+
+    /// Returns the full device tree path of the probed node.
+    #[must_use]
+    pub fn path(&self) -> String {
+        node_path(self.tree, self.node)
+    }
+
+    /// Returns a `u32` property of the probed node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::MissingProperty`] when the property is
+    /// absent and [`DtError::InvalidProperty`] when its value does not
+    /// form exactly one cell.
+    pub fn u32(&self, prop: &'static str) -> Result<u32, DtError> {
+        self.tree
+            .get_u32(self.node, prop)
+            .map_err(|err| self.map_tree_error(err, prop))
+    }
+
+    /// Returns a `u32` property, falling back to `default` when
+    /// absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] when the property is
+    /// present but malformed.
+    pub fn u32_or(
+        &self,
+        prop: &'static str,
+        default: u32,
+    ) -> Result<u32, DtError> {
+        match self.u32(prop) {
+            Err(DtError::MissingProperty { .. }) => Ok(default),
+            other => other,
+        }
+    }
+
+    /// Returns a `u64` property, falling back to `default` when
+    /// absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::InvalidProperty`] when the property is
+    /// present but malformed.
+    pub fn u64_or(
+        &self,
+        prop: &'static str,
+        default: u64,
+    ) -> Result<u64, DtError> {
+        match self.tree.get_u64(self.node, prop) {
+            Ok(value) => Ok(value),
+            Err(machina_dt::DtError::PropertyNotFound { .. }) => Ok(default),
+            Err(err) => Err(self.map_tree_error(err, prop)),
+        }
+    }
+
+    /// Returns a string property of the probed node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::MissingProperty`] when the property is
+    /// absent and [`DtError::InvalidProperty`] when it is not valid
+    /// UTF-8.
+    pub fn str(&self, prop: &'static str) -> Result<&str, DtError> {
+        self.tree
+            .get_str(self.node, prop)
+            .map_err(|err| self.map_tree_error(err, prop))
+    }
+
+    /// Returns `true` when a boolean property is present and non-zero.
+    #[must_use]
+    pub fn bool(&self, prop: &'static str) -> bool {
+        self.tree.get_bool(self.node, prop)
+    }
+
+    /// Returns a property as a list of big-endian `u32` cells.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::MissingProperty`] when the property is
+    /// absent and [`DtError::InvalidProperty`] when its length is not
+    /// a multiple of four.
+    pub fn u32_list(&self, prop: &'static str) -> Result<Vec<u32>, DtError> {
+        self.tree
+            .get_u32_list(self.node, prop)
+            .map_err(|err| self.map_tree_error(err, prop))
+    }
+
+    /// Returns the `index`-th `reg` window as a root address and its
+    /// size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Wraps tree errors in [`DtError::Tree`] and returns
+    /// [`DtError::InvalidProperty`] for `reg` when `index` is out of
+    /// range.
+    pub fn mmio(&self, index: usize) -> Result<(u64, u64), DtError> {
+        let ranges = self.tree.mmio_ranges(self.node).map_err(DtError::Tree)?;
+        ranges
+            .get(index)
+            .map(|entry| (entry.addr, entry.size))
+            .ok_or_else(|| DtError::InvalidProperty {
+                node: self.path(),
+                prop: String::from("reg"),
+                reason: format!(
+                    "index {index} is out of range for {} reg entries",
+                    ranges.len()
+                ),
+            })
+    }
+
+    /// Returns the number of root-translated `reg` windows, or zero
+    /// when the node has no usable `reg` property.
+    #[must_use]
+    pub fn mmio_count(&self) -> usize {
+        self.tree
+            .mmio_ranges(self.node)
+            .map_or(0, |ranges| ranges.len())
+    }
+
+    /// Returns the system bus the probed device is realized onto.
+    pub fn sysbus(&mut self) -> &mut SysBus {
+        self.sysbus
+    }
+
+    /// Registers `domain` as the interrupt domain of the probed node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::Device`] when a domain is already registered
+    /// for the node.
+    pub fn register_irq_domain(
+        &mut self,
+        domain: Arc<dyn IrqDomain>,
+    ) -> Result<(), DtError> {
+        self.register_irq_domain_for(self.node, domain)
+    }
+
+    /// Registers `domain` as the interrupt domain of `node`, for
+    /// drivers that serve child controller nodes such as per-CPU
+    /// interrupt controllers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::Device`] when a domain is already registered
+    /// for the node.
+    pub fn register_irq_domain_for(
+        &mut self,
+        node: NodeId,
+        domain: Arc<dyn IrqDomain>,
+    ) -> Result<(), DtError> {
+        if self.irq_domains.contains_key(&node) {
+            return Err(DtError::Device {
+                node: node_path(self.tree, node),
+                reason: String::from(
+                    "interrupt domain already registered for this node",
+                ),
+            });
+        }
+        self.irq_domains.insert(node, domain);
+        Ok(())
+    }
+
+    /// Maps a [`machina_dt`] error onto the framework error type,
+    /// reporting absent properties as [`DtError::MissingProperty`].
+    fn map_tree_error(
+        &self,
+        err: machina_dt::DtError,
+        prop: &'static str,
+    ) -> DtError {
+        match err {
+            machina_dt::DtError::PropertyNotFound { .. } => {
+                DtError::MissingProperty {
+                    node: self.path(),
+                    prop,
+                }
+            }
+            machina_dt::DtError::InvalidValue { node, name, reason } => {
+                DtError::InvalidProperty {
+                    node,
+                    prop: name,
+                    reason,
+                }
+            }
+            other => DtError::Tree(other),
+        }
+    }
+}
+
+/// Returns the device tree path of `node`, or a placeholder for an
+/// out-of-range identifier.
+fn node_path(tree: &DeviceTree, node: NodeId) -> String {
+    tree.path(node)
+        .map(str::to_string)
+        .unwrap_or_else(|_| format!("<invalid NodeId({})>", node.index()))
 }
 
 /// Context handed to a device during the connect phase.
