@@ -21,10 +21,6 @@ use machina_platform::{
 const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
 const MEMMAP: &str = include_str!("../fixtures/boards/riscv64-ref_memmap.txt");
 const IRQ: &str = include_str!("../fixtures/boards/riscv64-ref_irq.txt");
-const SECOND_HART: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/fixtures/platform/machine/second-hart.overlay"
-);
 
 const RAM_BASE: u64 = 0x8000_0000;
 const UART_BASE: u64 = 0x1000_0000;
@@ -104,9 +100,19 @@ fn open_root() -> HwRoot {
     HwRoot::open(PLATFORM).expect("open catalog")
 }
 
+/// The `-smp harts` fixup. The board describes eight harts and `-smp`
+/// picks how many stay enabled; the command line defaults to one.
+fn smp_fixups(harts: u32) -> CliFixups {
+    CliFixups {
+        smp: Some(harts),
+        ..CliFixups::default()
+    }
+}
+
 fn options(kernel: &Path) -> MachineOptions {
     MachineOptions {
         kernel: Some(kernel.to_path_buf()),
+        fixups: smp_fixups(1),
         ..MachineOptions::default()
     }
 }
@@ -123,14 +129,10 @@ fn default_machine(dir: &Path) -> Machine {
     build_with(&options(&kernel)).expect("build machine")
 }
 
-/// The options of a two-hart machine: the overlay adds the second hart.
+/// The options of a two-hart machine: `-smp 2` on the stock board.
 fn smp2_options(kernel: &Path) -> MachineOptions {
     MachineOptions {
-        overlays: vec![PathBuf::from(SECOND_HART)],
-        fixups: CliFixups {
-            smp: Some(2),
-            ..CliFixups::default()
-        },
+        fixups: smp_fixups(2),
         ..options(kernel)
     }
 }
@@ -416,22 +418,33 @@ fn smp_two_wires_the_clint_software_interrupt_of_each_hart() {
 }
 
 #[test]
-fn smp_two_without_a_second_hart_is_an_error_naming_both_numbers() {
+fn smp_above_the_eight_harts_of_the_board_is_an_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let kernel = write_elf(dir.path(), RAM_BASE);
     let mut opts = options(&kernel);
-    opts.fixups.smp = Some(2);
+    opts.fixups.smp = Some(9);
     let err = build_with(&opts).unwrap_err();
     assert!(
         matches!(
             err,
             PlatformError::SmpTooLarge {
-                requested: 2,
-                available: 1
+                requested: 9,
+                available: 8
             }
         ),
         "{err}"
     );
+}
+
+#[test]
+fn smp_eight_creates_and_enables_every_hart_of_the_board() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = write_elf(dir.path(), RAM_BASE);
+    let mut opts = options(&kernel);
+    opts.fixups.smp = Some(8);
+    let machine = build_with(&opts).expect("build machine");
+    assert_eq!(machine.cpus().len(), 8);
+    assert_eq!(harts(&machine), 8);
 }
 
 #[test]
@@ -473,8 +486,11 @@ fn a_machine_without_a_kernel_reports_the_missing_kernel() {
 fn dump_dts_prints_the_board_without_starting_it() {
     let root = open_root();
     let target = root.resolve_target("riscv64-ref").expect("target");
-    let text =
-        dump_dts(&root, &target, &MachineOptions::default()).expect("dump dts");
+    let one_hart = MachineOptions {
+        fixups: smp_fixups(1),
+        ..MachineOptions::default()
+    };
+    let text = dump_dts(&root, &target, &one_hart).expect("dump dts");
     assert!(text.contains("machina,riscv64-ref"), "{text}");
     assert!(text.contains("ns16550a"), "{text}");
     assert!(text.contains("memory@80000000"), "{text}");
@@ -490,10 +506,11 @@ fn dump_dts_applies_the_fixups() {
     let target = root.resolve_target("riscv64-ref").expect("target");
     let dir = tempfile::tempdir().expect("tempdir");
     let kernel = write_elf(dir.path(), RAM_BASE);
-    let plain = dump_dts(&root, &target, &MachineOptions::default())
-        .expect("plain dts");
+    let plain = dump_dts(&root, &target, &options(&kernel)).expect("plain dts");
     let two =
         dump_dts(&root, &target, &smp2_options(&kernel)).expect("smp2 dts");
-    assert!(!plain.contains("cpu@1"), "{plain}");
-    assert!(two.contains("cpu@1"), "{two}");
+    // Every hart stays in the dump; -smp disables the ones past N.
+    let disabled = |text: &str| text.matches("status = \"disabled\"").count();
+    assert_eq!(disabled(&plain), 7, "{plain}");
+    assert_eq!(disabled(&two), 6, "{two}");
 }
