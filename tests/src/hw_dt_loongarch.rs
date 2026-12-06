@@ -474,24 +474,154 @@ fn ipi_to_core_one_raises_core_one_only() {
     assert_eq!(pending_cores(&cores), [3]);
 }
 
-#[test]
-fn ipi_has_no_mailbox_for_a_core_that_smp_disabled() {
-    let mut tree = board_tree();
-    for id in [2, 3] {
+/// Marks the CPUs `ids` of the board tree as disabled, as `-smp` does.
+fn disable_cores(tree: &mut DeviceTree, ids: &[u32]) {
+    for id in ids {
         let node = tree.node_by_path(&format!("/cpus/cpu@{id}")).unwrap();
         tree.set_prop(node, "status", PropValue::Str(String::from("disabled")))
             .expect("disable cpu");
     }
+}
+
+/// Returns the enabled CPUs of the board among `ids`, each ready to
+/// take hardware interrupt 1, in the order of `ids`.
+fn enabled_cores(
+    build: &DtBuild<'_>,
+    tree: &DeviceTree,
+    ids: &[u32],
+) -> Vec<Arc<Mutex<LoongArchCpu>>> {
+    ids.iter()
+        .map(|id| {
+            let path = format!("/cpus/cpu@{id}");
+            let cpu: Arc<LoongArchCpuDt> = device_at(build, tree, &path);
+            enable_hwi1(&cpu.cpu());
+            cpu.cpu()
+        })
+        .collect()
+}
+
+#[test]
+fn ipi_keeps_the_mailbox_of_a_core_that_smp_disabled() {
+    let mut tree = board_tree();
+    disable_cores(&mut tree, &[2, 3]);
     let (build, _sysbus, space) = assemble(&tree);
     let cores = cpus(&build, &tree, 2);
     let ipi: Arc<LoongArchIpiDt> = device_at(&build, &tree, IPI);
     assert_eq!(ipi.cpu_ids(), [0, 1]);
+    // The mailbox of core 3 keeps its place behind an empty sink.
+    assert_eq!(ipi.mailbox_count(), 4);
     enable_ipi(&cores, &ipi);
+    ipi.ipi().mmio_write(3, IPI_CORE_EN, !0);
 
-    // Core 3 is gone, so its IPI has nowhere to go, and core 1 is intact.
+    // Core 3 is disabled, so its IPI reaches nothing, and core 1 is
+    // intact.
     space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (3 << 16) | 3);
     assert!(pending_cores(&cores).is_empty());
     space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (1 << 16) | 3);
+    assert_eq!(pending_cores(&cores), [1]);
+}
+
+#[test]
+fn ipi_to_a_disabled_middle_core_reaches_nothing() {
+    let mut tree = board_tree();
+    disable_cores(&mut tree, &[1]);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = enabled_cores(&build, &tree, &[0, 2, 3]);
+    let ipi: Arc<LoongArchIpiDt> = device_at(&build, &tree, IPI);
+    assert_eq!(ipi.cpu_ids(), [0, 2, 3]);
+    assert_eq!(ipi.mailbox_count(), 4);
+    for (cpu, id) in cores.iter().zip([0u32, 2, 3]) {
+        cpu.lock().unwrap().csr_write(CSR_ECFG, ECFG_IPI);
+        ipi.ipi().mmio_write(id, IPI_CORE_EN, !0);
+    }
+    ipi.ipi().mmio_write(1, IPI_CORE_EN, !0);
+
+    space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (1 << 16) | 3);
+    assert!(pending_cores(&cores).is_empty());
+    // The cores behind the disabled one keep their numbering.
+    space.write(GPA::new(IPI_BASE + IPI_SEND), 4, (2 << 16) | 3);
+    assert_eq!(pending_cores(&cores), [1]);
+}
+
+#[test]
+fn eiointc_vector_routed_to_a_disabled_core_reaches_nothing() {
+    let mut tree = board_tree();
+    disable_cores(&mut tree, &[1]);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = enabled_cores(&build, &tree, &[0, 2, 3]);
+    let eiointc: Arc<EiointcDt> = device_at(&build, &tree, EIOINTC);
+
+    route_vector(&space, 9, 1);
+    eiointc.eiointc().set_irq(9, true);
+    assert!(pending_cores(&cores).is_empty());
+    eiointc.eiointc().set_irq(9, false);
+
+    // Core 2 is still core 2, although core 1 is disabled.
+    route_vector(&space, 9, 2);
+    eiointc.eiointc().set_irq(9, true);
+    assert_eq!(pending_cores(&cores), [1]);
+}
+
+#[test]
+fn pch_pic_source_routed_to_a_disabled_core_reaches_nothing() {
+    let mut tree = board_tree();
+    disable_cores(&mut tree, &[1]);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = enabled_cores(&build, &tree, &[0, 2, 3]);
+
+    let pic = tree.node_by_path(PCH_PIC).expect("pic node");
+    let line = build.irq_domains()[&pic]
+        .map(&[6, LEVEL_HIGH])
+        .expect("map source 6");
+    space.write(GPA::new(PCH_PIC_BASE + PCH_HTMSI_VEC + 6), 1, 9);
+    space.write(GPA::new(PCH_PIC_BASE + PCH_INT_MASK), 8, 0);
+
+    route_vector(&space, 9, 1);
+    line.raise();
+    assert!(pending_cores(&cores).is_empty());
+    line.lower();
+
+    route_vector(&space, 9, 3);
+    line.raise();
+    assert_eq!(pending_cores(&cores), [2]);
+}
+
+#[test]
+fn pch_msi_vector_routed_to_a_disabled_core_reaches_nothing() {
+    let mut tree = board_tree();
+    disable_cores(&mut tree, &[1]);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = enabled_cores(&build, &tree, &[0, 2, 3]);
+    let msi: Arc<PchMsiDt> = device_at(&build, &tree, PCH_MSI);
+
+    route_vector(&space, 35, 1);
+    space.write(GPA::new(PCH_MSI_BASE), 4, 35);
+    assert!(pending_cores(&cores).is_empty());
+    msi.msi().reset_runtime();
+
+    route_vector(&space, 36, 2);
+    space.write(GPA::new(PCH_MSI_BASE), 4, 36);
+    assert_eq!(pending_cores(&cores), [1]);
+}
+
+#[test]
+fn disabling_the_last_core_keeps_every_output_in_place() {
+    let mut tree = board_tree();
+    disable_cores(&mut tree, &[3]);
+    let (build, _sysbus, space) = assemble(&tree);
+    let cores = enabled_cores(&build, &tree, &[0, 1, 2]);
+    let cpuic: Arc<LoongArchCpuIcDt> = device_at(&build, &tree, "/cpuic");
+    assert_eq!(cpuic.cpu_ids(), [0, 1, 2]);
+    assert_eq!(cpuic.core_count(), 4);
+    let eiointc: Arc<EiointcDt> = device_at(&build, &tree, EIOINTC);
+
+    route_vector(&space, 9, 3);
+    eiointc.eiointc().set_irq(9, true);
+    assert!(pending_cores(&cores).is_empty());
+    eiointc.eiointc().set_irq(9, false);
+
+    route_vector(&space, 9, 1);
+    eiointc.eiointc().set_irq(9, true);
     assert_eq!(pending_cores(&cores), [1]);
 }
 

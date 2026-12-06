@@ -97,6 +97,15 @@ impl IrqSink for SplitIrq {
     }
 }
 
+/// Returns a sink that discards every level change.
+///
+/// An output whose target is disabled takes this sink, so the output
+/// keeps its position and numbering while nothing receives it.
+#[must_use]
+pub fn empty_sink() -> Arc<dyn IrqSink> {
+    Arc::new(SplitIrq::new(Vec::new()))
+}
+
 /// Lock-free interrupt output. Can be called from any
 /// thread with `&self`. Uses the underlying `IrqSink`
 /// which operates atomically (e.g. AtomicU64 for CPU

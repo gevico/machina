@@ -7,7 +7,7 @@ use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtProbeCtx, DtPropKind,
     DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
+use machina_hw_core::irq::{empty_sink, InterruptSource, IrqLine, IrqSink};
 use machina_hw_intc::eiointc::Eiointc;
 
 use crate::dt_intc;
@@ -143,15 +143,27 @@ struct LoongArchCpuIcDriver;
 /// because the target core of an external interrupt is chosen at run
 /// time by the EIOINTC, not by the tree.
 pub struct LoongArchCpuIcDt {
-    /// Enabled CPUs by core id, in ascending order.
-    cpus: CpuList,
+    /// Core slots by core id, in ascending order. A disabled core
+    /// keeps its slot, so its outputs stay in place.
+    slots: CpuSlots,
 }
 
 impl LoongArchCpuIcDt {
-    /// Returns the core ids of the CPUs the controller serves.
+    /// Returns the core ids of the enabled CPUs the controller serves.
     #[must_use]
     pub fn cpu_ids(&self) -> Vec<u32> {
-        self.cpus.iter().map(|(id, _)| *id).collect()
+        self.slots
+            .iter()
+            .filter(|(_, cpu)| cpu.is_some())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Returns the number of core slots, up to the last listed core
+    /// whether it is enabled or not.
+    #[must_use]
+    pub fn core_count(&self) -> u32 {
+        core_count(&self.slots)
     }
 
     /// Connects hardware interrupt pin `hwi` of every CPU to the
@@ -167,17 +179,20 @@ impl LoongArchCpuIcDt {
 
     /// Connects hardware interrupt pin `hwi` of every CPU to the
     /// outputs of `eiointc`, which then picks the target core from
-    /// its coremap.
+    /// its coremap. The output of a disabled core takes an empty sink.
     pub fn connect_eiointc(&self, eiointc: &Arc<Eiointc>, hwi: u8) {
-        for (cpu_id, cpu) in &self.cpus {
+        for (cpu_id, cpu) in &self.slots {
+            let sink = match cpu {
+                Some(cpu) => {
+                    Arc::new(LoongArchCpuHwiSink::new(Arc::clone(cpu)))
+                        as Arc<dyn IrqSink>
+                }
+                None => empty_sink(),
+            };
             eiointc.connect_hwi_output(
                 *cpu_id,
                 hwi,
-                InterruptSource::new(
-                    Arc::new(LoongArchCpuHwiSink::new(Arc::clone(cpu)))
-                        as Arc<dyn IrqSink>,
-                    u32::from(hwi),
-                ),
+                InterruptSource::new(sink, u32::from(hwi)),
             );
         }
     }
@@ -185,41 +200,58 @@ impl LoongArchCpuIcDt {
 
 impl DtDevice for LoongArchCpuIcDt {}
 
-/// Returns the enabled CPUs the phandle list `prop` of the probed node
-/// names, by ascending core id.
+/// Core slots by core id; a disabled core has a slot without a CPU.
+pub(crate) type CpuSlots = Vec<(u32, Option<Arc<Mutex<LoongArchCpu>>>)>;
+
+/// Returns the CPUs the phandle list `prop` of the probed node names,
+/// by ascending core id.
 ///
-/// `-smp` disables the CPUs it does not run; they have no device and
-/// are left out.
+/// `-smp` disables the CPUs it does not run. They have no device, so
+/// their slot holds no CPU, but the core id still takes its position.
 ///
 /// # Errors
 ///
 /// Returns the error of the lookup of a CPU, and
 /// [`DtError::InvalidProperty`] when the list names a core twice.
-pub(crate) fn enabled_cpus(
+pub(crate) fn listed_cpus(
     ctx: &DtProbeCtx<'_>,
     prop: &'static str,
-) -> Result<CpuList, DtError> {
-    let mut cpus = CpuList::new();
+) -> Result<CpuSlots, DtError> {
+    let mut slots = CpuSlots::new();
     for node in ctx.phandle_nodes(prop)? {
-        if !ctx.tree.is_enabled(node) {
-            continue;
-        }
-        let cpu = ctx.device_as::<LoongArchCpuDt>(node)?;
-        if cpus.iter().any(|(id, _)| *id == cpu.cpu_id()) {
+        let (id, cpu) = if ctx.tree.is_enabled(node) {
+            let cpu = ctx.device_as::<LoongArchCpuDt>(node)?;
+            (cpu.cpu_id(), Some(cpu.cpu()))
+        } else {
+            (ctx.tree.get_u32(node, "reg")?, None)
+        };
+        if slots.iter().any(|(other, _)| *other == id) {
             return Err(DtError::InvalidProperty {
                 node: ctx.path(),
                 prop: String::from(prop),
                 reason: format!(
-                    "{} lists core {} twice",
-                    ctx.tree.path(node)?,
-                    cpu.cpu_id()
+                    "{} lists core {id} twice",
+                    ctx.tree.path(node)?
                 ),
             });
         }
-        cpus.push((cpu.cpu_id(), cpu.cpu()));
+        slots.push((id, cpu));
     }
-    cpus.sort_by_key(|(id, _)| *id);
-    Ok(cpus)
+    slots.sort_by_key(|(id, _)| *id);
+    Ok(slots)
+}
+
+/// Returns the enabled CPUs of `slots`, by ascending core id.
+pub(crate) fn enabled_of(slots: &CpuSlots) -> CpuList {
+    slots
+        .iter()
+        .filter_map(|(id, cpu)| cpu.as_ref().map(|cpu| (*id, Arc::clone(cpu))))
+        .collect()
+}
+
+/// Returns the number of core slots up to the last listed core.
+pub(crate) fn core_count(slots: &CpuSlots) -> u32 {
+    slots.last().map_or(1, |(id, _)| id + 1)
 }
 
 /// Maps the single interrupt cell to a hardware interrupt pin of the
@@ -272,8 +304,8 @@ impl DtDriver for LoongArchCpuIcDriver {
             });
         }
 
-        let cpus = enabled_cpus(ctx, "cpus")?;
-        let Some((_, boot_cpu)) = cpus.first() else {
+        let slots = listed_cpus(ctx, "cpus")?;
+        let Some((_, boot_cpu)) = enabled_of(&slots).into_iter().next() else {
             return Err(DtError::InvalidProperty {
                 node: ctx.path(),
                 prop: String::from("cpus"),
@@ -283,11 +315,11 @@ impl DtDriver for LoongArchCpuIcDriver {
 
         ctx.register_irq_domain(Arc::new(CpuIcDomain {
             path: ctx.path(),
-            boot_cpu: Arc::clone(boot_cpu),
+            boot_cpu,
         }))?;
         Ok(DtInstance {
             node: ctx.node,
-            device: Arc::new(LoongArchCpuIcDt { cpus }),
+            device: Arc::new(LoongArchCpuIcDt { slots }),
         })
     }
 }

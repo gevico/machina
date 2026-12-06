@@ -15,14 +15,16 @@ use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
+use machina_hw_core::irq::{empty_sink, InterruptSource, IrqLine, IrqSink};
 use machina_hw_intc::eiointc::{self, Eiointc, EiointcIrqSink, EiointcMmio};
 use machina_hw_intc::ipi::{self, LoongArchIpi, LoongArchIpiMmio};
 use machina_hw_intc::pch_msi::{self, PchMsi, PchMsiMmio};
 use machina_hw_intc::pch_pic::{self, PchPic, PchPicIrqSink, PchPicMmio};
 use machina_memory::region::{MemoryRegion, MmioOps};
 
-use crate::dt::{enabled_cpus, CpuList, LoongArchCpuIcDt};
+use crate::dt::{
+    core_count, enabled_of, listed_cpus, CpuSlots, LoongArchCpuIcDt,
+};
 use crate::virt_machine::{
     LoongArchCpuIpiSink, LOONGARCH_PCH_MSI_IRQ_BASE, LOONGARCH_PCH_MSI_IRQ_NUM,
 };
@@ -296,8 +298,9 @@ impl DtDriver for EiointcDriver {
         }
         let cpuic =
             ctx.device_as::<LoongArchCpuIcDt>(interrupt_parent(ctx)?)?;
-        // The cores are numbered from zero up to the last one served.
-        let cores = cpuic.cpu_ids().last().map_or(1, |id| id + 1);
+        // The cores are numbered from zero up to the last one listed,
+        // a disabled core included.
+        let cores = cpuic.core_count();
         let (base, size) = ctx.mmio_min(0, eiointc::MMIO_SIZE)?;
 
         let device = Arc::new(Eiointc::new_named(&name, cores));
@@ -620,7 +623,7 @@ pub(crate) struct IpiDriver;
 /// The IPI block of a devicetree machine.
 pub struct LoongArchIpiDt {
     ipi: Arc<LoongArchIpi>,
-    cpus: CpuList,
+    slots: CpuSlots,
 }
 
 impl LoongArchIpiDt {
@@ -630,10 +633,22 @@ impl LoongArchIpiDt {
         Arc::clone(&self.ipi)
     }
 
-    /// Returns the core ids that have a mailbox.
+    /// Returns the core ids of the enabled cores, whose mailbox raises
+    /// the IPI pin of a CPU.
     #[must_use]
     pub fn cpu_ids(&self) -> Vec<u32> {
-        self.cpus.iter().map(|(id, _)| *id).collect()
+        self.slots
+            .iter()
+            .filter(|(_, cpu)| cpu.is_some())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Returns the number of mailboxes, one per core slot up to the
+    /// last listed core.
+    #[must_use]
+    pub fn mailbox_count(&self) -> u32 {
+        core_count(&self.slots)
     }
 }
 
@@ -644,17 +659,18 @@ impl DtDriver for IpiDriver {
 
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let cpus = enabled_cpus(ctx, "cpus")?;
-        let Some((last, _)) = cpus.last() else {
+        let slots = listed_cpus(ctx, "cpus")?;
+        let cpus = enabled_of(&slots);
+        if cpus.is_empty() {
             return Err(invalid(
                 &ctx.path(),
                 "cpus",
                 String::from("no enabled CPU"),
             ));
-        };
-        // One mailbox per core id up to the last one, which keeps the
-        // mailbox index equal to the core id.
-        let mailboxes = last + 1;
+        }
+        // One mailbox per core id up to the last one listed, which
+        // keeps the mailbox index equal to the core id.
+        let mailboxes = core_count(&slots);
         let (base, size) = ctx.mmio_min(0, ipi::MMIO_SIZE)?;
 
         // The window is the register block as the boot core sees it, as
@@ -670,23 +686,24 @@ impl DtDriver for IpiDriver {
         );
         Ok(DtInstance {
             node: ctx.node,
-            device: Arc::new(LoongArchIpiDt { ipi: device, cpus }),
+            device: Arc::new(LoongArchIpiDt { ipi: device, slots }),
         })
     }
 }
 
 impl DtDevice for LoongArchIpiDt {
     fn connect(&self, _ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
-        for (cpu_id, cpu) in &self.cpus {
-            self.ipi.connect_output(
-                *cpu_id,
-                InterruptSource::new(
-                    Arc::new(LoongArchCpuIpiSink {
-                        cpu: Arc::clone(cpu),
-                    }) as Arc<dyn IrqSink>,
-                    0,
-                ),
-            );
+        // The mailbox of a disabled core keeps its place and drives an
+        // empty sink.
+        for (cpu_id, cpu) in &self.slots {
+            let sink = match cpu {
+                Some(cpu) => Arc::new(LoongArchCpuIpiSink {
+                    cpu: Arc::clone(cpu),
+                }) as Arc<dyn IrqSink>,
+                None => empty_sink(),
+            };
+            self.ipi
+                .connect_output(*cpu_id, InterruptSource::new(sink, 0));
         }
         Ok(())
     }

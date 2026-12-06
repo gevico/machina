@@ -8,7 +8,7 @@ use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
-use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink, SplitIrq};
+use machina_hw_core::irq::{empty_sink, InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
 use crate::aclint::{Aclint, AclintMmio, MTIME_OFFSET};
@@ -187,12 +187,6 @@ impl DtDriver for PlicDriver {
             device: Arc::new(PlicDt { plic }),
         })
     }
-}
-
-/// A sink that discards every level change, for an output whose
-/// target hart is disabled.
-fn empty_sink() -> Arc<dyn IrqSink> {
-    Arc::new(SplitIrq::new(Vec::new()))
 }
 
 /// Returns true when the hart controller `intc` sits under no disabled
