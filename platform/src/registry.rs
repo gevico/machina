@@ -16,8 +16,10 @@ const SOURCES: &[DriverSource] = &[
     machina_hw_misc::dt::dt_drivers,
     machina_hw_riscv::dt::dt_drivers,
     machina_hw_rtc::dt::dt_drivers,
+    machina_hw_sd::dt::dt_drivers,
     machina_hw_storage::dt::dt_drivers,
     machina_hw_virtio::dt::dt_drivers,
+    machina_hw_watchdog::dt::dt_drivers,
 ];
 
 /// A compatible string with the binding of the driver that claims it.

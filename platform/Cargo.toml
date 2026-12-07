@@ -17,8 +17,10 @@ machina-hw-intc = { workspace = true }
 machina-hw-misc = { workspace = true }
 machina-hw-riscv = { workspace = true }
 machina-hw-rtc = { workspace = true }
+machina-hw-sd = { workspace = true }
 machina-hw-storage = { workspace = true }
 machina-hw-virtio = { workspace = true }
+machina-hw-watchdog = { workspace = true }
 machina-memory = { workspace = true }
 dirs = { workspace = true }
 include_dir = { workspace = true }
