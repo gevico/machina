@@ -71,6 +71,8 @@ mod hw_dt_loongarch;
 #[cfg(test)]
 mod hw_dt_memory;
 #[cfg(test)]
+mod hw_dt_peripherals;
+#[cfg(test)]
 mod hw_dt_plan;
 #[cfg(test)]
 mod hw_dt_plic;
