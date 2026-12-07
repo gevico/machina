@@ -48,7 +48,7 @@ static BINDING: DtBinding = DtBinding {
 struct PFlashDriver;
 
 struct PFlashDt {
-    flash: Arc<PFlashCfi01<Arc<dyn BlockBackend>>>,
+    flashes: Vec<Arc<PFlashCfi01<Arc<dyn BlockBackend>>>>,
 }
 
 fn bus_error(path: String, err: impl std::fmt::Display) -> DtError {
@@ -74,75 +74,102 @@ impl DtDriver for PFlashDriver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
+        let count = ctx.mmio_count()?;
+        if count == 0 {
+            return Err(invalid(path, "reg", "no flash window is listed"));
+        }
         let bank_width = ctx.u32_or("bank-width", 4)?;
         let bank_width = u8::try_from(bank_width)
             .map_err(|_| invalid(path.clone(), "bank-width", "too large"))?;
 
-        let len = usize::try_from(size)
-            .ok()
-            .filter(|len| *len > 0 && *len <= MemBackend::MAX_SIZE)
-            .ok_or_else(|| invalid(path.clone(), "reg", "unsupported size"))?;
-        let (sector_len, num_blocks) = if size % SECTOR_LEN == 0 {
-            (SECTOR_LEN, size / SECTOR_LEN)
-        } else {
-            (size, 1)
-        };
-        let num_blocks = u32::try_from(num_blocks)
-            .map_err(|_| invalid(path.clone(), "reg", "too many blocks"))?;
+        let drive = ctx.drive()?;
+        if drive.is_some() && count > 1 {
+            return Err(invalid(
+                path,
+                "machina,drive",
+                "a single drive cannot back multiple flash banks",
+            ));
+        }
 
-        // Without a drive the flash starts in the erased state of NOR
-        // flash, where every bit reads as one.
-        let backend: Arc<dyn BlockBackend> = match ctx.drive()? {
-            Some(drive) if drive.size() != size => {
-                return Err(invalid(
-                    path,
-                    "machina,drive",
-                    format!(
-                        "drive is {} bytes, flash window is {size}",
-                        drive.size()
-                    ),
-                ));
-            }
-            Some(drive) => drive,
-            None => Arc::new(MemBackend::new(vec![0xff; len], false)),
-        };
-        let media = FlashMedia::new(
-            backend,
-            u32::try_from(sector_len).unwrap_or(u32::MAX),
-        )
-        .map_err(|e| bus_error(path.clone(), e))?;
-        let flash = Arc::new(
-            PFlashCfi01::new_named(
-                &name,
-                media,
-                PFlashCfi01Config {
-                    bank_width,
-                    device_width: bank_width.min(2),
-                    sector_len,
-                    num_blocks,
-                    ident0: 0x89,
-                    ident1: 0x18,
-                    ..PFlashCfi01Config::default()
-                },
+        let mut flashes = Vec::with_capacity(count);
+        let mut drive = drive;
+        for index in 0..count {
+            let (base, size) = ctx.mmio(index)?;
+            let len = usize::try_from(size)
+                .ok()
+                .filter(|len| *len > 0 && *len <= MemBackend::MAX_SIZE)
+                .ok_or_else(|| {
+                    invalid(path.clone(), "reg", "unsupported size")
+                })?;
+            let (sector_len, num_blocks) = if size % SECTOR_LEN == 0 {
+                (SECTOR_LEN, size / SECTOR_LEN)
+            } else {
+                (size, 1)
+            };
+            let num_blocks = u32::try_from(num_blocks)
+                .map_err(|_| invalid(path.clone(), "reg", "too many blocks"))?;
+
+            // Without a drive the flash starts in the erased state of NOR
+            // flash, where every bit reads as one.
+            let backend: Arc<dyn BlockBackend> = match drive.take() {
+                Some(drive) if drive.size() != size => {
+                    return Err(invalid(
+                        path,
+                        "machina,drive",
+                        format!(
+                            "drive is {} bytes, flash window is {size}",
+                            drive.size()
+                        ),
+                    ));
+                }
+                Some(drive) => drive,
+                None => Arc::new(MemBackend::new(vec![0xff; len], false)),
+            };
+            let bank_name = if count == 1 {
+                name.clone()
+            } else {
+                format!("{name}.{index}")
+            };
+            let media = FlashMedia::new(
+                backend,
+                u32::try_from(sector_len).unwrap_or(u32::MAX),
             )
-            .map_err(|e| invalid(path.clone(), "bank-width", e.to_string()))?,
-        );
-        flash
-            .attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
-        let region = MemoryRegion::io(
-            &name,
-            size,
-            Arc::new(PFlashCfi01Mmio(Arc::clone(&flash))),
-        );
-        flash
-            .register_mmio(region, GPA::new(base))
-            .map_err(|e| bus_error(path, e))?;
+            let flash = Arc::new(
+                PFlashCfi01::new_named(
+                    &bank_name,
+                    media,
+                    PFlashCfi01Config {
+                        bank_width,
+                        device_width: bank_width.min(2),
+                        sector_len,
+                        num_blocks,
+                        ident0: 0x89,
+                        ident1: 0x18,
+                        ..PFlashCfi01Config::default()
+                    },
+                )
+                .map_err(|e| {
+                    invalid(path.clone(), "bank-width", e.to_string())
+                })?,
+            );
+            flash
+                .attach_to_bus(ctx.sysbus())
+                .map_err(|e| bus_error(path.clone(), e))?;
+            let region = MemoryRegion::io(
+                &bank_name,
+                size,
+                Arc::new(PFlashCfi01Mmio(Arc::clone(&flash))),
+            );
+            flash
+                .register_mmio(region, GPA::new(base))
+                .map_err(|e| bus_error(path.clone(), e))?;
+            flashes.push(flash);
+        }
 
         Ok(DtInstance {
             node: ctx.node,
-            device: Arc::new(PFlashDt { flash }),
+            device: Arc::new(PFlashDt { flashes }),
         })
     }
 }
@@ -151,13 +178,18 @@ impl DtDevice for PFlashDt {
     fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         let path = ctx.path();
         let (sysbus, space) = ctx.bus_and_space();
-        self.flash
-            .realize_onto(sysbus, space)
-            .map_err(|e| bus_error(path, e))
+        for flash in &self.flashes {
+            flash
+                .realize_onto(sysbus, space)
+                .map_err(|e| bus_error(path.clone(), e))?;
+        }
+        Ok(())
     }
 
     fn reset(&self) {
-        self.flash.reset_runtime();
+        for flash in &self.flashes {
+            flash.reset_runtime();
+        }
     }
 }
 
