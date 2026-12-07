@@ -1,12 +1,7 @@
 //! AArch64 host code generator.
 //!
-//! This module currently provides the register sets, the frame
-//! and env-register setup, and the `HostCodeGen` trait skeleton.
-//! Opcode translation (`tcg_out_op`) and the prologue/epilogue
-//! and goto_tb sequences from `.plan/PLAN.md` land in later
-//! tasks; the methods they own panic with a clear message so the
-//! type still compiles and the pieces delivered here can be
-//! tested on their own.
+//! Provides the register sets, frame and env-register setup,
+//! and `HostCodeGen` implementation for AArch64 hosts.
 
 use crate::aarch64::constraints::{
     self, ALLOCATABLE_REGS, CALLER_SAVED, CALL_ARG_REGS_NUM, RESERVED_REGS,
@@ -17,7 +12,44 @@ use crate::aarch64::regs;
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
 use crate::ir::{Context, LabelUse, Op, Opcode, RegSet, Type};
+use crate::softmmu::SoftMmuConfig;
 use crate::HostCodeGen;
+
+/// Maximum code buffer size addressable by a single `B imm26`
+/// (+/-128 MiB reach).
+const MAX_CODE_BUFFER_SIZE: usize = 128 * 1024 * 1024;
+
+/// Pair returned by the 128-bit division helpers.
+///
+/// Under AAPCS64 and the Apple ARM64 ABI, a 16-byte C struct of
+/// two `u64` fields is returned directly in `(X0, X1)`.
+#[repr(C)]
+struct DivRem {
+    q: u64,
+    r: u64,
+}
+
+/// Unsigned 128-by-64 division helper for `DivU2` (I64) when
+/// `hi != 0`.
+extern "C" fn helper_divu2_i64(lo: u64, hi: u64, d: u64) -> DivRem {
+    let n = (u128::from(hi) << 64) | u128::from(lo);
+    let d = u128::from(d);
+    DivRem {
+        q: (n / d) as u64,
+        r: (n % d) as u64,
+    }
+}
+
+/// Signed 128-by-64 division helper for `DivS2` (I64) when `hi`
+/// is not the sign-extension of `lo`.
+extern "C" fn helper_divs2_i64(lo: u64, hi: u64, d: u64) -> DivRem {
+    let n = ((hi as i64 as i128) << 64) | i128::from(lo);
+    let d = d as i64 as i128;
+    DivRem {
+        q: (n / d) as u64,
+        r: (n % d) as u64,
+    }
+}
 
 /// Number of longs in the CPU temp buffer (for spilling),
 /// mirroring the x86-64 backend's `CPU_TEMP_BUF_NLONGS`.
@@ -168,12 +200,187 @@ fn emit_store_offset(
     emitter::str_reg(buf, size, src, base, regs::TMP0, false);
 }
 
+/// Emit `MulS2`/`MulU2`: outputs `(dl, dh)`, inputs `(a, b)`.
+///
+/// Writes to `TMP0` first so an output register that overlaps
+/// either input cannot clobber it before both halves are computed.
+fn emit_mul2(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    signed: bool,
+    dl: u8,
+    dh: u8,
+    a: u8,
+    b: u8,
+) {
+    if sf {
+        emitter::mul(buf, true, regs::TMP0, a, b);
+        if signed {
+            emitter::smulh(buf, dh, a, b);
+        } else {
+            emitter::umulh(buf, dh, a, b);
+        }
+        emitter::mov_reg(buf, true, dl, regs::TMP0);
+    } else {
+        if signed {
+            emitter::smull(buf, regs::TMP0, a, b);
+        } else {
+            emitter::umull(buf, regs::TMP0, a, b);
+        }
+        emitter::mov_reg(buf, false, dl, regs::TMP0);
+        emitter::lsr_imm(buf, true, dh, regs::TMP0, 32);
+    }
+}
+
+/// Emit 32-bit `DivS2`/`DivU2`: outputs `(q, r)`, inputs
+/// `(lo, hi, d)`.
+///
+/// Packs `(hi:lo)` into a 64-bit dividend in `TMP0`, extends `d`
+/// into `TMP1`, and computes quotient and remainder with 64-bit
+/// `SDIV`/`UDIV` + `MSUB`.
+fn emit_div2_i32(
+    buf: &mut CodeBuffer,
+    signed: bool,
+    q: u8,
+    r: u8,
+    lo: u8,
+    hi: u8,
+    d: u8,
+) {
+    emitter::mov_reg(buf, false, regs::TMP0, lo);
+    emitter::bfi(buf, true, regs::TMP0, hi, 32, 32);
+    if signed {
+        emitter::sxtw(buf, regs::TMP1, d);
+        emitter::sdiv(buf, true, q, regs::TMP0, regs::TMP1);
+    } else {
+        emitter::mov_reg(buf, false, regs::TMP1, d);
+        emitter::udiv(buf, true, q, regs::TMP0, regs::TMP1);
+    }
+    emitter::msub(buf, true, r, q, regs::TMP1, regs::TMP0);
+}
+
+/// Emit 64-bit `DivS2`/`DivU2`: outputs `(q, r)`, inputs
+/// `(lo, hi, d)`.
+///
+/// Fast path: when `hi` equals the sign-extension (signed) or
+/// zero-extension (unsigned) of `lo`, runs inline
+/// `SDIV`/`UDIV` and `MSUB`.
+///
+/// Slow path: saves caller-saved GPRs `X0-X15` on the stack,
+/// calls the 128-bit Rust division helper, restores `X0-X15`,
+/// and moves `(q, r)` into their destination registers.
+#[allow(clippy::too_many_arguments)]
+fn emit_div2_i64(
+    buf: &mut CodeBuffer,
+    signed: bool,
+    q: u8,
+    r: u8,
+    lo: u8,
+    hi: u8,
+    d: u8,
+) {
+    let to_slow = if signed {
+        emitter::asr_imm(buf, true, regs::TMP0, lo, 63);
+        emitter::cmp_reg(buf, true, hi, regs::TMP0);
+        let at = buf.offset();
+        emitter::b_cond(buf, emitter::Cond::Ne, 0);
+        at
+    } else {
+        let at = buf.offset();
+        emitter::cbnz(buf, true, hi, 0);
+        at
+    };
+
+    // Fast path: write quotient into TMP0 first so `q` cannot
+    // overwrite `lo` or `d` before `MSUB` reads them.
+    if signed {
+        emitter::sdiv(buf, true, regs::TMP0, lo, d);
+    } else {
+        emitter::udiv(buf, true, regs::TMP0, lo, d);
+    }
+    emitter::msub(buf, true, r, regs::TMP0, d, lo);
+    emitter::mov_reg(buf, true, q, regs::TMP0);
+    let to_done = buf.offset();
+    emitter::b(buf, 0);
+
+    // Slow path: full 128-by-64 division via helper.
+    let slow_off = buf.offset();
+    emitter::patch_branch(buf, to_slow, BranchKind::Imm19, slow_off);
+
+    emitter::sub_imm(buf, true, regs::SP, regs::SP, 128, false);
+    for i in 0..8u8 {
+        let fits = emitter::stp(
+            buf,
+            true,
+            i * 2,
+            i * 2 + 1,
+            regs::SP,
+            i32::from(i) * 16,
+            emitter::PairKind::SignedOffset,
+        );
+        debug_assert!(fits);
+    }
+
+    // Move (lo, hi, d) into (X0, X1, X2). Registers in X0-X15
+    // come from their saved stack slots so earlier moves never
+    // clobber a later argument.
+    for (arg_idx, src) in [lo, hi, d].into_iter().enumerate() {
+        let dst = arg_idx as u8;
+        if src <= regs::X15 {
+            let fits = emitter::ldr(
+                buf,
+                emitter::MemSize::X,
+                dst,
+                regs::SP,
+                u32::from(src) * 8,
+            );
+            debug_assert!(fits);
+        } else {
+            emitter::mov_reg(buf, true, dst, src);
+        }
+    }
+
+    let helper: extern "C" fn(u64, u64, u64) -> DivRem = if signed {
+        helper_divs2_i64
+    } else {
+        helper_divu2_i64
+    };
+    emitter::mov_imm(buf, true, regs::TMP0, helper as usize as u64);
+    emitter::blr(buf, regs::TMP0);
+
+    emitter::mov_reg(buf, true, regs::TMP0, regs::X0);
+    emitter::mov_reg(buf, true, regs::TMP1, regs::X1);
+
+    for i in 0..8u8 {
+        let fits = emitter::ldp(
+            buf,
+            true,
+            i * 2,
+            i * 2 + 1,
+            regs::SP,
+            i32::from(i) * 16,
+            emitter::PairKind::SignedOffset,
+        );
+        debug_assert!(fits);
+    }
+    emitter::add_imm(buf, true, regs::SP, regs::SP, 128, false);
+
+    emitter::mov_reg(buf, true, q, regs::TMP0);
+    emitter::mov_reg(buf, true, r, regs::TMP1);
+
+    let done_off = buf.offset();
+    emitter::patch_branch(buf, to_done, BranchKind::Imm26, done_off);
+}
+
 /// AArch64 backend code generator.
 pub struct Aarch64CodeGen {
     pub prologue_offset: usize,
     pub epilogue_return_zero_offset: usize,
     pub tb_ret_offset: usize,
     pub code_gen_start: usize,
+    /// SoftMMU config for full-system mode. When `None`, guest
+    /// memory accesses use direct `[X28 + addr]`.
+    pub mmio: Option<SoftMmuConfig>,
     /// Byte offset of guest_base from env (X19).
     pub guest_base_offset: i32,
     /// Byte offset of the neg_align exit flag from env (X19).
@@ -189,8 +396,26 @@ impl Aarch64CodeGen {
             epilogue_return_zero_offset: 0,
             tb_ret_offset: 0,
             code_gen_start: 0,
+            mmio: None,
             guest_base_offset: 0,
             neg_align_off: 0,
+        }
+    }
+
+    pub fn set_guest_base_offset(&mut self, offset: usize) {
+        self.guest_base_offset =
+            i32::try_from(offset).expect("guest_base offset fits in i32");
+    }
+
+    /// Emit `exit_tb(val)`: branch to `epilogue_return_zero_offset`
+    /// when `val == 0`, otherwise load `val` into `X0` and branch
+    /// to `tb_ret_offset`.
+    pub fn emit_exit_tb(&self, buf: &mut CodeBuffer, val: u64) {
+        if val == 0 {
+            self.emit_br(buf, self.epilogue_return_zero_offset);
+        } else {
+            emitter::mov_imm(buf, true, regs::X0, val);
+            self.emit_br(buf, self.tb_ret_offset);
         }
     }
 }
@@ -203,36 +428,44 @@ impl Default for Aarch64CodeGen {
 
 impl HostCodeGen for Aarch64CodeGen {
     fn emit_prologue(&mut self, buf: &mut CodeBuffer) {
-        self.prologue_offset = buf.offset();
-        push_pair(buf, regs::FP, regs::LR);
-        for &(r1, r2) in &FRAME_SAVE_PAIRS {
-            push_pair(buf, r1, r2);
-        }
-        emit_sp_adjust(buf, true, STACK_ADDEND);
-        // TB entry: X0 is env, X1 is the TB code pointer to jump
-        // to once the frame and ENV/GUEST_BASE are set up.
-        emitter::mov_reg(buf, true, regs::ENV, regs::X0);
-        emit_load_offset(
-            buf,
-            emitter::MemSize::X,
-            regs::GUEST_BASE,
-            regs::ENV,
-            i64::from(self.guest_base_offset),
-        );
-        emitter::br(buf, regs::X1);
-        self.code_gen_start = buf.offset();
+        buf.write_scope(|buf| {
+            self.prologue_offset = buf.offset();
+            push_pair(buf, regs::FP, regs::LR);
+            for &(r1, r2) in &FRAME_SAVE_PAIRS {
+                push_pair(buf, r1, r2);
+            }
+            emit_sp_adjust(buf, true, STACK_ADDEND);
+            // TB entry: X0 is env, X1 is the TB code pointer to
+            // jump to once the frame and ENV/GUEST_BASE are set.
+            emitter::mov_reg(buf, true, regs::ENV, regs::X0);
+            emit_load_offset(
+                buf,
+                emitter::MemSize::X,
+                regs::GUEST_BASE,
+                regs::ENV,
+                i64::from(self.guest_base_offset),
+            );
+            emitter::br(buf, regs::X1);
+            self.code_gen_start = buf.offset();
+        });
     }
 
     fn emit_epilogue(&mut self, buf: &mut CodeBuffer) {
-        self.epilogue_return_zero_offset = buf.offset();
-        emitter::mov_imm(buf, true, regs::X0, 0);
-        self.tb_ret_offset = buf.offset();
-        emit_sp_adjust(buf, false, STACK_ADDEND);
-        for &(r1, r2) in FRAME_SAVE_PAIRS.iter().rev() {
-            pop_pair(buf, r1, r2);
-        }
-        pop_pair(buf, regs::FP, regs::LR);
-        emitter::ret_lr(buf);
+        buf.write_scope(|buf| {
+            self.epilogue_return_zero_offset = buf.offset();
+            emitter::mov_imm(buf, true, regs::X0, 0);
+            self.tb_ret_offset = buf.offset();
+            emit_sp_adjust(buf, false, STACK_ADDEND);
+            for &(r1, r2) in FRAME_SAVE_PAIRS.iter().rev() {
+                pop_pair(buf, r1, r2);
+            }
+            pop_pair(buf, regs::FP, regs::LR);
+            emitter::ret_lr(buf);
+        });
+    }
+
+    fn max_code_buffer_size(&self) -> usize {
+        MAX_CODE_BUFFER_SIZE
     }
 
     fn patch_jump(
@@ -299,14 +532,143 @@ impl HostCodeGen for Aarch64CodeGen {
 
     fn tcg_out_op(
         &self,
-        _buf: &mut CodeBuffer,
-        _ctx: &Context,
+        buf: &mut CodeBuffer,
+        ctx: &Context,
         op: &Op,
-        _oregs: &[u8],
-        _iregs: &[u8],
-        _cargs: &[u32],
+        oregs: &[u8],
+        iregs: &[u8],
+        cargs: &[u32],
     ) -> Option<LabelUse> {
-        unimplemented!("aarch64 tcg_out_op: {:?} not implemented yet", op.opc)
+        let sf = op.op_type == Type::I64;
+        match op.opc {
+            // -- Arithmetic & logical --
+            Opcode::Add => {
+                emitter::add_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Sub => {
+                emitter::sub_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Neg => {
+                emitter::neg(buf, sf, oregs[0], iregs[0]);
+            }
+            Opcode::And => {
+                emitter::and_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Or => {
+                emitter::orr_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Xor => {
+                emitter::eor_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::AndC => {
+                emitter::bic_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Not => {
+                emitter::mvn(buf, sf, oregs[0], iregs[0]);
+            }
+
+            // -- Shifts & rotates --
+            Opcode::Shl => {
+                emitter::lslv(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Shr => {
+                emitter::lsrv(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::Sar => {
+                emitter::asrv(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::RotR => {
+                emitter::rorv(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::RotL => {
+                emitter::neg(buf, sf, regs::TMP0, iregs[1]);
+                emitter::rorv(buf, sf, oregs[0], iregs[0], regs::TMP0);
+            }
+
+            // -- Width conversions --
+            Opcode::ExtI32I64 => {
+                emitter::sxtw(buf, oregs[0], iregs[0]);
+            }
+            Opcode::ExtUI32I64 | Opcode::ExtrlI64I32 => {
+                // Always emit the 32-bit MOV so the high 32 bits
+                // are zeroed even when `oregs[0] == iregs[0]`.
+                emitter::mov_reg(buf, false, oregs[0], iregs[0]);
+            }
+            Opcode::ExtrhI64I32 => {
+                emitter::lsr_imm(buf, true, oregs[0], iregs[0], 32);
+            }
+
+            // -- Multiply --
+            Opcode::Mul => {
+                emitter::mul(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::MulS2 => {
+                emit_mul2(
+                    buf, sf, true, oregs[0], oregs[1], iregs[0], iregs[1],
+                );
+            }
+            Opcode::MulU2 => {
+                emit_mul2(
+                    buf, sf, false, oregs[0], oregs[1], iregs[0], iregs[1],
+                );
+            }
+
+            // -- Divide --
+            Opcode::DivS2 => {
+                if sf {
+                    emit_div2_i64(
+                        buf, true, oregs[0], oregs[1], iregs[0], iregs[1],
+                        iregs[2],
+                    );
+                } else {
+                    emit_div2_i32(
+                        buf, true, oregs[0], oregs[1], iregs[0], iregs[1],
+                        iregs[2],
+                    );
+                }
+            }
+            Opcode::DivU2 => {
+                if sf {
+                    emit_div2_i64(
+                        buf, false, oregs[0], oregs[1], iregs[0], iregs[1],
+                        iregs[2],
+                    );
+                } else {
+                    emit_div2_i32(
+                        buf, false, oregs[0], oregs[1], iregs[0], iregs[1],
+                        iregs[2],
+                    );
+                }
+            }
+
+            // -- Block boundary / exit --
+            Opcode::InsnStart => {
+                if let Some(ref cfg) = self.mmio {
+                    let pc = (u64::from(cargs[1]) << 32) | u64::from(cargs[0]);
+                    emitter::mov_imm(buf, true, regs::TMP1, pc);
+                    emit_store_offset(
+                        buf,
+                        emitter::MemSize::X,
+                        regs::TMP1,
+                        regs::ENV,
+                        cfg.fault_pc_offset as i64,
+                    );
+                }
+            }
+            Opcode::ExitTb => {
+                let val = u64::from(cargs[0]);
+                let encoded = crate::ir::tb::encode_tb_exit(ctx.tb_idx, val);
+                self.emit_exit_tb(buf, encoded);
+            }
+
+            _ => {
+                unimplemented!(
+                    "aarch64 tcg_out_op: {:?} not implemented yet",
+                    op.opc
+                );
+            }
+        }
+        None
     }
 
     fn allocatable_regs(&self) -> RegSet {

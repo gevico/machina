@@ -122,11 +122,14 @@ fn init_context_reserves_the_plan_registers_and_sets_a_frame() {
 fn emit_br_matches_the_clang_verified_branch_encoding() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    for _ in 0..4 {
-        emitter::nop(&mut buf);
-    }
-    let at = buf.offset();
-    gen.emit_br(&mut buf, 0);
+    let at = buf.write_scope(|buf| {
+        for _ in 0..4 {
+            emitter::nop(buf);
+        }
+        let at = buf.offset();
+        gen.emit_br(buf, 0);
+        at
+    });
     let got = buf.read_u32(at);
 
     // `emitter::b` is itself validated against clang
@@ -134,7 +137,7 @@ fn emit_br_matches_the_clang_verified_branch_encoding() {
     // that `emit_br` computes the same instruction-offset
     // displacement it would.
     let mut expect = CodeBuffer::new(4096).unwrap();
-    emitter::b(&mut expect, -4);
+    expect.write_scope(|expect| emitter::b(expect, -4));
     assert_eq!(got, expect.read_u32(0));
 }
 
@@ -142,19 +145,22 @@ fn emit_br_matches_the_clang_verified_branch_encoding() {
 fn emit_br_fwd_then_patch_matches_the_clang_verified_branch_encoding() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    for _ in 0..4 {
-        emitter::nop(&mut buf);
-    }
-    let label = gen.emit_br_fwd(&mut buf);
-    for _ in 0..8 {
-        emitter::nop(&mut buf);
-    }
-    let target = buf.offset();
+    let (label, target) = buf.write_scope(|buf| {
+        for _ in 0..4 {
+            emitter::nop(buf);
+        }
+        let label = gen.emit_br_fwd(buf);
+        for _ in 0..8 {
+            emitter::nop(buf);
+        }
+        let target = buf.offset();
+        (label, target)
+    });
     gen.patch_label_use(&mut buf, label, target);
     let got = buf.read_u32(label.offset);
 
     let mut expect = CodeBuffer::new(4096).unwrap();
-    emitter::b(&mut expect, 9);
+    expect.write_scope(|expect| emitter::b(expect, 9));
     assert_eq!(got, expect.read_u32(0));
 }
 
@@ -164,7 +170,9 @@ fn emit_br_fwd_then_patch_matches_the_clang_verified_branch_encoding() {
 fn tcg_out_mov_64bit_matches_clang_orr_x0_xzr_x1() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_mov(&mut buf, Type::I64, regs::X0, regs::X1);
+    buf.write_scope(|buf| {
+        gen.tcg_out_mov(buf, Type::I64, regs::X0, regs::X1);
+    });
     // clang: `mov x0, x1` assembles to `orr x0, xzr, x1`.
     assert_eq!(buf.read_u32(0), 0xaa01_03e0);
 }
@@ -173,7 +181,9 @@ fn tcg_out_mov_64bit_matches_clang_orr_x0_xzr_x1() {
 fn tcg_out_mov_32bit_matches_clang_orr_w0_wzr_w1() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_mov(&mut buf, Type::I32, regs::X0, regs::X1);
+    buf.write_scope(|buf| {
+        gen.tcg_out_mov(buf, Type::I32, regs::X0, regs::X1);
+    });
     // clang: `mov w0, w1` assembles to `orr w0, wzr, w1`.
     assert_eq!(buf.read_u32(0), 0x2a01_03e0);
 }
@@ -182,7 +192,9 @@ fn tcg_out_mov_32bit_matches_clang_orr_w0_wzr_w1() {
 fn tcg_out_mov_same_reg_emits_nothing() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_mov(&mut buf, Type::I64, regs::X0, regs::X0);
+    buf.write_scope(|buf| {
+        gen.tcg_out_mov(buf, Type::I64, regs::X0, regs::X0);
+    });
     assert_eq!(buf.offset(), 0);
 }
 
@@ -266,7 +278,9 @@ fn epilogue_entry_offsets_land_on_their_claimed_instruction() {
 fn tcg_out_movi_zero_emits_a_single_movz() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_movi(&mut buf, Type::I64, regs::X0, 0);
+    buf.write_scope(|buf| {
+        gen.tcg_out_movi(buf, Type::I64, regs::X0, 0);
+    });
     assert_eq!(buf.offset(), 4);
     assert_eq!(buf.read_u32(0), 0xd280_0000);
 }
@@ -275,7 +289,9 @@ fn tcg_out_movi_zero_emits_a_single_movz() {
 fn tcg_out_movi_16bit_value_emits_a_single_movz() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_movi(&mut buf, Type::I64, regs::X0, 0x1234);
+    buf.write_scope(|buf| {
+        gen.tcg_out_movi(buf, Type::I64, regs::X0, 0x1234);
+    });
     assert_eq!(buf.offset(), 4);
     // clang: `mov x0, #0x1234`.
     assert_eq!(buf.read_u32(0), 0xd282_4680);
@@ -285,7 +301,9 @@ fn tcg_out_movi_16bit_value_emits_a_single_movz() {
 fn tcg_out_movi_needing_movz_and_movk() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_movi(&mut buf, Type::I64, regs::X0, 0x5678_1234);
+    buf.write_scope(|buf| {
+        gen.tcg_out_movi(buf, Type::I64, regs::X0, 0x5678_1234);
+    });
     assert_eq!(buf.offset(), 8);
     // clang: `movz x0, #0x1234` / `movk x0, #0x5678, lsl #16`.
     assert_eq!(buf.read_u32(0), 0xd282_4680);
@@ -296,7 +314,9 @@ fn tcg_out_movi_needing_movz_and_movk() {
 fn tcg_out_movi_logical_immediate() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_movi(&mut buf, Type::I64, regs::X0, 0xff00_ff00_ff00_ff00);
+    buf.write_scope(|buf| {
+        gen.tcg_out_movi(buf, Type::I64, regs::X0, 0xff00_ff00_ff00_ff00);
+    });
     assert_eq!(buf.offset(), 4);
     // clang: `orr x0, xzr, #0xff00ff00ff00ff00`.
     assert_eq!(buf.read_u32(0), 0xb208_9fe0);
@@ -308,8 +328,10 @@ fn tcg_out_movi_logical_immediate() {
 fn tcg_out_st_ld_scaled_offset_uses_the_immediate_form() {
     let gen = Aarch64CodeGen::new();
     let mut buf = CodeBuffer::new(4096).unwrap();
-    gen.tcg_out_st(&mut buf, Type::I64, regs::X2, regs::ENV, 4088);
-    gen.tcg_out_ld(&mut buf, Type::I64, regs::X2, regs::ENV, 4088);
+    buf.write_scope(|buf| {
+        gen.tcg_out_st(buf, Type::I64, regs::X2, regs::ENV, 4088);
+        gen.tcg_out_ld(buf, Type::I64, regs::X2, regs::ENV, 4088);
+    });
     assert_eq!(buf.offset(), 8);
     // clang: `str x2, [x19, #4088]` / `ldr x2, [x19, #4088]`.
     assert_eq!(buf.read_u32(0), 0xf907_fe62);
@@ -324,8 +346,10 @@ fn tcg_out_st_ld_unencodable_offset_materialises_it_in_tmp0() {
     // imm12 field and must fall back to TMP0 + register-offset
     // addressing, carrying the offset whole rather than truncating
     // it into an unscaled or 12-bit immediate field.
-    gen.tcg_out_st(&mut buf, Type::I64, regs::X2, regs::ENV, 4089);
-    gen.tcg_out_ld(&mut buf, Type::I64, regs::X2, regs::ENV, 4089);
+    buf.write_scope(|buf| {
+        gen.tcg_out_st(buf, Type::I64, regs::X2, regs::ENV, 4089);
+        gen.tcg_out_ld(buf, Type::I64, regs::X2, regs::ENV, 4089);
+    });
     assert_eq!(buf.offset(), 16);
     // clang: `mov x16, #4089` / `str x2, [x19, x16]`, then the
     // same pair for the load.
@@ -333,4 +357,150 @@ fn tcg_out_st_ld_unencodable_offset_materialises_it_in_tmp0() {
     assert_eq!(buf.read_u32(4), 0xf830_6a62);
     assert_eq!(buf.read_u32(8), 0xd281_ff30);
     assert_eq!(buf.read_u32(12), 0xf870_6a62);
+}
+
+// -- Native execution tests for integer ops --
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exec_neg_and_not_i32_and_i64() {
+    use machina_accel::translate::translate_and_execute;
+
+    let cases: &[u64] = &[
+        0,
+        1,
+        2,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        u64::MAX,
+        0x1234_5678_9abc_def0,
+    ];
+    for &a in cases {
+        let mut slots = [0u64; 16];
+        slots[0] = a;
+        let mut backend = Aarch64CodeGen::new();
+        let mut buf = CodeBuffer::new(1 << 16).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let in64 = ctx.new_global(Type::I64, env, 0, "in64");
+        let in32 = ctx.new_global(Type::I32, env, 0, "in32");
+        let out_neg64 = ctx.new_global(Type::I64, env, 8, "out_neg64");
+        let out_not64 = ctx.new_global(Type::I64, env, 16, "out_not64");
+        let out_neg32 = ctx.new_global(Type::I32, env, 24, "out_neg32");
+        let out_not32 = ctx.new_global(Type::I32, env, 32, "out_not32");
+
+        let t1 = ctx.new_temp(Type::I64);
+        let t2 = ctx.new_temp(Type::I64);
+        let t3 = ctx.new_temp(Type::I32);
+        let t4 = ctx.new_temp(Type::I32);
+        ctx.gen_insn_start(0x1000);
+        ctx.gen_neg(Type::I64, t1, in64);
+        ctx.gen_not(Type::I64, t2, in64);
+        ctx.gen_neg(Type::I32, t3, in32);
+        ctx.gen_not(Type::I32, t4, in32);
+        ctx.gen_mov(Type::I64, out_neg64, t1);
+        ctx.gen_mov(Type::I64, out_not64, t2);
+        ctx.gen_mov(Type::I32, out_neg32, t3);
+        ctx.gen_mov(Type::I32, out_not32, t4);
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `slots` matches the globals registered above.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                slots.as_mut_ptr() as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(slots[1], a.wrapping_neg());
+        assert_eq!(slots[2], !a);
+        assert_eq!(slots[3] as u32, (a as u32).wrapping_neg());
+        assert_eq!(slots[4] as u32, !(a as u32));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exec_div2_i64_slow_path_preserves_live_caller_saved_temps() {
+    use machina_accel::translate::translate_and_execute;
+
+    // Keep many live temps across a 128-bit DivU2/DivS2 slow-path
+    // helper call so they occupy caller-saved registers X0-X15
+    // and verify every one survives intact.
+    let mut slots = [0u64; 32];
+    slots[0] = 0; // lo
+    slots[1] = 1; // hi -> (1:0) / 3 triggers slow path
+    slots[2] = 3; // divisor
+    for i in 0..12 {
+        slots[3 + i] = 0x1111_0000_0000_0001u64.wrapping_mul((i + 1) as u64);
+    }
+
+    let mut backend = Aarch64CodeGen::new();
+    let mut buf = CodeBuffer::new(1 << 16).unwrap();
+    backend.emit_prologue(&mut buf);
+    backend.emit_epilogue(&mut buf);
+
+    let mut ctx = Context::new();
+    backend.init_context(&mut ctx);
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+    let g_lo = ctx.new_global(Type::I64, env, 0, "lo");
+    let g_hi = ctx.new_global(Type::I64, env, 8, "hi");
+    let g_d = ctx.new_global(Type::I64, env, 16, "d");
+    let live_in: Vec<_> = (0..12)
+        .map(|i| ctx.new_global(Type::I64, env, ((3 + i) * 8) as i64, "lin"))
+        .collect();
+    let g_q = ctx.new_global(Type::I64, env, 16 * 8, "q");
+    let g_r = ctx.new_global(Type::I64, env, 17 * 8, "r");
+    let g_sum = ctx.new_global(Type::I64, env, 18 * 8, "sum");
+
+    ctx.gen_insn_start(0x2000);
+    let temps: Vec<_> = live_in
+        .iter()
+        .map(|&g| {
+            let t = ctx.new_temp(Type::I64);
+            ctx.gen_mov(Type::I64, t, g);
+            t
+        })
+        .collect();
+    let q = ctx.new_temp(Type::I64);
+    let r = ctx.new_temp(Type::I64);
+    ctx.gen_divu2(Type::I64, q, r, g_lo, g_hi, g_d);
+    ctx.gen_mov(Type::I64, g_q, q);
+    ctx.gen_mov(Type::I64, g_r, r);
+
+    let mut acc = temps[0];
+    for &t in &temps[1..] {
+        let next = ctx.new_temp(Type::I64);
+        ctx.gen_add(Type::I64, next, acc, t);
+        acc = next;
+    }
+    ctx.gen_mov(Type::I64, g_sum, acc);
+    ctx.gen_exit_tb(0);
+
+    // SAFETY: `slots` matches the globals registered above.
+    let rc = unsafe {
+        translate_and_execute(
+            &mut ctx,
+            &backend,
+            &mut buf,
+            slots.as_mut_ptr() as *mut u8,
+        )
+    };
+    assert_eq!(rc, 0);
+    let n = 1u128 << 64;
+    assert_eq!(slots[16], (n / 3) as u64);
+    assert_eq!(slots[17], (n % 3) as u64);
+    let want_sum: u64 = slots[3..15]
+        .iter()
+        .fold(0u64, |acc, &x| acc.wrapping_add(x));
+    assert_eq!(slots[18], want_sum);
 }

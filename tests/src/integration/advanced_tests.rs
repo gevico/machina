@@ -335,6 +335,7 @@ fn test_exec_rotate_and_bitfield_ops() {
 
 #[test]
 fn test_exec_andc() {
+    #[cfg(target_arch = "x86_64")]
     if !std::is_x86_feature_detected!("bmi1") {
         return;
     }
@@ -395,6 +396,7 @@ fn test_exec_bswap_ops() {
 
 #[test]
 fn test_exec_clz_ctz_ctpop() {
+    #[cfg(target_arch = "x86_64")]
     if !std::is_x86_feature_detected!("lzcnt")
         || !std::is_x86_feature_detected!("bmi1")
         || !std::is_x86_feature_detected!("popcnt")
