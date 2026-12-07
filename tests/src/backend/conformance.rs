@@ -28,12 +28,19 @@
 //! value and actual value; all failures of a table are collected
 //! before the test fails.
 
+use std::mem::{offset_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 
 use machina_accel::code_buffer::CodeBuffer;
-use machina_accel::ir::{Cond, Context, TempIdx, Type};
-use machina_accel::translate::translate_and_execute;
-use machina_accel::{new_host_backend, HostCodeGen};
+use machina_accel::exec::{ChainOutcome, TbStore};
+use machina_accel::ir::tb::{
+    decode_tb_exit, TB_EXIT_IDX0, TB_EXIT_IDX1, TB_EXIT_NOCHAIN,
+};
+use machina_accel::ir::{Cond, Context, MemOp, TempIdx, Type};
+use machina_accel::softmmu::SoftMmuConfig;
+use machina_accel::translate::{translate, translate_and_execute};
+use machina_accel::{new_host_backend, HostBackend, HostCodeGen, TbEntryFn};
 
 // ---------------------------------------------------------------
 // Harness
@@ -1770,4 +1777,1546 @@ fn conformance_barrier_and_insn_start() {
         }
     }
     rep.finish("barrier_and_insn_start");
+}
+
+// ---------------------------------------------------------------
+// GotoTb chaining, unlinking and GotoPtr
+// ---------------------------------------------------------------
+
+/// Register the `env` fixed temp and `Io` slot globals in `ctx`.
+fn setup_io(ctx: &mut Context, backend: &impl HostCodeGen) -> Io {
+    backend.init_context(ctx);
+    let reg = ctx.env_reg();
+    let base = ctx.new_fixed(Type::I64, reg, "env");
+    let mut io = Io {
+        env: base,
+        wide: [TempIdx(0); SLOTS],
+        narrow: [TempIdx(0); SLOTS],
+    };
+    for (i, t) in io.wide.iter_mut().enumerate() {
+        *t = ctx.new_global(Type::I64, base, (i * 8) as i64, "slot64");
+    }
+    for (i, t) in io.narrow.iter_mut().enumerate() {
+        *t = ctx.new_global(Type::I32, base, (i * 8) as i64, "slot32");
+    }
+    io
+}
+
+/// Multi-TB harness sharing one `HostBackend`, `CodeBuffer` and
+/// `TbStore`, exercising `TbStore::chain` and `TbStore::invalidate`.
+struct TbHarness {
+    backend: HostBackend,
+    buf: CodeBuffer,
+    tb_store: TbStore,
+}
+
+impl TbHarness {
+    fn new(neg_align_off: i32) -> Self {
+        let mut backend = new_host_backend();
+        backend.set_guest_base_offset(SLOTS * 8);
+        backend.neg_align_off = neg_align_off;
+        let mut buf = CodeBuffer::new(1 << 16).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+        Self {
+            backend,
+            buf,
+            tb_store: TbStore::new(),
+        }
+    }
+
+    fn compile(
+        &mut self,
+        pc: u64,
+        build: impl FnOnce(&mut Context, &Io),
+    ) -> usize {
+        // SAFETY: tests own `self.tb_store` exclusively.
+        let tb_idx = unsafe { self.tb_store.alloc(pc, 0, 0) }
+            .expect("TB store allocation failed");
+        let mut ctx = Context::new();
+        ctx.tb_idx = tb_idx as u32;
+        let io = setup_io(&mut ctx, &self.backend);
+        self.backend.clear_goto_tb_offsets();
+        build(&mut ctx, &io);
+        let host_offset = translate(&mut ctx, &self.backend, &mut self.buf)
+            .expect("TB translation failed");
+        let host_size = self.buf.offset() - host_offset;
+        let offsets = self.backend.goto_tb_offsets();
+        let gen = self.tb_store.global_gen();
+        // SAFETY: exclusive ownership of `self.tb_store` during setup.
+        unsafe {
+            let tb = self.tb_store.get_mut(tb_idx);
+            tb.host_offset = host_offset;
+            tb.host_size = host_size;
+            tb.gen.store(gen, Ordering::Release);
+            for (slot, pair) in offsets.iter().enumerate() {
+                if let Some((jmp, reset)) = pair {
+                    tb.set_jmp_insn_offset(slot, *jmp as u32);
+                    tb.set_jmp_reset_offset(slot, *reset as u32);
+                }
+            }
+        }
+        self.tb_store.insert(tb_idx);
+        tb_idx
+    }
+
+    fn tb_host_ptr(&self, tb_idx: usize) -> u64 {
+        let off = self.tb_store.get(tb_idx).host_offset;
+        self.buf.ptr_at(off) as usize as u64
+    }
+
+    fn exec_tb(&self, tb_idx: usize, env: &mut Env) -> (Option<usize>, usize) {
+        let off = self.tb_store.get(tb_idx).host_offset;
+        let tb_ptr = self.buf.ptr_at(off);
+        // SAFETY: `buf.base_ptr()` holds the emitted prologue, `tb_ptr`
+        // points to a valid translated TB in `buf`, and `env.ptr()`
+        // matches the registered slot layout.
+        let raw = unsafe {
+            let prologue: TbEntryFn = core::mem::transmute(self.buf.base_ptr());
+            prologue(env.ptr(), tb_ptr)
+        };
+        decode_tb_exit(raw)
+    }
+}
+
+#[test]
+fn conformance_goto_tb_chaining() {
+    let mut h = TbHarness::new(0);
+
+    for slot in [0usize, 1] {
+        let base_pc = 0x2000 + (slot as u64) * 0x1000;
+        let exit_val = if slot == 0 {
+            TB_EXIT_IDX0
+        } else {
+            TB_EXIT_IDX1
+        };
+        let tb0 = h.compile(base_pc, |c, io| {
+            let k = c.new_const(Type::I64, 10);
+            let sum = c.new_temp(Type::I64);
+            c.gen_insn_start(base_pc);
+            c.gen_add(Type::I64, sum, io.at(W::I64, 0), k);
+            c.gen_mov(Type::I64, io.at(W::I64, 0), sum);
+            c.gen_goto_tb(slot as u32);
+            c.gen_exit_tb(exit_val);
+        });
+        let tb1 = h.compile(base_pc + 0x100, |c, io| {
+            let k = c.new_const(Type::I64, 100);
+            let tag = c.new_const(Type::I64, 0xbeef_0000 + slot as u64);
+            let sum = c.new_temp(Type::I64);
+            c.gen_insn_start(base_pc + 0x100);
+            c.gen_add(Type::I64, sum, io.at(W::I64, 0), k);
+            c.gen_mov(Type::I64, io.at(W::I64, 0), sum);
+            emit_out(c, io, W::I64, 0, tag);
+            c.gen_exit_tb(0x42);
+        });
+        let tb2 = h.compile(base_pc + 0x200, |c, io| {
+            let k = c.new_const(Type::I64, 1000);
+            let tag = c.new_const(Type::I64, 0xcafe_0000 + slot as u64);
+            let sum = c.new_temp(Type::I64);
+            c.gen_insn_start(base_pc + 0x200);
+            c.gen_add(Type::I64, sum, io.at(W::I64, 0), k);
+            c.gen_mov(Type::I64, io.at(W::I64, 0), sum);
+            emit_out(c, io, W::I64, 0, tag);
+            c.gen_exit_tb(0x43);
+        });
+
+        // Unchained: TB0 updates slot 0 and exits via its own slot.
+        let mut env = Env::small();
+        env.set_slot(0, 1);
+        assert_eq!(h.exec_tb(tb0, &mut env), (Some(tb0), slot));
+        assert_eq!(env.slot(0), 11);
+        assert_eq!(env.slot(OUT), 0);
+
+        // Chain TB0[slot] -> TB1: one invocation runs through TB1.
+        assert_eq!(
+            h.tb_store.chain(tb0, slot, tb1, &h.buf, &h.backend),
+            ChainOutcome::Patched
+        );
+        assert_eq!(
+            h.tb_store.chain(tb0, slot, tb1, &h.buf, &h.backend),
+            ChainOutcome::Already
+        );
+        env.set_slot(0, 1);
+        env.set_slot(OUT, 0);
+        assert_eq!(h.exec_tb(tb0, &mut env), (None, 0x42));
+        assert_eq!(env.slot(0), 111);
+        assert_eq!(env.slot(OUT), 0xbeef_0000 + slot as u64);
+
+        // Re-chain TB0[slot] -> TB2; invalidating TB1 must not
+        // unlink the new edge to TB2.
+        assert_eq!(
+            h.tb_store.chain(tb0, slot, tb2, &h.buf, &h.backend),
+            ChainOutcome::Patched
+        );
+        h.tb_store.invalidate(tb1, &h.buf, &h.backend);
+        env.set_slot(0, 1);
+        env.set_slot(OUT, 0);
+        assert_eq!(h.exec_tb(tb0, &mut env), (None, 0x43));
+        assert_eq!(env.slot(0), 1011);
+        assert_eq!(env.slot(OUT), 0xcafe_0000 + slot as u64);
+
+        // Unlink by invalidating TB2: reset_jump restores TB0's exit.
+        h.tb_store.invalidate(tb2, &h.buf, &h.backend);
+        env.set_slot(0, 1);
+        env.set_slot(OUT, 0);
+        assert_eq!(h.exec_tb(tb0, &mut env), (Some(tb0), slot));
+        assert_eq!(env.slot(0), 11);
+        assert_eq!(env.slot(OUT), 0);
+
+        // Invalidated target cannot be re-chained.
+        assert_eq!(
+            h.tb_store.chain(tb0, slot, tb2, &h.buf, &h.backend),
+            ChainOutcome::Skipped
+        );
+    }
+
+    // Two-exit TB with independent slot 0 and slot 1 chains.
+    let tb_br = h.compile(0x5000, |c, io| {
+        let zero = c.new_const(Type::I64, 0);
+        let l1 = c.new_label();
+        c.gen_insn_start(0x5000);
+        c.gen_brcond(Type::I64, io.at(W::I64, 0), zero, Cond::Ne, l1);
+        c.gen_goto_tb(0);
+        c.gen_exit_tb(TB_EXIT_IDX0);
+        c.gen_set_label(l1);
+        c.gen_goto_tb(1);
+        c.gen_exit_tb(TB_EXIT_IDX1);
+    });
+    let tb_a = h.compile(0x5100, |c, io| {
+        let v = c.new_const(Type::I64, 0x1111);
+        c.gen_insn_start(0x5100);
+        emit_out(c, io, W::I64, 0, v);
+        c.gen_exit_tb(0x51);
+    });
+    let tb_b = h.compile(0x5200, |c, io| {
+        let v = c.new_const(Type::I64, 0x2222);
+        c.gen_insn_start(0x5200);
+        emit_out(c, io, W::I64, 0, v);
+        c.gen_exit_tb(0x52);
+    });
+    assert_eq!(
+        h.tb_store.chain(tb_br, 0, tb_a, &h.buf, &h.backend),
+        ChainOutcome::Patched
+    );
+    assert_eq!(
+        h.tb_store.chain(tb_br, 1, tb_b, &h.buf, &h.backend),
+        ChainOutcome::Patched
+    );
+
+    let mut env = Env::small();
+    env.set_slot(0, 0);
+    assert_eq!(h.exec_tb(tb_br, &mut env), (None, 0x51));
+    assert_eq!(env.slot(OUT), 0x1111);
+    env.set_slot(0, 1);
+    assert_eq!(h.exec_tb(tb_br, &mut env), (None, 0x52));
+    assert_eq!(env.slot(OUT), 0x2222);
+
+    // Invalidating tb_a unlinks slot 0 while slot 1 stays chained.
+    h.tb_store.invalidate(tb_a, &h.buf, &h.backend);
+    env.set_slot(0, 0);
+    env.set_slot(OUT, 0);
+    assert_eq!(h.exec_tb(tb_br, &mut env), (Some(tb_br), 0));
+    assert_eq!(env.slot(OUT), 0);
+    env.set_slot(0, 1);
+    assert_eq!(h.exec_tb(tb_br, &mut env), (None, 0x52));
+    assert_eq!(env.slot(OUT), 0x2222);
+
+    h.tb_store.invalidate(tb_b, &h.buf, &h.backend);
+    env.set_slot(0, 1);
+    env.set_slot(OUT, 0);
+    assert_eq!(h.exec_tb(tb_br, &mut env), (Some(tb_br), 1));
+    assert_eq!(env.slot(OUT), 0);
+}
+
+#[test]
+fn conformance_goto_tb_exit_request() {
+    const NEG_SLOT: usize = SLOTS - 1;
+    let mut h = TbHarness::new((NEG_SLOT * 8) as i32);
+
+    let tb0 = h.compile(0x6000, |c, io| {
+        let k = c.new_const(Type::I64, 10);
+        let sum = c.new_temp(Type::I64);
+        c.gen_insn_start(0x6000);
+        c.gen_add(Type::I64, sum, io.at(W::I64, 0), k);
+        c.gen_mov(Type::I64, io.at(W::I64, 0), sum);
+        c.gen_goto_tb(0);
+        c.gen_exit_tb(TB_EXIT_IDX0);
+    });
+    let tb1 = h.compile(0x6100, |c, io| {
+        let k = c.new_const(Type::I64, 100);
+        let sum = c.new_temp(Type::I64);
+        c.gen_insn_start(0x6100);
+        c.gen_add(Type::I64, sum, io.at(W::I64, 0), k);
+        c.gen_mov(Type::I64, io.at(W::I64, 0), sum);
+        c.gen_exit_tb(0x44);
+    });
+    assert_eq!(
+        h.tb_store.chain(tb0, 0, tb1, &h.buf, &h.backend),
+        ChainOutcome::Patched
+    );
+
+    let mut env = Env::small();
+    // neg_align == 0: direct chain executes TB1.
+    env.set_slot(NEG_SLOT, 0);
+    env.set_slot(0, 1);
+    assert_eq!(h.exec_tb(tb0, &mut env), (None, 0x44));
+    assert_eq!(env.slot(0), 111);
+
+    // neg_align < 0: exit request breaks the patched jump.
+    env.set_slot(NEG_SLOT, (-1i32) as u32 as u64);
+    env.set_slot(0, 1);
+    assert_eq!(h.exec_tb(tb0, &mut env), (Some(tb0), 0));
+    assert_eq!(env.slot(0), 11);
+
+    // Clearing neg_align resumes the chain without re-patching.
+    env.set_slot(NEG_SLOT, 0);
+    env.set_slot(0, 1);
+    assert_eq!(h.exec_tb(tb0, &mut env), (None, 0x44));
+    assert_eq!(env.slot(0), 111);
+}
+
+#[test]
+fn conformance_goto_ptr() {
+    let mut h = TbHarness::new(0);
+
+    let tb1 = h.compile(0x7000, |c, io| {
+        let k = c.new_const(Type::I64, 0x10);
+        let tag = c.new_const(Type::I64, 0xaaaa);
+        let sum = c.new_temp(Type::I64);
+        c.gen_insn_start(0x7000);
+        c.gen_add(Type::I64, sum, io.at(W::I64, 1), k);
+        c.gen_mov(Type::I64, io.at(W::I64, 1), sum);
+        emit_out(c, io, W::I64, 0, tag);
+        c.gen_exit_tb(0x61);
+    });
+    let tb2 = h.compile(0x7100, |c, io| {
+        let k = c.new_const(Type::I64, 0x20);
+        let tag = c.new_const(Type::I64, 0xbbbb);
+        let sum = c.new_temp(Type::I64);
+        c.gen_insn_start(0x7100);
+        c.gen_add(Type::I64, sum, io.at(W::I64, 1), k);
+        c.gen_mov(Type::I64, io.at(W::I64, 1), sum);
+        emit_out(c, io, W::I64, 0, tag);
+        c.gen_exit_tb(0x62);
+    });
+    let ptr1 = h.tb_host_ptr(tb1);
+    let ptr2 = h.tb_host_ptr(tb2);
+
+    // Runtime target pointer loaded from a global slot.
+    let tb_dyn = h.compile(0x7200, |c, io| {
+        let k = c.new_const(Type::I64, 1);
+        let sum = c.new_temp(Type::I64);
+        c.gen_insn_start(0x7200);
+        c.gen_add(Type::I64, sum, io.at(W::I64, 1), k);
+        c.gen_mov(Type::I64, io.at(W::I64, 1), sum);
+        c.gen_goto_ptr(io.at(W::I64, 0));
+    });
+    // Constant target pointer loaded via new_const.
+    let tb_const = h.compile(0x7300, |c, io| {
+        let k = c.new_const(Type::I64, 2);
+        let target = c.new_const(Type::I64, ptr2);
+        let sum = c.new_temp(Type::I64);
+        c.gen_insn_start(0x7300);
+        c.gen_add(Type::I64, sum, io.at(W::I64, 1), k);
+        c.gen_mov(Type::I64, io.at(W::I64, 1), sum);
+        c.gen_goto_ptr(target);
+    });
+
+    let mut env = Env::small();
+    env.set_slot(0, ptr1);
+    env.set_slot(1, 5);
+    assert_eq!(h.exec_tb(tb_dyn, &mut env), (None, 0x61));
+    assert_eq!(env.slot(1), 5 + 1 + 0x10);
+    assert_eq!(env.slot(OUT), 0xaaaa);
+
+    env.set_slot(0, ptr2);
+    env.set_slot(1, 5);
+    assert_eq!(h.exec_tb(tb_dyn, &mut env), (None, 0x62));
+    assert_eq!(env.slot(1), 5 + 1 + 0x20);
+    assert_eq!(env.slot(OUT), 0xbbbb);
+
+    env.set_slot(1, 5);
+    env.set_slot(OUT, 0);
+    assert_eq!(h.exec_tb(tb_const, &mut env), (None, 0x62));
+    assert_eq!(env.slot(1), 5 + 2 + 0x20);
+    assert_eq!(env.slot(OUT), 0xbbbb);
+}
+
+// ---------------------------------------------------------------
+// Guest memory: QemuLd / QemuSt (direct and SoftMmuConfig)
+// ---------------------------------------------------------------
+
+const TEST_TLB_SIZE: usize = 64;
+const TEST_TLB_MASK: u64 = (TEST_TLB_SIZE - 1) as u64;
+const TEST_PAGE_SIZE: usize = 4096;
+
+/// Guest virtual base for SoftMMU RAM pages. Chosen so that
+/// `(vpn ^ (vpn >> 8)) & mask != vpn & mask`, exercising the
+/// folded TLB index hash.
+const SOFTMMU_RAM_GVA: u64 = 0x8030_0000;
+/// Guest virtual base for SoftMMU MMIO (`addend == -1`).
+const SOFTMMU_MMIO_GVA: u64 = 0x1000_0000;
+
+fn test_tlb_index(addr: u64) -> usize {
+    let vpn = addr >> 12;
+    ((vpn ^ (vpn >> 8)) & TEST_TLB_MASK) as usize
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TestTlbEntry {
+    addr_read: u64,
+    addr_write: u64,
+    addend: u64,
+    dirty: u8,
+}
+
+impl TestTlbEntry {
+    const INVALID: Self = Self {
+        addr_read: u64::MAX,
+        addr_write: u64::MAX,
+        addend: 0,
+        dirty: 0,
+    };
+}
+
+/// CPU state for `QemuLd`/`QemuSt` conformance tests.
+#[repr(C)]
+struct MmuEnv {
+    slots: [u64; SLOTS],
+    guest_base: u64,
+    tlb_ptr: *mut TestTlbEntry,
+    fault_cause: u64,
+    fault_pc: u64,
+    ram_ptr: *mut u8,
+    ram_len: usize,
+    ram_base_gva: u64,
+    load_calls: u64,
+    store_calls: u64,
+    last_addr: u64,
+    last_val: u64,
+    last_size: u32,
+    mmio_read_val: u64,
+    mmio_written_val: u64,
+    inject_fault: u64,
+    fill_tlb_on_miss: bool,
+}
+
+fn size_mask(size: u32) -> u64 {
+    if size >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (size * 8)) - 1
+    }
+}
+
+#[machina_accel::jit_abi]
+unsafe fn test_mmu_load_helper(env_ptr: *mut u8, gva: u64, size: u32) -> u64 {
+    // SAFETY: `env_ptr` points to a live `MmuEnv` owned by the test.
+    let env = &mut *(env_ptr as *mut MmuEnv);
+    env.load_calls += 1;
+    env.last_addr = gva;
+    env.last_size = size;
+    if env.inject_fault != 0 {
+        env.fault_cause = env.inject_fault;
+        return 0;
+    }
+    if let Some(off) = gva.checked_sub(env.ram_base_gva) {
+        let off = off as usize;
+        let n = size as usize;
+        if off.checked_add(n).is_some_and(|end| end <= env.ram_len) {
+            let mut val = 0u64;
+            for i in 0..n {
+                let b = *env.ram_ptr.add(off + i);
+                val |= (b as u64) << (8 * i);
+            }
+            if env.fill_tlb_on_miss {
+                let page = gva & !0xFFF;
+                let idx = test_tlb_index(gva);
+                let host_page =
+                    env.ram_ptr.add((page - env.ram_base_gva) as usize);
+                let entry = &mut *env.tlb_ptr.add(idx);
+                entry.addr_read = page;
+                entry.addend =
+                    (host_page as usize).wrapping_sub(page as usize) as u64;
+            }
+            return val;
+        }
+    }
+    env.mmio_read_val & size_mask(size)
+}
+
+#[machina_accel::jit_abi]
+unsafe fn test_mmu_store_helper(
+    env_ptr: *mut u8,
+    gva: u64,
+    val: u64,
+    size: u32,
+) {
+    // SAFETY: `env_ptr` points to a live `MmuEnv` owned by the test.
+    let env = &mut *(env_ptr as *mut MmuEnv);
+    env.store_calls += 1;
+    env.last_addr = gva;
+    env.last_val = val;
+    env.last_size = size;
+    if env.inject_fault != 0 {
+        env.fault_cause = env.inject_fault;
+        return;
+    }
+    if let Some(off) = gva.checked_sub(env.ram_base_gva) {
+        let off = off as usize;
+        let n = size as usize;
+        if off.checked_add(n).is_some_and(|end| end <= env.ram_len) {
+            for i in 0..n {
+                *env.ram_ptr.add(off + i) = (val >> (8 * i)) as u8;
+            }
+            if env.fill_tlb_on_miss {
+                let page = gva & !0xFFF;
+                let idx = test_tlb_index(gva);
+                let host_page =
+                    env.ram_ptr.add((page - env.ram_base_gva) as usize);
+                let entry = &mut *env.tlb_ptr.add(idx);
+                entry.addr_write = page;
+                entry.addend =
+                    (host_page as usize).wrapping_sub(page as usize) as u64;
+            }
+            return;
+        }
+    }
+    env.mmio_written_val = val & size_mask(size);
+}
+
+fn test_softmmu_config() -> SoftMmuConfig {
+    SoftMmuConfig {
+        tlb_ptr_offset: offset_of!(MmuEnv, tlb_ptr),
+        entry_size: size_of::<TestTlbEntry>(),
+        addr_read_off: offset_of!(TestTlbEntry, addr_read),
+        addr_write_off: offset_of!(TestTlbEntry, addr_write),
+        addend_off: offset_of!(TestTlbEntry, addend),
+        index_mask: TEST_TLB_MASK,
+        load_helper: test_mmu_load_helper as *const () as u64,
+        store_helper: test_mmu_store_helper as *const () as u64,
+        fault_cause_offset: offset_of!(MmuEnv, fault_cause),
+        fault_pc_offset: offset_of!(MmuEnv, fault_pc),
+        dirty_offset: offset_of!(TestTlbEntry, dirty),
+        tb_ret_addr: 0,
+    }
+}
+
+/// Deterministic guest RAM bytes containing both high-bit-set
+/// (`>= 0x80`) and low-bit (`< 0x80`) values at every alignment.
+fn make_ram_pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            let x = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((x ^ (x >> 29)) as u8) ^ if i & 1 == 0 { 0x80 } else { 0x00 }
+        })
+        .collect()
+}
+
+fn read_le(mem: &[u8], off: usize, n: u32) -> u64 {
+    (0..n as usize).fold(0u64, |acc, i| acc | (mem[off + i] as u64) << (8 * i))
+}
+
+fn apply_memop_sign(raw: u64, memop: MemOp) -> u64 {
+    let n = memop.size_bytes();
+    let masked = raw & size_mask(n);
+    if memop.is_signed() && n < 8 {
+        let sh = 64 - n * 8;
+        (((masked << sh) as i64) >> sh) as u64
+    } else {
+        masked
+    }
+}
+
+/// Reusable code buffer and backing state for `QemuLd`/`QemuSt`
+/// tests. Emits each TB sequentially to avoid reusing code
+/// addresses.
+struct MmuHarness {
+    backend: HostBackend,
+    buf: CodeBuffer,
+    ram: Vec<u8>,
+    tlb: Box<[TestTlbEntry; TEST_TLB_SIZE]>,
+    env: MmuEnv,
+}
+
+impl MmuHarness {
+    fn new(softmmu: bool) -> Self {
+        let mut backend = new_host_backend();
+        backend.set_guest_base_offset(offset_of!(MmuEnv, guest_base));
+        if softmmu {
+            backend.mmio = Some(test_softmmu_config());
+        }
+        let mut buf = CodeBuffer::new(1 << 20).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+
+        let mut ram = make_ram_pattern(2 * TEST_PAGE_SIZE);
+        let mut tlb = Box::new([TestTlbEntry::INVALID; TEST_TLB_SIZE]);
+        let ram_ptr = ram.as_mut_ptr();
+        let ram_len = ram.len();
+        let tlb_ptr = tlb.as_mut_ptr();
+        let env = MmuEnv {
+            slots: [0; SLOTS],
+            guest_base: ram_ptr as usize as u64,
+            tlb_ptr,
+            fault_cause: 0,
+            fault_pc: 0,
+            ram_ptr,
+            ram_len,
+            ram_base_gva: SOFTMMU_RAM_GVA,
+            load_calls: 0,
+            store_calls: 0,
+            last_addr: 0,
+            last_val: 0,
+            last_size: 0,
+            mmio_read_val: 0,
+            mmio_written_val: 0,
+            inject_fault: 0,
+            fill_tlb_on_miss: false,
+        };
+        Self {
+            backend,
+            buf,
+            ram,
+            tlb,
+            env,
+        }
+    }
+
+    fn reset_ram(&mut self) {
+        let len = self.ram.len();
+        self.ram.copy_from_slice(&make_ram_pattern(len));
+    }
+
+    fn clear_tlb(&mut self) {
+        self.tlb.fill(TestTlbEntry::INVALID);
+    }
+
+    fn map_ram_page(&mut self, page_idx: usize, read: bool, write: bool) {
+        let gva = SOFTMMU_RAM_GVA + (page_idx * TEST_PAGE_SIZE) as u64;
+        // SAFETY: `page_idx * TEST_PAGE_SIZE` is within `self.ram`.
+        let host =
+            unsafe { self.ram.as_mut_ptr().add(page_idx * TEST_PAGE_SIZE) };
+        let idx = test_tlb_index(gva);
+        self.tlb[idx] = TestTlbEntry {
+            addr_read: if read { gva } else { u64::MAX },
+            addr_write: if write { gva } else { u64::MAX },
+            addend: (host as usize).wrapping_sub(gva as usize) as u64,
+            dirty: 0,
+        };
+    }
+
+    fn map_mmio_page(&mut self, gva: u64) {
+        let page = gva & !0xFFF;
+        let idx = test_tlb_index(page);
+        self.tlb[idx] = TestTlbEntry {
+            addr_read: page,
+            addr_write: page,
+            addend: u64::MAX,
+            dirty: 0,
+        };
+    }
+
+    fn reset_counters(&mut self) {
+        self.env.slots = [0; SLOTS];
+        self.env.fault_cause = 0;
+        self.env.fault_pc = 0;
+        self.env.load_calls = 0;
+        self.env.store_calls = 0;
+        self.env.last_addr = 0;
+        self.env.last_val = 0;
+        self.env.last_size = 0;
+        self.env.mmio_written_val = 0;
+        self.env.inject_fault = 0;
+        self.env.fill_tlb_on_miss = false;
+    }
+
+    fn compile(&mut self, build: impl FnOnce(&mut Context, &Io)) -> usize {
+        if self.buf.remaining() < 4096 {
+            self.buf = CodeBuffer::new(1 << 20).unwrap();
+            self.backend.emit_prologue(&mut self.buf);
+            self.backend.emit_epilogue(&mut self.buf);
+        }
+        let mut ctx = Context::new();
+        let io = setup_io(&mut ctx, &self.backend);
+        build(&mut ctx, &io);
+        translate(&mut ctx, &self.backend, &mut self.buf)
+            .expect("QemuLd/QemuSt translation failed")
+    }
+
+    fn exec_at(&mut self, tb_off: usize) -> usize {
+        let tb_ptr = self.buf.ptr_at(tb_off);
+        let env_ptr = &mut self.env as *mut MmuEnv as *mut u8;
+        // SAFETY: `self.buf` contains valid prologue and TB code, and
+        // `self.env` outlives the call with matching field offsets.
+        let raw = unsafe {
+            let prologue: TbEntryFn = core::mem::transmute(self.buf.base_ptr());
+            prologue(env_ptr, tb_ptr)
+        };
+        let (_, code) = decode_tb_exit(raw);
+        code
+    }
+}
+
+struct QemuLdSpec {
+    name: &'static str,
+    memop: MemOp,
+    widths: &'static [W],
+}
+
+const QEMU_LOADS: &[QemuLdSpec] = &[
+    QemuLdSpec {
+        name: "ub",
+        memop: MemOp::ub(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuLdSpec {
+        name: "sb",
+        memop: MemOp::sb(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuLdSpec {
+        name: "uw",
+        memop: MemOp::uw(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuLdSpec {
+        name: "sw",
+        memop: MemOp::sw(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuLdSpec {
+        name: "ul",
+        memop: MemOp::ul(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuLdSpec {
+        name: "sl",
+        memop: MemOp::sl(),
+        widths: &[W::I64],
+    },
+    QemuLdSpec {
+        name: "uq",
+        memop: MemOp::uq(),
+        widths: &[W::I64],
+    },
+];
+
+struct QemuStSpec {
+    name: &'static str,
+    memop: MemOp,
+    widths: &'static [W],
+}
+
+const QEMU_STORES: &[QemuStSpec] = &[
+    QemuStSpec {
+        name: "st8",
+        memop: MemOp::ub(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuStSpec {
+        name: "st16",
+        memop: MemOp::uw(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuStSpec {
+        name: "st32",
+        memop: MemOp::ul(),
+        widths: &[W::I32, W::I64],
+    },
+    QemuStSpec {
+        name: "st64",
+        memop: MemOp::uq(),
+        widths: &[W::I64],
+    },
+];
+
+#[test]
+fn conformance_qemu_ld_st_direct() {
+    let mut h = MmuHarness::new(false);
+    let mut rep = Report::new();
+    let sentinel = 0x1234_5678_9abc_def0u64;
+
+    // Direct loads via [guest_base + addr].
+    let ld_offs = [0usize, 1, 3, 7, 0x100, 0xff9, 0xffe, 0xfff, 0x1000];
+    for spec in QEMU_LOADS {
+        let n = spec.memop.size_bytes();
+        for &w in spec.widths {
+            let tb = h.compile(|c, io| {
+                let kept = c.new_temp(Type::I64);
+                let val = c.new_temp(w.ty());
+                let k = c.new_const(Type::I64, 0x55);
+                c.gen_insn_start(0x8000);
+                c.gen_add(Type::I64, kept, io.at(W::I64, 1), k);
+                c.gen_qemu_ld(
+                    w.ty(),
+                    val,
+                    io.at(W::I64, 0),
+                    spec.memop.bits() as u32,
+                );
+                emit_out(c, io, w, 0, val);
+                emit_out(c, io, W::I64, 1, kept);
+                c.gen_exit_tb(0);
+            });
+            for &off in &ld_offs {
+                h.reset_counters();
+                h.env.slots[0] = off as u64;
+                h.env.slots[1] = sentinel;
+                let code = h.exec_at(tb);
+                let want =
+                    apply_memop_sign(read_le(&h.ram, off, n), spec.memop);
+                let got = if code == 0 {
+                    Ok(vec![h.env.slots[OUT]])
+                } else {
+                    Err(format!("exit {code:#x}"))
+                };
+                rep.check(
+                    || {
+                        format!(
+                            "direct qemu_ld {} {w:?} off={off:#x}",
+                            spec.name
+                        )
+                    },
+                    got,
+                    &[want],
+                    w.mask(),
+                );
+                assert_eq!(h.env.slots[OUT + 1], sentinel.wrapping_add(0x55));
+            }
+        }
+    }
+
+    // Direct stores via [guest_base + addr].
+    let st_offs = [0x20usize, 0x21, 0x23, 0xfff, 0x1000];
+    for spec in QEMU_STORES {
+        let n = spec.memop.size_bytes() as usize;
+        for &w in spec.widths {
+            let tb = h.compile(|c, io| {
+                let kept = c.new_temp(Type::I64);
+                let k = c.new_const(Type::I64, 0x77);
+                c.gen_insn_start(0x8100);
+                c.gen_add(Type::I64, kept, io.at(W::I64, 2), k);
+                c.gen_qemu_st(
+                    w.ty(),
+                    io.at(w, 1),
+                    io.at(W::I64, 0),
+                    spec.memop.bits() as u32,
+                );
+                emit_out(c, io, W::I64, 0, kept);
+                c.gen_exit_tb(0);
+            });
+            for &off in &st_offs {
+                for raw_val in [0x8877_6655_4433_2211u64, u64::MAX, 0] {
+                    let val = raw_val & w.mask();
+                    h.reset_ram();
+                    let lo = off.saturating_sub(16);
+                    let hi = (off + n + 16).min(h.ram.len());
+                    let mut want = h.ram[lo..hi].to_vec();
+                    for i in 0..n {
+                        want[off - lo + i] = (val >> (8 * i)) as u8;
+                    }
+                    h.reset_counters();
+                    h.env.slots[0] = off as u64;
+                    h.env.slots[1] = val;
+                    h.env.slots[2] = sentinel;
+                    let code = h.exec_at(tb);
+                    assert_eq!(code, 0);
+                    assert_eq!(h.env.slots[OUT], sentinel.wrapping_add(0x77));
+                    rep.runs += 1;
+                    if h.ram[lo..hi] != want {
+                        rep.fails.push(format!(
+                            "direct qemu_st {} {w:?} off={off:#x} \
+                             val={val:#x}: memory mismatch",
+                            spec.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    rep.finish("qemu_ld_st_direct");
+}
+
+#[test]
+fn conformance_softmmu_fast_path() {
+    let mut h = MmuHarness::new(true);
+    let mut rep = Report::new();
+    let sentinel = 0xfeed_face_cafe_babeu64;
+    let tlb_idx0 = test_tlb_index(SOFTMMU_RAM_GVA);
+    let tlb_idx1 = test_tlb_index(SOFTMMU_RAM_GVA + TEST_PAGE_SIZE as u64);
+
+    // Fast-path loads: TLB hit to RAM, zero helper calls, dirty untouched.
+    for spec in QEMU_LOADS {
+        let n = spec.memop.size_bytes();
+        let end_in_page = TEST_PAGE_SIZE - n as usize;
+        let offs = [0usize, 1, 3, 7, 0x100, end_in_page, TEST_PAGE_SIZE + 5];
+        for &w in spec.widths {
+            let tb = h.compile(|c, io| {
+                let kept = c.new_temp(Type::I64);
+                let val = c.new_temp(w.ty());
+                let k = c.new_const(Type::I64, 0x1234);
+                c.gen_insn_start(0x9000);
+                c.gen_add(Type::I64, kept, io.at(W::I64, 1), k);
+                c.gen_qemu_ld(
+                    w.ty(),
+                    val,
+                    io.at(W::I64, 0),
+                    spec.memop.bits() as u32,
+                );
+                emit_out(c, io, w, 0, val);
+                emit_out(c, io, W::I64, 1, kept);
+                c.gen_exit_tb(0);
+            });
+            for &off in &offs {
+                h.clear_tlb();
+                h.map_ram_page(0, true, false);
+                h.map_ram_page(1, true, false);
+                h.reset_counters();
+                h.env.slots[0] = SOFTMMU_RAM_GVA + off as u64;
+                h.env.slots[1] = sentinel;
+                let code = h.exec_at(tb);
+                let want =
+                    apply_memop_sign(read_le(&h.ram, off, n), spec.memop);
+                let got = if code == 0 {
+                    Ok(vec![h.env.slots[OUT]])
+                } else {
+                    Err(format!("exit {code:#x}"))
+                };
+                rep.check(
+                    || format!("fast qemu_ld {} {w:?} off={off:#x}", spec.name),
+                    got,
+                    &[want],
+                    w.mask(),
+                );
+                assert_eq!(
+                    h.env.load_calls, 0,
+                    "fast load {} {w:?} off={off:#x} fell back to helper",
+                    spec.name
+                );
+                assert_eq!(h.env.slots[OUT + 1], sentinel.wrapping_add(0x1234));
+                assert_eq!(h.tlb[tlb_idx0].dirty, 0);
+                assert_eq!(h.tlb[tlb_idx1].dirty, 0);
+            }
+        }
+    }
+
+    // Fast-path stores: TLB hit to RAM, zero helper calls, dirty == 1.
+    for spec in QEMU_STORES {
+        let n = spec.memop.size_bytes() as usize;
+        let end_in_page = TEST_PAGE_SIZE - n;
+        let offs = [0x10usize, 0x11, 0x13, end_in_page, TEST_PAGE_SIZE + 0x20];
+        for &w in spec.widths {
+            let tb = h.compile(|c, io| {
+                let kept = c.new_temp(Type::I64);
+                let k = c.new_const(Type::I64, 0x4321);
+                c.gen_insn_start(0x9100);
+                c.gen_add(Type::I64, kept, io.at(W::I64, 2), k);
+                c.gen_qemu_st(
+                    w.ty(),
+                    io.at(w, 1),
+                    io.at(W::I64, 0),
+                    spec.memop.bits() as u32,
+                );
+                emit_out(c, io, W::I64, 0, kept);
+                c.gen_exit_tb(0);
+            });
+            for &off in &offs {
+                let val = 0x8877_6655_4433_2211u64 & w.mask();
+                h.reset_ram();
+                h.clear_tlb();
+                h.map_ram_page(0, false, true);
+                h.map_ram_page(1, false, true);
+                let lo = off.saturating_sub(16);
+                let hi = (off + n + 16).min(h.ram.len());
+                let mut want = h.ram[lo..hi].to_vec();
+                for i in 0..n {
+                    want[off - lo + i] = (val >> (8 * i)) as u8;
+                }
+                h.reset_counters();
+                h.env.slots[0] = SOFTMMU_RAM_GVA + off as u64;
+                h.env.slots[1] = val;
+                h.env.slots[2] = sentinel;
+                let code = h.exec_at(tb);
+                assert_eq!(code, 0);
+                assert_eq!(
+                    h.env.store_calls, 0,
+                    "fast store {} {w:?} off={off:#x} fell back to helper",
+                    spec.name
+                );
+                let expected_idx = if off < TEST_PAGE_SIZE {
+                    tlb_idx0
+                } else {
+                    tlb_idx1
+                };
+                let other_idx = if off < TEST_PAGE_SIZE {
+                    tlb_idx1
+                } else {
+                    tlb_idx0
+                };
+                assert_eq!(
+                    h.tlb[expected_idx].dirty, 1,
+                    "fast store {} {w:?} off={off:#x} did not mark dirty",
+                    spec.name
+                );
+                assert_eq!(h.tlb[other_idx].dirty, 0);
+                assert_eq!(h.env.slots[OUT], sentinel.wrapping_add(0x4321));
+                rep.runs += 1;
+                if h.ram[lo..hi] != want {
+                    rep.fails.push(format!(
+                        "fast qemu_st {} {w:?} off={off:#x}: memory mismatch",
+                        spec.name
+                    ));
+                }
+            }
+        }
+    }
+
+    rep.finish("softmmu_fast_path");
+}
+
+#[test]
+fn conformance_softmmu_slow_path() {
+    let mut h = MmuHarness::new(true);
+    let mut rep = Report::new();
+    let sentinel = 0x1357_2468_ace0_bdf1u64;
+
+    // 1. TLB miss (invalid entry and permission-tag mismatch) for loads
+    //    and stores, covering slow-path sign extension and live temps.
+    for spec in QEMU_LOADS {
+        let n = spec.memop.size_bytes();
+        for &w in spec.widths {
+            let tb = h.compile(|c, io| {
+                let kept = c.new_temp(Type::I64);
+                let val = c.new_temp(w.ty());
+                let k = c.new_const(Type::I64, 0x222);
+                c.gen_insn_start(0xa000);
+                c.gen_add(Type::I64, kept, io.at(W::I64, 1), k);
+                c.gen_qemu_ld(
+                    w.ty(),
+                    val,
+                    io.at(W::I64, 0),
+                    spec.memop.bits() as u32,
+                );
+                emit_out(c, io, w, 0, val);
+                emit_out(c, io, W::I64, 1, kept);
+                c.gen_exit_tb(0);
+            });
+            for write_only in [false, true] {
+                h.clear_tlb();
+                if write_only {
+                    // Valid write tag, invalid read tag -> load must miss.
+                    h.map_ram_page(0, false, true);
+                }
+                let off = 0x40usize;
+                let gva = SOFTMMU_RAM_GVA + off as u64;
+                h.reset_counters();
+                h.env.slots[0] = gva;
+                h.env.slots[1] = sentinel;
+                let code = h.exec_at(tb);
+                let want =
+                    apply_memop_sign(read_le(&h.ram, off, n), spec.memop);
+                let got = if code == 0 {
+                    Ok(vec![h.env.slots[OUT]])
+                } else {
+                    Err(format!("exit {code:#x}"))
+                };
+                rep.check(
+                    || {
+                        format!(
+                            "miss qemu_ld {} {w:?} write_only={write_only}",
+                            spec.name
+                        )
+                    },
+                    got,
+                    &[want],
+                    w.mask(),
+                );
+                assert_eq!(h.env.load_calls, 1);
+                assert_eq!(h.env.last_addr, gva);
+                assert_eq!(h.env.last_size, n);
+                assert_eq!(h.env.slots[OUT + 1], sentinel.wrapping_add(0x222));
+            }
+        }
+    }
+
+    for spec in QEMU_STORES {
+        let n = spec.memop.size_bytes() as usize;
+        for &w in spec.widths {
+            let tb = h.compile(|c, io| {
+                let kept = c.new_temp(Type::I64);
+                let k = c.new_const(Type::I64, 0x333);
+                c.gen_insn_start(0xa100);
+                c.gen_add(Type::I64, kept, io.at(W::I64, 2), k);
+                c.gen_qemu_st(
+                    w.ty(),
+                    io.at(w, 1),
+                    io.at(W::I64, 0),
+                    spec.memop.bits() as u32,
+                );
+                emit_out(c, io, W::I64, 0, kept);
+                c.gen_exit_tb(0);
+            });
+            for read_only in [false, true] {
+                h.reset_ram();
+                h.clear_tlb();
+                if read_only {
+                    // Valid read tag, invalid write tag -> store must miss.
+                    h.map_ram_page(0, true, false);
+                }
+                let off = 0x80usize;
+                let gva = SOFTMMU_RAM_GVA + off as u64;
+                let val = 0x1122_3344_5566_7788u64 & w.mask();
+                h.reset_counters();
+                h.env.slots[0] = gva;
+                h.env.slots[1] = val;
+                h.env.slots[2] = sentinel;
+                assert_eq!(h.exec_at(tb), 0);
+                assert_eq!(h.env.store_calls, 1);
+                assert_eq!(h.env.last_addr, gva);
+                assert_eq!(h.env.last_size, n as u32);
+                assert_eq!(
+                    read_le(&h.ram, off, n as u32),
+                    val & size_mask(n as u32)
+                );
+                assert_eq!(h.env.slots[OUT], sentinel.wrapping_add(0x333));
+                assert_eq!(h.tlb[test_tlb_index(gva)].dirty, 0);
+            }
+        }
+    }
+
+    // Dynamic TLB refill: first run misses and fills TLB; second run of
+    // the same TB takes the fast path without invoking the helper.
+    {
+        let ld_tb = h.compile(|c, io| {
+            let val = c.new_temp(Type::I64);
+            c.gen_insn_start(0xa200);
+            c.gen_qemu_ld(
+                Type::I64,
+                val,
+                io.at(W::I64, 0),
+                MemOp::uq().bits() as u32,
+            );
+            emit_out(c, io, W::I64, 0, val);
+            c.gen_exit_tb(0);
+        });
+        let st_tb = h.compile(|c, io| {
+            c.gen_insn_start(0xa210);
+            c.gen_qemu_st(
+                Type::I64,
+                io.at(W::I64, 1),
+                io.at(W::I64, 0),
+                MemOp::uq().bits() as u32,
+            );
+            c.gen_exit_tb(0);
+        });
+        let off = 0x200usize;
+        let gva = SOFTMMU_RAM_GVA + off as u64;
+        h.reset_ram();
+        h.clear_tlb();
+        h.reset_counters();
+        h.env.fill_tlb_on_miss = true;
+        h.env.slots[0] = gva;
+        let expected = read_le(&h.ram, off, 8);
+        assert_eq!(h.exec_at(ld_tb), 0);
+        assert_eq!(h.env.load_calls, 1);
+        assert_eq!(h.env.slots[OUT], expected);
+        // Second invocation hits the refilled TLB entry.
+        h.env.slots[OUT] = 0;
+        assert_eq!(h.exec_at(ld_tb), 0);
+        assert_eq!(h.env.load_calls, 1);
+        assert_eq!(h.env.slots[OUT], expected);
+
+        // Store refill: miss -> fills addr_write, second store hits fast path.
+        h.env.slots[1] = 0xdead_beef_0123_4567;
+        assert_eq!(h.exec_at(st_tb), 0);
+        assert_eq!(h.env.store_calls, 1);
+        assert_eq!(read_le(&h.ram, off, 8), 0xdead_beef_0123_4567);
+        assert_eq!(h.tlb[test_tlb_index(gva)].dirty, 0);
+        h.env.slots[1] = 0x0102_0304_0506_0708;
+        assert_eq!(h.exec_at(st_tb), 0);
+        assert_eq!(h.env.store_calls, 1);
+        assert_eq!(read_le(&h.ram, off, 8), 0x0102_0304_0506_0708);
+        assert_eq!(h.tlb[test_tlb_index(gva)].dirty, 1);
+    }
+
+    // 2. Cross-page access: even when both pages are mapped in the TLB,
+    //    multi-byte accesses straddling the 4 KiB boundary dispatch to
+    //    the slow path; 1-byte access at 0xfff stays on the fast path.
+    {
+        h.reset_ram();
+        let cross_loads: &[(&str, MemOp, W, &[usize])] = &[
+            ("uw", MemOp::uw(), W::I64, &[0xfff]),
+            ("sw", MemOp::sw(), W::I64, &[0xfff]),
+            ("ul", MemOp::ul(), W::I64, &[0xffd, 0xffe, 0xfff]),
+            ("sl", MemOp::sl(), W::I64, &[0xffd, 0xffe, 0xfff]),
+            ("uq", MemOp::uq(), W::I64, &[0xff9, 0xffc, 0xfff]),
+        ];
+        for &(name, memop, w, offs) in cross_loads {
+            let n = memop.size_bytes();
+            let tb = h.compile(|c, io| {
+                let val = c.new_temp(w.ty());
+                c.gen_insn_start(0xa300);
+                c.gen_qemu_ld(
+                    w.ty(),
+                    val,
+                    io.at(W::I64, 0),
+                    memop.bits() as u32,
+                );
+                emit_out(c, io, w, 0, val);
+                c.gen_exit_tb(0);
+            });
+            for &off in offs {
+                h.clear_tlb();
+                h.map_ram_page(0, true, true);
+                h.map_ram_page(1, true, true);
+                let gva = SOFTMMU_RAM_GVA + off as u64;
+                h.reset_counters();
+                h.env.slots[0] = gva;
+                let code = h.exec_at(tb);
+                let want = apply_memop_sign(read_le(&h.ram, off, n), memop);
+                let got = if code == 0 {
+                    Ok(vec![h.env.slots[OUT]])
+                } else {
+                    Err(format!("exit {code:#x}"))
+                };
+                rep.check(
+                    || format!("cross-page qemu_ld {name} off={off:#x}"),
+                    got,
+                    &[want],
+                    w.mask(),
+                );
+                assert_eq!(h.env.load_calls, 1);
+                assert_eq!(h.env.last_addr, gva);
+                assert_eq!(h.env.last_size, n);
+            }
+        }
+
+        let cross_stores: &[(&str, MemOp, &[usize])] = &[
+            ("st16", MemOp::uw(), &[0xfff]),
+            ("st32", MemOp::ul(), &[0xffd, 0xfff]),
+            ("st64", MemOp::uq(), &[0xff9, 0xffc, 0xfff]),
+        ];
+        for &(name, memop, offs) in cross_stores {
+            let n = memop.size_bytes() as usize;
+            let tb = h.compile(|c, io| {
+                c.gen_insn_start(0xa310);
+                c.gen_qemu_st(
+                    Type::I64,
+                    io.at(W::I64, 1),
+                    io.at(W::I64, 0),
+                    memop.bits() as u32,
+                );
+                c.gen_exit_tb(0);
+            });
+            for &off in offs {
+                h.reset_ram();
+                h.clear_tlb();
+                h.map_ram_page(0, true, true);
+                h.map_ram_page(1, true, true);
+                let gva = SOFTMMU_RAM_GVA + off as u64;
+                let val = 0xf0e1_d2c3_b4a5_9687u64;
+                h.reset_counters();
+                h.env.slots[0] = gva;
+                h.env.slots[1] = val;
+                assert_eq!(h.exec_at(tb), 0);
+                assert_eq!(
+                    h.env.store_calls, 1,
+                    "cross-page {name} off={off:#x} did not hit slow path"
+                );
+                assert_eq!(h.env.last_addr, gva);
+                assert_eq!(h.env.last_size, n as u32);
+                assert_eq!(
+                    read_le(&h.ram, off, n as u32),
+                    val & size_mask(n as u32)
+                );
+                assert_eq!(h.tlb[test_tlb_index(SOFTMMU_RAM_GVA)].dirty, 0);
+            }
+        }
+
+        // 1-byte load/store at 0xfff does NOT cross a page boundary.
+        let b_ld = h.compile(|c, io| {
+            let val = c.new_temp(Type::I64);
+            c.gen_insn_start(0xa320);
+            c.gen_qemu_ld(
+                Type::I64,
+                val,
+                io.at(W::I64, 0),
+                MemOp::ub().bits() as u32,
+            );
+            emit_out(c, io, W::I64, 0, val);
+            c.gen_exit_tb(0);
+        });
+        let b_st = h.compile(|c, io| {
+            c.gen_insn_start(0xa330);
+            c.gen_qemu_st(
+                Type::I64,
+                io.at(W::I64, 1),
+                io.at(W::I64, 0),
+                MemOp::ub().bits() as u32,
+            );
+            c.gen_exit_tb(0);
+        });
+        h.reset_ram();
+        h.clear_tlb();
+        h.map_ram_page(0, true, true);
+        h.reset_counters();
+        h.env.slots[0] = SOFTMMU_RAM_GVA + 0xfff;
+        assert_eq!(h.exec_at(b_ld), 0);
+        assert_eq!(h.env.load_calls, 0);
+        assert_eq!(h.env.slots[OUT], h.ram[0xfff] as u64);
+        h.env.slots[1] = 0x5a;
+        assert_eq!(h.exec_at(b_st), 0);
+        assert_eq!(h.env.store_calls, 0);
+        assert_eq!(h.ram[0xfff], 0x5a);
+        assert_eq!(h.tlb[test_tlb_index(SOFTMMU_RAM_GVA)].dirty, 1);
+    }
+
+    // 3. MMIO (`addend == -1`): TLB tag matches, sentinel forces slow path.
+    {
+        let mmio_val = 0xfedc_ba98_8765_4381u64;
+        for spec in QEMU_LOADS {
+            let n = spec.memop.size_bytes();
+            for &w in spec.widths {
+                let tb = h.compile(|c, io| {
+                    let kept = c.new_temp(Type::I64);
+                    let val = c.new_temp(w.ty());
+                    let k = c.new_const(Type::I64, 0x444);
+                    c.gen_insn_start(0xa400);
+                    c.gen_add(Type::I64, kept, io.at(W::I64, 1), k);
+                    c.gen_qemu_ld(
+                        w.ty(),
+                        val,
+                        io.at(W::I64, 0),
+                        spec.memop.bits() as u32,
+                    );
+                    emit_out(c, io, w, 0, val);
+                    emit_out(c, io, W::I64, 1, kept);
+                    c.gen_exit_tb(0);
+                });
+                h.clear_tlb();
+                h.map_mmio_page(SOFTMMU_MMIO_GVA);
+                h.reset_counters();
+                h.env.mmio_read_val = mmio_val;
+                let gva = SOFTMMU_MMIO_GVA + 0x18;
+                h.env.slots[0] = gva;
+                h.env.slots[1] = sentinel;
+                let code = h.exec_at(tb);
+                let want = apply_memop_sign(mmio_val, spec.memop);
+                let got = if code == 0 {
+                    Ok(vec![h.env.slots[OUT]])
+                } else {
+                    Err(format!("exit {code:#x}"))
+                };
+                rep.check(
+                    || format!("mmio qemu_ld {} {w:?}", spec.name),
+                    got,
+                    &[want],
+                    w.mask(),
+                );
+                assert_eq!(h.env.load_calls, 1);
+                assert_eq!(h.env.last_addr, gva);
+                assert_eq!(h.env.last_size, n);
+                assert_eq!(h.env.slots[OUT + 1], sentinel.wrapping_add(0x444));
+            }
+        }
+
+        for spec in QEMU_STORES {
+            let n = spec.memop.size_bytes();
+            for &w in spec.widths {
+                let tb = h.compile(|c, io| {
+                    let kept = c.new_temp(Type::I64);
+                    let k = c.new_const(Type::I64, 0x555);
+                    c.gen_insn_start(0xa410);
+                    c.gen_add(Type::I64, kept, io.at(W::I64, 2), k);
+                    c.gen_qemu_st(
+                        w.ty(),
+                        io.at(w, 1),
+                        io.at(W::I64, 0),
+                        spec.memop.bits() as u32,
+                    );
+                    emit_out(c, io, W::I64, 0, kept);
+                    c.gen_exit_tb(0);
+                });
+                h.clear_tlb();
+                h.map_mmio_page(SOFTMMU_MMIO_GVA);
+                h.reset_counters();
+                let gva = SOFTMMU_MMIO_GVA + 0x20;
+                let val = 0xa1b2_c3d4_e5f6_0718u64 & w.mask();
+                h.env.slots[0] = gva;
+                h.env.slots[1] = val;
+                h.env.slots[2] = sentinel;
+                assert_eq!(h.exec_at(tb), 0);
+                assert_eq!(h.env.store_calls, 1);
+                assert_eq!(h.env.last_addr, gva);
+                assert_eq!(h.env.last_size, n);
+                assert_eq!(h.env.mmio_written_val, val & size_mask(n));
+                assert_eq!(h.tlb[test_tlb_index(SOFTMMU_MMIO_GVA)].dirty, 0);
+                assert_eq!(h.env.slots[OUT], sentinel.wrapping_add(0x555));
+            }
+        }
+    }
+
+    // 4. Slow-path signed byte load under varying live-temp counts so
+    //    the output and live temps exercise multiple allocatable
+    //    registers.
+    for n_live in 0..=6usize {
+        let tb = h.compile(|c, io| {
+            c.gen_insn_start(0xa500);
+            let mut live = Vec::with_capacity(n_live);
+            for i in 0..n_live {
+                let t = c.new_temp(Type::I64);
+                let k = c.new_const(Type::I64, (i as u64 + 1) * 0x101);
+                c.gen_add(Type::I64, t, io.at(W::I64, 1), k);
+                live.push(t);
+            }
+            let val = c.new_temp(Type::I32);
+            c.gen_qemu_ld(
+                Type::I32,
+                val,
+                io.at(W::I64, 0),
+                MemOp::sb().bits() as u32,
+            );
+            emit_out(c, io, W::I32, 0, val);
+            if let Some(&first) = live.first() {
+                let mut acc = first;
+                for &t in &live[1..] {
+                    let next = c.new_temp(Type::I64);
+                    c.gen_add(Type::I64, next, acc, t);
+                    acc = next;
+                }
+                emit_out(c, io, W::I64, 1, acc);
+            }
+            c.gen_exit_tb(0);
+        });
+        h.clear_tlb();
+        h.map_mmio_page(SOFTMMU_MMIO_GVA);
+        h.reset_counters();
+        h.env.mmio_read_val = 0x0081;
+        h.env.slots[0] = SOFTMMU_MMIO_GVA + 0x30;
+        h.env.slots[1] = sentinel;
+        let code = h.exec_at(tb);
+        let got = if code == 0 {
+            Ok(vec![h.env.slots[OUT]])
+        } else {
+            Err(format!("exit {code:#x}"))
+        };
+        rep.check(
+            || format!("mmio qemu_ld sb I32 n_live={n_live}"),
+            got,
+            &[0xffff_ff81],
+            W::I32.mask(),
+        );
+        if n_live > 0 {
+            let want_sum = (0..n_live).fold(0u64, |acc, i| {
+                acc.wrapping_add(sentinel.wrapping_add((i as u64 + 1) * 0x101))
+            });
+            assert_eq!(h.env.slots[OUT + 1], want_sum);
+        }
+    }
+
+    rep.finish("softmmu_slow_path");
+}
+
+#[test]
+fn conformance_softmmu_fault_exit() {
+    let mut h = MmuHarness::new(true);
+    let pc1 = 0x8000_0000_1000u64;
+    // Full 64-bit PC (non-zero high 32 bits) to check both InsnStart halves.
+    let pc2 = 0xffff_8000_1234_5678u64;
+    let pc3 = 0xffff_8000_1234_567cu64;
+    let fault_addr = 0xdead_0000u64;
+
+    // Faulting QemuLd across widths and signedness.
+    for &(name, memop, w) in &[
+        ("ub", MemOp::ub(), W::I64),
+        ("sb", MemOp::sb(), W::I32),
+        ("sw", MemOp::sw(), W::I64),
+        ("sl", MemOp::sl(), W::I64),
+        ("uq", MemOp::uq(), W::I64),
+    ] {
+        let tb = h.compile(|c, io| {
+            let pre = c.new_const(Type::I64, 0x1111_2222);
+            let post_a = c.new_const(Type::I64, 0xbad0_0000);
+            let post_b = c.new_const(Type::I64, 0xdead_beef);
+            let val = c.new_temp(w.ty());
+
+            c.gen_insn_start(pc1);
+            emit_out(c, io, W::I64, 0, pre);
+
+            c.gen_insn_start(pc2);
+            c.gen_qemu_ld(w.ty(), val, io.at(W::I64, 0), memop.bits() as u32);
+
+            // Must NOT execute once the helper sets fault_cause != 0.
+            c.gen_insn_start(pc3);
+            emit_out(c, io, W::I64, 0, post_a);
+            emit_out(c, io, W::I64, 1, post_b);
+            emit_out(c, io, w, 2, val);
+            c.gen_exit_tb(0x77);
+        });
+
+        h.clear_tlb();
+        h.reset_counters();
+        h.env.inject_fault = 5;
+        h.env.slots[0] = fault_addr;
+        let exit = h.exec_at(tb);
+        assert_eq!(
+            exit, TB_EXIT_NOCHAIN as usize,
+            "faulting qemu_ld {name} {w:?} must exit with TB_EXIT_NOCHAIN"
+        );
+        assert_eq!(h.env.load_calls, 1);
+        assert_eq!(h.env.fault_cause, 5);
+        assert_eq!(h.env.fault_pc, pc2);
+        assert_eq!(h.env.slots[OUT], 0x1111_2222);
+        assert_eq!(h.env.slots[OUT + 1], 0);
+        assert_eq!(h.env.slots[OUT + 2], 0);
+    }
+
+    // Faulting QemuSt across widths.
+    for &(name, memop, w) in &[
+        ("st8", MemOp::ub(), W::I32),
+        ("st16", MemOp::uw(), W::I64),
+        ("st32", MemOp::ul(), W::I32),
+        ("st64", MemOp::uq(), W::I64),
+    ] {
+        let tb = h.compile(|c, io| {
+            let pre = c.new_const(Type::I64, 0x3333_4444);
+            let post_a = c.new_const(Type::I64, 0xbad0_0000);
+            let post_b = c.new_const(Type::I64, 0xdead_beef);
+
+            c.gen_insn_start(pc1);
+            emit_out(c, io, W::I64, 0, pre);
+
+            c.gen_insn_start(pc2);
+            c.gen_qemu_st(
+                w.ty(),
+                io.at(w, 1),
+                io.at(W::I64, 0),
+                memop.bits() as u32,
+            );
+
+            // Must NOT execute once the helper sets fault_cause != 0.
+            c.gen_insn_start(pc3);
+            emit_out(c, io, W::I64, 0, post_a);
+            emit_out(c, io, W::I64, 1, post_b);
+            c.gen_exit_tb(0x78);
+        });
+
+        h.clear_tlb();
+        h.reset_counters();
+        h.env.inject_fault = 7;
+        h.env.slots[0] = fault_addr;
+        h.env.slots[1] = 0x5566_7788_99aa_bbcc & w.mask();
+        let exit = h.exec_at(tb);
+        assert_eq!(
+            exit, TB_EXIT_NOCHAIN as usize,
+            "faulting qemu_st {name} {w:?} must exit with TB_EXIT_NOCHAIN"
+        );
+        assert_eq!(h.env.store_calls, 1);
+        assert_eq!(h.env.fault_cause, 7);
+        assert_eq!(h.env.fault_pc, pc2);
+        assert_eq!(h.env.slots[OUT], 0x3333_4444);
+        assert_eq!(h.env.slots[OUT + 1], 0);
+    }
 }
