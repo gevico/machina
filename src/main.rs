@@ -497,11 +497,12 @@ impl RiscvRuntimeMachine for RefMachine {
         hart: u32,
         request: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.aclint().connect_exit_request(hart, request);
+        self.connect_exit_request(hart, request);
     }
 
     fn cancel_timers(&self) {
         self.aclint().cancel_timers();
+        self.clear_exit_requests();
     }
 
     fn uart_for_sbi(&self) -> Option<Arc<Uart16550>> {
@@ -577,11 +578,12 @@ impl RiscvRuntimeMachine for K230Machine {
         hart: u32,
         request: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.aclint().connect_exit_request(hart, request);
+        self.connect_exit_request(hart, request);
     }
 
     fn cancel_timers(&self) {
         self.aclint().cancel_timers();
+        self.clear_exit_requests();
     }
 
     fn uart_for_sbi(&self) -> Option<Arc<Uart16550>> {

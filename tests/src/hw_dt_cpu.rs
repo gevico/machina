@@ -112,3 +112,45 @@ fn hart_without_interrupt_controller_fails_probe() {
     assert!(matches!(err, DtError::Device { .. }));
     assert!(err.to_string().contains("/cpus/cpu@0"));
 }
+
+#[test]
+fn hart_exit_request_fires_only_for_target_hart() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let tree = compile_fixture(CPUS_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+    let build =
+        DtBuild::probe_all(&tree, &registry(), &mut sysbus, &NoBackends)
+            .expect("probe");
+    let (hart0, hart1) = (hart(&build, 0), hart(&build, 1));
+
+    let exits0 = Arc::new(AtomicUsize::new(0));
+    let exits1 = Arc::new(AtomicUsize::new(0));
+    let e0 = Arc::clone(&exits0);
+    hart0.set_exit_request(Some(Arc::new(move || {
+        e0.fetch_add(1, Ordering::AcqRel);
+    })));
+    let e1 = Arc::clone(&exits1);
+    hart1.set_exit_request(Some(Arc::new(move || {
+        e1.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    let intc1 = tree
+        .node_by_path("/cpus/cpu@1/interrupt-controller")
+        .expect("hart 1 cpu-intc");
+    let line = build.irq_domains()[&intc1].map(&[11]).expect("map MEI");
+    line.raise();
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    assert!(hart1.wfi_waker().wait());
+    hart0.wfi_waker().stop();
+    assert!(!hart0.wfi_waker().wait());
+
+    line.lower();
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+
+    hart1.set_exit_request(None);
+    line.raise();
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+}

@@ -12,7 +12,7 @@ use machina_hw_core::dt::{
 use machina_hw_core::irq::{IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
-use crate::ref_machine::RiscvCpuIrqSink;
+use crate::ref_machine::{CpuExitRequest, RiscvCpuIrqSink};
 use crate::sifive_test::{ShutdownReason, SifiveTest};
 
 static BINDING: DtBinding = DtBinding {
@@ -63,6 +63,7 @@ pub struct RiscvHartDt {
     hart_id: u32,
     mip: Arc<AtomicU64>,
     wfi_waker: Arc<WfiWaker>,
+    irq_sink: Arc<RiscvCpuIrqSink>,
 }
 
 impl RiscvHartDt {
@@ -82,6 +83,18 @@ impl RiscvHartDt {
     #[must_use]
     pub fn wfi_waker(&self) -> &Arc<WfiWaker> {
         &self.wfi_waker
+    }
+
+    /// Returns the CPU IRQ sink wired to this hart's cpu-intc.
+    #[must_use]
+    pub fn irq_sink(&self) -> &Arc<RiscvCpuIrqSink> {
+        &self.irq_sink
+    }
+
+    /// Attaches or clears the exec-loop exit-request callback
+    /// invoked when an interrupt is raised on this hart.
+    pub fn set_exit_request(&self, exit_request: Option<CpuExitRequest>) {
+        self.irq_sink.set_exit_request(exit_request);
     }
 }
 
@@ -148,10 +161,11 @@ impl DtDriver for RiscvHartDriver {
 
         let mip = Arc::new(AtomicU64::new(0));
         let wfi_waker = Arc::new(WfiWaker::new());
-        let sink: Arc<dyn IrqSink> = Arc::new(RiscvCpuIrqSink::new(
+        let irq_sink = Arc::new(RiscvCpuIrqSink::new(
             Arc::clone(&mip),
             Arc::clone(&wfi_waker),
         ));
+        let sink: Arc<dyn IrqSink> = Arc::clone(&irq_sink) as Arc<dyn IrqSink>;
         let intc_path = ctx.tree.path(intc)?.to_string();
         ctx.register_irq_domain_for(
             intc,
@@ -167,6 +181,7 @@ impl DtDriver for RiscvHartDriver {
                 hart_id,
                 mip,
                 wfi_waker,
+                irq_sink,
             }),
         })
     }
