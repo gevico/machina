@@ -65,6 +65,8 @@ mod hw_dt_clint;
 #[cfg(test)]
 mod hw_dt_cpu;
 #[cfg(test)]
+mod hw_dt_k230;
+#[cfg(test)]
 mod hw_dt_loongarch;
 #[cfg(test)]
 mod hw_dt_memory;
