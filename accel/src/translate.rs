@@ -19,6 +19,73 @@ impl From<BufferFull> for TranslateError {
     }
 }
 
+/// Validate carry/borrow chain invariants in debug builds:
+/// - Every carry/borrow consumer has a preceding matching producer.
+/// - No flag-clobbering op or basic-block boundary sits inside a
+///   chain.
+/// - `addc*` and `subb*` ops are never mixed in one chain.
+#[cfg(debug_assertions)]
+fn validate_carry_chains(ctx: &Context) {
+    use crate::ir::{OpFlags, Opcode};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum CarryKind {
+        Add,
+        Sub,
+    }
+
+    let mut live: Option<CarryKind> = None;
+    for op in ctx.ops() {
+        let opc = op.opc;
+        let flags = opc.def().flags;
+        if flags.contains(OpFlags::CARRY_IN) {
+            let expected = match opc {
+                Opcode::AddCI | Opcode::AddCIO => CarryKind::Add,
+                Opcode::SubBI | Opcode::SubBIO => CarryKind::Sub,
+                _ => unreachable!("unexpected CARRY_IN op: {opc:?}"),
+            };
+            debug_assert_eq!(
+                live,
+                Some(expected),
+                "carry-chain invariant violated before {opc:?}: \
+                 expected live {expected:?} carry, got {live:?}"
+            );
+        }
+
+        if flags.contains(OpFlags::CARRY_OUT) {
+            live = match opc {
+                Opcode::AddCO | Opcode::AddCIO | Opcode::AddC1O => {
+                    Some(CarryKind::Add)
+                }
+                Opcode::SubBO | Opcode::SubBIO | Opcode::SubB1O => {
+                    Some(CarryKind::Sub)
+                }
+                _ => unreachable!("unexpected CARRY_OUT op: {opc:?}"),
+            };
+        } else if !matches!(
+            opc,
+            Opcode::Mov
+                | Opcode::Ld
+                | Opcode::Ld8U
+                | Opcode::Ld8S
+                | Opcode::Ld16U
+                | Opcode::Ld16S
+                | Opcode::Ld32U
+                | Opcode::Ld32S
+                | Opcode::St
+                | Opcode::St8
+                | Opcode::St16
+                | Opcode::St32
+                | Opcode::Nop
+                | Opcode::Discard
+                | Opcode::InsnStart
+                | Opcode::Mb
+        ) {
+            live = None;
+        }
+    }
+}
+
 /// Full translation pipeline: optimize → liveness → regalloc+codegen.
 /// Returns the offset where TB code starts in the buffer.
 pub fn translate(
@@ -27,6 +94,8 @@ pub fn translate(
     buf: &mut CodeBuffer,
 ) -> Result<usize, TranslateError> {
     optimize(ctx);
+    #[cfg(debug_assertions)]
+    validate_carry_chains(ctx);
     liveness_analysis(ctx);
     let tb_start = buf.offset();
     buf.write_scope(|buf| regalloc_and_codegen(ctx, backend, buf))?;

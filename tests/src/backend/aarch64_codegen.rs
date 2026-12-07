@@ -504,3 +504,285 @@ fn exec_div2_i64_slow_path_preserves_live_caller_saved_temps() {
         .fold(0u64, |acc, &x| acc.wrapping_add(x));
     assert_eq!(slots[18], want_sum);
 }
+
+// -- T3b.4 edge-case tests --
+
+#[test]
+fn tcg_out_deposit_handles_dst_equals_val_via_tmp0() {
+    use machina_accel::ir::{Op, OpIdx, Opcode};
+
+    let gen = Aarch64CodeGen::new();
+    let ctx = Context::new();
+    let op = Op::new(OpIdx(0), Opcode::Deposit, Type::I64);
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.write_scope(|buf| {
+        // dst == val (X1), base == X0, ofs=8, len=16.
+        gen.tcg_out_op(
+            buf,
+            &ctx,
+            &op,
+            &[regs::X1],
+            &[regs::X0, regs::X1],
+            &[8, 16],
+        );
+    });
+
+    let mut expect = CodeBuffer::new(4096).unwrap();
+    expect.write_scope(|b| {
+        emitter::mov_reg(b, true, regs::TMP0, regs::X0);
+        emitter::bfi(b, true, regs::TMP0, regs::X1, 8, 16);
+        emitter::mov_reg(b, true, regs::X1, regs::TMP0);
+    });
+    assert_eq!(buf.offset(), expect.offset());
+    for off in (0..buf.offset()).step_by(4) {
+        assert_eq!(buf.read_u32(off), expect.read_u32(off));
+    }
+}
+
+#[test]
+fn tcg_out_clz_ctz_preserve_aliased_dst_src_and_fallback() {
+    use machina_accel::ir::{Op, OpIdx, Opcode};
+
+    let gen = Aarch64CodeGen::new();
+    let ctx = Context::new();
+    let clz_op = Op::new(OpIdx(0), Opcode::Clz, Type::I64);
+    let ctz_op = Op::new(OpIdx(1), Opcode::Ctz, Type::I32);
+
+    // dst == src == X2, fallback == X3.
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.write_scope(|buf| {
+        gen.tcg_out_op(
+            buf,
+            &ctx,
+            &clz_op,
+            &[regs::X2],
+            &[regs::X2, regs::X3],
+            &[],
+        );
+    });
+    let mut expect = CodeBuffer::new(4096).unwrap();
+    expect.write_scope(|b| {
+        emitter::clz(b, true, regs::TMP0, regs::X2);
+        emitter::cmp_imm(b, true, regs::X2, 0, false);
+        emitter::csel(
+            b,
+            true,
+            regs::X2,
+            regs::X3,
+            regs::TMP0,
+            emitter::Cond::Eq,
+        );
+    });
+    assert_eq!(buf.offset(), expect.offset());
+    for off in (0..buf.offset()).step_by(4) {
+        assert_eq!(buf.read_u32(off), expect.read_u32(off));
+    }
+
+    // dst == fallback == X4, src == X5.
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.write_scope(|buf| {
+        gen.tcg_out_op(
+            buf,
+            &ctx,
+            &ctz_op,
+            &[regs::X4],
+            &[regs::X5, regs::X4],
+            &[],
+        );
+    });
+    let mut expect = CodeBuffer::new(4096).unwrap();
+    expect.write_scope(|b| {
+        emitter::rbit(b, false, regs::TMP0, regs::X5);
+        emitter::clz(b, false, regs::TMP0, regs::TMP0);
+        emitter::cmp_imm(b, false, regs::X5, 0, false);
+        emitter::csel(
+            b,
+            false,
+            regs::X4,
+            regs::X4,
+            regs::TMP0,
+            emitter::Cond::Eq,
+        );
+    });
+    assert_eq!(buf.offset(), expect.offset());
+    for off in (0..buf.offset()).step_by(4) {
+        assert_eq!(buf.read_u32(off), expect.read_u32(off));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exec_brcond_backward_loop() {
+    use machina_accel::ir::Cond;
+    use machina_accel::translate::translate_and_execute;
+
+    let mut slots = [0u64; 16];
+    slots[0] = 10; // counter
+    slots[1] = 0; // accumulator
+
+    let mut backend = Aarch64CodeGen::new();
+    let mut buf = CodeBuffer::new(1 << 16).unwrap();
+    backend.emit_prologue(&mut buf);
+    backend.emit_epilogue(&mut buf);
+
+    let mut ctx = Context::new();
+    backend.init_context(&mut ctx);
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+    let g_cnt = ctx.new_global(Type::I64, env, 0, "cnt");
+    let g_acc = ctx.new_global(Type::I64, env, 8, "acc");
+
+    let loop_lbl = ctx.new_label();
+    let c_zero = ctx.new_const(Type::I64, 0);
+    let c_one = ctx.new_const(Type::I64, 1);
+
+    ctx.gen_insn_start(0x3000);
+    ctx.gen_set_label(loop_lbl);
+    let sum = ctx.new_temp(Type::I64);
+    ctx.gen_add(Type::I64, sum, g_acc, g_cnt);
+    ctx.gen_mov(Type::I64, g_acc, sum);
+    let next = ctx.new_temp(Type::I64);
+    ctx.gen_sub(Type::I64, next, g_cnt, c_one);
+    ctx.gen_mov(Type::I64, g_cnt, next);
+    ctx.gen_brcond(Type::I64, g_cnt, c_zero, Cond::Gt, loop_lbl);
+    ctx.gen_exit_tb(0);
+
+    // SAFETY: `slots` matches the globals registered above.
+    let rc = unsafe {
+        translate_and_execute(
+            &mut ctx,
+            &backend,
+            &mut buf,
+            slots.as_mut_ptr() as *mut u8,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(slots[0], 0);
+    assert_eq!(slots[1], 55);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exec_cond_never_and_always_runtime_operands() {
+    use machina_accel::ir::Cond;
+    use machina_accel::translate::translate_and_execute;
+
+    let mut slots = [0u64; 16];
+    slots[0] = 0x1234;
+    slots[1] = 0x5678;
+    slots[2] = 0xaaaa_bbbb_cccc_dddd;
+    slots[3] = 0x1111_2222_3333_4444;
+
+    let mut backend = Aarch64CodeGen::new();
+    let mut buf = CodeBuffer::new(1 << 16).unwrap();
+    backend.emit_prologue(&mut buf);
+    backend.emit_epilogue(&mut buf);
+
+    let mut ctx = Context::new();
+    backend.init_context(&mut ctx);
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+    let a = ctx.new_global(Type::I64, env, 0, "a");
+    let b = ctx.new_global(Type::I64, env, 8, "b");
+    let v1 = ctx.new_global(Type::I64, env, 16, "v1");
+    let v2 = ctx.new_global(Type::I64, env, 24, "v2");
+    let out: Vec<_> = (0..7)
+        .map(|i| ctx.new_global(Type::I64, env, ((4 + i) * 8) as i64, "out"))
+        .collect();
+
+    ctx.gen_insn_start(0x3100);
+    let t0 = ctx.new_temp(Type::I64);
+    let t1 = ctx.new_temp(Type::I64);
+    let t2 = ctx.new_temp(Type::I64);
+    let t3 = ctx.new_temp(Type::I64);
+    let t4 = ctx.new_temp(Type::I64);
+    let t5 = ctx.new_temp(Type::I64);
+    ctx.gen_setcond(Type::I64, t0, a, b, Cond::Never);
+    ctx.gen_setcond(Type::I64, t1, a, b, Cond::Always);
+    ctx.gen_negsetcond(Type::I64, t2, a, b, Cond::Never);
+    ctx.gen_negsetcond(Type::I64, t3, a, b, Cond::Always);
+    ctx.gen_movcond(Type::I64, t4, a, b, v1, v2, Cond::Never);
+    ctx.gen_movcond(Type::I64, t5, a, b, v1, v2, Cond::Always);
+    ctx.gen_mov(Type::I64, out[0], t0);
+    ctx.gen_mov(Type::I64, out[1], t1);
+    ctx.gen_mov(Type::I64, out[2], t2);
+    ctx.gen_mov(Type::I64, out[3], t3);
+    ctx.gen_mov(Type::I64, out[4], t4);
+    ctx.gen_mov(Type::I64, out[5], t5);
+
+    let l_skip = ctx.new_label();
+    let l_done = ctx.new_label();
+    let c10 = ctx.new_const(Type::I64, 10);
+    let c20 = ctx.new_const(Type::I64, 20);
+    ctx.gen_brcond(Type::I64, a, b, Cond::Never, l_skip);
+    ctx.gen_mov(Type::I64, out[6], c10);
+    ctx.gen_brcond(Type::I64, a, b, Cond::Always, l_done);
+    ctx.gen_set_label(l_skip);
+    ctx.gen_mov(Type::I64, out[6], c20);
+    ctx.gen_set_label(l_done);
+    // Ensure a trailing Never branch after Always does not clobber.
+    ctx.gen_brcond(Type::I64, a, b, Cond::Never, l_skip);
+    ctx.gen_exit_tb(0);
+
+    // SAFETY: `slots` matches the globals registered above.
+    let rc = unsafe {
+        translate_and_execute(
+            &mut ctx,
+            &backend,
+            &mut buf,
+            slots.as_mut_ptr() as *mut u8,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(slots[4], 0);
+    assert_eq!(slots[5], 1);
+    assert_eq!(slots[6], 0);
+    assert_eq!(slots[7], u64::MAX);
+    assert_eq!(slots[8], slots[3]);
+    assert_eq!(slots[9], slots[2]);
+    assert_eq!(slots[10], 10);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "carry-chain invariant violated")]
+fn carry_chain_rejects_mixing_addc_and_subb() {
+    use machina_accel::translate::translate;
+
+    let backend = Aarch64CodeGen::new();
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    let mut ctx = Context::new();
+    backend.init_context(&mut ctx);
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+    let a = ctx.new_global(Type::I64, env, 0, "a");
+    let b = ctx.new_global(Type::I64, env, 8, "b");
+    let t0 = ctx.new_temp(Type::I64);
+    let t1 = ctx.new_temp(Type::I64);
+    ctx.gen_addco(Type::I64, t0, a, b);
+    ctx.gen_subbi(Type::I64, t1, a, b);
+    ctx.gen_exit_tb(0);
+
+    let _ = translate(&mut ctx, &backend, &mut buf);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "carry-chain invariant violated")]
+fn carry_chain_rejects_flag_clobber_between_producer_and_consumer() {
+    use machina_accel::translate::translate;
+
+    let backend = Aarch64CodeGen::new();
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    let mut ctx = Context::new();
+    backend.init_context(&mut ctx);
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+    let a = ctx.new_global(Type::I64, env, 0, "a");
+    let b = ctx.new_global(Type::I64, env, 8, "b");
+    let t0 = ctx.new_temp(Type::I64);
+    let t1 = ctx.new_temp(Type::I64);
+    let t2 = ctx.new_temp(Type::I64);
+    ctx.gen_addco(Type::I64, t0, a, b);
+    ctx.gen_add(Type::I64, t1, a, b);
+    ctx.gen_addci(Type::I64, t2, t0, t1);
+    ctx.gen_exit_tb(0);
+
+    let _ = translate(&mut ctx, &backend, &mut buf);
+}

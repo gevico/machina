@@ -11,7 +11,7 @@ use crate::aarch64::emitter::{self, BarrierDomain, BranchKind};
 use crate::aarch64::regs;
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
-use crate::ir::{Context, LabelUse, Op, Opcode, RegSet, Type};
+use crate::ir::{Cond as IrCond, Context, LabelUse, Op, Opcode, RegSet, Type};
 use crate::softmmu::SoftMmuConfig;
 use crate::HostCodeGen;
 
@@ -67,6 +67,71 @@ const LABEL_KIND_IMM26: u8 = 0;
 const LABEL_KIND_IMM19: u8 = 1;
 /// `LabelUse` kind: a TBZ/TBNZ imm14 field.
 const LABEL_KIND_IMM14: u8 = 2;
+
+/// Byte-swap flag: input is already zero-extended above the
+/// swapped width.
+const BSWAP_IZ: u32 = 1;
+/// Byte-swap flag: zero-extend the swapped result to op width.
+const BSWAP_OZ: u32 = 2;
+/// Byte-swap flag: sign-extend the swapped result to op width.
+const BSWAP_OS: u32 = 4;
+
+fn cond_from_u32(val: u32) -> IrCond {
+    match val {
+        0 => IrCond::Never,
+        1 => IrCond::Always,
+        8 => IrCond::Eq,
+        9 => IrCond::Ne,
+        10 => IrCond::Lt,
+        11 => IrCond::Ge,
+        12 => IrCond::Le,
+        13 => IrCond::Gt,
+        14 => IrCond::Ltu,
+        15 => IrCond::Geu,
+        16 => IrCond::Leu,
+        17 => IrCond::Gtu,
+        18 => IrCond::TstEq,
+        19 => IrCond::TstNe,
+        _ => panic!("invalid Cond value: {val}"),
+    }
+}
+
+/// Map a runtime IR condition to the AArch64 NZCV condition code.
+/// Callers handle `Never` and `Always` before calling this.
+fn aarch64_cond(cond: IrCond) -> emitter::Cond {
+    match cond {
+        IrCond::Eq | IrCond::TstEq => emitter::Cond::Eq,
+        IrCond::Ne | IrCond::TstNe => emitter::Cond::Ne,
+        IrCond::Lt => emitter::Cond::Lt,
+        IrCond::Ge => emitter::Cond::Ge,
+        IrCond::Le => emitter::Cond::Le,
+        IrCond::Gt => emitter::Cond::Gt,
+        IrCond::Ltu => emitter::Cond::Lo,
+        IrCond::Geu => emitter::Cond::Hs,
+        IrCond::Leu => emitter::Cond::Ls,
+        IrCond::Gtu => emitter::Cond::Hi,
+        IrCond::Never | IrCond::Always => {
+            unreachable!("Never/Always must be handled before aarch64_cond")
+        }
+    }
+}
+
+/// Emit `TST a, b` for `TstEq`/`TstNe`, or `CMP a, b` for all
+/// other runtime conditions, and return the AArch64 condition.
+fn emit_cmp(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    a: u8,
+    b: u8,
+    cond: IrCond,
+) -> emitter::Cond {
+    if cond.is_tst() {
+        emitter::tst_reg(buf, sf, a, b);
+    } else {
+        emitter::cmp_reg(buf, sf, a, b);
+    }
+    aarch64_cond(cond)
+}
 
 fn branch_kind_from_label_kind(kind: u8) -> BranchKind {
     match kind {
@@ -659,6 +724,214 @@ impl HostCodeGen for Aarch64CodeGen {
                 let val = u64::from(cargs[0]);
                 let encoded = crate::ir::tb::encode_tb_exit(ctx.tb_idx, val);
                 self.emit_exit_tb(buf, encoded);
+            }
+
+            // -- Comparisons & conditional ops --
+            Opcode::SetCond => {
+                let cond = cond_from_u32(cargs[0]);
+                match cond {
+                    IrCond::Never => {
+                        emitter::mov_imm(buf, sf, oregs[0], 0);
+                    }
+                    IrCond::Always => {
+                        emitter::mov_imm(buf, sf, oregs[0], 1);
+                    }
+                    _ => {
+                        let cc = emit_cmp(buf, sf, iregs[0], iregs[1], cond);
+                        emitter::cset(buf, sf, oregs[0], cc);
+                    }
+                }
+            }
+            Opcode::NegSetCond => {
+                let cond = cond_from_u32(cargs[0]);
+                match cond {
+                    IrCond::Never => {
+                        emitter::mov_imm(buf, sf, oregs[0], 0);
+                    }
+                    IrCond::Always => {
+                        emitter::mov_imm(buf, sf, oregs[0], u64::MAX);
+                    }
+                    _ => {
+                        let cc = emit_cmp(buf, sf, iregs[0], iregs[1], cond);
+                        emitter::csetm(buf, sf, oregs[0], cc);
+                    }
+                }
+            }
+            Opcode::MovCond => {
+                let cond = cond_from_u32(cargs[0]);
+                match cond {
+                    IrCond::Never => {
+                        self.tcg_out_mov(buf, op.op_type, oregs[0], iregs[3]);
+                    }
+                    IrCond::Always => {
+                        self.tcg_out_mov(buf, op.op_type, oregs[0], iregs[2]);
+                    }
+                    _ => {
+                        let cc = emit_cmp(buf, sf, iregs[0], iregs[1], cond);
+                        emitter::csel(
+                            buf, sf, oregs[0], iregs[2], iregs[3], cc,
+                        );
+                    }
+                }
+            }
+            Opcode::BrCond => {
+                let cond = cond_from_u32(cargs[0]);
+                let label_id = cargs[1];
+                match cond {
+                    IrCond::Never => {}
+                    IrCond::Always => {
+                        let label = ctx.label(label_id);
+                        if label.has_value {
+                            self.emit_br(buf, label.value);
+                        } else {
+                            return Some(self.emit_br_fwd(buf));
+                        }
+                    }
+                    _ => {
+                        let cc = emit_cmp(buf, sf, iregs[0], iregs[1], cond);
+                        let label = ctx.label(label_id);
+                        if label.has_value {
+                            let at = buf.offset();
+                            let disp = label.value as i64 - at as i64;
+                            assert!(
+                                disp % 4 == 0,
+                                "branch target not insn-aligned"
+                            );
+                            emitter::b_cond(buf, cc, (disp / 4) as i32);
+                        } else {
+                            let offset = buf.offset();
+                            emitter::b_cond(buf, cc, 0);
+                            return Some(LabelUse {
+                                offset,
+                                kind: LABEL_KIND_IMM19,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // -- Carry & borrow chains --
+            Opcode::AddCO => {
+                emitter::adds_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::AddCI => {
+                emitter::adc(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::AddCIO => {
+                emitter::adcs(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::AddC1O => {
+                emitter::set_carry(buf);
+                emitter::adcs(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::SubBO => {
+                emitter::subs_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::SubBI => {
+                emitter::sbc(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::SubBIO => {
+                emitter::sbcs(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+            Opcode::SubB1O => {
+                // On AArch64, C=0 encodes a borrow-in of 1 for SBC/SBCS.
+                emitter::clear_carry(buf);
+                emitter::sbcs(buf, sf, oregs[0], iregs[0], iregs[1]);
+            }
+
+            // -- Bit counting --
+            Opcode::Clz => {
+                let (dst, src, fallback) = (oregs[0], iregs[0], iregs[1]);
+                emitter::clz(buf, sf, regs::TMP0, src);
+                emitter::cmp_imm(buf, sf, src, 0, false);
+                emitter::csel(
+                    buf,
+                    sf,
+                    dst,
+                    fallback,
+                    regs::TMP0,
+                    emitter::Cond::Eq,
+                );
+            }
+            Opcode::Ctz => {
+                let (dst, src, fallback) = (oregs[0], iregs[0], iregs[1]);
+                emitter::rbit(buf, sf, regs::TMP0, src);
+                emitter::clz(buf, sf, regs::TMP0, regs::TMP0);
+                emitter::cmp_imm(buf, sf, src, 0, false);
+                emitter::csel(
+                    buf,
+                    sf,
+                    dst,
+                    fallback,
+                    regs::TMP0,
+                    emitter::Cond::Eq,
+                );
+            }
+            Opcode::CtPop => {
+                let (dst, src) = (oregs[0], iregs[0]);
+                let x_src = if sf {
+                    src
+                } else {
+                    // Zero-extend I32 so the upper 4 bytes are zero
+                    // before CNT/ADDV sum all 8 bytes.
+                    emitter::mov_reg(buf, false, regs::TMP0, src);
+                    regs::TMP0
+                };
+                emitter::fmov_x_to_d(buf, regs::VTMP0, x_src);
+                emitter::cnt_8b(buf, regs::VTMP0, regs::VTMP0);
+                emitter::addv_b(buf, regs::VTMP0, regs::VTMP0);
+                emitter::fmov_d_to_x(buf, dst, regs::VTMP0);
+            }
+
+            // -- Byte swap --
+            Opcode::Bswap16 => {
+                let (dst, src) = (oregs[0], iregs[0]);
+                let flags = cargs[0];
+                emitter::rev16(buf, false, dst, src);
+                if flags & BSWAP_OS != 0 {
+                    emitter::sxth(buf, sf, dst, dst);
+                } else if flags & BSWAP_OZ != 0 && flags & BSWAP_IZ == 0 {
+                    emitter::uxth(buf, dst, dst);
+                }
+            }
+            Opcode::Bswap32 => {
+                let (dst, src) = (oregs[0], iregs[0]);
+                let flags = cargs[0];
+                // 32-bit REV reverses the low 32 bits and zeroes
+                // [63:32], satisfying BSWAP_OZ for both I32 and I64.
+                emitter::rev(buf, false, dst, src);
+                if sf && flags & BSWAP_OS != 0 {
+                    emitter::sxtw(buf, dst, dst);
+                }
+            }
+            Opcode::Bswap64 => {
+                emitter::rev(buf, true, oregs[0], iregs[0]);
+            }
+
+            // -- Bitfield ops --
+            Opcode::Extract => {
+                emitter::ubfx(buf, sf, oregs[0], iregs[0], cargs[0], cargs[1]);
+            }
+            Opcode::SExtract => {
+                emitter::sbfx(buf, sf, oregs[0], iregs[0], cargs[0], cargs[1]);
+            }
+            Opcode::Deposit => {
+                let (dst, base, val) = (oregs[0], iregs[0], iregs[1]);
+                let (ofs, len) = (cargs[0], cargs[1]);
+                if dst == base {
+                    emitter::bfi(buf, sf, dst, val, ofs, len);
+                } else if dst == val {
+                    emitter::mov_reg(buf, sf, regs::TMP0, base);
+                    emitter::bfi(buf, sf, regs::TMP0, val, ofs, len);
+                    emitter::mov_reg(buf, sf, dst, regs::TMP0);
+                } else {
+                    emitter::mov_reg(buf, sf, dst, base);
+                    emitter::bfi(buf, sf, dst, val, ofs, len);
+                }
+            }
+            Opcode::Extract2 => {
+                // IR order is (lo, hi); AArch64 EXTR takes (hi, lo).
+                emitter::extr(buf, sf, oregs[0], iregs[1], iregs[0], cargs[0]);
             }
 
             _ => {
