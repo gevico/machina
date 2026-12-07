@@ -150,14 +150,17 @@ impl SiFiveSpi {
 
     #[must_use]
     pub fn with_num_cs(num_cs: u32) -> Self {
+        Self::with_num_cs_named("sifive_spi", num_cs)
+    }
+
+    #[must_use]
+    pub fn with_num_cs_named(local_id: &str, num_cs: u32) -> Self {
         let mut cs_lines = Vec::with_capacity(num_cs as usize);
         for _ in 0..num_cs {
             cs_lines.push(None);
         }
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new(
-                "sifive_spi",
-            )),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SiFiveSpiRegs::new(num_cs)),
             irq: parking_lot::Mutex::new(None),
             cs_lines: parking_lot::Mutex::new(cs_lines),
