@@ -112,6 +112,15 @@ impl LoongArchFullSystemCpu {
         self.run_gate = run_gate;
     }
 
+    /// Set code-page bitmap pointer for store helper dirty tracking.
+    pub fn set_code_pages(
+        &mut self,
+        ptr: *const std::sync::atomic::AtomicU8,
+        len: usize,
+    ) {
+        self.cpu.set_code_pages(ptr, len);
+    }
+
     fn run_gate_open(&self) -> bool {
         self.run_gate
             .as_ref()
@@ -284,6 +293,10 @@ impl GuestCpu for LoongArchFullSystemCpu {
     fn take_tb_flush_pending(&mut self) -> bool {
         self.apply_async_interrupts();
         self.cpu.take_tb_flush()
+    }
+
+    fn take_dirty_pages(&mut self) -> Vec<u64> {
+        self.cpu.take_dirty_pages()
     }
 }
 
@@ -494,6 +507,27 @@ unsafe fn read_phys_bytes(cpu: *const LoongArchCpu, pa: u64, size: u32) -> u64 {
     val
 }
 
+unsafe fn record_code_page_write(cpu: *mut LoongArchCpu, pa: u64) {
+    let cpu_ref = &*cpu;
+    let cp = cpu_ref.code_pages_ptr();
+    if cp == 0 {
+        return;
+    }
+    let page = pa >> 12;
+    let idx = page as usize;
+    let len = cpu_ref.code_pages_len() as usize;
+    if idx < len {
+        use std::sync::atomic::AtomicU8;
+        let bp = cp as *const AtomicU8;
+        // SAFETY: `cp` points to the platform code-page bitmap of
+        // length `len`, and `idx < len`.
+        let v = (*bp.add(idx)).load(Ordering::Acquire);
+        if v != 0 {
+            (*cpu).record_dirty_page(page);
+        }
+    }
+}
+
 unsafe fn write_phys_sized(
     cpu: *mut LoongArchCpu,
     pa: u64,
@@ -505,6 +539,7 @@ unsafe fn write_phys_sized(
     if let Some(as_) = address_space {
         if as_.is_mapped(GPA::new(pa), size) {
             as_.write(GPA::new(pa), size, val);
+            record_code_page_write(cpu, pa);
             return;
         }
     }
@@ -521,8 +556,10 @@ unsafe fn write_phys_sized(
             8 => (ptr as *mut u64).write_unaligned(val),
             _ => {}
         }
+        record_code_page_write(cpu, pa);
     } else if let Some(as_) = address_space {
         as_.write(GPA::new(pa), size, val);
+        record_code_page_write(cpu, pa);
     }
 }
 

@@ -1,0 +1,289 @@
+//! Platform-level consistency primitives shared across JIT engines.
+//!
+//! Multiple execution engines (for example, heterogeneous RISC-V and
+//! LoongArch clusters sharing guest RAM) share one [`AtomicTbLock`] to
+//! serialize guest atomic operations and one [`CodePageRegistry`] to
+//! track code pages and broadcast self-modifying-code invalidations.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Number of 4 KiB physical pages covered by the lock-free bitmap
+/// (1M pages = 4 GiB).
+pub const CODE_REFCOUNT_PAGES: usize = 1 << 20;
+
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CURRENT_THREAD_ID: u64 =
+        NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn current_thread_id() -> u64 {
+    CURRENT_THREAD_ID.with(|&id| id)
+}
+
+/// Platform-wide spin lock serializing guest atomic operations across
+/// all engines and clusters.
+pub struct AtomicTbLock {
+    /// Owning thread ID (0 = unlocked, nonzero = locked by that thread).
+    owner: AtomicU64,
+}
+
+/// Guard releasing an [`AtomicTbLock`] when dropped.
+pub struct AtomicTbLockGuard<'a> {
+    lock: &'a AtomicTbLock,
+}
+
+/// Shareable handle to a platform-wide [`AtomicTbLock`].
+pub type SharedAtomicLock = Arc<AtomicTbLock>;
+
+impl AtomicTbLock {
+    pub fn new() -> Self {
+        Self {
+            owner: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquire the lock exclusively. Non-reentrant.
+    pub fn lock(&self) -> AtomicTbLockGuard<'_> {
+        let tid = current_thread_id();
+        let mut spins = 0usize;
+        while self
+            .owner
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                std::thread::yield_now();
+            }
+        }
+        AtomicTbLockGuard { lock: self }
+    }
+
+    /// Attempt to acquire the lock without blocking. Fails if held by
+    /// any thread, including the current thread.
+    pub fn try_lock(&self) -> Result<AtomicTbLockGuard<'_>, &'static str> {
+        let tid = current_thread_id();
+        self.owner
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| AtomicTbLockGuard { lock: self })
+            .map_err(|_| "WouldBlock")
+    }
+
+    /// Return true if the current thread currently holds this lock.
+    pub fn is_held_by_current_thread(&self) -> bool {
+        self.owner.load(Ordering::Relaxed) == current_thread_id()
+    }
+
+    /// Acquire the lock unless the current thread already holds it.
+    ///
+    /// Used by JIT helpers (such as RISC-V LR/SC/AMO) that normally run
+    /// inside an atomic TB already protected by `cpu_exec_loop`, while
+    /// still synchronizing direct helper invocations outside the loop.
+    pub fn lock_if_not_held(&self) -> Option<AtomicTbLockGuard<'_>> {
+        if self.is_held_by_current_thread() {
+            None
+        } else {
+            Some(self.lock())
+        }
+    }
+
+    pub(crate) fn force_unlock(&self) {
+        self.owner.store(0, Ordering::Release);
+    }
+}
+
+impl Default for AtomicTbLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AtomicTbLockGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.force_unlock();
+    }
+}
+
+/// Engine endpoint notified by [`CodePageRegistry`] when a tracked
+/// guest physical page is modified.
+pub trait CodePageInvalidator: Send + Sync {
+    /// Invalidate all TBs covering `phys_page` in this engine.
+    fn invalidate_code_page(&self, phys_page: u64);
+}
+
+/// Platform-wide registry tracking guest physical pages that hold
+/// translated code in any registered engine.
+///
+/// Store helpers inspect the lock-free bitmap (`bitmap_ptr` /
+/// `bitmap_len`) to detect writes to pages translated by *any* engine.
+/// When a tracked page is written, [`CodePageRegistry::notify_write`]
+/// broadcasts invalidation to every live registered engine.
+pub struct CodePageRegistry {
+    /// Per-page count of engines with active TBs on pages < 4 GiB.
+    code_pages: Vec<AtomicU8>,
+    /// Fast flag set whenever any page >= `CODE_REFCOUNT_PAGES` is active.
+    has_high_pages: AtomicBool,
+    /// Per-page engine count for physical pages >= `CODE_REFCOUNT_PAGES`.
+    high_pages: Mutex<HashMap<u64, u32>>,
+    /// Registered engines kept as weak references to avoid Arc cycles.
+    engines: Mutex<Vec<Weak<dyn CodePageInvalidator>>>,
+}
+
+impl CodePageRegistry {
+    pub fn new() -> Self {
+        let mut cp = Vec::with_capacity(CODE_REFCOUNT_PAGES);
+        for _ in 0..CODE_REFCOUNT_PAGES {
+            cp.push(AtomicU8::new(0));
+        }
+        Self {
+            code_pages: cp,
+            has_high_pages: AtomicBool::new(false),
+            high_pages: Mutex::new(HashMap::new()),
+            engines: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Register an engine to receive cross-engine code-page invalidations.
+    pub fn register(&self, engine: Weak<dyn CodePageInvalidator>) {
+        let mut engines = self.engines.lock().unwrap();
+        engines.retain(|entry| entry.strong_count() > 0);
+        engines.push(engine);
+    }
+
+    /// Number of live engines currently registered.
+    pub fn registered_count(&self) -> usize {
+        let mut engines = self.engines.lock().unwrap();
+        engines.retain(|entry| entry.strong_count() > 0);
+        engines.len()
+    }
+
+    /// Record that one more engine now has translated code on `phys_page`.
+    pub fn mark_code_page(&self, phys_page: u64) {
+        let idx = phys_page as usize;
+        if idx < self.code_pages.len() {
+            self.code_pages[idx]
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(1))
+                })
+                .ok();
+            return;
+        }
+        let mut high = self.high_pages.lock().unwrap();
+        let entry = high.entry(phys_page).or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.has_high_pages.store(true, Ordering::Release);
+    }
+
+    /// Record that an engine no longer has translated code on `phys_page`.
+    pub fn unmark_code_page(&self, phys_page: u64) {
+        let idx = phys_page as usize;
+        if idx < self.code_pages.len() {
+            self.code_pages[idx]
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                })
+                .ok();
+            return;
+        }
+        let mut high = self.high_pages.lock().unwrap();
+        if let Some(count) = high.get_mut(&phys_page) {
+            if *count <= 1 {
+                high.remove(&phys_page);
+            } else {
+                *count -= 1;
+            }
+        }
+        if high.is_empty() {
+            self.has_high_pages.store(false, Ordering::Release);
+        }
+    }
+
+    /// Return true if any engine currently holds translated code on
+    /// `phys_page`. Lock-free for pages below 4 GiB.
+    pub fn is_code_page(&self, phys_page: u64) -> bool {
+        let idx = phys_page as usize;
+        if idx < self.code_pages.len() {
+            return self.code_pages[idx].load(Ordering::Acquire) > 0;
+        }
+        if !self.has_high_pages.load(Ordering::Acquire) {
+            return false;
+        }
+        self.high_pages.lock().unwrap().contains_key(&phys_page)
+    }
+
+    /// Notify all live registered engines that `phys_page` was written.
+    ///
+    /// Releases the internal registry lock before invoking any engine
+    /// callback to preserve lock ordering and prevent deadlocks.
+    pub fn notify_write(&self, phys_page: u64) {
+        let targets: Vec<Arc<dyn CodePageInvalidator>> = {
+            let mut engines = self.engines.lock().unwrap();
+            let mut live = Vec::with_capacity(engines.len());
+            engines.retain(|weak| match weak.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for engine in targets {
+            engine.invalidate_code_page(phys_page);
+        }
+    }
+
+    /// Raw pointer to the lock-free code-page bitmap for JIT store helpers.
+    pub fn bitmap_ptr(&self) -> *const AtomicU8 {
+        self.code_pages.as_ptr()
+    }
+
+    /// Number of entries in the lock-free code-page bitmap.
+    pub fn bitmap_len(&self) -> usize {
+        self.code_pages.len()
+    }
+}
+
+impl Default for CodePageRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Platform-level consistency handles shared by all engines in a machine.
+#[derive(Clone)]
+pub struct PlatformConsistency {
+    pub atomic_lock: SharedAtomicLock,
+    pub code_pages: Arc<CodePageRegistry>,
+}
+
+impl PlatformConsistency {
+    pub fn new() -> Self {
+        Self {
+            atomic_lock: Arc::new(AtomicTbLock::new()),
+            code_pages: Arc::new(CodePageRegistry::new()),
+        }
+    }
+
+    pub fn from_parts(
+        atomic_lock: SharedAtomicLock,
+        code_pages: Arc<CodePageRegistry>,
+    ) -> Self {
+        Self {
+            atomic_lock,
+            code_pages,
+        }
+    }
+}
+
+impl Default for PlatformConsistency {
+    fn default() -> Self {
+        Self::new()
+    }
+}

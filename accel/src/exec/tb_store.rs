@@ -1,14 +1,19 @@
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use super::consistency::{CodePageRegistry, CODE_REFCOUNT_PAGES};
 use crate::code_buffer::CodeBuffer;
 use crate::ir::tb::{TranslationBlock, TB_HASH_SIZE};
 use crate::HostCodeGen;
 
 const MAX_TBS: usize = 65536;
-/// Max physical pages tracked (1M pages = 4 GB).
-const CODE_REFCOUNT_PAGES: usize = 1 << 20;
+
+struct PageEntry {
+    head: Option<usize>,
+    count: u32,
+}
 
 /// Thread-safe storage and hash-table lookup for TBs.
 ///
@@ -26,15 +31,16 @@ pub struct TbStore {
     tbs: UnsafeCell<Vec<TranslationBlock>>,
     len: AtomicUsize,
     hash: Mutex<Vec<Option<usize>>>,
-    /// Per-page refcount (0 = no code, >0 = has code TBs).
-    /// Index = phys_page = phys_addr >> 12.  Stored as
-    /// AtomicU8 for lock-free read from store helpers.
-    /// Saturates at 255 (never decrements past zero).
+    /// Per-page local indicator (0 = no code, 1 = has code TBs) for
+    /// pages below 4 GiB. Stored as AtomicU8 for lock-free reads.
     code_pages: Vec<AtomicU8>,
-    /// Per-page head of TB linked list.
-    /// page_heads[phys_page] = Some(tb_idx) of first TB
-    /// on that page, or None.
-    page_heads: Mutex<Vec<Option<usize>>>,
+    /// True when any active TB resides on a physical page >= 4 GiB.
+    has_high_pages: AtomicBool,
+    /// Per-page TB linked list head and exact active TB count.
+    pages: Mutex<HashMap<u64, PageEntry>>,
+    /// Optional platform-wide code-page registry notified on 0<->1
+    /// active-page transitions.
+    registry: Option<Arc<CodePageRegistry>>,
     /// Global generation counter. Incremented by invalidate_all
     /// to instantly invalidate all TBs in O(1). Each TB records
     /// the generation at which it was created; a mismatch
@@ -86,6 +92,15 @@ unsafe impl Send for TbStore {}
 
 impl TbStore {
     pub fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    /// Create a `TbStore` linked to a platform-wide [`CodePageRegistry`].
+    pub fn with_code_page_registry(registry: Arc<CodePageRegistry>) -> Self {
+        Self::new_inner(Some(registry))
+    }
+
+    fn new_inner(registry: Option<Arc<CodePageRegistry>>) -> Self {
         let mut v = Vec::with_capacity(MAX_TBS);
         // Ensure capacity is reserved upfront.
         assert!(v.capacity() >= MAX_TBS);
@@ -99,7 +114,9 @@ impl TbStore {
             len: AtomicUsize::new(0),
             hash: Mutex::new(vec![None; TB_HASH_SIZE]),
             code_pages: cp,
-            page_heads: Mutex::new(vec![None; CODE_REFCOUNT_PAGES]),
+            has_high_pages: AtomicBool::new(false),
+            pages: Mutex::new(HashMap::new()),
+            registry,
             global_gen: AtomicUsize::new(1),
             chain_lock: Mutex::new(()),
         }
@@ -135,6 +152,11 @@ impl TbStore {
             None => return ChainOutcome::Skipped,
         };
         let dst_tb = self.get(dst);
+        // Atomic TBs must enter and exit through cpu_exec_loop so the
+        // shared atomic lock is always held exclusively for atomic TBs.
+        if src_tb.contains_atomic || dst_tb.contains_atomic {
+            return ChainOutcome::Skipped;
+        }
 
         let _chain = self.chain_lock.lock().unwrap();
         if dst_tb.invalid.load(Ordering::Acquire)
@@ -273,7 +295,9 @@ impl TbStore {
         // instruction cache maintenance, before the lock is released.
         {
             let _chain = self.chain_lock.lock().unwrap();
-            tb.invalid.store(true, Ordering::Release);
+            if tb.invalid.swap(true, Ordering::AcqRel) {
+                return;
+            }
 
             // 1. Unlink incoming edges.
             let jmp_list = {
@@ -300,10 +324,8 @@ impl TbStore {
             }
         }
 
-        // Decrement code-page refcount for the invalidated TB.
-        self.dec_code_page(tb.phys_pc >> 12);
-        // Unlink from per-page list.
-        self.unlink_page(tb.phys_pc >> 12, tb_idx);
+        // Unlink from per-page list and update code-page refcounts.
+        self.unlink_and_dec_code_page(tb.phys_pc >> 12, tb_idx);
 
         // 3. Remove from hash chain.
         let pc = tb.pc;
@@ -363,41 +385,30 @@ impl TbStore {
         if old + 1 == 0 {
             self.global_gen.store(1, Ordering::Release);
         }
-        // Bulk clear code-page refcounts. Not strictly
-        // needed for correctness (stale TBs are filtered
-        // by gen), but prevents false positives in
-        // is_code_page() that would cause unnecessary
-        // full-scan invalidation on dirty pages.
-        for b in &self.code_pages {
-            b.store(0, Ordering::Relaxed);
-        }
+        // Clear all active code pages and notify the shared registry.
+        self.clear_all_code_pages();
     }
 
     /// Invalidate all TBs whose phys_pc falls within the
     /// given physical page. Uses per-page linked list for
     /// O(k) traversal where k = TBs on that page. Falls
-    /// back to full scan if the page has refcount > 0 but
-    /// the linked list is empty (TBs created before list
-    /// was populated).
+    /// back to full scan if the page is marked active but
+    /// the linked list is empty.
     pub fn invalidate_phys_page<B: HostCodeGen>(
         &self,
         phys_page: u64,
         code_buf: &CodeBuffer,
         backend: &B,
     ) {
-        let page_idx = phys_page as usize;
-        if page_idx >= CODE_REFCOUNT_PAGES {
-            return;
-        }
         let gen = self.global_gen.load(Ordering::Acquire);
         let len = self.len.load(Ordering::Acquire);
         // Fast path: per-page linked list.
         // Skip stale TBs (gen mismatch) and guard against
         // stale page_next indices (from flush interaction).
         let tb_list: Vec<usize> = {
-            let heads = self.page_heads.lock().unwrap();
+            let pages = self.pages.lock().unwrap();
             let mut list = Vec::new();
-            let mut cur = heads[page_idx];
+            let mut cur = pages.get(&phys_page).and_then(|entry| entry.head);
             while let Some(idx) = cur {
                 if idx >= len {
                     break;
@@ -442,71 +453,87 @@ impl TbStore {
         tbs.clear();
         self.len.store(0, Ordering::Release);
         self.hash.lock().unwrap().fill(None);
-        self.page_heads.lock().unwrap().fill(None);
-        for b in &self.code_pages {
-            b.store(0, Ordering::Relaxed);
-        }
+        self.clear_all_code_pages();
     }
 
     // ── Code-page refcount ──────────────────────────
 
-    /// Increment code-page refcount and prepend TB to
-    /// per-page linked list. Called under translate_lock.
+    /// Record a TB on `phys_page` and mark the page in the local bitmap
+    /// and shared registry when transitioning from 0 to 1 active TBs.
     pub fn mark_code_page(&self, phys_page: u64, tb_idx: usize) {
-        let idx = phys_page as usize;
-        if idx >= CODE_REFCOUNT_PAGES {
-            return;
-        }
-        self.code_pages[idx]
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_add(1))
-            })
-            .ok();
-        // SAFETY: called under translate_lock.
-        let mut heads = self.page_heads.lock().unwrap();
-        let old_head = heads[idx];
+        let mut pages = self.pages.lock().unwrap();
+        let entry = pages.entry(phys_page).or_insert(PageEntry {
+            head: None,
+            count: 0,
+        });
+        let was_empty = entry.count == 0;
+        let old_head = entry.head;
+        // SAFETY: `pages` lock serializes page_next mutations.
         unsafe {
             self.get_mut(tb_idx).page_next = old_head;
         }
-        heads[idx] = Some(tb_idx);
-    }
-
-    /// Decrement code-page refcount when a TB is invalidated.
-    fn dec_code_page(&self, phys_page: u64) {
-        let idx = phys_page as usize;
-        if idx < self.code_pages.len() {
-            self.code_pages[idx]
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(1))
-                })
-                .ok();
+        entry.head = Some(tb_idx);
+        entry.count = entry.count.saturating_add(1);
+        if was_empty {
+            let idx = phys_page as usize;
+            if idx < self.code_pages.len() {
+                self.code_pages[idx].store(1, Ordering::Release);
+            } else {
+                self.has_high_pages.store(true, Ordering::Release);
+            }
+            if let Some(ref reg) = self.registry {
+                reg.mark_code_page(phys_page);
+            }
         }
     }
 
-    /// Check whether a physical page contains code TBs.
-    /// Lock-free; safe to call from store helpers.
-    /// Returns true when the per-page refcount is > 0.
+    /// Clear every active page tracked by this store and unmark each in
+    /// the shared registry.
+    fn clear_all_code_pages(&self) {
+        let drained: Vec<u64> = {
+            let mut pages = self.pages.lock().unwrap();
+            let list: Vec<u64> = pages.keys().copied().collect();
+            pages.clear();
+            for &phys_page in &list {
+                let idx = phys_page as usize;
+                if idx < self.code_pages.len() {
+                    self.code_pages[idx].store(0, Ordering::Release);
+                }
+            }
+            self.has_high_pages.store(false, Ordering::Release);
+            list
+        };
+        if let Some(ref reg) = self.registry {
+            for phys_page in drained {
+                reg.unmark_code_page(phys_page);
+            }
+        }
+    }
+
+    /// Check whether a physical page contains code TBs in this store.
+    /// Lock-free for pages below 4 GiB.
     pub fn is_code_page(&self, phys_page: u64) -> bool {
         let idx = phys_page as usize;
         if idx < self.code_pages.len() {
-            self.code_pages[idx].load(Ordering::Relaxed) > 0
-        } else {
-            false
+            return self.code_pages[idx].load(Ordering::Acquire) > 0;
         }
+        if !self.has_high_pages.load(Ordering::Acquire) {
+            return false;
+        }
+        self.pages.lock().unwrap().contains_key(&phys_page)
     }
 
-    /// Remove a TB from its per-page linked list.
-    /// Guards against stale page_next indices from
-    /// invalidate_all/flush interaction.
-    fn unlink_page(&self, phys_page: u64, tb_idx: usize) {
-        let idx = phys_page as usize;
-        if idx >= CODE_REFCOUNT_PAGES {
-            return;
-        }
+    /// Remove a TB from its per-page linked list and decrement the
+    /// active count, unmarking the page when it reaches zero.
+    fn unlink_and_dec_code_page(&self, phys_page: u64, tb_idx: usize) {
         let len = self.len.load(Ordering::Acquire);
-        let mut heads = self.page_heads.lock().unwrap();
+        let mut pages = self.pages.lock().unwrap();
+        let Some(entry) = pages.get_mut(&phys_page) else {
+            return;
+        };
         let mut prev: Option<usize> = None;
-        let mut cur = heads[idx];
+        let mut cur = entry.head;
+        let mut found = false;
         while let Some(i) = cur {
             if i >= len {
                 break;
@@ -514,16 +541,19 @@ impl TbStore {
             if i == tb_idx {
                 let next = self.get(i).page_next;
                 if let Some(p) = prev {
+                    // SAFETY: `pages` lock serializes page_next writes.
                     unsafe {
                         self.get_mut(p).page_next = next;
                     }
                 } else {
-                    heads[idx] = next;
+                    entry.head = next;
                 }
+                // SAFETY: `pages` lock serializes page_next writes.
                 unsafe {
                     self.get_mut(tb_idx).page_next = None;
                 }
-                return;
+                found = true;
+                break;
             }
             prev = cur;
             let next = self.get(i).page_next;
@@ -531,6 +561,25 @@ impl TbStore {
                 Some(n) if n < len => Some(n),
                 _ => None,
             };
+        }
+        if !found {
+            return;
+        }
+        entry.count = entry.count.saturating_sub(1);
+        if entry.count == 0 {
+            pages.remove(&phys_page);
+            let idx = phys_page as usize;
+            if idx < self.code_pages.len() {
+                self.code_pages[idx].store(0, Ordering::Release);
+            } else if !pages
+                .keys()
+                .any(|&p| (p as usize) >= self.code_pages.len())
+            {
+                self.has_high_pages.store(false, Ordering::Release);
+            }
+            if let Some(ref reg) = self.registry {
+                reg.unmark_code_page(phys_page);
+            }
         }
     }
 
@@ -556,6 +605,12 @@ impl TbStore {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl Drop for TbStore {
+    fn drop(&mut self) {
+        self.clear_all_code_pages();
     }
 }
 

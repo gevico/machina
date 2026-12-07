@@ -126,6 +126,7 @@ pub struct LoongArchCpu {
     pub(crate) ram_end: u64,
     pub(crate) code_pages_ptr: u64,
     pub(crate) code_pages_len: u64,
+    pub(crate) dirty_pages: Vec<u64>,
     pub(crate) tb_flush_pending: bool,
     pub(crate) translation_fault_pending: bool,
     pub(crate) mem_fault_cause: u64,
@@ -506,6 +507,7 @@ impl LoongArchCpu {
             ram_end: 0,
             code_pages_ptr: 0,
             code_pages_len: 0,
+            dirty_pages: Vec::new(),
             tb_flush_pending: false,
             translation_fault_pending: false,
             mem_fault_cause: 0,
@@ -1887,6 +1889,41 @@ impl LoongArchCpu {
 
     pub fn set_address_space_ptr(&mut self, ptr: u64) {
         self.as_ptr = ptr;
+    }
+
+    pub fn set_code_pages(
+        &mut self,
+        ptr: *const std::sync::atomic::AtomicU8,
+        len: usize,
+    ) {
+        self.code_pages_ptr = ptr as u64;
+        self.code_pages_len = len as u64;
+    }
+
+    #[must_use]
+    pub fn code_pages_ptr(&self) -> u64 {
+        self.code_pages_ptr
+    }
+
+    #[must_use]
+    pub fn code_pages_len(&self) -> u64 {
+        self.code_pages_len
+    }
+
+    pub fn record_dirty_page(&mut self, phys_page: u64) {
+        if !self.dirty_pages.contains(&phys_page) {
+            self.dirty_pages.push(phys_page);
+        }
+    }
+
+    pub fn take_dirty_pages(&mut self) -> Vec<u64> {
+        let mut pages = std::mem::take(&mut self.dirty_pages);
+        for page in self.mmu.take_dirty_fast_tlb_pages() {
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
+        }
+        pages
     }
 
     #[must_use]

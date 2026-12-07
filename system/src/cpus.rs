@@ -6,10 +6,11 @@
 // pending_interrupt().
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use machina_core::wfi::WfiWaker;
 
+use machina_accel::exec::{AtomicTbLock, AtomicTbLockGuard, SharedAtomicLock};
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_RISCV_EBREAK, EXCP_RISCV_ECALL, EXCP_UNDEF};
 use machina_accel::ir::TempIdx;
@@ -32,12 +33,17 @@ const MSTATUS_MIE: u64 = 1 << 3;
 const MSTATUS_MPRV: u64 = 1 << 17;
 const MSTATUS_MPP_MASK: u64 = 0x3 << 11;
 const MSTATUS_MPP_SHIFT: u32 = 11;
-static FULLSYSTEM_ATOMIC_LOCK: Mutex<()> = Mutex::new(());
 
-fn fullsystem_atomic_lock() -> MutexGuard<'static, ()> {
-    FULLSYSTEM_ATOMIC_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+unsafe fn acquire_cpu_atomic_lock(
+    atomic_lock_ptr: u64,
+) -> Option<AtomicTbLockGuard<'static>> {
+    if atomic_lock_ptr == 0 {
+        return None;
+    }
+    // SAFETY: `atomic_lock_ptr` is populated from an `Arc<AtomicTbLock>`
+    // held by `FullSystemCpu`, which outlives every JIT helper call.
+    let lock = &*(atomic_lock_ptr as *const AtomicTbLock);
+    lock.lock_if_not_held()
 }
 
 fn effective_data_priv(priv_level: PrivLevel, mstatus: u64) -> PrivLevel {
@@ -147,6 +153,7 @@ pub struct FullSystemCpu {
     /// a raw M-mode timer interrupt.  Set by builtin mode.
     pub builtin_mode: bool,
     instret_write_suppression: bool,
+    atomic_lock: Option<SharedAtomicLock>,
 }
 
 // SAFETY: ram_ptr points to mmap'd memory owned by
@@ -193,6 +200,7 @@ impl FullSystemCpu {
             htif_exit_code: Arc::new(AtomicU64::new(0)),
             builtin_mode: false,
             instret_write_suppression: false,
+            atomic_lock: None,
         }
     }
 
@@ -220,6 +228,13 @@ impl FullSystemCpu {
     ) {
         self.cpu.code_pages_ptr = ptr as u64;
         self.cpu.code_pages_len = len as u64;
+    }
+
+    /// Attach the platform-wide shared atomic lock so direct helper
+    /// invocations serialize with all engines sharing this lock.
+    pub fn set_atomic_lock(&mut self, lock: SharedAtomicLock) {
+        self.cpu.atomic_lock_ptr = Arc::as_ptr(&lock) as u64;
+        self.atomic_lock = Some(lock);
     }
 
     /// Attach monitor state for pause/resume control.
@@ -1277,6 +1292,32 @@ unsafe fn read_phys_sized(cpu: *const RiscvCpu, pa: u64, size: u32) -> u64 {
     }
 }
 
+/// Track dirty page when writing to any tracked code page (across all
+/// engines in the shared `CodePageRegistry`).
+unsafe fn record_code_page_write(cpu: *mut RiscvCpu, pa: u64) {
+    let cpu_ref = &*cpu;
+    let cp = cpu_ref.code_pages_ptr;
+    if cp == 0 {
+        return;
+    }
+    let page = pa >> 12;
+    let idx = page as usize;
+    let len = cpu_ref.code_pages_len as usize;
+    if idx < len {
+        use std::sync::atomic::AtomicU8;
+        let bp = cp as *const AtomicU8;
+        // SAFETY: `cp` points to the platform code-page bitmap of
+        // length `len`, and `idx < len`.
+        let v = (*bp.add(idx)).load(Ordering::Acquire);
+        if v != 0 {
+            let cpu_mut = &mut *cpu;
+            if !cpu_mut.dirty_pages.contains(&page) {
+                cpu_mut.dirty_pages.push(page);
+            }
+        }
+    }
+}
+
 /// Write to guest physical memory (RAM or MMIO).
 unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
     let cpu_ref = &*cpu;
@@ -1291,33 +1332,13 @@ unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
             8 => (ptr as *mut u64).write_unaligned(val),
             _ => {}
         }
-        // Track dirty page ONLY if writing to a code
-        // page (page that contains translated TBs).
-        // This matches QEMU's PAGE_WRITE_INV / notdirty
-        // mechanism: data-only pages are not tracked.
-        let cp = cpu_ref.code_pages_ptr;
-        if cp != 0 {
-            let page = pa >> 12;
-            let idx = page as usize;
-            let len = cpu_ref.code_pages_len as usize;
-            if idx < len {
-                use std::sync::atomic::AtomicU8;
-                let bp = cp as *const AtomicU8;
-                let v =
-                    (*bp.add(idx)).load(std::sync::atomic::Ordering::Relaxed);
-                if v != 0 {
-                    let cpu_mut = &mut *cpu;
-                    if !cpu_mut.dirty_pages.contains(&page) {
-                        cpu_mut.dirty_pages.push(page);
-                    }
-                }
-            }
-        }
+        record_code_page_write(cpu, pa);
     } else {
         let asp = cpu_ref.as_ptr;
         if asp != 0 {
             let as_ = &*(asp as *const AddressSpace);
             as_.write(GPA::new(pa), size, val);
+            record_code_page_write(cpu, pa);
         }
     }
 }
@@ -1453,7 +1474,7 @@ unsafe fn lr_op(cpu: &mut RiscvCpu, gva: u64, size: u64) -> HelperResult {
     }
 
     {
-        let _guard = fullsystem_atomic_lock();
+        let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
         let val = if size == 4 {
             (read_phys_sized(cpu, pa, 4) as u32 as i32) as i64 as u64
         } else {
@@ -1523,7 +1544,7 @@ unsafe fn sc_op(
     }
 
     {
-        let _guard = fullsystem_atomic_lock();
+        let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
         let current = if size == 4 {
             (read_phys_sized(cpu, pa, 4) as u32 as i32) as i64 as u64
         } else {
@@ -1606,7 +1627,7 @@ unsafe fn amo_op(
         return Err((Exception::IllegalInstruction, 0));
     }
 
-    let _guard = fullsystem_atomic_lock();
+    let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
     let old_raw = read_phys_sized(cpu, pa, size);
     let new_raw = match (op, size) {
         (AMO_SWAP, _) => val,
