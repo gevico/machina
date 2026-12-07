@@ -1414,8 +1414,9 @@ impl X86_64CodeGen {
 
         // -- TLB inline check --
         // r11 = TLB index = ((vpn ^ (vpn >> 8)) & mask)
-        // Must match mmu.rs tlb_index().
-        emit_mov_rr(buf, true, Reg::R11, addr);
+        // Must match mmu.rs tlb_index(). Reload addr from
+        // MMIO_SCRATCH because cross-page check clobbers RAX.
+        emit_load(buf, true, Reg::R11, Reg::Rsp, Self::MMIO_SCRATCH);
         emit_shift_ri(buf, ShiftOp::Shr, true, Reg::R11, 12);
         // r10 = r11 >> 8
         emit_mov_rr(buf, true, Reg::R10, Reg::R11);
@@ -1542,9 +1543,9 @@ impl X86_64CodeGen {
             match size {
                 0 => {
                     let o = if rexw {
-                        OPC_MOVSBL | P_REXW
+                        OPC_MOVSBL | P_REXW | P_REXB_RM
                     } else {
-                        OPC_MOVSBL
+                        OPC_MOVSBL | P_REXB_RM
                     };
                     emit_movsx(buf, o, dst, dst);
                 }
@@ -1594,7 +1595,8 @@ impl X86_64CodeGen {
 
         // -- TLB inline check --
         // index = ((vpn ^ (vpn >> 8)) & mask)
-        emit_mov_rr(buf, true, Reg::R11, addr);
+        // Reload addr from MMIO_SCRATCH (cross-page check clobbers RAX).
+        emit_load(buf, true, Reg::R11, Reg::Rsp, Self::MMIO_SCRATCH);
         emit_shift_ri(buf, ShiftOp::Shr, true, Reg::R11, 12);
         emit_mov_rr(buf, true, Reg::R10, Reg::R11);
         emit_shift_ri(buf, ShiftOp::Shr, true, Reg::R10, 8);
