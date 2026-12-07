@@ -678,6 +678,7 @@ fn regalloc_op(
     // 2. Process outputs
     let mut o_regs = [0u8; 10];
     let mut o_allocated = RegSet::EMPTY;
+    let mut stale_regs: Vec<(TempIdx, u8)> = Vec::new();
     for k in 0..nb_oargs {
         let arg_ct = &ct.args[k];
         let dst_tidx = op.args[k];
@@ -707,6 +708,12 @@ fn regalloc_op(
                 state.assign(copy_reg, src_tidx);
                 let t = ctx.temp_mut(src_tidx);
                 t.reg = Some(copy_reg);
+                i_allocated = i_allocated.set(copy_reg);
+                for j in 0..nb_iargs {
+                    if j != ai && op.args[nb_oargs + j] == src_tidx {
+                        i_regs[j] = copy_reg;
+                    }
+                }
                 old_reg
             }
         } else if arg_ct.newreg {
@@ -731,6 +738,11 @@ fn regalloc_op(
             )
         };
 
+        if let Some(prev_reg) = ctx.temp(dst_tidx).reg {
+            if prev_reg != reg {
+                stale_regs.push((dst_tidx, prev_reg));
+            }
+        }
         state.assign(reg, dst_tidx);
         let t = ctx.temp_mut(dst_tidx);
         t.val_type = TempVal::Reg;
@@ -738,17 +750,6 @@ fn regalloc_op(
         t.mem_coherent = false;
         o_regs[k] = reg;
         o_allocated = o_allocated.set(reg);
-    }
-
-    // Fixup: outputs may have evicted/moved inputs.
-    for i in 0..nb_iargs {
-        let tidx = op.args[nb_oargs + i];
-        let temp = ctx.temp(tidx);
-        if temp.val_type == TempVal::Reg {
-            if let Some(reg) = temp.reg {
-                i_regs[i] = reg;
-            }
-        }
     }
 
     // 3. Collect constant args
@@ -765,6 +766,15 @@ fn regalloc_op(
         &i_regs[..nb_iargs],
         &cargs,
     );
+
+    // Free old registers of outputs that moved to a new register.
+    for (tidx, old_reg) in stale_regs {
+        if state.reg_to_temp[old_reg as usize] == Some(tidx)
+            && ctx.temp(tidx).reg != Some(old_reg)
+        {
+            state.free_reg(old_reg);
+        }
+    }
 
     // 5. Free dead inputs
     for i in 0..nb_iargs {

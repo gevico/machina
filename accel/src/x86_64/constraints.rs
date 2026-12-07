@@ -97,9 +97,9 @@ pub fn op_constraint(opc: Opcode) -> &'static OpConstraint {
             static C: OpConstraint = o1_i1(R, R);
             &C
         }
-        // -- Deposit: output aliases input 0 --
+        // -- Deposit: newreg output avoids clobbering either input --
         Opcode::Deposit => {
-            static C: OpConstraint = o1_i2_alias(R, R, R);
+            static C: OpConstraint = n1_i2(R, R, R);
             &C
         }
         // -- Extract2 (SHRD): output aliases input 0 --

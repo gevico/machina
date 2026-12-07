@@ -938,12 +938,14 @@ jcc_case!(jcc_jg_opcode, X86Cond::Jg, 0x8F);
 // Codegen dispatch tests for Clz/Ctz/CtPop/Bswap64/RotL/RotR
 // ==========================================================
 
-// -- Clz: lzcnt dst, src --
-// Constraint: n1_i2 (new output, two inputs: value + fallback)
+// -- Clz: lzcnt dst, src; cmovb dst, fallback --
+// Constraint: n1_i2 (new output, two inputs: value + fallback).
+// LZCNT sets CF=1 iff the source is zero, so CMOVB selects the
+// fallback operand when input == 0.
 
 #[test]
 fn codegen_clz_i64() {
-    // lzcnt rax, rcx => F3 48 0F BD C1
+    // lzcnt rax, rcx; cmovb rax, rdx
     let op = Op::new(OpIdx(0), Opcode::Clz, Type::I64);
     let code = emit_tcg_op_bytes(
         op,
@@ -951,12 +953,12 @@ fn codegen_clz_i64() {
         &[Reg::Rcx as u8, Reg::Rdx as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBD, 0xC1]);
+    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBD, 0xC1, 0x48, 0x0F, 0x42, 0xC2]);
 }
 
 #[test]
 fn codegen_clz_i32() {
-    // lzcnt eax, ecx => F3 0F BD C1
+    // lzcnt eax, ecx; cmovb eax, edx
     let op = Op::new(OpIdx(0), Opcode::Clz, Type::I32);
     let code = emit_tcg_op_bytes(
         op,
@@ -964,12 +966,12 @@ fn codegen_clz_i32() {
         &[Reg::Rcx as u8, Reg::Rdx as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x0F, 0xBD, 0xC1]);
+    assert_eq!(code, [0xF3, 0x0F, 0xBD, 0xC1, 0x0F, 0x42, 0xC2]);
 }
 
 #[test]
 fn codegen_clz_i64_extended() {
-    // lzcnt r8, r9 => F3 4D 0F BD C1
+    // lzcnt r8, r9; cmovb r8, r10
     let op = Op::new(OpIdx(0), Opcode::Clz, Type::I64);
     let code = emit_tcg_op_bytes(
         op,
@@ -977,15 +979,17 @@ fn codegen_clz_i64_extended() {
         &[Reg::R9 as u8, Reg::R10 as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x4D, 0x0F, 0xBD, 0xC1]);
+    assert_eq!(code, [0xF3, 0x4D, 0x0F, 0xBD, 0xC1, 0x4D, 0x0F, 0x42, 0xC2]);
 }
 
-// -- Ctz: tzcnt dst, src --
-// Constraint: n1_i2 (new output, two inputs: value + fallback)
+// -- Ctz: tzcnt dst, src; cmovb dst, fallback --
+// Constraint: n1_i2 (new output, two inputs: value + fallback).
+// TZCNT sets CF=1 iff the source is zero, so CMOVB selects the
+// fallback operand when input == 0.
 
 #[test]
 fn codegen_ctz_i64() {
-    // tzcnt rax, rcx => F3 48 0F BC C1
+    // tzcnt rax, rcx; cmovb rax, rdx
     let op = Op::new(OpIdx(0), Opcode::Ctz, Type::I64);
     let code = emit_tcg_op_bytes(
         op,
@@ -993,12 +997,12 @@ fn codegen_ctz_i64() {
         &[Reg::Rcx as u8, Reg::Rdx as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBC, 0xC1]);
+    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBC, 0xC1, 0x48, 0x0F, 0x42, 0xC2]);
 }
 
 #[test]
 fn codegen_ctz_i32() {
-    // tzcnt eax, ecx => F3 0F BC C1
+    // tzcnt eax, ecx; cmovb eax, edx
     let op = Op::new(OpIdx(0), Opcode::Ctz, Type::I32);
     let code = emit_tcg_op_bytes(
         op,
@@ -1006,12 +1010,12 @@ fn codegen_ctz_i32() {
         &[Reg::Rcx as u8, Reg::Rdx as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x0F, 0xBC, 0xC1]);
+    assert_eq!(code, [0xF3, 0x0F, 0xBC, 0xC1, 0x0F, 0x42, 0xC2]);
 }
 
 #[test]
 fn codegen_ctz_i64_extended() {
-    // tzcnt r8, r9 => F3 4D 0F BC C1
+    // tzcnt r8, r9; cmovb r8, r10
     let op = Op::new(OpIdx(0), Opcode::Ctz, Type::I64);
     let code = emit_tcg_op_bytes(
         op,
@@ -1019,7 +1023,7 @@ fn codegen_ctz_i64_extended() {
         &[Reg::R9 as u8, Reg::R10 as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x4D, 0x0F, 0xBC, 0xC1]);
+    assert_eq!(code, [0xF3, 0x4D, 0x0F, 0xBC, 0xC1, 0x4D, 0x0F, 0x42, 0xC2]);
 }
 
 // -- CtPop: popcnt dst, src --
@@ -1168,7 +1172,7 @@ fn codegen_rotr_i64_extended() {
 
 #[test]
 fn codegen_clz_i64_dst_rdx_src_rsi() {
-    // lzcnt rdx, rsi => F3 48 0F BD D6
+    // lzcnt rdx, rsi; cmovb rdx, rdi
     let op = Op::new(OpIdx(0), Opcode::Clz, Type::I64);
     let code = emit_tcg_op_bytes(
         op,
@@ -1176,12 +1180,12 @@ fn codegen_clz_i64_dst_rdx_src_rsi() {
         &[Reg::Rsi as u8, Reg::Rdi as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBD, 0xD6]);
+    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBD, 0xD6, 0x48, 0x0F, 0x42, 0xD7]);
 }
 
 #[test]
 fn codegen_ctz_i64_dst_rdi_src_rsi() {
-    // tzcnt rdi, rsi => F3 48 0F BC FE
+    // tzcnt rdi, rsi; cmovb rdi, rax
     let op = Op::new(OpIdx(0), Opcode::Ctz, Type::I64);
     let code = emit_tcg_op_bytes(
         op,
@@ -1189,7 +1193,7 @@ fn codegen_ctz_i64_dst_rdi_src_rsi() {
         &[Reg::Rsi as u8, Reg::Rax as u8],
         &[],
     );
-    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBC, 0xFE]);
+    assert_eq!(code, [0xF3, 0x48, 0x0F, 0xBC, 0xFE, 0x48, 0x0F, 0x42, 0xF8]);
 }
 
 #[test]
@@ -1198,4 +1202,68 @@ fn codegen_ctpop_i64_dst_rdi_src_rsi() {
     let op = Op::new(OpIdx(0), Opcode::CtPop, Type::I64);
     let code = emit_tcg_op_bytes(op, &[Reg::Rdi as u8], &[Reg::Rsi as u8], &[]);
     assert_eq!(code, [0xF3, 0x48, 0x0F, 0xB8, 0xFE]);
+}
+
+#[test]
+fn codegen_extract_byte_sil_emits_rex() {
+    // movzbl eax, sil => 40 0F B6 C6 (bare REX required for SIL)
+    let op = Op::new(OpIdx(0), Opcode::Extract, Type::I64);
+    let code =
+        emit_tcg_op_bytes(op, &[Reg::Rax as u8], &[Reg::Rsi as u8], &[0, 8]);
+    assert_eq!(code, [0x40, 0x0F, 0xB6, 0xC6]);
+}
+
+#[test]
+fn codegen_sextract_i32_byte_sil_emits_rex() {
+    // movsbl eax, sil => 40 0F BE C6 (bare REX required for SIL)
+    let op = Op::new(OpIdx(0), Opcode::SExtract, Type::I32);
+    let code =
+        emit_tcg_op_bytes(op, &[Reg::Rax as u8], &[Reg::Rsi as u8], &[0, 8]);
+    assert_eq!(code, [0x40, 0x0F, 0xBE, 0xC6]);
+}
+
+#[test]
+fn codegen_deposit_global_dst_aliases_val_and_base() {
+    // Directly alias a global destination with input 0 or input 1
+    // so the optimizer cannot copy-propagate the alias away.
+    use machina_accel::translate::translate_and_execute;
+    let run_case = |dst_is_base: bool| -> u64 {
+        let mut backend = X86_64CodeGen::new();
+        let mut buf = CodeBuffer::new(4096).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let g0 = ctx.new_global(Type::I64, env, 0, "g0");
+        let g1 = ctx.new_global(Type::I64, env, 8, "g1");
+        ctx.gen_insn_start(0x1000);
+        if dst_is_base {
+            ctx.gen_deposit(Type::I64, g0, g0, g1, 12, 20);
+        } else {
+            ctx.gen_deposit(Type::I64, g1, g0, g1, 12, 20);
+        }
+        ctx.gen_exit_tb(0);
+        let mut state = [0x1234_5678_9abc_def0u64, 0x0000_0000_000a_5b6cu64];
+        // SAFETY: `state` holds the two 8-byte global slots at offsets 0 and 8.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                state.as_mut_ptr() as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        if dst_is_base {
+            state[0]
+        } else {
+            state[1]
+        }
+    };
+    let field = ((1u64 << 20) - 1) << 12;
+    let expected = (0x1234_5678_9abc_def0u64 & !field)
+        | ((0x0000_0000_000a_5b6cu64 << 12) & field);
+    assert_eq!(run_case(true), expected);
+    assert_eq!(run_case(false), expected);
 }
