@@ -98,8 +98,13 @@ pub struct SseTimer {
 impl SseTimer {
     #[must_use]
     pub fn new(counter: Arc<SseCounter>) -> Self {
+        Self::new_named("sse_timer", counter)
+    }
+
+    #[must_use]
+    pub fn new_named(local_id: &str, counter: Arc<SseCounter>) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new("sse_timer")),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SseTimerRegs::new()),
             counter,
             output: parking_lot::Mutex::new(None),
