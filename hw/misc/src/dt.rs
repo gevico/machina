@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use machina_core::address::GPA;
+use machina_core::mobject::MObjectInfo;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
     DtProbeCtx, DtPropKind, DtPropSpec,
@@ -69,6 +70,8 @@ struct MemoryDriver {
 
 /// Memory regions instantiated from the `reg` entries of one node.
 pub struct MemoryDt {
+    /// Name of the node the regions were instantiated from.
+    name: String,
     /// Regions waiting to be added to the address space.
     pending: Mutex<Vec<(MemoryRegion, GPA)>>,
     /// Backing storage of every entry, in `reg` order.
@@ -122,6 +125,7 @@ impl DtDriver for MemoryDriver {
         Ok(DtInstance {
             node: ctx.node,
             device: Arc::new(MemoryDt {
+                name,
                 pending: Mutex::new(pending),
                 blocks,
             }),
@@ -138,6 +142,15 @@ impl DtDevice for MemoryDt {
         }
         space.update_flat_view();
         Ok(())
+    }
+
+    fn object_info(&self) -> Option<MObjectInfo> {
+        Some(MObjectInfo {
+            local_id: self.name.clone(),
+            object_path: None,
+            parent_path: None,
+            child_paths: Vec::new(),
+        })
     }
 }
 
