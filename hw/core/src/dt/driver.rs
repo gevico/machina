@@ -18,6 +18,9 @@ use crate::irq::IrqLine;
 /// Interrupt domains keyed by the controller node they serve.
 pub type IrqDomainMap = HashMap<NodeId, Arc<dyn IrqDomain>>;
 
+/// Child buses keyed by the controller node that provides them.
+pub type BusMap = HashMap<NodeId, Arc<dyn std::any::Any + Send + Sync>>;
+
 /// Context handed to a driver during the probe phase.
 ///
 /// Wraps the probed node with the system bus and the interrupt domain
@@ -36,6 +39,8 @@ pub struct DtProbeCtx<'a> {
     backends: &'a dyn DtBackends,
     /// Instances probed before this node, in plan order.
     instances: &'a [DtInstance],
+    /// Buses registered by parent controllers probed so far.
+    buses: Option<&'a mut BusMap>,
 }
 
 impl<'a> DtProbeCtx<'a> {
@@ -55,6 +60,7 @@ impl<'a> DtProbeCtx<'a> {
             irq_domains,
             backends,
             instances: &[],
+            buses: None,
         }
     }
 
@@ -64,6 +70,86 @@ impl<'a> DtProbeCtx<'a> {
     pub fn with_instances(mut self, instances: &'a [DtInstance]) -> Self {
         self.instances = instances;
         self
+    }
+
+    /// Attaches the bus registry so the driver can call
+    /// [`Self::provide_bus`] and [`Self::parent_bus`].
+    #[must_use]
+    pub fn with_buses(mut self, buses: &'a mut BusMap) -> Self {
+        self.buses = Some(buses);
+        self
+    }
+
+    /// Registers `bus` as the child bus provided by the probed node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::Bus`] when the context carries no bus
+    /// registry or when a bus is already registered for this node.
+    pub fn provide_bus<T: Send + Sync + std::any::Any>(
+        &mut self,
+        bus: Arc<T>,
+    ) -> Result<(), DtError> {
+        let path = self.path();
+        let Some(buses) = self.buses.as_deref_mut() else {
+            return Err(DtError::Bus {
+                node: path,
+                reason: String::from(
+                    "bus registry is unavailable in this probe context",
+                ),
+            });
+        };
+        if buses.contains_key(&self.node) {
+            return Err(DtError::Bus {
+                node: path,
+                reason: String::from(
+                    "a bus is already registered for this node",
+                ),
+            });
+        }
+        buses.insert(self.node, bus);
+        Ok(())
+    }
+
+    /// Returns the bus provided by the probed node's parent as `Arc<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::Bus`] when the node has no parent, the
+    /// context carries no bus registry, the parent provided no bus, or
+    /// the bus has another concrete type.
+    pub fn parent_bus<T: Send + Sync + std::any::Any>(
+        &self,
+    ) -> Result<Arc<T>, DtError> {
+        let path = self.path();
+        let parent =
+            self.tree.parent(self.node)?.ok_or_else(|| DtError::Bus {
+                node: path.clone(),
+                reason: String::from("node has no parent bus"),
+            })?;
+        let Some(buses) = self.buses.as_deref() else {
+            return Err(DtError::Bus {
+                node: path,
+                reason: String::from(
+                    "bus registry is unavailable in this probe context",
+                ),
+            });
+        };
+        let bus = buses.get(&parent).ok_or_else(|| DtError::Bus {
+            node: path.clone(),
+            reason: format!(
+                "parent {} provides no bus",
+                node_path(self.tree, parent)
+            ),
+        })?;
+        Arc::clone(bus).downcast::<T>().map_err(|_| DtError::Bus {
+            node: path,
+            reason: format!(
+                "bus provided by {} is not a {}",
+                node_path(self.tree, parent),
+                std::any::type_name::<T>()
+            ),
+        })
     }
 
     /// Returns the device already probed for `node`.

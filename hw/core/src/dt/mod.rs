@@ -18,8 +18,8 @@ pub use backends::{DtBackends, NoBackends, PowerHandle, PowerRequest};
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
 pub use build::DtBuild;
 pub use driver::{
-    DtConnectCtx, DtDevice, DtDriver, DtInstance, DtPostBuildCtx, DtProbeCtx,
-    IrqDomain, IrqDomainMap,
+    BusMap, DtConnectCtx, DtDevice, DtDriver, DtInstance, DtPostBuildCtx,
+    DtProbeCtx, IrqDomain, IrqDomainMap,
 };
 pub use error::DtError;
 pub use plan::{plan_build, BuildPlan};
