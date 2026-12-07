@@ -26,10 +26,12 @@ use machina_memory::AddressSpace;
 use crate::error::PlatformError;
 
 mod elf;
+mod k230_sdk;
 mod riscv_common;
 mod riscv_fw_dynamic;
 
 pub use elf::ElfBoot;
+pub use k230_sdk::K230SdkBoot;
 pub use riscv_fw_dynamic::RiscvFwDynamicBoot;
 
 const CHOSEN: &str = "/chosen";
@@ -393,7 +395,8 @@ pub fn boot_protocol(
     match id {
         BootProtocolId::Elf => Ok(Box::new(ElfBoot)),
         BootProtocolId::RiscvFwDynamic => Ok(Box::new(RiscvFwDynamicBoot)),
-        BootProtocolId::K230Sdk | BootProtocolId::LoongarchLinux => {
+        BootProtocolId::K230Sdk => Ok(Box::new(K230SdkBoot)),
+        BootProtocolId::LoongarchLinux => {
             Err(PlatformError::BootProtocolUnavailable {
                 protocol: id.name(),
             })

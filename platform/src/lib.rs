@@ -15,7 +15,7 @@ mod validate;
 pub use boot::{
     boot_protocol, enabled_cpus, run_boot, select_boot_cpu, BiosMode,
     BootOptions, BootPrivilege, BootProtocol, BootProtocolId, BootState,
-    CpuBootState, CpuPower, CpuRef, ElfBoot, RiscvFwDynamicBoot,
+    CpuBootState, CpuPower, CpuRef, ElfBoot, K230SdkBoot, RiscvFwDynamicBoot,
 };
 pub use build::build_devicetree;
 pub use embedded::materialise_embedded;

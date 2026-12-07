@@ -1,6 +1,7 @@
 //! Tests for the boot-protocol layer of the platform crate.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,6 +12,9 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_dt::NodeId;
+use machina_hw_riscv::k230_dtb::{
+    test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
+};
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
 use machina_platform::apply;
@@ -805,7 +809,7 @@ fn riscv_fw_dynamic_honors_dt_params_initrd_cmdline_and_virtio_pruning() {
 
     let guest = DeviceTree::from_dtb(state.guest_dtb.as_deref().unwrap())
         .expect("parse guest dtb");
-    // Host-only rom and disabled virtio nodes are stripped; active virtio stays.
+    // Host-only rom and disabled virtio nodes are stripped; active one stays.
     assert!(guest.node_by_path("/soc/rom@2000").is_none());
     assert!(guest.node_by_path("/soc/virtio_mmio@10002000").is_none());
     let vblk = guest
@@ -935,6 +939,353 @@ fn riscv_fw_dynamic_reports_missing_kernel_firmware_and_unmapped_rom() {
             PlatformError::BootRomUnmapped {
                 address: REF_MROM_BASE,
                 ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+// -- k230-sdk protocol --
+
+const K230_DDR_BASE: u64 = 0x0000_0000;
+const K230_DDR_SIZE: u64 = 0x8000_0000;
+const K230_BOOTROM_BASE: u64 = 0x9120_0000;
+const K230_BOOTROM_SIZE: u64 = 0x0001_0000;
+
+fn compile_k230(smp: u32) -> DeviceTree {
+    let root = Path::new(PLATFORM_DIR);
+    let board_dts = root.join("boards/canaan/k230/k230.dts");
+    let dts_dir = root.join("dts");
+    let inc_dir = root.join("dts/include");
+    let input = DtsInput {
+        file: &board_dts,
+        fragments: &[],
+        include_dirs: &[dts_dir.as_path(), inc_dir.as_path()],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile k230");
+    let mut tree = DeviceTree::from_dtb(&dtb).expect("parse k230");
+    let board_file = HwRoot::open(PLATFORM_DIR)
+        .expect("open catalog")
+        .board("k230")
+        .expect("k230")
+        .file;
+    let fixups = CliFixups {
+        smp: Some(smp),
+        ..CliFixups::default()
+    };
+    apply(&mut tree, &board_file, &fixups).expect("apply k230 fixups");
+    tree
+}
+
+fn k230_address_space() -> AddressSpace {
+    let mut root = MemoryRegion::container("root", 0x10_0000_0000);
+    let (ddr, _) = MemoryRegion::ram("ddr", K230_DDR_SIZE);
+    let (bootrom, _) = MemoryRegion::rom("bootrom", K230_BOOTROM_SIZE);
+    root.add_subregion(ddr, GPA::new(K230_DDR_BASE));
+    root.add_subregion(bootrom, GPA::new(K230_BOOTROM_BASE));
+    AddressSpace::new(root)
+}
+
+fn dtb_to_sorted_dts(blob: &[u8]) -> String {
+    let mut child = Command::new("dtc")
+        .args(["-I", "dtb", "-O", "dts", "-s", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dtc");
+    child
+        .stdin
+        .as_mut()
+        .expect("dtc stdin")
+        .write_all(blob)
+        .expect("write dtb");
+    let out = child.wait_with_output().expect("wait dtc");
+    assert!(
+        out.status.success(),
+        "dtc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf-8 dts")
+}
+
+fn k230_sdk_window_dtb(
+    base: u64,
+    size: u64,
+    rsv: Option<(u64, u64)>,
+) -> Vec<u8> {
+    let memreserve = match rsv {
+        Some((addr, sz)) => format!("/memreserve/ {addr:#x} {sz:#x};\n"),
+        None => String::new(),
+    };
+    let dts = format!(
+        "/dts-v1/;\n\
+         {memreserve}\
+         / {{\n\
+         \t#address-cells = <2>;\n\
+         \t#size-cells = <2>;\n\
+         \tchosen {{ }};\n\
+         \tmemory@0 {{\n\
+         \t\tdevice_type = \"memory\";\n\
+         \t\treg = <{:#x} {:#x} {:#x} {:#x}>;\n\
+         \t}};\n\
+         \tsoc {{\n\
+         \t\tsdhci0@91580000 {{ status = \"okay\"; }};\n\
+         \t\tsdhci1@91581000 {{ status = \"okay\"; }};\n\
+         \t}};\n\
+         }};\n",
+        (base >> 32) as u32,
+        base as u32,
+        (size >> 32) as u32,
+        size as u32,
+    );
+    compile_dts_source(&dts).to_dtb()
+}
+
+#[test]
+fn k230_sdk_dtb_fixup_and_boot_state_match_wp6_golden() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dtb_path = dir.path().join("sdk.dtb");
+    let sdk_blob = test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations(
+        "console=ttyS0,115200 root=/dev/mmcblk0p2 rw",
+        &[FdtReservation {
+            address: 0x0820_0000,
+            size: 0x0010_0000,
+        }],
+    );
+    std::fs::write(&dtb_path, &sdk_blob).unwrap();
+
+    let tree = compile_k230(1);
+    assert_eq!(
+        BootProtocolId::from_tree(&tree).unwrap(),
+        BootProtocolId::K230Sdk
+    );
+    let space = k230_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::None;
+    opts.dtb = Some(dtb_path);
+
+    let state = run_boot(&tree, &space, &opts).unwrap();
+    let guest_dtb = state.guest_dtb.as_deref().expect("fixed-up dtb");
+    let dtb_addr = state.dtb_addr.expect("dtb_addr");
+    assert_eq!(dtb_addr & 0x7, 0);
+    assert_eq!(read_bytes(&space, dtb_addr, guest_dtb.len()), guest_dtb);
+
+    // Exact match against WP6 k230_sdk_fixup.dts golden fixture.
+    let expected_dts = std::fs::read_to_string(
+        Path::new(GOLDEN_DIR).join("k230_sdk_fixup.dts"),
+    )
+    .expect("read k230_sdk_fixup.dts");
+    assert_eq!(dtb_to_sorted_dts(guest_dtb), expected_dts);
+
+    // BootROM reset vector points to DDR base 0 and fixed-up DTB.
+    assert_eq!(space.read_u32(GPA::new(K230_BOOTROM_BASE)), 0x0000_0297);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 24), 8), 0);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 32), 8), dtb_addr);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 40), 8), 0x4942_534f);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 64), 8), 3);
+
+    // Boot state matches WP6 k230_boot.txt.
+    let golden = parse_golden_boot_txt("k230_boot.txt");
+    assert_eq!(state.cpus.len(), 1);
+    assert_eq!(state.cpus[0].power, CpuPower::On);
+    assert_eq!(state.cpus[0].entry, golden[&(0, "pc".into())]);
+    assert_eq!(
+        priv_num(state.cpus[0].privilege),
+        golden[&(0, "priv_level".into())]
+    );
+    assert_eq!(gpr_val(&state.cpus[0], 10), golden[&(0, "a0".into())]);
+    assert_eq!(gpr_val(&state.cpus[0], 11), golden[&(0, "a1".into())]);
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x3A0),
+        golden[&(0, "pmpcfg0".into())]
+    );
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x3B0),
+        golden[&(0, "pmpaddr0".into())]
+    );
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x302),
+        golden[&(0, "medeleg".into())]
+    );
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x303),
+        golden[&(0, "mideleg".into())]
+    );
+}
+
+#[test]
+fn k230_sdk_builtin_matches_wp6_golden_boot_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = dir.path().join("Image");
+    std::fs::write(&kernel, [0x6f, 0x00, 0x00, 0x00]).unwrap();
+
+    let tree = compile_k230(1);
+    let space = k230_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(kernel);
+
+    let state = run_boot(&tree, &space, &opts).unwrap();
+    assert!(state.guest_dtb.is_none());
+    assert!(state.dtb_addr.is_none());
+    assert_eq!(space.read_u32(GPA::new(K230_BOOTROM_BASE)), 0x0000_006f);
+    assert_eq!(space.read_u32(GPA::new(K230_DDR_BASE)), 0x0000_006f);
+
+    let golden = parse_golden_boot_txt("k230_boot_builtin.txt");
+    assert_eq!(state.cpus.len(), 1);
+    assert_eq!(state.cpus[0].power, CpuPower::On);
+    assert_eq!(state.cpus[0].entry, golden[&(0, "pc".into())]);
+    assert_eq!(
+        priv_num(state.cpus[0].privilege),
+        golden[&(0, "priv_level".into())]
+    );
+    assert_eq!(gpr_val(&state.cpus[0], 10), golden[&(0, "a0".into())]);
+    assert_eq!(gpr_val(&state.cpus[0], 11), golden[&(0, "a1".into())]);
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x3A0),
+        golden[&(0, "pmpcfg0".into())]
+    );
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x3B0),
+        golden[&(0, "pmpaddr0".into())]
+    );
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x302),
+        golden[&(0, "medeleg".into())]
+    );
+    assert_eq!(
+        csr_val(&state.cpus[0], 0x303),
+        golden[&(0, "mideleg".into())]
+    );
+    assert_eq!(csr_val(&state.cpus[0], 0x304), 1 << 7);
+}
+
+#[test]
+fn k230_sdk_default_firmware_loads_rustsbi_into_sdk_window_with_initrd() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = dir.path().join("Image");
+    let dtb = dir.path().join("k230.dtb");
+    let initrd = dir.path().join("rootfs.cpio");
+    std::fs::write(&kernel, [0x13, 0x00, 0x00, 0x00]).unwrap();
+    std::fs::write(
+        &dtb,
+        k230_sdk_window_dtb(
+            0x0820_0000,
+            0x07df_f000,
+            Some((0x0800_0000, 0x10_0000)),
+        ),
+    )
+    .unwrap();
+    std::fs::write(&initrd, b"K230_INITRD_DATA").unwrap();
+
+    let tree = compile_k230(1);
+    let space = k230_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::Default;
+    opts.kernel = Some(kernel);
+    opts.dtb = Some(dtb);
+    opts.initrd = Some(initrd);
+    opts.cmdline = Some(String::from("console=ttyS0,115200"));
+
+    let state = run_boot(&tree, &space, &opts).unwrap();
+    assert_eq!(state.cpus[0].entry, K230_BOOTROM_BASE);
+    assert_eq!(state.cpus[0].privilege, BootPrivilege::Machine);
+
+    // K230 RustSBI loaded at DDR base 0, kernel in Linux window at 0x0820_0000.
+    assert_ne!(space.read_u32(GPA::new(0)), 0);
+    assert_eq!(space.read_u32(GPA::new(0x0820_0000)), 0x0000_0013);
+
+    let guest_dtb = state.guest_dtb.as_deref().expect("guest_dtb");
+    let dtb_addr = state.dtb_addr.expect("dtb_addr");
+    assert_eq!(dtb_addr & 0x7, 0);
+    assert!(dtb_addr >= 0x0820_0000);
+    assert!(dtb_addr + guest_dtb.len() as u64 <= 0x0820_0000 + 0x07df_f000);
+
+    // Reset vector and fw_dynamic_info in BootROM.
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 24), 8), 0);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 32), 8), dtb_addr);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 40), 8), 0x4942_534f);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 56), 8), 0x0820_0000);
+    assert_eq!(space.read(GPA::new(K230_BOOTROM_BASE + 64), 8), 1);
+
+    // Fixed-up DTB preserves /memreserve/ and updates /chosen.
+    let parsed = DeviceTree::from_dtb(guest_dtb).expect("parse fixed dtb");
+    assert_eq!(parsed.memory_reservations(), [(0x0800_0000, 0x10_0000)]);
+    let chosen = parsed.node_by_path("/chosen").expect("chosen");
+    assert_eq!(
+        parsed.get_str(chosen, "bootargs").unwrap(),
+        "console=ttyS0,115200"
+    );
+    let initrd_start = parsed.get_u64(chosen, "linux,initrd-start").unwrap();
+    let initrd_end = parsed.get_u64(chosen, "linux,initrd-end").unwrap();
+    assert_eq!(initrd_end - initrd_start, 16);
+    assert_eq!(read_bytes(&space, initrd_start, 16), b"K230_INITRD_DATA");
+}
+
+#[test]
+fn k230_sdk_builtin_places_kernel_and_dtb_in_unaligned_small_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = dir.path().join("Image");
+    let dtb = dir.path().join("k230.dtb");
+    let mem_base = 0x0820_1000;
+    let mem_size = 0x1_0000;
+    std::fs::write(&kernel, [0x13, 0x00, 0x00, 0x00]).unwrap();
+    std::fs::write(&dtb, k230_sdk_window_dtb(mem_base, mem_size, None))
+        .unwrap();
+
+    let tree = compile_k230(1);
+    let space = k230_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(kernel);
+    opts.dtb = Some(dtb);
+
+    let state = run_boot(&tree, &space, &opts).unwrap();
+    let dtb_addr = state.dtb_addr.expect("dtb_addr");
+    let dtb_len = state.guest_dtb.as_ref().unwrap().len() as u64;
+    assert_eq!(state.cpus[0].entry, mem_base);
+    assert_eq!(gpr_val(&state.cpus[0], 11), dtb_addr);
+    assert_eq!(dtb_addr & 0x7, 0);
+    assert!(dtb_addr >= mem_base);
+    assert!(dtb_addr + dtb_len <= mem_base + mem_size);
+    assert_ne!(dtb_addr & 0x1f_ffff, 0);
+    assert_eq!(space.read_u32(GPA::new(mem_base)), 0x0000_0013);
+}
+
+#[test]
+fn k230_sdk_rejects_initrd_without_dtb_and_builtin_without_kernel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let initrd = dir.path().join("initrd");
+    std::fs::write(&initrd, b"x").unwrap();
+
+    let tree = compile_k230(1);
+    let space = k230_address_space();
+
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::None;
+    opts.initrd = Some(initrd);
+    let err = run_boot(&tree, &space, &opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlatformError::BootInvalidOptions {
+                protocol: "k230-sdk",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::Builtin;
+    let err = run_boot(&tree, &space, &opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlatformError::BootKernelMissing {
+                protocol: "k230-sdk"
             }
         ),
         "{err:?}"

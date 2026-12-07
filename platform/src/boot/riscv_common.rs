@@ -40,6 +40,7 @@ const HALT_INSN: u32 = 0x0000_006F;
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedImage {
     pub entry: u64,
+    pub low_addr: u64,
     pub high_addr: u64,
 }
 
@@ -56,6 +57,23 @@ pub fn is_elf(data: &[u8]) -> bool {
 
 pub const fn align_up_4k(value: u64) -> u64 {
     (value + 0xfff) & !0xfff
+}
+
+pub const fn align_up_2m(value: u64) -> u64 {
+    (value + 0x1f_ffff) & !0x1f_ffff
+}
+
+pub const fn align_down_8(value: u64) -> u64 {
+    value & !0x7
+}
+
+pub const fn ranges_overlap(
+    a_start: u64,
+    a_end: u64,
+    b_start: u64,
+    b_end: u64,
+) -> bool {
+    a_start < b_end && b_start < a_end
 }
 
 pub fn read_file(path: &Path) -> Result<Vec<u8>, PlatformError> {
@@ -204,6 +222,7 @@ pub fn load_blob(
             .map_err(map_err)?;
         Ok(LoadedImage {
             entry: info.entry.0,
+            low_addr: info.low_addr,
             high_addr: info.high_addr,
         })
     } else {
@@ -212,6 +231,7 @@ pub fn load_blob(
                 .map_err(map_err)?;
         Ok(LoadedImage {
             entry: load_addr,
+            low_addr: load_addr,
             high_addr: info.high_addr,
         })
     }
