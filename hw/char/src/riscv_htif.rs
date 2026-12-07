@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use machina_core::device_cell::{DeviceRefCell, DeviceRegs};
 use machina_hw_core::bus::{SysBus, SysBusDeviceState, SysBusError};
-use machina_hw_core::chardev::CharFrontend;
+use machina_hw_core::chardev::{ByteCb, CharFrontend};
 use machina_hw_core::mdev::MDeviceError;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MmioOps;
@@ -117,6 +117,12 @@ impl Htif {
         }
         *self.configured_chardev.lock() = Some(fe);
         Ok(())
+    }
+
+    pub fn start_chardev_input(&self, rx_cb: ByteCb) {
+        if let Some(ref mut fe) = *self.chardev.borrow() {
+            fe.start_input(rx_cb);
+        }
     }
 
     pub fn set_exit_callback(&self, cb: ExitCallback) {

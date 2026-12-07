@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use machina_core::device_cell::{DeviceRefCell, DeviceRegs};
 use machina_hw_core::bus::SysBusDeviceState;
-use machina_hw_core::chardev::CharFrontend;
+use machina_hw_core::chardev::{ByteCb, CharFrontend};
 use machina_hw_core::irq::{InterruptSource, IrqSink};
 use machina_hw_core::mdev::MDeviceError;
 use machina_memory::region::MmioOps;
@@ -280,6 +280,13 @@ impl Pl011 {
 
     pub fn realize_with_chardev(&self) {
         if let Some(fe) = self.configured_chardev.lock().take() {
+            *self.chardev.borrow() = Some(fe);
+        }
+    }
+
+    pub fn realize_with_chardev_rx(&self, rx_cb: ByteCb) {
+        if let Some(mut fe) = self.configured_chardev.lock().take() {
+            fe.start_input(rx_cb);
             *self.chardev.borrow() = Some(fe);
         }
     }
