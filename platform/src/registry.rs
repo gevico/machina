@@ -11,13 +11,17 @@ type DriverSource = fn() -> &'static [&'static dyn DtDriver];
 /// with the crate dependency in `Cargo.toml`; nothing else needs to change.
 const SOURCES: &[DriverSource] = &[
     machina_hw_char::dt::dt_drivers,
+    machina_hw_dma::dt::dt_drivers,
     machina_hw_firmware::dt::dt_drivers,
+    machina_hw_gpio::dt::dt_drivers,
     machina_hw_intc::dt::dt_drivers,
+    machina_hw_loongarch::dt::dt_drivers,
     machina_hw_misc::dt::dt_drivers,
     machina_hw_riscv::dt::dt_drivers,
     machina_hw_rtc::dt::dt_drivers,
     machina_hw_sd::dt::dt_drivers,
     machina_hw_storage::dt::dt_drivers,
+    machina_hw_timer::dt::dt_drivers,
     machina_hw_virtio::dt::dt_drivers,
     machina_hw_watchdog::dt::dt_drivers,
 ];
