@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use machina_core::address::GPA;
+use machina_core::mobject::MObjectInfo;
 use machina_core::wfi::WfiWaker;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
@@ -60,6 +61,8 @@ struct RiscvHartDriver;
 
 /// A hart instantiated from a devicetree `cpu` node.
 pub struct RiscvHartDt {
+    /// Name of the node the hart was instantiated from.
+    name: String,
     hart_id: u32,
     mip: Arc<AtomicU64>,
     wfi_waker: Arc<WfiWaker>,
@@ -85,7 +88,16 @@ impl RiscvHartDt {
     }
 }
 
-impl DtDevice for RiscvHartDt {}
+impl DtDevice for RiscvHartDt {
+    fn object_info(&self) -> Option<MObjectInfo> {
+        Some(MObjectInfo {
+            local_id: self.name.clone(),
+            object_path: None,
+            parent_path: None,
+            child_paths: Vec::new(),
+        })
+    }
+}
 
 /// Maps a one-cell `interrupts` specifier to a bit of the hart mip word.
 struct HartIntcDomain {
@@ -132,6 +144,7 @@ impl DtDriver for RiscvHartDriver {
             });
         }
         let hart_id = ctx.u32("reg")?;
+        let name = ctx.tree.name(ctx.node)?.to_string();
 
         let intc = ctx
             .tree
@@ -164,6 +177,7 @@ impl DtDriver for RiscvHartDriver {
         Ok(DtInstance {
             node: ctx.node,
             device: Arc::new(RiscvHartDt {
+                name,
                 hart_id,
                 mip,
                 wfi_waker,

@@ -12,6 +12,7 @@ use machina_hw_core::chardev::CharFrontend;
 use machina_hw_core::dt::{
     DtBackends, DtError, NoBackends, PowerHandle, PowerRequest,
 };
+use machina_hw_misc::dt::MemoryDt;
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_platform::{
     build_machine, dump_dts, BootState, CliFixups, CpuBootState, CpuPower,
@@ -509,4 +510,81 @@ fn dump_dts_applies_the_fixups() {
     let disabled = |text: &str| text.matches("status = \"disabled\"").count();
     assert_eq!(disabled(&plain), 7, "{plain}");
     assert_eq!(disabled(&two), 6, "{two}");
+}
+
+#[test]
+fn device_lookup_resolves_a_path_and_a_label() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let machine = default_machine(dir.path());
+    let by_path = machine
+        .device::<RiscvHartDt>("/cpus/cpu@0")
+        .expect("hart by path");
+    assert_eq!(by_path.hart_id(), 0);
+    let by_label = machine
+        .device::<RiscvHartDt>("cpu0")
+        .expect("hart by label");
+    assert_eq!(by_label.hart_id(), 0);
+    // Both references name the same probed instance.
+    assert!(Arc::ptr_eq(&by_path, &by_label));
+}
+
+#[test]
+fn device_lookup_returns_none_for_missing_nodes_and_types() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let machine = default_machine(dir.path());
+    // No node at the path and no node with the label.
+    assert!(machine.device::<RiscvHartDt>("/cpus/cpu@8").is_none());
+    assert!(machine.device::<RiscvHartDt>("cpu8").is_none());
+    // The /soc bus node exists but has no probed instance.
+    assert!(machine.device::<RiscvHartDt>("/soc").is_none());
+    // The memory node is probed as a different concrete type.
+    assert!(machine.device::<RiscvHartDt>("/memory@80000000").is_none());
+    assert!(machine.device::<MemoryDt>("/cpus/cpu@0").is_none());
+    // ... but it resolves as its own type.
+    assert!(machine.device::<MemoryDt>("/memory@80000000").is_some());
+}
+
+#[test]
+fn object_infos_prefer_dts_labels_over_node_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let machine = default_machine(dir.path());
+    let infos = machine.object_infos();
+    // The cpu node carries the DTS label cpu0, so its local id is the
+    // label rather than the node name.
+    assert!(
+        infos.iter().any(|info| info.local_id == "cpu0"),
+        "{infos:?}"
+    );
+    assert!(
+        !infos.iter().any(|info| info.local_id == "cpu@0"),
+        "{infos:?}"
+    );
+    // The memory node has no label; its node name is the local id.
+    assert!(
+        infos.iter().any(|info| info.local_id == "memory@80000000"),
+        "{infos:?}"
+    );
+    // One entry per instance that reports MOM metadata.
+    let reported = machine
+        .instances()
+        .iter()
+        .filter(|instance| instance.device.object_info().is_some())
+        .count();
+    assert_eq!(infos.len(), reported);
+}
+
+#[test]
+fn object_infos_keep_the_build_order_of_the_instances() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = write_elf(dir.path(), RAM_BASE);
+    let machine = build_with(&smp2_options(&kernel)).expect("build machine");
+    let infos = machine.object_infos();
+    let local_ids: Vec<&str> =
+        infos.iter().map(|info| info.local_id.as_str()).collect();
+    let cpu0 = local_ids.iter().position(|id| *id == "cpu0");
+    let cpu1 = local_ids.iter().position(|id| *id == "cpu1");
+    assert!(
+        cpu0.expect("cpu0 entry") < cpu1.expect("cpu1 entry"),
+        "{local_ids:?}"
+    );
 }
