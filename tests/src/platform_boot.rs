@@ -1,5 +1,6 @@
 //! Tests for the boot-protocol layer of the platform crate.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,17 +10,26 @@ use machina_core::address::GPA;
 use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
+use machina_dt::NodeId;
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
+use machina_platform::apply;
+use machina_platform::boot_protocol;
 use machina_platform::enabled_cpus;
 use machina_platform::run_boot;
 use machina_platform::select_boot_cpu;
+use machina_platform::BiosMode;
 use machina_platform::BootOptions;
+use machina_platform::BootPrivilege;
+use machina_platform::BootProtocol;
 use machina_platform::BootProtocolId;
 use machina_platform::BootState;
+use machina_platform::CliFixups;
 use machina_platform::CpuBootState;
 use machina_platform::CpuPower;
+use machina_platform::HwRoot;
 use machina_platform::PlatformError;
+use machina_platform::RiscvFwDynamicBoot;
 
 const FIXTURES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/platform/boot");
@@ -131,13 +141,13 @@ fn boot_state_starts_with_every_cpu_off() {
 
 #[test]
 fn protocols_without_an_implementation_report_it() {
-    let tree = tree("protocol-fw-dynamic");
-    let space = AddressSpace::new(MemoryRegion::container("root", 0x1000));
-    let options = BootOptions::new(select_boot_cpu(&tree).unwrap());
-    let err = run_boot(&tree, &space, &options).unwrap_err();
+    let err = match boot_protocol(BootProtocolId::LoongarchLinux) {
+        Ok(_) => panic!("loongarch-linux should still be unavailable"),
+        Err(err) => err,
+    };
     assert!(
         matches!(&err, PlatformError::BootProtocolUnavailable { protocol }
-            if *protocol == "riscv-fw-dynamic"),
+            if *protocol == "loongarch-linux"),
         "{err:?}"
     );
 }
@@ -315,6 +325,618 @@ fn elf_boot_without_a_kernel_is_an_error() {
     assert!(
         matches!(&err, PlatformError::BootKernelMissing { protocol }
             if *protocol == "elf"),
+        "{err:?}"
+    );
+}
+
+// -- riscv-fw-dynamic protocol --
+
+const PLATFORM_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const GOLDEN_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/boards");
+const REF_MROM_BASE: u64 = 0x0000_1000;
+const REF_MROM_SIZE: u64 = 0x0000_F000;
+const REF_RAM_BASE: u64 = 0x8000_0000;
+const REF_RAM_SIZE: u64 = 0x0800_0000;
+
+fn compile_dts_source(source: &str) -> DeviceTree {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("test.dts");
+    std::fs::write(&path, source).expect("write dts");
+    let input = DtsInput {
+        file: &path,
+        fragments: &[],
+        include_dirs: &[],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile dts");
+    DeviceTree::from_dtb(&dtb).expect("parse dtb")
+}
+
+fn compile_riscv64_ref(smp: u32) -> DeviceTree {
+    let root = Path::new(PLATFORM_DIR);
+    let board_dts = root.join("boards/machina/riscv64-ref/riscv64-ref.dts");
+    let dts_dir = root.join("dts");
+    let inc_dir = root.join("dts/include");
+    let input = DtsInput {
+        file: &board_dts,
+        fragments: &[],
+        include_dirs: &[dts_dir.as_path(), inc_dir.as_path()],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile riscv64-ref");
+    let mut tree = DeviceTree::from_dtb(&dtb).expect("parse riscv64-ref");
+    let board_file = HwRoot::open(PLATFORM_DIR)
+        .expect("open catalog")
+        .board("riscv64-ref")
+        .expect("riscv64-ref")
+        .file;
+    let fixups = CliFixups {
+        smp: Some(smp),
+        ..CliFixups::default()
+    };
+    apply(&mut tree, &board_file, &fixups).expect("apply fixups");
+    tree
+}
+
+fn ref_address_space() -> AddressSpace {
+    let mut root = MemoryRegion::container("root", 0x1_0000_0000);
+    let (mrom, _) = MemoryRegion::rom("mrom", REF_MROM_SIZE);
+    let (ram, _) = MemoryRegion::ram("ram", REF_RAM_SIZE);
+    root.add_subregion(mrom, GPA::new(REF_MROM_BASE));
+    root.add_subregion(ram, GPA::new(REF_RAM_BASE));
+    AddressSpace::new(root)
+}
+
+fn read_bytes(space: &AddressSpace, addr: u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|off| space.read(GPA::new(addr + off as u64), 1) as u8)
+        .collect()
+}
+
+fn parse_golden_boot_txt(name: &str) -> BTreeMap<(usize, String), u64> {
+    let path = Path::new(GOLDEN_DIR).join(name);
+    let text = std::fs::read_to_string(&path).expect("read golden boot txt");
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let (cpu, kv) = line.split_once(' ').expect("cpu kv");
+        let idx: usize =
+            cpu.strip_prefix("cpu").expect("cpuN").parse().unwrap();
+        let (key, val) = kv.split_once('=').expect("k=v");
+        let val =
+            u64::from_str_radix(val.trim_start_matches("0x"), 16).expect("hex");
+        map.insert((idx, key.to_string()), val);
+    }
+    map
+}
+
+fn golden_dts_tree(name: &str) -> DeviceTree {
+    let path = Path::new(GOLDEN_DIR).join(name);
+    let input = DtsInput {
+        file: &path,
+        fragments: &[],
+        include_dirs: &[],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile golden dts");
+    DeviceTree::from_dtb(&dtb).expect("parse golden dtb")
+}
+
+fn collect_tree_paths(tree: &DeviceTree, node: NodeId, out: &mut Vec<String>) {
+    let path = tree.path(node).expect("path").to_string();
+    if path == "/__symbols__" {
+        return;
+    }
+    out.push(path);
+    for &child in tree.children(node).expect("children") {
+        collect_tree_paths(tree, child, out);
+    }
+}
+
+fn resolved_irqs(tree: &DeviceTree, path: &str) -> Vec<(String, Vec<u32>)> {
+    let node = tree.node_by_path(path).expect("irq node");
+    tree.interrupts(node)
+        .expect("interrupts")
+        .into_iter()
+        .map(|spec| {
+            let ctrl = tree.path(spec.controller).expect("ctrl path");
+            (ctrl.to_string(), spec.cells)
+        })
+        .collect()
+}
+
+/// Verifies a guest DTB matches a WP6 riscv64-ref snapshot semantically
+/// (nodes, interrupt routing, and properties with phandles resolved by path).
+fn assert_matches_ref_golden_dtb(guest_blob: &[u8], golden_name: &str) {
+    let guest = DeviceTree::from_dtb(guest_blob).expect("parse guest dtb");
+    let golden = golden_dts_tree(golden_name);
+
+    assert!(guest.node_by_path("/__symbols__").is_none());
+
+    let mut guest_paths = Vec::new();
+    collect_tree_paths(&guest, guest.root(), &mut guest_paths);
+    let guest_comparable: Vec<String> = guest_paths
+        .into_iter()
+        .filter(|p| p != "/aliases" && !p.starts_with("/cpus/cpu-map"))
+        .collect();
+    let mut golden_paths = Vec::new();
+    collect_tree_paths(&golden, golden.root(), &mut golden_paths);
+
+    let mut g1 = guest_comparable;
+    let mut g2 = golden_paths;
+    g1.sort();
+    g2.sort();
+    assert_eq!(g1, g2, "node set mismatch vs {golden_name}");
+
+    for path in &g2 {
+        let gnode = guest.node_by_path(path).expect("guest node");
+        let snode = golden.node_by_path(path).expect("golden node");
+        // No machina,* host properties may leak into the guest DTB.
+        for name in guest.property_names(gnode).unwrap() {
+            assert!(
+                !name.starts_with("machina,"),
+                "leaked host property {name} on {path}"
+            );
+        }
+        for name in golden.property_names(snode).unwrap() {
+            if matches!(
+                name,
+                "phandle"
+                    | "linux,phandle"
+                    | "interrupt-parent"
+                    | "interrupts-extended"
+            ) {
+                continue;
+            }
+            assert_eq!(
+                guest.property(gnode, name).unwrap(),
+                golden.property(snode, name).unwrap(),
+                "property {path}/{name} mismatch vs {golden_name}"
+            );
+        }
+    }
+
+    for irq_node in [
+        "/soc/clint@2000000",
+        "/soc/plic@c000000",
+        "/soc/serial@10000000",
+        "/soc/rtc@101000",
+    ] {
+        assert_eq!(
+            resolved_irqs(&guest, irq_node),
+            resolved_irqs(&golden, irq_node),
+            "irq routing mismatch on {irq_node} vs {golden_name}"
+        );
+    }
+}
+
+fn csr_val(cpu: &CpuBootState, csr: u32) -> u64 {
+    cpu.csrs
+        .iter()
+        .find_map(|&(id, val)| (id == csr).then_some(val))
+        .unwrap_or(0)
+}
+
+fn gpr_val(cpu: &CpuBootState, reg: u32) -> u64 {
+    cpu.gprs
+        .iter()
+        .find_map(|&(id, val)| (id == reg).then_some(val))
+        .unwrap_or(0)
+}
+
+fn priv_num(p: BootPrivilege) -> u64 {
+    match p {
+        BootPrivilege::Reset | BootPrivilege::Machine => 3,
+        BootPrivilege::Supervisor => 1,
+    }
+}
+
+#[test]
+fn riscv_fw_dynamic_default_matches_wp6_golden_dtb_and_mrom() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = dir.path().join("Image");
+    std::fs::write(&kernel, [0x13, 0x00, 0x00, 0x00]).unwrap();
+
+    let tree = compile_riscv64_ref(1);
+    let space = ref_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.kernel = Some(kernel);
+    let state = RiscvFwDynamicBoot.boot(&tree, &space, &opts).unwrap();
+
+    let guest_dtb = state.guest_dtb.as_deref().expect("guest_dtb");
+    let dtb_addr = state.dtb_addr.expect("dtb_addr");
+    assert_eq!(dtb_addr & 0x7, 0);
+    assert_eq!(read_bytes(&space, dtb_addr, guest_dtb.len()), guest_dtb);
+    assert_matches_ref_golden_dtb(guest_dtb, "riscv64-ref_default.dts");
+
+    // Default RustSBI firmware loaded at RAM_BASE, kernel at RAM_BASE + 2 MiB.
+    assert_ne!(space.read_u32(GPA::new(REF_RAM_BASE)), 0);
+    assert_eq!(
+        space.read_u32(GPA::new(REF_RAM_BASE + 0x20_0000)),
+        0x0000_0013
+    );
+
+    // MROM reset vector and OpenSBI fw_dynamic_info.
+    assert_eq!(space.read_u32(GPA::new(REF_MROM_BASE)), 0x0000_0297);
+    assert_eq!(space.read(GPA::new(REF_MROM_BASE + 24), 8), REF_RAM_BASE);
+    assert_eq!(space.read(GPA::new(REF_MROM_BASE + 32), 8), dtb_addr);
+    assert_eq!(space.read(GPA::new(REF_MROM_BASE + 40), 8), 0x4942_534f);
+    assert_eq!(
+        space.read(GPA::new(REF_MROM_BASE + 56), 8),
+        REF_RAM_BASE + 0x20_0000
+    );
+    assert_eq!(space.read(GPA::new(REF_MROM_BASE + 64), 8), 1);
+
+    let golden = parse_golden_boot_txt("riscv64-ref_boot_mrom.txt");
+    assert_eq!(state.cpus.len(), 1);
+    assert_eq!(state.cpus[0].power, CpuPower::On);
+    assert_eq!(state.cpus[0].entry, golden[&(0, "pc".into())]);
+    assert_eq!(
+        priv_num(state.cpus[0].privilege),
+        golden[&(0, "priv_level".into())]
+    );
+    assert_eq!(gpr_val(&state.cpus[0], 10), golden[&(0, "a0".into())]);
+    assert_eq!(gpr_val(&state.cpus[0], 11), golden[&(0, "a1".into())]);
+}
+
+#[test]
+fn riscv_fw_dynamic_smp2_bios_none_matches_wp6_snapshots() {
+    let tree = compile_riscv64_ref(2);
+    let space = ref_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::None;
+    let state = RiscvFwDynamicBoot.boot(&tree, &space, &opts).unwrap();
+
+    let guest_dtb = state.guest_dtb.as_deref().expect("guest_dtb");
+    assert_matches_ref_golden_dtb(guest_dtb, "riscv64-ref_smp2.dts");
+
+    // Without firmware, next_mode is M-mode (3).
+    assert_eq!(space.read(GPA::new(REF_MROM_BASE + 64), 8), 3);
+
+    let golden = parse_golden_boot_txt("riscv64-ref_boot_mrom.txt");
+    assert_eq!(state.cpus.len(), 2);
+    assert_eq!(state.cpus[0].power, CpuPower::On);
+    assert_eq!(state.cpus[1], CpuBootState::off());
+    for i in 0..2 {
+        assert_eq!(state.cpus[i].entry, golden[&(i, "pc".into())]);
+        assert_eq!(
+            priv_num(state.cpus[i].privilege),
+            golden[&(i, "priv_level".into())]
+        );
+        assert_eq!(gpr_val(&state.cpus[i], 10), golden[&(i, "a0".into())]);
+        assert_eq!(gpr_val(&state.cpus[i], 11), golden[&(i, "a1".into())]);
+        assert_eq!(
+            csr_val(&state.cpus[i], 0x3A0),
+            golden[&(i, "pmpcfg0".into())]
+        );
+        assert_eq!(
+            csr_val(&state.cpus[i], 0x3B0),
+            golden[&(i, "pmpaddr0".into())]
+        );
+        assert_eq!(
+            csr_val(&state.cpus[i], 0x302),
+            golden[&(i, "medeleg".into())]
+        );
+        assert_eq!(
+            csr_val(&state.cpus[i], 0x303),
+            golden[&(i, "mideleg".into())]
+        );
+    }
+}
+
+#[test]
+fn riscv_fw_dynamic_bios_builtin_matches_wp6_sbi_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = dir.path().join("Image");
+    std::fs::write(&kernel, [0x6f, 0x00, 0x00, 0x00]).unwrap();
+
+    // Verify 1-CPU DTB matches riscv64-ref_bios_builtin.dts.
+    let tree1 = compile_riscv64_ref(1);
+    let space1 = ref_address_space();
+    let mut opts1 = BootOptions::new(select_boot_cpu(&tree1).unwrap());
+    opts1.bios = BiosMode::Builtin;
+    opts1.kernel = Some(kernel.clone());
+    let state1 = RiscvFwDynamicBoot.boot(&tree1, &space1, &opts1).unwrap();
+    assert_matches_ref_golden_dtb(
+        state1.guest_dtb.as_deref().unwrap(),
+        "riscv64-ref_bios_builtin.dts",
+    );
+
+    // Verify 2-CPU boot state matches riscv64-ref_boot_sbi.txt.
+    let tree2 = compile_riscv64_ref(2);
+    let space2 = ref_address_space();
+    let mut opts2 = BootOptions::new(select_boot_cpu(&tree2).unwrap());
+    opts2.bios = BiosMode::Builtin;
+    opts2.kernel = Some(kernel);
+    let state2 = RiscvFwDynamicBoot.boot(&tree2, &space2, &opts2).unwrap();
+
+    let dtb_addr = state2.dtb_addr.expect("dtb_addr");
+    assert_eq!(dtb_addr & 0x7, 0);
+    assert!(dtb_addr >= REF_RAM_BASE);
+    assert!(
+        dtb_addr + state2.guest_dtb.as_ref().unwrap().len() as u64
+            <= REF_RAM_BASE + REF_RAM_SIZE - 0x1_0000
+    );
+    // MROM holds the `jal x0, 0` safety-net halt instruction.
+    assert_eq!(space2.read_u32(GPA::new(REF_MROM_BASE)), 0x0000_006f);
+    assert_eq!(space2.read_u32(GPA::new(REF_RAM_BASE)), 0x0000_006f);
+
+    let golden = parse_golden_boot_txt("riscv64-ref_boot_sbi.txt");
+    assert_eq!(state2.cpus.len(), 2);
+    assert_eq!(state2.cpus[0].power, CpuPower::On);
+    assert_eq!(state2.cpus[1], CpuBootState::off());
+    assert_eq!(state2.cpus[0].entry, golden[&(0, "pc".into())]);
+    assert_eq!(
+        priv_num(state2.cpus[0].privilege),
+        golden[&(0, "priv_level".into())]
+    );
+    assert_eq!(gpr_val(&state2.cpus[0], 10), golden[&(0, "a0".into())]);
+    assert_eq!(gpr_val(&state2.cpus[0], 11), dtb_addr);
+    assert_eq!(
+        csr_val(&state2.cpus[0], 0x3A0),
+        golden[&(0, "pmpcfg0".into())]
+    );
+    assert_eq!(
+        csr_val(&state2.cpus[0], 0x3B0),
+        golden[&(0, "pmpaddr0".into())]
+    );
+    assert_eq!(
+        csr_val(&state2.cpus[0], 0x302),
+        golden[&(0, "medeleg".into())]
+    );
+    assert_eq!(
+        csr_val(&state2.cpus[0], 0x303),
+        golden[&(0, "mideleg".into())]
+    );
+    assert_eq!(csr_val(&state2.cpus[0], 0x304), 1 << 7);
+    assert_eq!(state2.cpus[1].entry, golden[&(1, "pc".into())]);
+    assert_eq!(
+        priv_num(state2.cpus[1].privilege),
+        golden[&(1, "priv_level".into())]
+    );
+}
+
+#[test]
+fn riscv_fw_dynamic_honors_dt_params_initrd_cmdline_and_virtio_pruning() {
+    let custom_dts = r#"
+/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "machina,custom-rv";
+
+    aliases {
+        serial0 = "/soc/serial@10000000";
+    };
+
+    chosen {
+        machina,boot-protocol = "riscv-fw-dynamic";
+        machina,boot-rom = <&mrom>;
+        machina,kernel-offset = <0x400000>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            status = "okay";
+            cpu0_intc: interrupt-controller {
+                compatible = "riscv,cpu-intc";
+                interrupt-controller;
+                #interrupt-cells = <1>;
+            };
+        };
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x8000000>;
+        machina,resizable;
+    };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        mrom: rom@2000 {
+            compatible = "machina,rom";
+            reg = <0x0 0x2000 0x0 0x1000>;
+        };
+
+        serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x10000000 0x0 0x100>;
+        };
+
+        virtio_mmio@10001000 {
+            compatible = "virtio,mmio";
+            reg = <0x0 0x10001000 0x0 0x1000>;
+            machina,drive = <0>;
+            status = "okay";
+        };
+
+        virtio_mmio@10002000 {
+            compatible = "virtio,mmio";
+            reg = <0x0 0x10002000 0x0 0x1000>;
+            machina,netdev = <0>;
+            status = "disabled";
+        };
+    };
+};
+"#;
+    let tree = compile_dts_source(custom_dts);
+    let mut root = MemoryRegion::container("root", 0x1_0000_0000);
+    let (mrom, _) = MemoryRegion::rom("mrom", 0x1000);
+    let (ram, _) = MemoryRegion::ram("ram", REF_RAM_SIZE);
+    root.add_subregion(mrom, GPA::new(0x2000));
+    root.add_subregion(ram, GPA::new(REF_RAM_BASE));
+    let space = AddressSpace::new(root);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fw = dir.path().join("fw.bin");
+    let kernel = dir.path().join("Image");
+    let initrd = dir.path().join("initrd.cpio");
+    std::fs::write(&fw, [0x93, 0x00, 0x00, 0x00]).unwrap();
+    std::fs::write(&kernel, [0x13, 0x05, 0x00, 0x00]).unwrap();
+    std::fs::write(&initrd, b"INITRD_PAYLOAD").unwrap();
+
+    let mut opts = BootOptions::new(select_boot_cpu(&tree).unwrap());
+    opts.bios = BiosMode::File(fw);
+    opts.kernel = Some(kernel);
+    opts.initrd = Some(initrd);
+    opts.cmdline = Some(String::from("console=ttyS0 root=/dev/ram0"));
+
+    let state = run_boot(&tree, &space, &opts).unwrap();
+    assert_eq!(state.cpus[0].entry, 0x2000);
+    assert_eq!(space.read_u32(GPA::new(0x2000)), 0x0000_0297);
+    assert_eq!(
+        space.read(GPA::new(0x2000 + 56), 8),
+        REF_RAM_BASE + 0x40_0000
+    );
+    assert_eq!(
+        space.read_u32(GPA::new(REF_RAM_BASE + 0x40_0000)),
+        0x0000_0513
+    );
+
+    let guest = DeviceTree::from_dtb(state.guest_dtb.as_deref().unwrap())
+        .expect("parse guest dtb");
+    // Host-only rom and disabled virtio nodes are stripped; active virtio stays.
+    assert!(guest.node_by_path("/soc/rom@2000").is_none());
+    assert!(guest.node_by_path("/soc/virtio_mmio@10002000").is_none());
+    let vblk = guest
+        .node_by_path("/soc/virtio_mmio@10001000")
+        .expect("enabled virtio kept");
+    assert!(guest.property(vblk, "machina,drive").is_err());
+
+    let chosen = guest.node_by_path("/chosen").expect("chosen");
+    assert_eq!(
+        guest.get_str(chosen, "stdout-path").unwrap(),
+        "/soc/serial@10000000"
+    );
+    assert_eq!(
+        guest.get_str(chosen, "bootargs").unwrap(),
+        "console=ttyS0 root=/dev/ram0"
+    );
+    let initrd_start = guest.get_u64(chosen, "linux,initrd-start").unwrap();
+    let initrd_end = guest.get_u64(chosen, "linux,initrd-end").unwrap();
+    assert_eq!(initrd_end - initrd_start, 14);
+    assert_eq!(read_bytes(&space, initrd_start, 14), b"INITRD_PAYLOAD");
+}
+
+#[test]
+fn riscv_fw_dynamic_external_dtb_preserves_contents_and_applies_fixups() {
+    let ext_dts = r#"
+/dts-v1/;
+/memreserve/ 0x81000000 0x10000;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "user,custom-dtb";
+};
+"#;
+    let ext_tree = compile_dts_source(ext_dts);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dtb_path = dir.path().join("user.dtb");
+    let initrd_path = dir.path().join("initrd.bin");
+    std::fs::write(&dtb_path, ext_tree.to_dtb()).unwrap();
+    std::fs::write(&initrd_path, b"USER_INITRD").unwrap();
+
+    let board = compile_riscv64_ref(1);
+    let space = ref_address_space();
+    let mut opts = BootOptions::new(select_boot_cpu(&board).unwrap());
+    opts.bios = BiosMode::None;
+    opts.dtb = Some(dtb_path);
+    opts.initrd = Some(initrd_path);
+    opts.cmdline = Some(String::from("earlycon"));
+
+    let state = RiscvFwDynamicBoot.boot(&board, &space, &opts).unwrap();
+    let guest = DeviceTree::from_dtb(state.guest_dtb.as_deref().unwrap())
+        .expect("parse guest dtb");
+    assert_eq!(guest.compatible(guest.root()), ["user,custom-dtb"]);
+    assert_eq!(guest.memory_reservations(), [(0x8100_0000, 0x1_0000)]);
+    let chosen = guest.node_by_path("/chosen").expect("chosen added");
+    assert_eq!(guest.get_str(chosen, "bootargs").unwrap(), "earlycon");
+    let start = guest.get_u64(chosen, "linux,initrd-start").unwrap();
+    let end = guest.get_u64(chosen, "linux,initrd-end").unwrap();
+    assert_eq!(
+        read_bytes(&space, start, (end - start) as usize),
+        b"USER_INITRD"
+    );
+}
+
+#[test]
+fn riscv_fw_dynamic_reports_missing_kernel_firmware_and_unmapped_rom() {
+    let board = compile_riscv64_ref(1);
+    let space = ref_address_space();
+
+    // Builtin mode requires -kernel.
+    let mut opts = BootOptions::new(select_boot_cpu(&board).unwrap());
+    opts.bios = BiosMode::Builtin;
+    let err = RiscvFwDynamicBoot.boot(&board, &space, &opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlatformError::BootKernelMissing {
+                protocol: "riscv-fw-dynamic"
+            }
+        ),
+        "{err:?}"
+    );
+
+    // Unknown firmware name reports BootFirmwareMissing.
+    let missing_fw = compile_dts_source(
+        r#"
+/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    chosen {
+        machina,boot-protocol = "riscv-fw-dynamic";
+        machina,firmware = "no-such-firmware-blob.bin";
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 { device_type = "cpu"; compatible = "riscv"; reg = <0>; };
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x8000000>;
+    };
+};
+"#,
+    );
+    let opts = BootOptions::new(select_boot_cpu(&missing_fw).unwrap());
+    let err = run_boot(&missing_fw, &space, &opts).unwrap_err();
+    assert!(
+        matches!(&err, PlatformError::BootFirmwareMissing { name }
+            if name == "no-such-firmware-blob.bin"),
+        "{err:?}"
+    );
+
+    // Unmapped MROM reports BootRomUnmapped.
+    let mut ram_only = MemoryRegion::container("root", 0x1_0000_0000);
+    let (ram, _) = MemoryRegion::ram("ram", REF_RAM_SIZE);
+    ram_only.add_subregion(ram, GPA::new(REF_RAM_BASE));
+    let ram_space = AddressSpace::new(ram_only);
+    let mut opts = BootOptions::new(select_boot_cpu(&board).unwrap());
+    opts.bios = BiosMode::None;
+    let err = RiscvFwDynamicBoot
+        .boot(&board, &ram_space, &opts)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlatformError::BootRomUnmapped {
+                address: REF_MROM_BASE,
+                ..
+            }
+        ),
         "{err:?}"
     );
 }

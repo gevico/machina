@@ -370,7 +370,9 @@ fn the_elf_boot_protocol_loads_the_kernel_and_starts_the_boot_cpu() {
     assert_eq!(
         machine.boot(),
         &BootState {
-            cpus: vec![CpuBootState::on(RAM_BASE)]
+            cpus: vec![CpuBootState::on(RAM_BASE)],
+            guest_dtb: None,
+            dtb_addr: None,
         }
     );
 }

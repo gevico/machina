@@ -1,6 +1,7 @@
 //! Tree editing and serialization.
 
 use dtoolkit::fdt::Fdt;
+use dtoolkit::model::DeviceTreeNode;
 use dtoolkit::model::DeviceTreeProperty;
 
 use crate::error::DtError;
@@ -98,6 +99,59 @@ impl DeviceTree {
             }
         }
         Ok(())
+    }
+
+    /// Removes a property from a node, returning `true` if it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::NodeNotFound`] for an out-of-range identifier.
+    pub fn remove_prop(
+        &mut self,
+        node: NodeId,
+        name: &str,
+    ) -> Result<bool, DtError> {
+        let path = self.path(node)?.to_string();
+        let target = self
+            .model_mut()
+            .find_node_mut(&path)
+            .ok_or(DtError::NodeNotFound(path))?;
+        Ok(target.remove_property(name).is_some())
+    }
+
+    /// Ensures a direct child named `name` exists under `parent` and returns
+    /// its identifier.
+    ///
+    /// Adding a new child rebuilds the arena, so identifiers obtained before
+    /// the call must not be used afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtError::NodeNotFound`] for an out-of-range `parent` and
+    /// [`DtError::Model`] when `name` is not a valid devicetree node name.
+    pub fn ensure_child(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+    ) -> Result<NodeId, DtError> {
+        let parent_path = self.path(parent)?.to_string();
+        let child_path = if parent_path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{parent_path}/{name}")
+        };
+        if let Some(existing) = self.node_by_path(&child_path) {
+            return Ok(existing);
+        }
+        let child = DeviceTreeNode::new(name)?;
+        let parent_node = self
+            .model_mut()
+            .find_node_mut(&parent_path)
+            .ok_or_else(|| DtError::NodeNotFound(parent_path.clone()))?;
+        parent_node.add_child(child);
+        self.reindex();
+        self.node_by_path(&child_path)
+            .ok_or(DtError::NodeNotFound(child_path))
     }
 
     /// Sets the `status` property of a node.

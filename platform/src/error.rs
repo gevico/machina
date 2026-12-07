@@ -123,6 +123,23 @@ pub enum PlatformError {
         address: u64,
         end: u64,
     },
+    /// Default firmware image could not be found in embedded data or search
+    /// directories.
+    BootFirmwareMissing { name: String },
+    /// Loading an image, initrd or devicetree into guest memory failed.
+    BootImageLoad {
+        file: Option<PathBuf>,
+        reason: String,
+    },
+    /// The boot ROM window is not mapped to RAM or ROM in the address space.
+    BootRomUnmapped { address: u64, size: u64 },
+    /// `/chosen/machina,boot-rom` does not reference a node with a `reg` range.
+    BootRomInvalid { reference: String },
+    /// Boot options conflict with the protocol requirements.
+    BootInvalidOptions {
+        protocol: &'static str,
+        reason: String,
+    },
     /// A device driver failed while the machine of a board was built.
     Driver {
         board: String,
@@ -306,6 +323,29 @@ impl fmt::Display for PlatformError {
                  memory range",
                 file.display()
             ),
+            Self::BootFirmwareMissing { name } => write!(
+                f,
+                "firmware '{name}' not found; pass -bios <path>, set \
+                 $MACHINA_DATADIR, or build with embed-firmware"
+            ),
+            Self::BootImageLoad { file, reason } => match file {
+                Some(path) => {
+                    write!(f, "cannot load {}: {reason}", path.display())
+                }
+                None => write!(f, "cannot load boot image: {reason}"),
+            },
+            Self::BootRomUnmapped { address, size } => write!(
+                f,
+                "boot ROM window {address:#x}..{:#x} is not mapped in memory",
+                address.saturating_add(*size)
+            ),
+            Self::BootRomInvalid { reference } => write!(
+                f,
+                "/chosen/machina,boot-rom: {reference} is not a valid ROM node"
+            ),
+            Self::BootInvalidOptions { protocol, reason } => {
+                write!(f, "boot protocol '{protocol}': {reason}")
+            }
             Self::Driver {
                 board,
                 phase,

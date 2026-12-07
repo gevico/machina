@@ -67,9 +67,20 @@ impl DynamicInfo {
     }
 }
 
-pub(crate) const FW_FILENAME: &str = "rustsbi-riscv64-machina-fw_dynamic.bin";
-pub(crate) const K230_FW_FILENAME: &str =
+pub const FW_FILENAME: &str = "rustsbi-riscv64-machina-fw_dynamic.bin";
+pub const K230_FW_FILENAME: &str =
     "rustsbi-riscv64-machina-k230-fw_dynamic.bin";
+
+/// Return embedded firmware bytes for `name` when compiled with
+/// `embed-firmware` and the blob is non-empty.
+pub fn embedded_firmware(name: &str) -> Option<&'static [u8]> {
+    let bytes = match name {
+        FW_FILENAME => EMBEDDED_FW,
+        K230_FW_FILENAME => K230_EMBEDDED_FW,
+        _ => return None,
+    };
+    (!bytes.is_empty()).then_some(bytes)
+}
 
 /// K230 firmware is linked for the K230 DDR base at 0x0.
 #[cfg(feature = "embed-firmware")]
@@ -135,7 +146,7 @@ fn place_fdt(
 ///   3. <exe_dir>/../share/machina/<name> (FHS install)
 ///   4. /usr/share/machina/<name>
 ///   5. /usr/local/share/machina/<name>
-pub(crate) fn find_firmware(name: &str) -> Option<std::path::PathBuf> {
+pub fn find_firmware(name: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
     let mut dirs: Vec<PathBuf> = Vec::new();

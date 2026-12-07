@@ -168,6 +168,70 @@ impl AddressSpace {
             .is_some_and(|end| end <= fr.addr.0 + fr.size)
     }
 
+    /// Write raw bytes into guest RAM or ROM starting at `addr`,
+    /// bypassing ROM write protection.
+    ///
+    /// Used by boot protocols to populate boot ROMs (reset vectors,
+    /// `fw_dynamic_info`, halt stubs). Returns `false` without writing
+    /// if any byte in `[addr, addr + data.len())` is unmapped or backed
+    /// by MMIO.
+    pub fn write_rom(&self, addr: GPA, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let fv = self.flat_view.read().unwrap();
+        // Pass 1: verify every byte lies in a RAM or ROM flat range.
+        let mut cur = addr.0;
+        let mut remaining = data.len() as u64;
+        while remaining > 0 {
+            let Some(fr) = fv.lookup(GPA::new(cur)) else {
+                return false;
+            };
+            if !matches!(
+                fr.kind,
+                FlatRangeKind::Ram { .. } | FlatRangeKind::Rom { .. }
+            ) {
+                return false;
+            }
+            let avail = (fr.addr.0 + fr.size) - cur;
+            let step = remaining.min(avail);
+            cur = match cur.checked_add(step) {
+                Some(next) => next,
+                None => return false,
+            };
+            remaining -= step;
+        }
+
+        // Pass 2: copy bytes into the validated RAM/ROM blocks.
+        let mut cur = addr.0;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let fr = fv.lookup(GPA::new(cur)).expect("validated range");
+            let region_off = fr.offset_in_region + (cur - fr.addr.0);
+            let avail = ((fr.addr.0 + fr.size) - cur) as usize;
+            let step = (data.len() - offset).min(avail);
+            let block = match &fr.kind {
+                FlatRangeKind::Ram { block } | FlatRangeKind::Rom { block } => {
+                    block
+                }
+                FlatRangeKind::Io { .. } => unreachable!("validated RAM/ROM"),
+            };
+            // SAFETY: Pass 1 verified [cur, cur + step) lies within `fr`,
+            // so `region_off + step` is within the mmap'd `block`.
+            unsafe {
+                let dst = block.as_ptr().add(region_off as usize);
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(offset),
+                    dst,
+                    step,
+                );
+            }
+            cur += step as u64;
+            offset += step;
+        }
+        true
+    }
+
     // ----- convenience accessors -----
 
     pub fn read_u32(&self, addr: GPA) -> u32 {

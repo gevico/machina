@@ -31,7 +31,7 @@ impl NodeId {
 }
 
 /// Static information about one node in the arena.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct NodeInfo {
     path: String,
     name: String,
@@ -40,7 +40,7 @@ struct NodeInfo {
 }
 
 /// A parsed device tree with lookup indexes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeviceTree {
     model: DtModel,
     nodes: Vec<NodeInfo>,
@@ -386,6 +386,16 @@ impl DeviceTree {
                     .any(|item| item == compatible)
                     .then_some(id)
             })
+            .collect()
+    }
+
+    /// Returns the `/memreserve/` `(address, size)` entries of the tree.
+    #[must_use]
+    pub fn memory_reservations(&self) -> Vec<(u64, u64)> {
+        self.model
+            .memory_reservations
+            .iter()
+            .map(|r| (r.address(), r.size()))
             .collect()
     }
 
