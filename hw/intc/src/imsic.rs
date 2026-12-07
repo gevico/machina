@@ -5,12 +5,12 @@ use machina_hw_core::bus::SysBusDeviceState;
 use machina_hw_core::irq::InterruptSource;
 use machina_memory::region::MmioOps;
 
-const IMSIC_MMIO_PAGE_SZ: u64 = 0x1000;
+pub const IMSIC_MMIO_PAGE_SZ: u64 = 0x1000;
 const IMSIC_MMIO_PAGE_LE: u64 = 0x00;
 
 const IMSIC_EIPX_BITS: u32 = 32;
-const IMSIC_MIN_ID: u32 = (IMSIC_EIPX_BITS * 2) - 1;
-const IMSIC_MAX_ID: u32 = 0x7ff;
+pub const IMSIC_MIN_ID: u32 = (IMSIC_EIPX_BITS * 2) - 1;
+pub const IMSIC_MAX_ID: u32 = 0x7ff;
 
 const IMSIC_TOPEI_IID_SHIFT: u32 = 16;
 const IMSIC_TOPEI_IID_MASK: u32 = 0x7ff;

@@ -10,6 +10,13 @@ const NUM_CORES: usize = 4;
 const NUM_IPS: usize = 4;
 const NUM_PARENTS: usize = NUM_CORES * NUM_IPS;
 
+/// Number of input interrupt lines of the LIOINTC.
+pub const IRQ_COUNT: u32 = NUM_IRQS as u32;
+/// Maximum number of parent outputs (4 cores x 4 IP lines).
+pub const PARENT_COUNT: usize = NUM_PARENTS;
+/// Minimum MMIO window size covering mapper, status, enable, and per-core ISR.
+pub const MMIO_SIZE: u64 = R_END;
+
 const R_MAPPER_END: u64 = 0x20;
 const R_ISR: u64 = 0x20;
 const R_IEN: u64 = 0x24;

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use machina_core::device_cell::DeviceRegs;
 use machina_hw_core::bus::SysBusDeviceState;
-use machina_hw_core::irq::InterruptSource;
+use machina_hw_core::irq::{InterruptSource, IrqSink};
 use machina_memory::region::MmioOps;
 
 const APLIC_DOMAINCFG: u64 = 0x0000;
@@ -68,8 +68,8 @@ const APLIC_TARGET_GUEST_IDX_MASK: u32 = 0x3f;
 const APLIC_TARGET_IPRIO_MASK: u32 = 0xff;
 const APLIC_TARGET_EIID_MASK: u32 = 0x7ff;
 
-const APLIC_IDC_BASE: u64 = 0x4000;
-const APLIC_IDC_SIZE: u64 = 32;
+pub const APLIC_IDC_BASE: u64 = 0x4000;
+pub const APLIC_IDC_SIZE: u64 = 32;
 
 const APLIC_IDC_IDELIVERY: u64 = 0x00;
 const APLIC_IDC_IFORCE: u64 = 0x04;
@@ -964,5 +964,13 @@ fn set_enabled_word(a: &RiscvAplic, word: u32, value: u32, enabled: bool) {
         if value & (1 << i) != 0 {
             a.set_enabled(irq, enabled);
         }
+    }
+}
+
+pub struct RiscvAplicIrqSink(pub Arc<RiscvAplic>);
+
+impl IrqSink for RiscvAplicIrqSink {
+    fn set_irq(&self, irq: u32, level: bool) {
+        self.0.set_irq(irq, level);
     }
 }
