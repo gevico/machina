@@ -17,6 +17,12 @@ const HTMSI_VEC_BASE: u64 = 0x200;
 const INT_STATUS_BASE: u64 = 0x3a0;
 const INT_POL_BASE: u64 = 0x3e0;
 
+/// Bytes of the register block, up to the end of the polarity register.
+pub const MMIO_SIZE: u64 = INT_POL_BASE + 8;
+
+/// Number of output vectors a source can be steered to.
+pub const OUTPUT_COUNT: u32 = NUM_OUTPUTS as u32;
+
 struct PchPicRegs {
     int_mask: u64,
     htmsi_en: u64,

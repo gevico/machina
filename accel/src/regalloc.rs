@@ -1,4 +1,4 @@
-use crate::code_buffer::CodeBuffer;
+use crate::code_buffer::{BufferFull, CodeBuffer};
 use crate::constraint::OpConstraint;
 use crate::ir::temp::TempKind;
 use crate::ir::types::{RegSet, TempVal, Type};
@@ -820,7 +820,7 @@ pub fn regalloc_and_codegen(
     ctx: &mut Context,
     backend: &impl HostCodeGen,
     buf: &mut CodeBuffer,
-) {
+) -> Result<(), BufferFull> {
     let allocatable = backend.allocatable_regs();
     let mut state = RegAllocState::new(allocatable);
 
@@ -849,10 +849,10 @@ pub fn regalloc_and_codegen(
                 let ca: Vec<u32> = op.cargs().iter().map(|t| t.0).collect();
                 backend.tcg_out_op(buf, ctx, &op, &[], &[], &ca);
                 // Highwater check: if code buffer is
-                // nearly full, longjmp back to tb_gen_code
-                // which retries with fewer instructions
+                // nearly full, report it so tb_gen_code
+                // retries with fewer instructions
                 // (QEMU tcg_raise_tb_overflow equiv).
-                buf.check_highwater();
+                buf.check_highwater()?;
                 continue;
             }
 
@@ -1036,4 +1036,5 @@ pub fn regalloc_and_codegen(
             }
         }
     }
+    Ok(())
 }

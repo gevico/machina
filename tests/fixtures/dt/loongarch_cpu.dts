@@ -1,0 +1,39 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    /* Precedes its CPUs, so only the planner order lets it use them. */
+    cpuic: cpuic {
+        compatible = "loongson,cpu-interrupt-controller";
+        cpus = <&cpu0 &cpu1 &cpu2>;
+        interrupt-controller;
+        #interrupt-cells = <1>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "loongarch,la464";
+            reg = <0>;
+        };
+
+        cpu1: cpu@1 {
+            device_type = "cpu";
+            compatible = "loongson,la464";
+            reg = <1>;
+        };
+
+        /* A CPU past -smp: kept in the tree but disabled. */
+        cpu2: cpu@2 {
+            device_type = "cpu";
+            compatible = "loongarch,la464";
+            reg = <2>;
+            status = "disabled";
+        };
+    };
+};

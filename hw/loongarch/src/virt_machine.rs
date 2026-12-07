@@ -928,8 +928,8 @@ impl Machine for LoongArchVirtMachine {
     }
 }
 
-struct LoongArchCpuIpiSink {
-    cpu: Arc<Mutex<LoongArchCpu>>,
+pub(crate) struct LoongArchCpuIpiSink {
+    pub(crate) cpu: Arc<Mutex<LoongArchCpu>>,
 }
 
 impl IrqSink for LoongArchCpuIpiSink {

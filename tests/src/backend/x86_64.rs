@@ -167,7 +167,7 @@ fn exit_tb_zero() {
     gen.emit_epilogue(&mut buf);
 
     let exit_offset = buf.offset();
-    gen.emit_exit_tb(&mut buf, 0);
+    buf.write_scope(|b| gen.emit_exit_tb(b, 0));
     let code = &buf.as_slice()[exit_offset..];
     // Should be a jmp rel32 (E9 xx xx xx xx)
     assert_eq!(code[0], 0xE9, "exit_tb(0) should emit jmp rel32");
@@ -181,7 +181,7 @@ fn exit_tb_nonzero() {
     gen.emit_epilogue(&mut buf);
 
     let exit_offset = buf.offset();
-    gen.emit_exit_tb(&mut buf, 0x1234);
+    buf.write_scope(|b| gen.emit_exit_tb(b, 0x1234));
     let code = &buf.as_slice()[exit_offset..];
     // Should start with mov eax, imm32 (B8 34 12 00 00) since val fits in u32
     assert_eq!(code[0], 0xB8, "exit_tb(nonzero) should emit mov eax, imm32");
@@ -191,7 +191,7 @@ fn exit_tb_nonzero() {
 fn goto_tb_alignment_padding() {
     let mut buf = CodeBuffer::new(4096).unwrap();
     let gen = X86_64CodeGen::new();
-    let (jmp_offset, reset_offset) = gen.emit_goto_tb(&mut buf);
+    let (jmp_offset, reset_offset) = buf.write_scope(|b| gen.emit_goto_tb(b));
 
     // disp32 starts at jmp_offset + 1 (after E9 opcode)
     let disp_addr = jmp_offset + 1;
@@ -211,7 +211,7 @@ fn goto_tb_alignment_padding() {
 #[test]
 fn goto_ptr_emits_jmp_reg() {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    X86_64CodeGen::emit_goto_ptr(&mut buf, Reg::Rax);
+    buf.write_scope(|b| X86_64CodeGen::emit_goto_ptr(b, Reg::Rax));
     let code = buf.as_slice();
     // jmp *%rax = FF E0
     assert_eq!(code[0], 0xFF);
@@ -221,7 +221,7 @@ fn goto_ptr_emits_jmp_reg() {
 #[test]
 fn goto_ptr_extended_reg() {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    X86_64CodeGen::emit_goto_ptr(&mut buf, Reg::R12);
+    buf.write_scope(|b| X86_64CodeGen::emit_goto_ptr(b, Reg::R12));
     let code = buf.as_slice();
     // jmp *%r12 = 41 FF E4
     assert_eq!(code[0], 0x41); // REX.B
@@ -235,13 +235,15 @@ fn patch_jump_forward() {
     let gen = X86_64CodeGen::new();
 
     let jmp_offset = buf.offset();
-    buf.emit_u8(0xE9);
-    buf.emit_u32(0); // placeholder
+    buf.write_scope(|b| {
+        b.emit_u8(0xE9);
+        b.emit_u32(0); // placeholder
 
-    // Emit some padding
-    for _ in 0..10 {
-        buf.emit_u8(0x90);
-    }
+        // Emit some padding
+        for _ in 0..10 {
+            b.emit_u8(0x90);
+        }
+    });
     let target = buf.offset();
 
     gen.patch_jump(&buf, jmp_offset, target);
@@ -268,7 +270,7 @@ fn init_context_sets_reserved_regs() {
 
 fn emit_bytes(f: impl FnOnce(&mut CodeBuffer)) -> Vec<u8> {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    f(&mut buf);
+    buf.write_scope(f);
     buf.as_slice().to_vec()
 }
 
@@ -755,14 +757,13 @@ fn btc_ri_test() {
 
 #[test]
 fn jcc_je() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
     // Emit some padding, then a Jcc forward
-    for _ in 0..10 {
-        buf.emit_u8(0x90);
-    }
-    let target = 100;
-    emit_jcc(&mut buf, X86Cond::Je, target);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| {
+        for _ in 0..10 {
+            b.emit_u8(0x90);
+        }
+        emit_jcc(b, X86Cond::Je, 100);
+    });
     // 0F 84 xx xx xx xx
     assert_eq!(code[10], 0x0F);
     assert_eq!(code[11], 0x84);
@@ -770,12 +771,12 @@ fn jcc_je() {
 
 #[test]
 fn jcc_backward_disp32() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    for _ in 0..10 {
-        buf.emit_u8(0x90);
-    }
-    emit_jcc(&mut buf, X86Cond::Je, 0);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| {
+        for _ in 0..10 {
+            b.emit_u8(0x90);
+        }
+        emit_jcc(b, X86Cond::Je, 0);
+    });
     // after = 10 + 2 + 4 = 16, disp = -16 => F0 FF FF FF
     assert_eq!(&code[10..16], [0x0F, 0x84, 0xF0, 0xFF, 0xFF, 0xFF]);
 }
@@ -783,15 +784,12 @@ fn jcc_backward_disp32() {
 #[test]
 #[should_panic(expected = "jcc displacement out of i32 range")]
 fn jcc_out_of_range_panics() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    emit_jcc(&mut buf, X86Cond::Je, usize::MAX);
+    emit_bytes(|b| emit_jcc(b, X86Cond::Je, usize::MAX));
 }
 
 #[test]
 fn jmp_rel32() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    emit_jmp(&mut buf, 100);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| emit_jmp(b, 100));
     assert_eq!(code[0], 0xE9);
     // disp = 100 - 5 = 95 = 0x5F
     assert_eq!(code[1], 0x5F);
@@ -799,12 +797,12 @@ fn jmp_rel32() {
 
 #[test]
 fn jmp_backward_disp32() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    for _ in 0..10 {
-        buf.emit_u8(0x90);
-    }
-    emit_jmp(&mut buf, 0);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| {
+        for _ in 0..10 {
+            b.emit_u8(0x90);
+        }
+        emit_jmp(b, 0);
+    });
     // after = 10 + 1 + 4 = 15, disp = -15 => F1 FF FF FF
     assert_eq!(&code[10..15], [0xE9, 0xF1, 0xFF, 0xFF, 0xFF]);
 }
@@ -812,15 +810,12 @@ fn jmp_backward_disp32() {
 #[test]
 #[should_panic(expected = "jmp displacement out of i32 range")]
 fn jmp_out_of_range_panics() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    emit_jmp(&mut buf, usize::MAX);
+    emit_bytes(|b| emit_jmp(b, usize::MAX));
 }
 
 #[test]
 fn call_rel32() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    emit_call(&mut buf, 100);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| emit_call(b, 100));
     assert_eq!(code[0], 0xE8);
     // disp = 100 - 5 = 95 = 0x5F
     assert_eq!(code[1], 0x5F);
@@ -828,12 +823,12 @@ fn call_rel32() {
 
 #[test]
 fn call_backward_disp32() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    for _ in 0..10 {
-        buf.emit_u8(0x90);
-    }
-    emit_call(&mut buf, 0);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| {
+        for _ in 0..10 {
+            b.emit_u8(0x90);
+        }
+        emit_call(b, 0);
+    });
     // after = 10 + 1 + 4 = 15, disp = -15 => F1 FF FF FF
     assert_eq!(&code[10..15], [0xE8, 0xF1, 0xFF, 0xFF, 0xFF]);
 }
@@ -841,8 +836,7 @@ fn call_backward_disp32() {
 #[test]
 #[should_panic(expected = "call displacement out of i32 range")]
 fn call_out_of_range_panics() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    emit_call(&mut buf, usize::MAX);
+    emit_bytes(|b| emit_call(b, usize::MAX));
 }
 
 #[test]
@@ -1159,12 +1153,12 @@ fn from_tcg_maps_each_ir_cond_to_x86_jcc_byte() {
         // Also verify the resulting Jcc encodes the same low
         // opcode nibble (0x80 | cond) by emitting it with a
         // small forward target.
-        let mut buf = CodeBuffer::new(4096).unwrap();
-        for _ in 0..16 {
-            buf.emit_u8(0x90);
-        }
-        emit_jcc(&mut buf, mapped, 100);
-        let code = buf.as_slice();
+        let code = emit_bytes(|b| {
+            for _ in 0..16 {
+                b.emit_u8(0x90);
+            }
+            emit_jcc(b, mapped, 100);
+        });
         assert_eq!(code[16], 0x0F, "Jcc must start with 0x0F prefix");
         assert_eq!(
             code[17],
@@ -1177,12 +1171,10 @@ fn from_tcg_maps_each_ir_cond_to_x86_jcc_byte() {
 
 #[test]
 fn jcc_max_forward_disp32_encodes_i32_max() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
     // After the 6-byte Jcc, `after = 6`. Largest valid forward
     // target is 6 + i32::MAX, which makes disp = i32::MAX.
     let target = 6usize + i32::MAX as usize;
-    emit_jcc(&mut buf, X86Cond::Je, target);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| emit_jcc(b, X86Cond::Je, target));
     assert_eq!(code[0], 0x0F);
     assert_eq!(code[1], 0x84);
     assert_eq!(&code[2..6], &(i32::MAX as u32).to_le_bytes());
@@ -1191,20 +1183,17 @@ fn jcc_max_forward_disp32_encodes_i32_max() {
 #[test]
 #[should_panic(expected = "jcc displacement out of i32 range")]
 fn jcc_just_past_max_forward_panics() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
     // disp = i32::MAX + 1 -> overflow.
     let target = 6usize + i32::MAX as usize + 1;
-    emit_jcc(&mut buf, X86Cond::Je, target);
+    emit_bytes(|b| emit_jcc(b, X86Cond::Je, target));
 }
 
 #[test]
 fn jmp_max_forward_disp32_encodes_i32_max() {
-    let mut buf = CodeBuffer::new(4096).unwrap();
     // After the 5-byte JMP, `after = 5`. Largest valid forward
     // target is 5 + i32::MAX, making disp = i32::MAX.
     let target = 5usize + i32::MAX as usize;
-    emit_jmp(&mut buf, target);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| emit_jmp(b, target));
     assert_eq!(code[0], 0xE9);
     assert_eq!(&code[1..5], &(i32::MAX as u32).to_le_bytes());
 }
@@ -1215,12 +1204,12 @@ fn jmp_max_backward_disp32_from_offset_pad() {
     // bytes is impossible without OOM; test the largest
     // *practical* backward disp instead by padding 100 bytes
     // and jumping to offset 0 — disp = -(100 + 5) = -105.
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    for _ in 0..100 {
-        buf.emit_u8(0x90);
-    }
-    emit_jmp(&mut buf, 0);
-    let code = buf.as_slice();
+    let code = emit_bytes(|b| {
+        for _ in 0..100 {
+            b.emit_u8(0x90);
+        }
+        emit_jmp(b, 0);
+    });
     assert_eq!(code[100], 0xE9);
     let disp = i32::from_le_bytes(code[101..105].try_into().unwrap());
     assert_eq!(disp, -(100 + 5));
@@ -1233,12 +1222,15 @@ fn patch_jump_backward_writes_negative_disp() {
     //   [8 .. 13) JMP placeholder
     let mut buf = CodeBuffer::new(4096).unwrap();
     let target = buf.offset();
-    for _ in 0..8 {
-        buf.emit_u8(0x90);
-    }
-    let jmp_offset = buf.offset();
-    buf.emit_u8(0xE9);
-    buf.emit_u32(0); // placeholder
+    let jmp_offset = buf.write_scope(|b| {
+        for _ in 0..8 {
+            b.emit_u8(0x90);
+        }
+        let jmp_offset = b.offset();
+        b.emit_u8(0xE9);
+        b.emit_u32(0); // placeholder
+        jmp_offset
+    });
 
     let gen = X86_64CodeGen::new();
     gen.patch_jump(&buf, jmp_offset, target);
@@ -1257,10 +1249,8 @@ fn patch_jump_backward_writes_negative_disp() {
 fn jcc_to_same_byte_offset_encodes_negative_six() {
     // Jcc to its own start-of-instruction: target = jcc_offset,
     // after = jcc_offset + 6, so disp = -6.
-    let mut buf = CodeBuffer::new(4096).unwrap();
-    let jcc_offset = buf.offset();
-    emit_jcc(&mut buf, X86Cond::Je, jcc_offset);
-    let code = buf.as_slice();
+    let jcc_offset = 0;
+    let code = emit_bytes(|b| emit_jcc(b, X86Cond::Je, jcc_offset));
     let disp = i32::from_le_bytes(code[2..6].try_into().unwrap());
     assert_eq!(disp, -6);
 }

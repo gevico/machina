@@ -7,7 +7,7 @@ use machina_accel::HostCodeGen;
 
 fn emit_bytes(f: impl FnOnce(&mut CodeBuffer)) -> Vec<u8> {
     let mut buf = CodeBuffer::new(4096).unwrap();
-    f(&mut buf);
+    buf.write_scope(f);
     buf.as_slice().to_vec()
 }
 
@@ -654,7 +654,7 @@ fn emit_tcg_op_bytes(
     let gen = X86_64CodeGen::new();
     let mut ctx = Context::new();
     gen.init_context(&mut ctx);
-    gen.tcg_out_op(&mut buf, &ctx, &op, oregs, iregs, cargs);
+    buf.write_scope(|b| gen.tcg_out_op(b, &ctx, &op, oregs, iregs, cargs));
     buf.as_slice().to_vec()
 }
 
@@ -672,9 +672,7 @@ macro_rules! jcc_case {
     ($name:ident, $cond:expr, $byte:expr) => {
         #[test]
         fn $name() {
-            let mut buf = CodeBuffer::new(64).unwrap();
-            emit_jcc(&mut buf, $cond, 0);
-            let code = buf.as_slice();
+            let code = emit_bytes(|b| emit_jcc(b, $cond, 0));
             assert_eq!(code[0], 0x0F);
             assert_eq!(code[1], $byte);
         }

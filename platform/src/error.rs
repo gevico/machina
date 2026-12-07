@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use machina_dt::DtError;
+use machina_hw_core::dt::DtError as DriverError;
 
 /// Failure while loading the catalog or resolving a board target.
 #[derive(Debug)]
@@ -55,8 +56,8 @@ pub enum PlatformError {
     SmpTooLarge { requested: u32, available: usize },
     /// The devicetree has no `/cpus` node to apply `-smp` to.
     NoCpus,
-    /// The board names a `machina.smp` rule that is not implemented.
-    UnknownSmpRule { board: String, rule: String },
+    /// The `machina.smp` table of the board cannot be applied.
+    InvalidSmpRule { board: String, reason: String },
     /// `-m` was given but the devicetree has no memory node.
     NoMemory { requested: u64 },
     /// `-m` differs from the size of a memory node that cannot be resized.
@@ -100,6 +101,36 @@ pub enum PlatformError {
     OverlayKind { path: PathBuf },
     /// Compiling a source or applying an overlay failed.
     DtCompile { path: PathBuf, source: DtError },
+    /// `/chosen/machina,boot-protocol` names a protocol machina lacks.
+    UnknownBootProtocol { value: String },
+    /// The boot protocol is known but has no implementation yet.
+    BootProtocolUnavailable { protocol: &'static str },
+    /// The devicetree has no enabled CPU to boot.
+    NoBootCpu,
+    /// `/chosen/machina,boot-cpu` does not reference a CPU of `/cpus`.
+    UnknownBootCpu { reference: String },
+    /// `/chosen/machina,boot-cpu` references a disabled CPU.
+    DisabledBootCpu { node: String },
+    /// The boot protocol needs a kernel image and none was given.
+    BootKernelMissing { protocol: &'static str },
+    /// The devicetree has no memory range to load the kernel into.
+    BootNoMemory,
+    /// The kernel file is not an ELF-64 image the loader accepts.
+    BootNotElf { file: PathBuf, reason: String },
+    /// A segment of the kernel file lies outside every memory range.
+    BootSegmentOutsideMemory {
+        file: PathBuf,
+        address: u64,
+        end: u64,
+    },
+    /// A device driver failed while the machine of a board was built.
+    Driver {
+        board: String,
+        phase: &'static str,
+        source: DriverError,
+    },
+    /// The driver registry cannot be built.
+    Registry { source: DriverError },
 }
 
 impl fmt::Display for PlatformError {
@@ -167,10 +198,9 @@ impl fmt::Display for PlatformError {
             Self::NoCpus => {
                 write!(f, "-smp: the devicetree has no /cpus node")
             }
-            Self::UnknownSmpRule { board, rule } => write!(
-                f,
-                "board '{board}' has unknown machina.smp rule '{rule}'"
-            ),
+            Self::InvalidSmpRule { board, reason } => {
+                write!(f, "board '{board}': machina.smp: {reason}")
+            }
             Self::NoMemory { requested } => write!(
                 f,
                 "-m {requested:#x}: the devicetree has no memory node"
@@ -241,6 +271,49 @@ impl fmt::Display for PlatformError {
             Self::DtCompile { path, source } => {
                 write!(f, "devicetree {}: {source}", path.display())
             }
+            Self::UnknownBootProtocol { value } => write!(
+                f,
+                "/chosen/machina,boot-protocol: unknown boot protocol \
+                 '{value}' (known: {})",
+                crate::boot::BootProtocolId::known()
+            ),
+            Self::BootProtocolUnavailable { protocol } => {
+                write!(f, "boot protocol '{protocol}' is not implemented yet")
+            }
+            Self::NoBootCpu => {
+                write!(f, "the devicetree has no enabled cpu to boot")
+            }
+            Self::UnknownBootCpu { reference } => write!(
+                f,
+                "/chosen/machina,boot-cpu: {reference} is not a cpu node \
+                 of /cpus"
+            ),
+            Self::DisabledBootCpu { node } => {
+                write!(f, "/chosen/machina,boot-cpu: cpu {node} is disabled")
+            }
+            Self::BootKernelMissing { protocol } => {
+                write!(f, "boot protocol '{protocol}' needs -kernel")
+            }
+            Self::BootNoMemory => {
+                write!(f, "the devicetree has no memory to load -kernel into")
+            }
+            Self::BootNotElf { file, reason } => {
+                write!(f, "{} is not a loadable ELF: {reason}", file.display())
+            }
+            Self::BootSegmentOutsideMemory { file, address, end } => write!(
+                f,
+                "{}: segment {address:#x}..{end:#x} is outside every \
+                 memory range",
+                file.display()
+            ),
+            Self::Driver {
+                board,
+                phase,
+                source,
+            } => write!(f, "board '{board}': {phase}: {source}"),
+            Self::Registry { source } => {
+                write!(f, "device driver registry: {source}")
+            }
         }
     }
 }
@@ -252,6 +325,9 @@ impl std::error::Error for PlatformError {
             Self::Parse { source, .. } => Some(source),
             Self::Devicetree { source, .. } => Some(source),
             Self::DtCompile { source, .. } => Some(source),
+            Self::Driver { source, .. } | Self::Registry { source } => {
+                Some(source)
+            }
             _ => None,
         }
     }

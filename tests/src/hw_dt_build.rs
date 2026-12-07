@@ -17,6 +17,7 @@ use machina_hw_core::dt::DtInstance;
 use machina_hw_core::dt::DtPostBuildCtx;
 use machina_hw_core::dt::DtProbeCtx;
 use machina_hw_core::dt::IrqDomain;
+use machina_hw_core::dt::NoBackends;
 use machina_hw_core::irq::IrqLine;
 use machina_hw_core::irq::OrIrq;
 use machina_hw_core::irq::SplitIrq;
@@ -50,6 +51,7 @@ static CTRL_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 static DEV_BINDING: DtBinding = DtBinding {
@@ -59,6 +61,7 @@ static DEV_BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
 
 struct CtrlDriver {
@@ -174,7 +177,7 @@ fn phases_run_in_order_and_irqs_resolve() {
     let tree = compile_fixture(BUILD_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
         .expect("probe all nodes");
     assert_eq!(build.instances().len(), 3);
     assert_eq!(build.irq_domains().len(), 1);
@@ -217,7 +220,7 @@ fn connect_reports_missing_irq_domain_with_both_paths() {
     let tree = compile_fixture(ORPHAN_DTS);
     let mut sysbus = SysBus::new("sysbus0");
 
-    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus)
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
         .expect("probe all nodes");
     let err = build
         .connect_all(&mut sysbus)
@@ -226,6 +229,199 @@ fn connect_reports_missing_irq_domain_with_both_paths() {
         DtError::NoIrqDomain { node, controller } => {
             assert_eq!(node, "/soc/dev@400");
             assert_eq!(controller, "/soc/interrupt-controller@100");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+const LOOKUP_OK_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/lookup_ok.dts");
+const LOOKUP_LATE_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/lookup_late.dts");
+const LOOKUP_TYPE_DTS: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/dt/lookup_type.dts");
+
+/// Device that exposes a value to the drivers depending on it.
+struct SrcDevice {
+    value: u32,
+}
+
+impl DtDevice for SrcDevice {}
+
+/// Device of a type no lookup in these tests asks for.
+struct OtherDevice;
+
+impl DtDevice for OtherDevice {}
+
+/// Device holding the sum of the values of the nodes it looked up.
+struct UserDevice {
+    sum: u32,
+}
+
+impl DtDevice for UserDevice {}
+
+static SRC_BINDING: DtBinding = DtBinding {
+    compatible: &["test,lookup-src"],
+    description: "lookup test source",
+    properties: &[],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+static OTHER_BINDING: DtBinding = DtBinding {
+    compatible: &["test,lookup-other"],
+    description: "lookup test device of another type",
+    properties: &[],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+static USER_BINDING: DtBinding = DtBinding {
+    compatible: &["test,lookup-user"],
+    description: "lookup test user that depends on its peers",
+    properties: &[],
+    phandle_deps: &["peer"],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+static BLIND_BINDING: DtBinding = DtBinding {
+    compatible: &["test,lookup-blind"],
+    description: "lookup test user that does not declare its peers",
+    properties: &[],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct SrcDriver;
+
+impl DtDriver for SrcDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &SRC_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let value = ctx.u32_or("value", 0)?;
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(SrcDevice { value }),
+        })
+    }
+}
+
+struct OtherDriver;
+
+impl DtDriver for OtherDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &OTHER_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(OtherDevice),
+        })
+    }
+}
+
+/// Driver that sums the `SrcDevice` values of the nodes in `peer`.
+struct UserDriver {
+    binding: &'static DtBinding,
+}
+
+impl DtDriver for UserDriver {
+    fn binding(&self) -> &'static DtBinding {
+        self.binding
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let mut sum = 0;
+        for node in ctx.phandle_nodes("peer")? {
+            sum += ctx.device_as::<SrcDevice>(node)?.value;
+        }
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(UserDevice { sum }),
+        })
+    }
+}
+
+fn lookup_registry() -> DriverRegistry {
+    let src: &'static SrcDriver = Box::leak(Box::new(SrcDriver));
+    let other: &'static OtherDriver = Box::leak(Box::new(OtherDriver));
+    let user: &'static UserDriver = Box::leak(Box::new(UserDriver {
+        binding: &USER_BINDING,
+    }));
+    let blind: &'static UserDriver = Box::leak(Box::new(UserDriver {
+        binding: &BLIND_BINDING,
+    }));
+    let mut registry = DriverRegistry::new();
+    registry
+        .add(&[src, other, user, blind])
+        .expect("register lookup drivers");
+    registry
+}
+
+#[test]
+fn driver_reads_a_device_it_depends_on() {
+    let registry = lookup_registry();
+    let tree = compile_fixture(LOOKUP_OK_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+
+    // `user` precedes its peers in tree order, so only the planner's
+    // dependency order lets the lookup succeed.
+    let build = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .expect("probe all nodes");
+    let user = tree.node_by_path("/user").expect("user node");
+    let instance = build
+        .instances()
+        .iter()
+        .find(|instance| instance.node == user)
+        .expect("user instance");
+    let any: Arc<dyn std::any::Any + Send + Sync> = instance.device.clone();
+    let device = any.downcast::<UserDevice>().expect("user device type");
+    assert_eq!(device.sum, 42);
+}
+
+#[test]
+fn lookup_of_a_node_probed_later_is_rejected() {
+    let registry = lookup_registry();
+    let tree = compile_fixture(LOOKUP_LATE_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+
+    let err = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .err()
+        .expect("lookup of an unprobed node must fail");
+    match err {
+        DtError::Device { node, reason } => {
+            assert_eq!(node, "/blind");
+            assert!(reason.contains("/late"), "{reason}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn lookup_with_the_wrong_type_is_rejected() {
+    let registry = lookup_registry();
+    let tree = compile_fixture(LOOKUP_TYPE_DTS);
+    let mut sysbus = SysBus::new("sysbus0");
+
+    let err = DtBuild::probe_all(&tree, &registry, &mut sysbus, &NoBackends)
+        .err()
+        .expect("lookup of the wrong type must fail");
+    match err {
+        DtError::Device { node, reason } => {
+            assert_eq!(node, "/user");
+            assert!(reason.contains("/other"), "{reason}");
+            assert!(reason.contains("SrcDevice"), "{reason}");
         }
         other => panic!("unexpected error: {other}"),
     }

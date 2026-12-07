@@ -21,10 +21,14 @@ const DRIVE: &str = "machina,drive";
 /// Property naming the netdev index a node needs a backend for.
 const NETDEV: &str = "machina,netdev";
 
+/// CPUs kept enabled when `-smp` is absent. A board source describes its
+/// whole CPU complement and a plain run starts a single CPU.
+const DEFAULT_SMP: u32 = 1;
+
 /// Command-line options that edit the devicetree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliFixups {
-    /// `-smp N`: number of CPUs to keep enabled.
+    /// `-smp N`: number of CPUs to keep enabled; one CPU when absent.
     pub smp: Option<u32>,
     /// `-m SIZE`: RAM size in bytes.
     pub memory_size: Option<u64>,
@@ -51,20 +55,24 @@ fn node_err(path: &str, source: DtError) -> PlatformError {
 /// Applies the command-line options to the devicetree.
 ///
 /// The steps run in a fixed order: `-smp`, then `-m`, then the backends of
-/// `machina,drive` and `machina,netdev` nodes. Applying the same fixups a
-/// second time leaves the tree unchanged.
+/// `machina,drive` and `machina,netdev` nodes. An absent `-smp` keeps a
+/// single CPU enabled in a tree that has `/cpus`. Applying the same fixups a second time leaves the
+/// tree unchanged.
 ///
 /// # Errors
 ///
 /// Returns an error naming the option value or the node path when `-smp`
-/// exceeds the CPUs of the tree, when `-m` conflicts with a fixed memory
-/// node, or when the tree cannot be edited.
+/// exceeds the CPUs the `machina.smp` rule of the board scales, when `-m`
+/// conflicts with a fixed memory node, or when the tree cannot be edited.
 pub fn apply(
     tree: &mut DeviceTree,
     board: &BoardFile,
     fixups: &CliFixups,
 ) -> Result<(), PlatformError> {
-    if let Some(smp) = fixups.smp {
+    // The default only trims a tree that has CPUs; an explicit `-smp`
+    // against a tree without `/cpus` stays an error.
+    let has_cpus = tree.node_by_path("/cpus").is_some();
+    if let Some(smp) = fixups.smp.or(has_cpus.then_some(DEFAULT_SMP)) {
         apply_smp(tree, board, smp)?;
     }
     if let Some(size) = fixups.memory_size {
@@ -78,29 +86,45 @@ fn apply_smp(
     board: &BoardFile,
     smp: u32,
 ) -> Result<(), PlatformError> {
-    let rule = board.machina.as_ref().and_then(|m| m.smp.as_deref());
-    match rule {
-        // Devicetree order across clusters is the only selection rule.
-        None | Some("cpus") => {}
-        Some(other) => {
-            return Err(PlatformError::UnknownSmpRule {
-                board: board.board.name.clone(),
-                rule: other.to_string(),
-            });
-        }
+    let rule = board
+        .machina
+        .as_ref()
+        .and_then(|m| m.smp.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    let invalid = |reason: String| PlatformError::InvalidSmpRule {
+        board: board.board.name.clone(),
+        reason,
+    };
+    if rule.max == Some(0) {
+        return Err(invalid(String::from("max must be at least 1")));
     }
     if smp == 0 {
         return Err(PlatformError::SmpZero);
     }
     let cpus = tree.node_by_path("/cpus").ok_or(PlatformError::NoCpus)?;
+    // The CPUs `-smp` scales, in devicetree order: the named cluster, or
+    // every CPU of the tree when the board names none.
     let mut cpu_nodes = Vec::new();
-    for child in tree.children(cpus).map_err(|e| dt_err(tree, cpus, e))? {
-        let name = tree.name(*child).map_err(|e| dt_err(tree, *child, e))?;
-        if name.starts_with("cpu@") {
-            cpu_nodes.push(*child);
+    if let Some(cluster) = &rule.cluster {
+        let path = format!("/cpus/cpu-map/{cluster}");
+        let node = tree.node_by_path(&path).ok_or_else(|| {
+            invalid(format!("cluster '{cluster}' is not in /cpus/cpu-map"))
+        })?;
+        cluster_cpus(tree, node, &mut cpu_nodes)?;
+    } else {
+        for child in tree.children(cpus).map_err(|e| dt_err(tree, cpus, e))? {
+            let name =
+                tree.name(*child).map_err(|e| dt_err(tree, *child, e))?;
+            if name.starts_with("cpu@") {
+                cpu_nodes.push(*child);
+            }
         }
     }
-    let available = cpu_nodes.len();
+    let limit = rule
+        .max
+        .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX));
+    let available = cpu_nodes.len().min(limit);
     let keep = usize::try_from(smp).unwrap_or(usize::MAX);
     if keep > available {
         return Err(PlatformError::SmpTooLarge {
@@ -119,6 +143,30 @@ fn apply_smp(
         return Ok(());
     }
     prune_cpu_map(tree, &disabled)
+}
+
+/// Returns the CPU node a `cpu-map` core entry points at.
+fn core_cpu(tree: &DeviceTree, core: NodeId) -> Result<NodeId, PlatformError> {
+    let path = tree.path(core).map_err(|e| dt_err(tree, core, e))?;
+    let phandle = tree.get_u32(core, "cpu").map_err(|e| node_err(path, e))?;
+    tree.node_by_phandle(phandle)
+        .ok_or_else(|| node_err(path, DtError::PhandleNotFound(phandle)))
+}
+
+/// Appends the CPUs of a `cpu-map` cluster in devicetree order.
+fn cluster_cpus(
+    tree: &DeviceTree,
+    node: NodeId,
+    out: &mut Vec<NodeId>,
+) -> Result<(), PlatformError> {
+    if tree.property(node, "cpu").is_ok() {
+        out.push(core_cpu(tree, node)?);
+        return Ok(());
+    }
+    for child in tree.children(node).map_err(|e| dt_err(tree, node, e))? {
+        cluster_cpus(tree, *child, out)?;
+    }
+    Ok(())
 }
 
 /// Removes every `cpu-map` entry that names a disabled CPU, together with
@@ -162,11 +210,7 @@ fn map_entry_dead(
 ) -> Result<bool, PlatformError> {
     let path = tree.path(node).map_err(|e| dt_err(tree, node, e))?;
     if tree.property(node, "cpu").is_ok() {
-        let phandle =
-            tree.get_u32(node, "cpu").map_err(|e| node_err(path, e))?;
-        let target = tree
-            .node_by_phandle(phandle)
-            .ok_or_else(|| node_err(path, DtError::PhandleNotFound(phandle)))?;
+        let target = core_cpu(tree, node)?;
         let target = tree.path(target).map_err(|e| node_err(path, e))?;
         return Ok(disabled.contains(target));
     }

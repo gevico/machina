@@ -6,6 +6,7 @@
 //! device into buses, clocks, and interrupt domains, and `post_build`
 //! runs after every device is built, once the whole machine is linked.
 
+mod backends;
 mod binding;
 mod build;
 mod driver;
@@ -13,6 +14,7 @@ mod error;
 mod plan;
 mod registry;
 
+pub use backends::{DtBackends, NoBackends, PowerHandle, PowerRequest};
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
 pub use build::DtBuild;
 pub use driver::{

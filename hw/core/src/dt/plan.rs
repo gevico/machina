@@ -1,7 +1,8 @@
 //! Build planning for devicetree-driven devices.
 //!
 //! [`plan_build`] walks the tree in tree order, binds every enabled node
-//! offering a `compatible` string to a registered driver, and orders the
+//! offering a `compatible` string or a claimed `device_type` to a
+//! registered driver, and orders the
 //! bound nodes so each device is built after everything it depends on: its
 //! nearest bound ancestor, the phandles named by its binding's
 //! `phandle_deps`, and the interrupt controllers serving its `interrupts`
@@ -38,10 +39,12 @@ impl std::fmt::Debug for BuildPlan {
 /// Plans the build order of every bound device in the tree.
 ///
 /// Nodes are visited in tree order; a disabled node and its whole subtree
-/// are skipped. A node with a `compatible` string and a registered driver
-/// is bound; a node with a `compatible` string but no driver lands in
-/// [`BuildPlan::unbound`] while its children stay visible, so bus nodes
-/// such as `simple-bus` remain transparent.
+/// are skipped. A node matching a registered driver, by `compatible`
+/// string or else by `device_type`, is bound; a node with a `compatible`
+/// string but no driver lands in [`BuildPlan::unbound`] while its children
+/// stay visible, so bus nodes such as `simple-bus` remain transparent. A
+/// node without `compatible` and without a `device_type` driver, such as
+/// `/cpus`, is neither bound nor unbound.
 ///
 /// The dependencies of a bound node are its nearest bound ancestor, every
 /// phandle named by a `phandle_deps` property of its binding, and the
@@ -106,11 +109,10 @@ fn collect(
     if !tree.is_enabled(node) {
         return Ok(());
     }
-    if !tree.compatible(node).is_empty() {
-        match registry.find(tree, node) {
-            Some(driver) => bound.push((node, driver)),
-            None => unbound.push(node),
-        }
+    match registry.find(tree, node) {
+        Some(driver) => bound.push((node, driver)),
+        None if !tree.compatible(node).is_empty() => unbound.push(node),
+        None => {}
     }
     for &child in tree.children(node)? {
         collect(tree, registry, child, bound, unbound)?;

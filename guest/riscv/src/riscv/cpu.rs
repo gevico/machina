@@ -119,12 +119,12 @@ pub struct RiscvCpu {
     /// faults have the correct mepc.
     pub fault_pc: u64,
 
-    /// Pointer to the exec loop's jmp_buf for longjmp.
-    /// Set by the exec loop before TB execution. Helpers
-    /// call longjmp through this pointer when they need
-    /// to abort TB execution (e.g. illegal CSR access).
-    /// Zero means longjmp is not available.
-    pub jmp_env: u64,
+    /// Result of the last JIT helper that can deliver an
+    /// exception (LR/SC, AMO, CSR). Those helpers return a
+    /// status (non-zero: exception delivered, leave the TB)
+    /// and leave the value for rd here, so the generated code
+    /// only reads it after the status check.
+    pub helper_result: u64,
 
     /// Exit flag for breaking goto_tb chains. When
     /// negative, JIT-generated goto_tb skips the direct
@@ -186,6 +186,10 @@ pub const UIP_OFFSET: i64 = UTVAL_OFFSET + 8; // 616
 
 /// Byte offset of `neg_align` (exit flag for goto_tb).
 pub const NEG_ALIGN_OFFSET: i64 = offset_of!(RiscvCpu, neg_align) as i64;
+
+/// Byte offset of `helper_result`.
+pub const HELPER_RESULT_OFFSET: i64 =
+    offset_of!(RiscvCpu, helper_result) as i64;
 
 /// Byte offset of `csr.mstatus`.
 pub const MSTATUS_OFFSET: i64 =
@@ -250,7 +254,7 @@ impl RiscvCpu {
             tb_flush_pending: false,
             last_phys_pc: 0,
             fault_pc: 0,
-            jmp_env: 0,
+            helper_result: 0,
             neg_align: AtomicI32::new(0),
             dirty_pages: Vec::new(),
         }

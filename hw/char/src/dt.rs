@@ -56,7 +56,11 @@ static BINDING: DtBinding = DtBinding {
     phandle_deps: &[],
     on_bus: None,
     provides_bus: None,
+    device_type: None,
 };
+
+/// Number of registers of a 16550.
+const REG_COUNT: u64 = 8;
 
 struct Uart16550Driver;
 
@@ -86,7 +90,6 @@ impl DtDriver for Uart16550Driver {
     fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
         let path = ctx.path();
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let (base, size) = ctx.mmio(0)?;
         let shift = ctx.u32_or("reg-shift", 0)?;
         let shift =
             u8::try_from(shift).ok().filter(|s| *s < 8).ok_or_else(|| {
@@ -98,11 +101,18 @@ impl DtDriver for Uart16550Driver {
                     ),
                 }
             })?;
+        // The eight registers sit 1 << shift bytes apart.
+        let (base, size) = ctx.mmio_min(0, REG_COUNT << shift)?;
 
         let uart = Arc::new(Uart16550::new_named(&name));
-        // The chardev resolver arrives with the platform crate.
-        uart.set_chardev_property(&format!("/machine/chardev/{name}"))
-            .map_err(|e| device_error(path.clone(), e))?;
+        // Not every serial port has a backend; it then stays unattached.
+        match ctx.chardev() {
+            Ok(frontend) => uart
+                .attach_chardev(frontend)
+                .map_err(|e| device_error(path.clone(), e))?,
+            Err(DtError::MissingBackend { .. }) => {}
+            Err(err) => return Err(err),
+        }
         uart.attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
         let region = if shift == 0 {

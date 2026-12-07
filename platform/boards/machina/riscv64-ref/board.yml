@@ -5,6 +5,8 @@ board:
   socs:
     - name: ref-rv64
 machina:
-  smp: cpus
+  smp:
+    cluster: cluster0
+    max: 8
   aliases:
     - riscv64

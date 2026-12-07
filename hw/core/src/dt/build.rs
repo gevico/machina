@@ -11,8 +11,8 @@ use machina_dt::DeviceTree;
 use machina_memory::address_space::AddressSpace;
 
 use super::{
-    plan_build, validate, BuildPlan, DriverRegistry, DtConnectCtx, DtError,
-    DtInstance, DtPostBuildCtx, DtProbeCtx, IrqDomainMap,
+    plan_build, validate, BuildPlan, DriverRegistry, DtBackends, DtConnectCtx,
+    DtError, DtInstance, DtPostBuildCtx, DtProbeCtx, IrqDomainMap,
 };
 use crate::bus::SysBus;
 
@@ -50,14 +50,21 @@ impl<'t> DtBuild<'t> {
         tree: &'t DeviceTree,
         registry: &DriverRegistry,
         sysbus: &mut SysBus,
+        backends: &dyn DtBackends,
     ) -> Result<Self, DtError> {
         let plan = plan_build(tree, registry)?;
         let mut irq_domains = IrqDomainMap::new();
         let mut instances = Vec::new();
         for (node, driver) in &plan.order {
             validate(driver.binding(), tree, *node)?;
-            let mut ctx =
-                DtProbeCtx::new(tree, *node, sysbus, &mut irq_domains);
+            let mut ctx = DtProbeCtx::new(
+                tree,
+                *node,
+                sysbus,
+                &mut irq_domains,
+                backends,
+            )
+            .with_instances(&instances);
             instances.push(driver.probe(&mut ctx)?);
         }
         Ok(Self {

@@ -25,7 +25,9 @@ const SERIAL_OFF: &str = concat!(
 );
 
 /// Nodes the board source adds on top of the generator snapshot.
-const BOARD_ONLY_NODES: [&str; 2] = ["/__symbols__", "/aliases"];
+const BOARD_ONLY_NODES: [&str; 3] =
+    ["/__symbols__", "/aliases", "/cpus/cpu-map"];
+
 const UART: &str = "/soc/serial@10000000";
 
 fn real() -> HwRoot {
@@ -47,7 +49,9 @@ fn build(
 
 fn collect_paths(tree: &DeviceTree, node: NodeId, out: &mut Vec<String>) {
     let path = tree.path(node).expect("node path").to_string();
-    if BOARD_ONLY_NODES.contains(&path.as_str()) {
+    // A hart disabled by -smp stays in the tree; the snapshot has no node
+    // for it.
+    if BOARD_ONLY_NODES.contains(&path.as_str()) || !tree.is_enabled(node) {
         return;
     }
     out.push(path);
@@ -234,18 +238,33 @@ fn missing_board_source_names_the_path() {
 #[test]
 fn smp_and_snippet_produce_both_effects() {
     let fixups = CliFixups {
-        smp: Some(1),
+        smp: Some(2),
         ..CliFixups::default()
     };
     let tree = build(&["boot-quiet"], &[], &fixups).expect("build");
     assert_eq!(bootargs(&tree).as_deref(), Some("quiet loglevel=3"));
+    assert_eq!(enabled_cpus(&tree), 2);
+}
+
+/// Counts the `/cpus/cpu@N` nodes the tree leaves enabled.
+fn enabled_cpus(tree: &DeviceTree) -> usize {
     let cpus = tree.node_by_path("/cpus").expect("cpus");
-    let enabled = tree
-        .children(cpus)
+    tree.children(cpus)
         .expect("children")
         .iter()
         .filter(|c| tree.name(**c).is_ok_and(|n| n.starts_with("cpu@")))
         .filter(|c| tree.get_str(**c, "status").ok() != Some("disabled"))
-        .count();
-    assert_eq!(enabled, 1);
+        .count()
+}
+
+#[test]
+fn a_build_without_smp_enables_exactly_one_cpu_on_every_board() {
+    let root = real();
+    for board in ["riscv64-ref", "loongarch64-ref"] {
+        let target = root.resolve_target(board).expect("resolve target");
+        let tree =
+            build_devicetree(&root, &target, &[], &[], &CliFixups::default())
+                .expect("build");
+        assert_eq!(enabled_cpus(&tree), 1, "{board}");
+    }
 }

@@ -31,18 +31,23 @@ impl RiscvDisasContext {
         if a.rl != 0 {
             ir.gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
         }
-        let val = ir.new_temp(Type::I64);
-        if self.lr_helper != 0 {
+        let val = if self.lr_helper != 0 {
             let pc = ir.new_const(Type::I64, self.base.pc_next);
             ir.gen_mov(Type::I64, self.pc, pc);
             let size = ir.new_const(Type::I64, memop.size_bytes() as u64);
-            ir.gen_call(val, self.lr_helper, &[self.env, addr, size]);
+            self.gen_helper_call_checked(
+                ir,
+                self.lr_helper,
+                &[self.env, addr, size],
+            )
         } else {
+            let val = ir.new_temp(Type::I64);
             self.sync_pc(ir);
             ir.gen_qemu_ld(Type::I64, val, addr, memop.bits() as u32);
             ir.gen_mov(Type::I64, self.load_res, addr);
             ir.gen_mov(Type::I64, self.load_val, val);
-        }
+            val
+        };
         if a.aq != 0 {
             ir.gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
         }
@@ -70,13 +75,14 @@ impl RiscvDisasContext {
         let pc = ir.new_const(Type::I64, self.base.pc_next);
         ir.gen_mov(Type::I64, self.pc, pc);
         let is_word = ir.new_const(Type::I64, memop.size_bytes() as u64);
-        let r = ir.new_temp(Type::I64);
-        let helper = if self.sc_helper != 0 {
-            self.sc_helper
+        let args = [self.env, addr, src2, is_word];
+        let r = if self.sc_helper != 0 {
+            self.gen_helper_call_checked(ir, self.sc_helper, &args)
         } else {
-            helper_sc as *const () as u64
+            let r = ir.new_temp(Type::I64);
+            ir.gen_call(r, helper_sc as *const () as u64, &args);
+            r
         };
-        ir.gen_call(r, helper, &[self.env, addr, src2, is_word]);
         if a.aq != 0 {
             ir.gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
         }
@@ -232,8 +238,11 @@ impl RiscvDisasContext {
         let src2 = self.gpr_or_zero(ir, a.rs2);
         let size = ir.new_const(Type::I64, memop.size_bytes() as u64);
         let op = ir.new_const(Type::I64, op);
-        let old = ir.new_temp(Type::I64);
-        ir.gen_call(old, self.amo_helper, &[self.env, addr, src2, size, op]);
+        let old = self.gen_helper_call_checked(
+            ir,
+            self.amo_helper,
+            &[self.env, addr, src2, size, op],
+        );
         if a.aq != 0 {
             ir.gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
         }

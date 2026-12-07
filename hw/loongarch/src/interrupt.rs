@@ -171,8 +171,16 @@ impl LoongArchInterruptCascade {
     }
 }
 
-struct LoongArchCpuHwiSink {
+/// Drives a hardware interrupt pin of one CPU.
+pub struct LoongArchCpuHwiSink {
     cpu: Arc<Mutex<LoongArchCpu>>,
+}
+
+impl LoongArchCpuHwiSink {
+    #[must_use]
+    pub fn new(cpu: Arc<Mutex<LoongArchCpu>>) -> Self {
+        Self { cpu }
+    }
 }
 
 impl IrqSink for LoongArchCpuHwiSink {

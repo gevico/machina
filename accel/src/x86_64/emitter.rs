@@ -1706,7 +1706,7 @@ impl X86_64CodeGen {
     /// Patch a jmp/jcc disp32 field.
     fn patch_disp(buf: &mut CodeBuffer, disp_off: usize, target: usize) {
         let d = (target as i64) - (disp_off as i64 + 4);
-        buf.patch_u32(disp_off, d as u32);
+        buf.patch_scope(disp_off, 4, |buf| buf.patch_u32(disp_off, d as u32));
     }
 }
 

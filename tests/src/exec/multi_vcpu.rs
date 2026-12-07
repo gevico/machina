@@ -112,6 +112,9 @@ fn add(rd: u32, rs1: u32, rs2: u32) -> u32 {
 fn bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
     rv_b(imm, rs2, rs1, 0b001)
 }
+fn beq(rs1: u32, rs2: u32, imm: i32) -> u32 {
+    rv_b(imm, rs2, rs1, 0b000)
+}
 fn ecall() -> u32 {
     0x0000_0073
 }
@@ -120,7 +123,6 @@ fn new_per_cpu() -> PerCpuState {
     PerCpuState {
         jump_cache: machina_accel::ir::tb::JumpCache::new(),
         stats: machina_accel::exec::ExecStats::default(),
-        atomic_lock_held: false,
     }
 }
 
@@ -309,4 +311,114 @@ fn test_concurrent_translation() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+/// vCPU threads chain two translation blocks to each other while
+/// other threads invalidate the same two blocks over and over.
+/// Chaining and invalidation share one lock, so the guest result
+/// stays correct and neither side deadlocks.
+#[test]
+fn test_concurrent_chain_and_invalidate() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    const VCPUS: usize = 4;
+    const INVALIDATORS: usize = 2;
+    const ITERATIONS: u64 = 10_000_000;
+    // Every invalidation can cost one new TB; stay far below the
+    // TB store capacity.
+    const MAX_ROUNDS: usize = 8000;
+
+    // Two TBs form the loop, so each one chains to the other:
+    //   0:  addi x1,x1,1
+    //   4:  add  x2,x2,x1
+    //   8:  beq  x0,x0,+4   -> TB A ends here (pc 0)
+    //   12: bne  x1,x3,-12  -> TB B (pc 12), back to A or to ecall
+    //   16: ecall
+    let insns = [
+        addi(1, 1, 1),
+        add(2, 2, 1),
+        beq(0, 0, 4),
+        bne(1, 3, -12),
+        ecall(),
+    ];
+    let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
+
+    let env = ExecEnv::new(new_host_backend());
+    let shared = env.shared.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let invalidations = Arc::new(AtomicU64::new(0));
+    let patched = Arc::new(AtomicU64::new(0));
+    // Invalidating one TB from two threads at once is not part of
+    // the protocol under test; the invalidators take turns.
+    let turn = Arc::new(Mutex::new(()));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let mut vcpus = Vec::new();
+    for _ in 0..VCPUS {
+        let (c, s, p, tx) = (
+            code.clone(),
+            shared.clone(),
+            patched.clone(),
+            done_tx.clone(),
+        );
+        vcpus.push(thread::spawn(move || {
+            let mut cpu = TestCpu {
+                cpu: RiscvCpu::new(),
+                code: c,
+            };
+            cpu.cpu.gpr[3] = ITERATIONS;
+            let mut per_cpu = new_per_cpu();
+            let r = unsafe { cpu_exec_loop(&s, &mut per_cpu, &mut cpu) };
+            p.fetch_add(per_cpu.stats.chain_patched, Ordering::Relaxed);
+            tx.send(()).unwrap();
+            assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
+            assert_eq!(cpu.cpu.gpr[1], ITERATIONS);
+            assert_eq!(cpu.cpu.gpr[2], ITERATIONS * (ITERATIONS + 1) / 2);
+        }));
+    }
+
+    let mut invalidators = Vec::new();
+    for _ in 0..INVALIDATORS {
+        let (s, stop, n, turn) = (
+            shared.clone(),
+            stop.clone(),
+            invalidations.clone(),
+            turn.clone(),
+        );
+        invalidators.push(thread::spawn(move || {
+            let mut rounds = 0;
+            while !stop.load(Ordering::Acquire) && rounds < MAX_ROUNDS {
+                for pc in [0u64, 12] {
+                    let _turn = turn.lock().unwrap();
+                    if let Some(idx) = s.tb_store.lookup(pc, 0) {
+                        s.tb_store.invalidate(idx, s.code_buf(), &s.backend);
+                        n.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                rounds += 1;
+                thread::sleep(Duration::from_micros(50));
+            }
+        }));
+    }
+
+    // A deadlock shows up as a vCPU that never reports back.
+    for _ in 0..VCPUS {
+        done_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("vCPU did not finish: chaining deadlocked");
+    }
+    stop.store(true, Ordering::Release);
+    for h in vcpus {
+        h.join().unwrap();
+    }
+    for h in invalidators {
+        h.join().unwrap();
+    }
+
+    // The threads really interleaved: blocks were invalidated and
+    // chained again many times over.
+    assert!(invalidations.load(Ordering::Relaxed) > 100);
+    assert!(patched.load(Ordering::Relaxed) > 100);
 }
