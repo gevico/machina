@@ -1,5 +1,6 @@
 //! Watchdog devices.
 
+pub mod dt;
 pub mod k230;
 
 use std::sync::Arc;
