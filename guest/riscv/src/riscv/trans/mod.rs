@@ -27,6 +27,9 @@ mod gen_zbkx;
 mod gen_zbs;
 mod helpers;
 
+use self::gen_common::{
+    TCG_BAR_SC, TCG_MO_LD_LD, TCG_MO_LD_ST, TCG_MO_ST_LD, TCG_MO_ST_ST,
+};
 use self::gen_rva::{AMO_ADD, AMO_AND, AMO_OR, AMO_XOR};
 use super::ext::MisaExt;
 use super::fpu;
@@ -318,9 +321,30 @@ impl Decode<Context> for RiscvDisasContext {
 
     // ── Fence / System ───────────────────────────────
 
-    fn trans_fence(&mut self, _ir: &mut Context, a: &ArgsAutoFence) -> bool {
-        let _ = (a.pred, a.succ);
-        true // NOP
+    fn trans_fence(&mut self, ir: &mut Context, a: &ArgsAutoFence) -> bool {
+        // RISC-V pred/succ bitmask: bit 3 = I, bit 2 = O,
+        // bit 1 = R, bit 0 = W. Map device I/O onto read/write.
+        let pred_r = (a.pred & 0xA) != 0;
+        let pred_w = (a.pred & 0x5) != 0;
+        let succ_r = (a.succ & 0xA) != 0;
+        let succ_w = (a.succ & 0x5) != 0;
+        let mut mo = 0u32;
+        if pred_r && succ_r {
+            mo |= TCG_MO_LD_LD;
+        }
+        if pred_w && succ_r {
+            mo |= TCG_MO_ST_LD;
+        }
+        if pred_r && succ_w {
+            mo |= TCG_MO_LD_ST;
+        }
+        if pred_w && succ_w {
+            mo |= TCG_MO_ST_ST;
+        }
+        if mo != 0 {
+            ir.gen_mb(mo | TCG_BAR_SC);
+        }
+        true
     }
 
     fn trans_fence_i(&mut self, ir: &mut Context, _a: &ArgsEmpty) -> bool {

@@ -167,6 +167,9 @@ fn and(rd: u32, rs1: u32, rs2: u32) -> u32 {
 fn fence() -> u32 {
     0x0ff0_000f
 }
+fn fence_ps(pred: u32, succ: u32) -> u32 {
+    ((pred & 0xf) << 24) | ((succ & 0xf) << 20) | 0x0000_000f
+}
 fn ecall() -> u32 {
     0x0000_0073
 }
@@ -680,9 +683,49 @@ fn test_and() {
 fn test_fence_nop() {
     let mut cpu = RiscvCpu::new();
     cpu.gpr[1] = 42;
-    // fence is a NOP; the TB falls through to tb_stop
+    // fence emits a barrier without modifying GPRs; TB falls through.
     run_rv(&mut cpu, fence());
     assert_eq!(cpu.gpr[1], 42); // unchanged
+}
+
+#[test]
+fn test_fence_emits_mb_with_barrier_flags() {
+    use machina_accel::ir::Opcode;
+
+    let translate_mb_args = |insn: u32| -> Vec<u32> {
+        let code = insn.to_le_bytes();
+        let backend = new_host_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let mut disas =
+            RiscvDisasContext::new(0, code.as_ptr(), RiscvCfg::default());
+        disas.base.max_insns = 1;
+        translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
+        ctx.ops()
+            .iter()
+            .filter(|op| op.opc == Opcode::Mb)
+            .map(|op| op.cargs()[0].0)
+            .collect()
+    };
+
+    // TCG_MO_LD_LD=0x01, ST_LD=0x02, LD_ST=0x04, ST_ST=0x08,
+    // TCG_MO_ALL=0x0f, TCG_BAR_SC=0x30.
+    assert_eq!(translate_mb_args(fence()), vec![0x3f]);
+    assert_eq!(translate_mb_args(fence_ps(0x3, 0x3)), vec![0x3f]); // rw, rw
+    assert_eq!(translate_mb_args(fence_ps(0x2, 0x2)), vec![0x31]); // r, r
+    assert_eq!(translate_mb_args(fence_ps(0x1, 0x1)), vec![0x38]); // w, w
+    assert_eq!(translate_mb_args(fence_ps(0x2, 0x1)), vec![0x34]); // r, w
+    assert_eq!(translate_mb_args(fence_ps(0x1, 0x2)), vec![0x32]); // w, r
+    assert_eq!(translate_mb_args(fence_ps(0x2, 0x3)), vec![0x35]); // r, rw
+    assert_eq!(translate_mb_args(fence_ps(0x3, 0x1)), vec![0x3c]); // rw, w
+
+    // Device I/O bits map onto read (I=8) and write (O=4).
+    assert_eq!(translate_mb_args(fence_ps(0x8, 0x4)), vec![0x34]); // i, o
+    assert_eq!(translate_mb_args(fence_ps(0x4, 0x8)), vec![0x32]); // o, i
+
+    // Empty predecessor or successor (e.g. PAUSE hint) emits no Mb.
+    assert_eq!(translate_mb_args(fence_ps(0x1, 0x0)), Vec::<u32>::new());
+    assert_eq!(translate_mb_args(fence_ps(0x0, 0x0)), Vec::<u32>::new());
 }
 
 #[test]

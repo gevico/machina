@@ -15,9 +15,14 @@ pub(super) type BinOp =
     fn(&mut Context, Type, TempIdx, TempIdx, TempIdx) -> TempIdx;
 
 // Memory barrier constants (QEMU TCG_MO_* / TCG_BAR_*).
+pub(super) const TCG_MO_LD_LD: u32 = 0x01;
+pub(super) const TCG_MO_ST_LD: u32 = 0x02;
+pub(super) const TCG_MO_LD_ST: u32 = 0x04;
+pub(super) const TCG_MO_ST_ST: u32 = 0x08;
 pub(super) const TCG_MO_ALL: u32 = 0x0F;
 pub(super) const TCG_BAR_LDAQ: u32 = 0x10;
 pub(super) const TCG_BAR_STRL: u32 = 0x20;
+pub(super) const TCG_BAR_SC: u32 = 0x30;
 
 impl RiscvDisasContext {
     // -- GPR access ----------------------------------------
