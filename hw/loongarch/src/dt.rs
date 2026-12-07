@@ -2,17 +2,20 @@
 
 use std::sync::{Arc, Mutex};
 
+use machina_core::address::GPA;
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_hw_core::dt::{
-    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtProbeCtx, DtPropKind,
-    DtPropSpec, IrqDomain,
+    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
+    DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain, PowerRequest,
 };
 use machina_hw_core::irq::{empty_sink, InterruptSource, IrqLine, IrqSink};
 use machina_hw_intc::eiointc::Eiointc;
+use machina_memory::region::MemoryRegion;
 
 use crate::dt_intc;
 pub use crate::dt_intc::{EiointcDt, LoongArchIpiDt, PchMsiDt, PchPicDt};
 use crate::interrupt::{LoongArchCpuHwiSink, LoongArchInterruptCascade};
+use crate::test_finisher::{LoongArchTestFinisher, LoongArchTestFinisherMmio};
 
 static CPU_BINDING: DtBinding = DtBinding {
     compatible: &["loongarch,la464", "loongson,la464"],
@@ -324,15 +327,106 @@ impl DtDriver for LoongArchCpuIcDriver {
     }
 }
 
+static TEST_FINISHER_BINDING: DtBinding = DtBinding {
+    compatible: &["machina,loongarch-test-finisher"],
+    description: "LoongArch test finisher",
+    properties: &[DtPropSpec {
+        name: "reg",
+        kind: DtPropKind::U32List,
+        required: true,
+        description: "MMIO window of the finisher register",
+    }],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+/// The finisher is a single 32-bit register at offset zero.
+const TEST_FINISHER_REG_LEN: u64 = 4;
+
+struct LoongArchTestFinisherDriver;
+
+/// A LoongArch test finisher instantiated from a devicetree node.
+pub struct LoongArchTestFinisherDt {
+    device: Arc<LoongArchTestFinisher>,
+}
+
+impl LoongArchTestFinisherDt {
+    /// Returns the probed test finisher device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<LoongArchTestFinisher> {
+        &self.device
+    }
+}
+
+impl DtDriver for LoongArchTestFinisherDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &TEST_FINISHER_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, TEST_FINISHER_REG_LEN)?;
+        let bus_error = |err: &dyn std::fmt::Display| DtError::Bus {
+            node: path.clone(),
+            reason: err.to_string(),
+        };
+
+        let power = ctx.power()?;
+        let device = LoongArchTestFinisher::new_named(&name);
+        device.set_finish_handler(Box::new(move |pass| {
+            power(if pass {
+                PowerRequest::Shutdown
+            } else {
+                PowerRequest::Fail(1)
+            });
+        }));
+        device
+            .attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(&e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(LoongArchTestFinisherMmio(Arc::clone(&device))),
+        );
+        device
+            .register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(&e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(LoongArchTestFinisherDt { device }),
+        })
+    }
+}
+
+impl DtDevice for LoongArchTestFinisherDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.device
+            .realize_onto(sysbus, space)
+            .map_err(|e| DtError::Bus {
+                node: path,
+                reason: e.to_string(),
+            })
+    }
+}
+
 static CPU_DRIVER: LoongArchCpuDriver = LoongArchCpuDriver;
 static CPUIC_DRIVER: LoongArchCpuIcDriver = LoongArchCpuIcDriver;
-static DRIVERS: [&dyn DtDriver; 6] = [
+static TEST_FINISHER_DRIVER: LoongArchTestFinisherDriver =
+    LoongArchTestFinisherDriver;
+static DRIVERS: [&dyn DtDriver; 7] = [
     &CPU_DRIVER,
     &CPUIC_DRIVER,
     &dt_intc::IPI_DRIVER,
     &dt_intc::EIOINTC_DRIVER,
     &dt_intc::PCH_PIC_DRIVER,
     &dt_intc::PCH_MSI_DRIVER,
+    &TEST_FINISHER_DRIVER,
 ];
 
 /// Returns the devicetree drivers provided by this crate.
