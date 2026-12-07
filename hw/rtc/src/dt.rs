@@ -8,8 +8,10 @@ use machina_hw_core::dt::{
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec,
 };
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
+use machina_hw_i2c::{I2cBus, I2cSlave};
 use machina_memory::region::MemoryRegion;
 
+use crate::ds1338::Ds1338;
 use crate::goldfish_rtc::{GoldfishRtc, GoldfishRtcMmio};
 use crate::ls7a_rtc::{Ls7aRtc, Ls7aRtcMmio};
 use crate::pl031::{Pl031, Pl031Mmio};
@@ -57,6 +59,24 @@ static PL031_BINDING: DtBinding = DtBinding {
     provides_bus: None,
     device_type: None,
 };
+
+static DS1338_BINDING: DtBinding = DtBinding {
+    compatible: &["dallas,ds1338"],
+    description: "Dallas/Maxim DS1338 I2C real-time clock",
+    properties: &[DtPropSpec {
+        name: "reg",
+        kind: DtPropKind::U32,
+        required: true,
+        description: "7-bit I2C slave address on the parent bus",
+    }],
+    phandle_deps: &[],
+    on_bus: Some("i2c"),
+    provides_bus: None,
+    device_type: None,
+};
+
+/// Maximum valid 7-bit I2C slave address.
+const MAX_I2C_ADDR: u32 = 0x7f;
 
 /// Forwards a level to a resolved devicetree interrupt line.
 ///
@@ -294,11 +314,72 @@ impl DtDevice for Pl031Dt {
     }
 }
 
+struct Ds1338Driver;
+
+/// A Dallas DS1338 I2C RTC instance built from a devicetree node.
+pub struct Ds1338Dt {
+    rtc: Arc<Ds1338>,
+}
+
+impl Ds1338Dt {
+    /// Returns the probed DS1338 RTC device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<Ds1338> {
+        &self.rtc
+    }
+}
+
+impl DtDriver for Ds1338Driver {
+    fn binding(&self) -> &'static DtBinding {
+        &DS1338_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let addr = ctx.u32("reg")?;
+        if addr > MAX_I2C_ADDR {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: String::from("reg"),
+                reason: format!(
+                    "I2C address {addr:#x} exceeds 7-bit range 0x00..=0x7f"
+                ),
+            });
+        }
+        let bus = ctx.parent_bus::<I2cBus>()?;
+        let rtc = Arc::new(Ds1338::new_named(&name, addr as u8));
+        bus.attach(Arc::clone(&rtc) as Arc<dyn I2cSlave>)
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(Ds1338Dt { rtc }),
+        })
+    }
+}
+
+impl DtDevice for Ds1338Dt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        self.rtc.realize().map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.rtc.reset_runtime();
+    }
+}
+
 static GOLDFISH_DRIVER: GoldfishRtcDriver = GoldfishRtcDriver;
 static LS7A_DRIVER: Ls7aRtcDriver = Ls7aRtcDriver;
 static PL031_DRIVER: Pl031Driver = Pl031Driver;
-static DRIVERS: [&dyn DtDriver; 3] =
-    [&GOLDFISH_DRIVER, &LS7A_DRIVER, &PL031_DRIVER];
+static DS1338_DRIVER: Ds1338Driver = Ds1338Driver;
+static DRIVERS: [&dyn DtDriver; 4] = [
+    &GOLDFISH_DRIVER,
+    &LS7A_DRIVER,
+    &PL031_DRIVER,
+    &DS1338_DRIVER,
+];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]
