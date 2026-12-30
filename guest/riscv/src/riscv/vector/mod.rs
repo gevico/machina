@@ -503,7 +503,7 @@ pub unsafe fn helper_rvv_mem_user(env: *mut u8, insn: u64) -> u64 {
     let gb = cpu.guest_base as usize;
     let ram_base = cpu.ram_base;
     let ram_end = cpu.ram_end;
-    let has_bounds = ram_end > ram_base;
+    let valid_backing = gb != 0 && ram_end > ram_base;
 
     let res = memory::exec_vector_mem(
         cpu,
@@ -512,11 +512,11 @@ pub unsafe fn helper_rvv_mem_user(env: *mut u8, insn: u64) -> u64 {
             let end = addr
                 .checked_add(u64::from(size))
                 .ok_or((Exception::LoadAccessFault, addr))?;
-            if has_bounds && (addr < ram_base || end > ram_end) {
+            if !valid_backing || addr < ram_base || end > ram_end {
                 return Err((Exception::LoadAccessFault, addr));
             }
             let ptr = gb.wrapping_add(addr as usize) as *const u8;
-            // SAFETY: Validated within guest RAM backing in user-mode tests.
+            // SAFETY: Validated non-null backing within `[ram_base, ram_end)`.
             let val = match size {
                 1 => u64::from(ptr.read()),
                 2 => u64::from((ptr as *const u16).read_unaligned()),
@@ -530,11 +530,11 @@ pub unsafe fn helper_rvv_mem_user(env: *mut u8, insn: u64) -> u64 {
             let end = addr
                 .checked_add(u64::from(size))
                 .ok_or((Exception::StoreAccessFault, addr))?;
-            if has_bounds && (addr < ram_base || end > ram_end) {
+            if !valid_backing || addr < ram_base || end > ram_end {
                 return Err((Exception::StoreAccessFault, addr));
             }
             let ptr = gb.wrapping_add(addr as usize) as *mut u8;
-            // SAFETY: Validated within guest RAM backing in user-mode tests.
+            // SAFETY: Validated non-null backing within `[ram_base, ram_end)`.
             match size {
                 1 => ptr.write(val as u8),
                 2 => (ptr as *mut u16).write_unaligned(val as u16),

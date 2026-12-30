@@ -444,8 +444,10 @@ fn exec_compare_or_carry_mask(
 ) -> Result<(), ()> {
     let regs = vt.lmul_regs();
     check_reg_align(op.vs2, regs)?;
+    check_narrow_overlap(op.vd, 1, op.vs2, regs)?;
     if op.funct3 == 0b000 {
         check_reg_align(op.rs1, regs)?;
+        check_narrow_overlap(op.vd, 1, op.rs1, regs)?;
     }
 
     let vl = cpu.csr.vl as usize;
@@ -588,11 +590,11 @@ fn exec_vxunary0(
     }
     let src_eew_bits = vt.sew_bits / factor;
     let src_sb = src_eew_bits / 8;
-    let src_regs = vt.emul_regs(src_eew_bits).ok_or(())?;
+    let (src_regs, src_den) = vt.emul_for_eew(src_eew_bits).ok_or(())?;
     check_reg_align(op.vd, regs)?;
     check_reg_align(op.vs2, src_regs)?;
     check_mask_vd_overlap(op.vm, op.vd, regs)?;
-    check_widen_overlap(op.vd, regs, op.vs2, src_regs, vt.lmul_den == 1)?;
+    check_widen_overlap(op.vd, regs, op.vs2, src_regs, src_den == 1)?;
 
     let mut out = cpu.vec.clone();
     if vstart < vl {
@@ -633,9 +635,9 @@ fn exec_widening(
     let wide_sb = wide_bits / 8;
     let narrow_sb = vt.sew_bytes;
     let narrow_regs = vt.lmul_regs();
-    let (wide_num, wide_den) = vt.emul_for_eew(wide_bits).ok_or(())?;
+    let (wide_num, _wide_den) = vt.emul_for_eew(wide_bits).ok_or(())?;
     let wide_regs = wide_num;
-    let emul_ge_one = wide_den == 1;
+    let emul_ge_one = vt.lmul_den == 1;
 
     let is_w_src2 = matches!(op.funct3, 0b010 | 0b110)
         && (0x34..=0x37).contains(&op.funct6);

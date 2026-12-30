@@ -43,7 +43,13 @@ fn float_to_uint128<F: FloatFormat>(
     let rm = env.round_mode();
 
     let (int_val, inexact) = if shift >= 128 {
-        (0u128, parts.frac != 0)
+        let nonzero = parts.frac != 0;
+        let round_up = nonzero
+            && matches!(
+                (rm, parts.sign),
+                (RoundMode::Up, false) | (RoundMode::Down, true)
+            );
+        (u128::from(round_up), nonzero)
     } else if shift > 0 {
         let shift = shift as u32;
         let remainder = parts.frac & ((1u128 << shift) - 1);

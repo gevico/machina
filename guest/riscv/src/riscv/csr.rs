@@ -198,12 +198,14 @@ const SSTATUS_WRITE_MASK: u64 = MSTATUS_SIE
 
 /// S-mode visible interrupt bits (SSIP, STIP, SEIP).
 const SIP_MASK: u64 = (1 << 1) | (1 << 5) | (1 << 9);
+/// S-mode writable interrupt bits in `sip` (SSIP only; STIP/SEIP are RO).
+const SIP_WRITE_MASK: u64 = 1 << 1;
 /// Sscofpmf Local Counter Overflow Interrupt bit (LCOFI = bit 13).
 pub const MIP_LCOFIP: u64 = 1 << 13;
 const MHPMEVENT_OF: u64 = 1 << 63;
 const MHPMEVENT_MINH: u64 = 1 << 62;
-const MHPMEVENT_SINH: u64 = 1 << 60;
-const MHPMEVENT_UINH: u64 = 1 << 59;
+const MHPMEVENT_SINH: u64 = 1 << 61;
+const MHPMEVENT_UINH: u64 = 1 << 60;
 const MHPMEVENT_SEL_MASK: u64 = (1u64 << 56) - 1;
 
 // ── FP CSR masks ────────────────────────────────────────────────
@@ -823,11 +825,13 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
-                if cfg.ext_smstateen
-                    && priv_level == PrivLevel::Supervisor
-                    && (self.mstateen[0] & MSTATEEN_CSRIND) == 0
-                {
-                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                if cfg.ext_smstateen && priv_level == PrivLevel::Supervisor {
+                    let is_iprio = (0x30..=0x3f).contains(&self.siselect);
+                    let need = MSTATEEN_CSRIND
+                        | if is_iprio { MSTATEEN_AIA } else { 0 };
+                    if (self.mstateen[0] & need) != need {
+                        return Some(Err(CAUSE_ILLEGAL_INSN));
+                    }
                 }
                 Some(self.read_aia_ireg(true, self.siselect))
             }
@@ -1060,12 +1064,9 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
-                let sip_mask =
-                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
-                let mut mask = self.mideleg & sip_mask;
-                if self.sstc_active(profile) {
-                    mask &= !(1u64 << 5);
-                }
+                let sip_write = SIP_WRITE_MASK
+                    | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
+                let mask = self.mideleg & sip_write;
                 self.mip = (self.mip & !mask) | (val & mask);
                 Some(Ok(()))
             }
@@ -1105,11 +1106,13 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
-                if cfg.ext_smstateen
-                    && priv_level == PrivLevel::Supervisor
-                    && (self.mstateen[0] & MSTATEEN_CSRIND) == 0
-                {
-                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                if cfg.ext_smstateen && priv_level == PrivLevel::Supervisor {
+                    let is_iprio = (0x30..=0x3f).contains(&self.siselect);
+                    let need = MSTATEEN_CSRIND
+                        | if is_iprio { MSTATEEN_AIA } else { 0 };
+                    if (self.mstateen[0] & need) != need {
+                        return Some(Err(CAUSE_ILLEGAL_INSN));
+                    }
                 }
                 Some(self.write_aia_ireg(true, self.siselect, val))
             }

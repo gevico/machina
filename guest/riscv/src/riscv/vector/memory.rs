@@ -5,9 +5,17 @@ use super::super::cpu::RiscvCpu;
 use super::super::exception::Exception;
 use super::decode::{VecMemInsn, VecMemMode};
 use super::{
-    active_vtype, check_reg_align, check_vs_enabled, mark_vs_dirty,
-    regs_overlap, zext_elem, NUM_VREGS,
+    active_vtype, check_narrow_overlap, check_reg_align, check_vs_enabled,
+    check_widen_overlap, mark_vs_dirty, regs_overlap, zext_elem, NUM_VREGS,
 };
+
+#[inline]
+fn set_vstart(cpu: &mut RiscvCpu, val: u64) {
+    if cpu.csr.vstart != val {
+        cpu.csr.vstart = val;
+        mark_vs_dirty(cpu);
+    }
+}
 
 /// Result error from vector memory execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +70,7 @@ where
                     if let Err((excp, tval)) =
                         write_mem(cpu, addr, val, elem_bytes as u32)
                     {
-                        cpu.csr.vstart = i as u64;
+                        set_vstart(cpu, i as u64);
                         return Err(VecMemErr::Fault(excp, tval));
                     }
                 } else {
@@ -77,14 +85,14 @@ where
                             );
                         }
                         Err((excp, tval)) => {
-                            cpu.csr.vstart = i as u64;
+                            set_vstart(cpu, i as u64);
                             mark_vs_dirty(cpu);
                             return Err(VecMemErr::Fault(excp, tval));
                         }
                     }
                 }
             }
-            cpu.csr.vstart = 0;
+            set_vstart(cpu, 0);
             if !insn.is_store {
                 mark_vs_dirty(cpu);
             }
@@ -100,7 +108,7 @@ where
                 if insn.is_store {
                     let val = u64::from(cpu.vec.read_byte(insn.vd_or_vs3, i));
                     if let Err((excp, tval)) = write_mem(cpu, addr, val, 1) {
-                        cpu.csr.vstart = i as u64;
+                        set_vstart(cpu, i as u64);
                         return Err(VecMemErr::Fault(excp, tval));
                     }
                 } else {
@@ -109,14 +117,14 @@ where
                             cpu.vec.write_byte(insn.vd_or_vs3, i, val as u8);
                         }
                         Err((excp, tval)) => {
-                            cpu.csr.vstart = i as u64;
+                            set_vstart(cpu, i as u64);
                             mark_vs_dirty(cpu);
                             return Err(VecMemErr::Fault(excp, tval));
                         }
                     }
                 }
             }
-            cpu.csr.vstart = 0;
+            set_vstart(cpu, 0);
             if !insn.is_store {
                 mark_vs_dirty(cpu);
             }
@@ -132,24 +140,35 @@ where
         VecMemMode::IndexedUnordered | VecMemMode::IndexedOrdered
     );
 
-    let (data_eew_bytes, data_emul_regs, idx_eew_bytes, idx_emul_regs) =
-        if is_indexed {
-            let idx_bits = insn.eew_bytes * 8;
-            if idx_bits > elen {
-                return Err(VecMemErr::IllegalInsn);
-            }
-            let idx_regs =
-                vt.emul_regs(idx_bits).ok_or(VecMemErr::IllegalInsn)?;
-            (vt.sew_bytes, vt.lmul_regs(), insn.eew_bytes, idx_regs)
-        } else {
-            let data_bits = insn.eew_bytes * 8;
-            if data_bits > elen {
-                return Err(VecMemErr::IllegalInsn);
-            }
-            let data_regs =
-                vt.emul_regs(data_bits).ok_or(VecMemErr::IllegalInsn)?;
-            (insn.eew_bytes, data_regs, 0, 0)
-        };
+    let (
+        data_eew_bytes,
+        data_emul_regs,
+        idx_eew_bytes,
+        idx_emul_regs,
+        idx_emul_den,
+    ) = if is_indexed {
+        let idx_bits = insn.eew_bytes * 8;
+        if idx_bits > elen {
+            return Err(VecMemErr::IllegalInsn);
+        }
+        let (idx_regs, idx_den) =
+            vt.emul_for_eew(idx_bits).ok_or(VecMemErr::IllegalInsn)?;
+        (
+            vt.sew_bytes,
+            vt.lmul_regs(),
+            insn.eew_bytes,
+            idx_regs,
+            idx_den,
+        )
+    } else {
+        let data_bits = insn.eew_bytes * 8;
+        if data_bits > elen {
+            return Err(VecMemErr::IllegalInsn);
+        }
+        let data_regs =
+            vt.emul_regs(data_bits).ok_or(VecMemErr::IllegalInsn)?;
+        (insn.eew_bytes, data_regs, 0, 0, 1)
+    };
 
     // Segment constraints: nf * emul <= 8, alignment, register bounds.
     let total_data_regs = insn.nf * data_emul_regs;
@@ -169,19 +188,37 @@ where
         return Err(VecMemErr::IllegalInsn);
     }
 
-    // Indexed load destination cannot overlap index register group when
-    // data_eew != idx_eew (or segmented with nf > 1) unless legal.
-    if !insn.is_store
-        && is_indexed
-        && (insn.nf > 1 || data_eew_bytes != idx_eew_bytes)
-        && regs_overlap(
-            insn.vd_or_vs3,
-            total_data_regs,
-            insn.rs2,
-            idx_emul_regs,
-        )
-    {
-        return Err(VecMemErr::IllegalInsn);
+    // Indexed load destination overlap rules per RVV 1.0 §5.2 & §7.8.3:
+    // segmented indexed loads forbid any overlap; single-field indexed loads
+    // follow standard widening/narrowing overlap rules.
+    if !insn.is_store && is_indexed {
+        if insn.nf > 1 {
+            if regs_overlap(
+                insn.vd_or_vs3,
+                total_data_regs,
+                insn.rs2,
+                idx_emul_regs,
+            ) {
+                return Err(VecMemErr::IllegalInsn);
+            }
+        } else if data_eew_bytes > idx_eew_bytes {
+            check_widen_overlap(
+                insn.vd_or_vs3,
+                data_emul_regs,
+                insn.rs2,
+                idx_emul_regs,
+                idx_emul_den == 1,
+            )
+            .map_err(|()| VecMemErr::IllegalInsn)?;
+        } else if data_eew_bytes < idx_eew_bytes {
+            check_narrow_overlap(
+                insn.vd_or_vs3,
+                data_emul_regs,
+                insn.rs2,
+                idx_emul_regs,
+            )
+            .map_err(|()| VecMemErr::IllegalInsn)?;
+        }
     }
 
     let vl = cpu.csr.vl as usize;
@@ -253,7 +290,7 @@ where
                     if let Err((excp, tval)) =
                         write_mem(cpu, addr, val, data_eew_bytes as u32)
                     {
-                        cpu.csr.vstart = i as u64;
+                        set_vstart(cpu, i as u64);
                         return Err(VecMemErr::Fault(excp, tval));
                     }
                 } else {
@@ -272,11 +309,11 @@ where
                                 // RVV 1.0 §7.7: truncate vl instead of
                                 // trapping for any faulting element > 0.
                                 cpu.csr.vl = i as u64;
-                                cpu.csr.vstart = 0;
+                                set_vstart(cpu, 0);
                                 mark_vs_dirty(cpu);
                                 return Ok(());
                             }
-                            cpu.csr.vstart = i as u64;
+                            set_vstart(cpu, i as u64);
                             mark_vs_dirty(cpu);
                             return Err(VecMemErr::Fault(excp, tval));
                         }
@@ -286,7 +323,7 @@ where
         }
     }
 
-    cpu.csr.vstart = 0;
+    set_vstart(cpu, 0);
     if !insn.is_store {
         mark_vs_dirty(cpu);
     }

@@ -543,10 +543,11 @@ impl FullSystemCpu {
             let cpu_ptr = &mut self.cpu as *mut RiscvCpu;
             let mem_read =
                 |pa: u64| -> u64 { unsafe { read_phys(cpu_ptr, pa) } };
-            let mut mem_write =
-                |pa: u64, val: u64| unsafe { write_phys(cpu_ptr, pa, val) };
+            let mut mem_cas = |pa: u64, old_pte: u64, new_pte: u64| -> bool {
+                unsafe { write_phys_pte_cas(cpu_ptr, pa, old_pte, new_pte) }
+            };
             let pmp = unsafe { &(*cpu_ptr).pmp };
-            match self.cpu.mmu.translate_miss(
+            match self.cpu.mmu.translate_miss_cas(
                 vpc,
                 AccessType::Execute,
                 priv_level,
@@ -554,7 +555,7 @@ impl FullSystemCpu {
                 2,
                 Some(pmp),
                 &mem_read,
-                &mut mem_write,
+                &mut mem_cas,
             ) {
                 Ok(pa) => {
                     // Fill TLB addend for data accesses on
@@ -1508,12 +1509,12 @@ unsafe fn translate_for_helper(
         let cpu_ptr = cpu as *mut RiscvCpu;
         let mem_read =
             |pa: u64| -> u64 { read_phys(cpu_ptr as *const RiscvCpu, pa) };
-        let mut mem_write = |pa: u64, val: u64| {
-            write_phys_pte(cpu_ptr, pa, val);
+        let mut mem_cas = |pa: u64, old_pte: u64, new_pte: u64| -> bool {
+            write_phys_pte_cas(cpu_ptr, pa, old_pte, new_pte)
         };
 
         let pmp = &(*cpu_ptr).pmp;
-        match cpu.mmu.translate_miss(
+        match cpu.mmu.translate_miss_cas(
             gva,
             access,
             priv_level,
@@ -1521,7 +1522,7 @@ unsafe fn translate_for_helper(
             size as u64,
             Some(pmp),
             &mem_read,
-            &mut mem_write,
+            &mut mem_cas,
         ) {
             Ok(pa) => {
                 let addend = if pa >= cpu.ram_base && pa < ram_end {
@@ -1558,10 +1559,11 @@ unsafe fn translate_for_helper(
     }
 }
 
-/// Read from guest physical memory (RAM or MMIO) using atomic RAM loads
-/// so concurrent multi-hart accesses are free of Rust data races.
+/// Read from guest physical memory (RAM or MMIO) using uniform byte-atomic
+/// RAM loads so concurrent mixed-width multi-hart accesses are free of Rust
+/// atomic width-mismatch UB.
 unsafe fn read_phys_sized(cpu: *const RiscvCpu, pa: u64, size: u32) -> u64 {
-    use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8};
+    use std::sync::atomic::AtomicU8;
     let cpu_ref = &*cpu;
     let ram_end = cpu_ref.ram_end;
     if pa >= cpu_ref.ram_base
@@ -1569,31 +1571,13 @@ unsafe fn read_phys_sized(cpu: *const RiscvCpu, pa: u64, size: u32) -> u64 {
             .checked_add(u64::from(size))
             .is_some_and(|end| end <= ram_end)
     {
-        let gb = cpu_ref.guest_base;
-        let addr = gb.wrapping_add(pa) as usize;
-        match size {
-            1 => {
-                u64::from((*(addr as *const AtomicU8)).load(Ordering::Relaxed))
-            }
-            2 if addr.is_multiple_of(2) => {
-                u64::from((*(addr as *const AtomicU16)).load(Ordering::Relaxed))
-            }
-            4 if addr.is_multiple_of(4) => {
-                u64::from((*(addr as *const AtomicU32)).load(Ordering::Relaxed))
-            }
-            8 if addr.is_multiple_of(8) => {
-                (*(addr as *const AtomicU64)).load(Ordering::Relaxed)
-            }
-            _ => {
-                let base = addr as *const AtomicU8;
-                let mut val = 0u64;
-                for i in 0..size as usize {
-                    let b = (*base.add(i)).load(Ordering::Relaxed);
-                    val |= u64::from(b) << (i * 8);
-                }
-                val
-            }
+        let base = cpu_ref.guest_base.wrapping_add(pa) as *const AtomicU8;
+        let mut val = 0u64;
+        for i in 0..size as usize {
+            let b = (*base.add(i)).load(Ordering::Relaxed);
+            val |= u64::from(b) << (i * 8);
         }
+        val
     } else {
         let asp = cpu_ref.as_ptr;
         if asp != 0 {
@@ -1631,17 +1615,40 @@ unsafe fn record_code_page_write(cpu: *mut RiscvCpu, pa: u64) {
     }
 }
 
-/// Write to guest physical memory (RAM or MMIO) using atomic RAM stores and
-/// invalidating any conflicting LR/SC reservation under the shared atomic lock.
+/// Invalidate all 64-byte LR/SC reservation granules touched by `[pa, pa+size)`.
+fn invalidate_reservation_range(
+    lock: &machina_accel::exec::consistency::AtomicTbLock,
+    pa: u64,
+    size: u32,
+) {
+    use machina_accel::exec::consistency::RESERVATION_GRANULE_MASK;
+    if size == 0 {
+        return;
+    }
+    let first = pa & RESERVATION_GRANULE_MASK;
+    let last =
+        pa.saturating_add(u64::from(size) - 1) & RESERVATION_GRANULE_MASK;
+    let mut line = first;
+    loop {
+        lock.invalidate_line(line);
+        if line == last {
+            break;
+        }
+        line = line.wrapping_add(64);
+    }
+}
+
+/// Write to guest physical memory (RAM or MMIO) using uniform byte-atomic
+/// RAM stores and invalidating every touched LR/SC reservation granule.
 unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
-    use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8};
+    use std::sync::atomic::AtomicU8;
     let cpu_ref = &*cpu;
     let lock = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr);
     let _guard = lock
         .filter(|l| l.has_active_reservations())
         .and_then(|l| l.lock_if_not_held());
     if let Some(l) = lock {
-        l.invalidate_line(pa);
+        invalidate_reservation_range(l, pa, size);
     }
     let ram_end = cpu_ref.ram_end;
     if pa >= cpu_ref.ram_base
@@ -1649,30 +1656,18 @@ unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
             .checked_add(u64::from(size))
             .is_some_and(|end| end <= ram_end)
     {
-        let gb = cpu_ref.guest_base;
-        let addr = gb.wrapping_add(pa) as usize;
-        match size {
-            1 => {
-                (*(addr as *const AtomicU8)).store(val as u8, Ordering::Release)
-            }
-            2 if addr.is_multiple_of(2) => (*(addr as *const AtomicU16))
-                .store(val as u16, Ordering::Release),
-            4 if addr.is_multiple_of(4) => (*(addr as *const AtomicU32))
-                .store(val as u32, Ordering::Release),
-            8 if addr.is_multiple_of(8) => {
-                (*(addr as *const AtomicU64)).store(val, Ordering::Release)
-            }
-            _ => {
-                let base = addr as *const AtomicU8;
-                for i in 0..size as usize {
-                    (*base.add(i)).store(
-                        ((val >> (i * 8)) & 0xff) as u8,
-                        Ordering::Release,
-                    );
-                }
-            }
+        let base = cpu_ref.guest_base.wrapping_add(pa) as *const AtomicU8;
+        for i in 0..size as usize {
+            (*base.add(i))
+                .store(((val >> (i * 8)) & 0xff) as u8, Ordering::Release);
         }
         record_code_page_write(cpu, pa);
+        if size > 1 {
+            let end_pa = pa.saturating_add(u64::from(size) - 1);
+            if (end_pa >> 12) != (pa >> 12) {
+                record_code_page_write(cpu, end_pa);
+            }
+        }
     } else {
         let asp = cpu_ref.as_ptr;
         if asp != 0 {
@@ -1683,40 +1678,29 @@ unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
     }
 }
 
-/// Atomically set PTE A/D bits in guest RAM (preventing lost concurrent OS
-/// updates to other PTE bits).
-unsafe fn write_phys_pte(cpu: *mut RiscvCpu, pa: u64, new_pte: u64) {
-    use std::sync::atomic::AtomicU64;
+/// Atomically compare-and-swap a leaf PTE for hardware A/D bit updates.
+/// Returns `true` if `old_pte` matched and `new_pte` was committed.
+unsafe fn write_phys_pte_cas(
+    cpu: *mut RiscvCpu,
+    pa: u64,
+    old_pte: u64,
+    new_pte: u64,
+) -> bool {
     let cpu_ref = &*cpu;
-    let ram_end = cpu_ref.ram_end;
-    if pa >= cpu_ref.ram_base
-        && pa.checked_add(8).is_some_and(|end| end <= ram_end)
-    {
-        let addr = cpu_ref.guest_base.wrapping_add(pa) as usize;
-        if addr.is_multiple_of(8) {
-            let ad_bits = new_pte & ((1u64 << 6) | (1u64 << 7));
-            let atomic = &*(addr as *const AtomicU64);
-            let _ = atomic.fetch_or(ad_bits, Ordering::AcqRel);
-            if let Some(l) = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr) {
-                l.invalidate_line(pa);
-            }
-            record_code_page_write(cpu, pa);
-            return;
-        }
+    let lock = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr);
+    let _guard = lock.and_then(|l| l.lock_if_not_held());
+    let cur = read_phys_sized(cpu as *const RiscvCpu, pa, 8);
+    if cur != old_pte {
+        return false;
     }
     write_phys_sized(cpu, pa, new_pte, 8);
+    true
 }
 
 /// Read 8 bytes from guest physical memory (for page
 /// table walks).
 unsafe fn read_phys(cpu: *const RiscvCpu, pa: u64) -> u64 {
     read_phys_sized(cpu, pa, 8)
-}
-
-/// Write 8 bytes to guest physical memory (for PTE A/D
-/// bit updates).
-unsafe fn write_phys(cpu: *mut RiscvCpu, pa: u64, val: u64) {
-    write_phys_pte(cpu, pa, val);
 }
 
 /// Check whether a physical address range lies inside writable RAM/SRAM
@@ -2362,7 +2346,7 @@ unsafe fn cbo_op(cpu: &mut RiscvCpu, gva: u64, kind: u64) -> HelperResult {
     let mem_read =
         |pa: u64| -> u64 { read_phys(cpu_ptr as *const RiscvCpu, pa) };
     let mut mem_write = |pa: u64, val: u64| {
-        write_phys_pte(cpu_ptr, pa, val);
+        write_phys_sized(cpu_ptr, pa, val, 8);
     };
     let pmp = &(*cpu_ptr).pmp;
     match cpu.mmu.translate_cbo_mgmt(
@@ -2383,6 +2367,38 @@ unsafe fn cbo_op(cpu: &mut RiscvCpu, gva: u64, kind: u64) -> HelperResult {
         }
         Err(excp) => Err((excp, gva)),
     }
+}
+
+unsafe fn translate_rvv_addr(
+    cpu: &mut RiscvCpu,
+    gva: u64,
+    access: AccessType,
+    size: u32,
+) -> Result<u64, (Exception, u64)> {
+    let Some(pa) = translate_for_helper(cpu, gva, access, size) else {
+        let cause = cpu.mem_fault_cause;
+        let tval = cpu.mem_fault_tval;
+        cpu.mem_fault_cause = 0;
+        cpu.mem_fault_tval = 0;
+        let excp = match (access, cause) {
+            (AccessType::Read, 4) => Exception::LoadMisaligned,
+            (AccessType::Read, 5) => Exception::LoadAccessFault,
+            (AccessType::Read, _) => Exception::LoadPageFault,
+            (_, 6) => Exception::StoreMisaligned,
+            (_, 7) => Exception::StoreAccessFault,
+            _ => Exception::StorePageFault,
+        };
+        return Err((excp, tval));
+    };
+    if !is_phys_backed(cpu, pa, size) {
+        let excp = if access == AccessType::Read {
+            Exception::LoadAccessFault
+        } else {
+            Exception::StoreAccessFault
+        };
+        return Err((excp, gva));
+    }
+    Ok(pa)
 }
 
 /// JIT helper: full-system RVV 1.0 vector load/store with MMU, PMP,
@@ -2415,47 +2431,68 @@ pub unsafe fn machina_rvv_mem(env: *mut u8, insn: u64) -> u64 {
         cpu,
         mem_insn,
         |cpu, gva, size| {
-            let Some(pa) =
-                translate_for_helper(cpu, gva, AccessType::Read, size)
-            else {
-                let cause = cpu.mem_fault_cause;
-                let tval = cpu.mem_fault_tval;
-                cpu.mem_fault_cause = 0;
-                cpu.mem_fault_tval = 0;
-                let excp = match cause {
-                    4 => Exception::LoadMisaligned,
-                    5 => Exception::LoadAccessFault,
-                    _ => Exception::LoadPageFault,
-                };
-                return Err((excp, tval));
-            };
-            if !is_phys_backed(cpu, pa, size) {
-                return Err((Exception::LoadAccessFault, gva));
+            let page_off = gva & 0xfff;
+            let cross_page = page_off + u64::from(size) > 0x1000;
+            if !cross_page {
+                let pa = translate_rvv_addr(cpu, gva, AccessType::Read, size)?;
+                let _guard = cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
+                    .filter(|l| l.has_active_reservations())
+                    .and_then(|l| l.lock_if_not_held());
+                return Ok(read_phys_sized(cpu, pa, size));
             }
+            let first_len = (0x1000 - page_off) as u32;
+            let second_len = size - first_len;
+            let second_gva = gva.wrapping_add(u64::from(first_len));
+            let pa0 =
+                translate_rvv_addr(cpu, gva, AccessType::Read, first_len)?;
+            let pa1 = translate_rvv_addr(
+                cpu,
+                second_gva,
+                AccessType::Read,
+                second_len,
+            )?;
             let _guard = cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
                 .filter(|l| l.has_active_reservations())
                 .and_then(|l| l.lock_if_not_held());
-            Ok(read_phys_sized(cpu, pa, size))
+            let mut val = 0u64;
+            for b in 0..first_len {
+                let byte = read_phys_sized(cpu, pa0 + u64::from(b), 1) & 0xff;
+                val |= byte << (b * 8);
+            }
+            for b in 0..second_len {
+                let byte = read_phys_sized(cpu, pa1 + u64::from(b), 1) & 0xff;
+                val |= byte << ((first_len + b) * 8);
+            }
+            Ok(val)
         },
         |cpu, gva, val, size| {
-            let Some(pa) =
-                translate_for_helper(cpu, gva, AccessType::Write, size)
-            else {
-                let cause = cpu.mem_fault_cause;
-                let tval = cpu.mem_fault_tval;
-                cpu.mem_fault_cause = 0;
-                cpu.mem_fault_tval = 0;
-                let excp = match cause {
-                    6 => Exception::StoreMisaligned,
-                    7 => Exception::StoreAccessFault,
-                    _ => Exception::StorePageFault,
-                };
-                return Err((excp, tval));
-            };
-            if !is_phys_backed(cpu, pa, size) {
-                return Err((Exception::StoreAccessFault, gva));
+            let page_off = gva & 0xfff;
+            let cross_page = page_off + u64::from(size) > 0x1000;
+            if !cross_page {
+                let pa = translate_rvv_addr(cpu, gva, AccessType::Write, size)?;
+                write_phys_sized(cpu, pa, val, size);
+                return Ok(());
             }
-            write_phys_sized(cpu, pa, val, size);
+            let first_len = (0x1000 - page_off) as u32;
+            let second_len = size - first_len;
+            let second_gva = gva.wrapping_add(u64::from(first_len));
+            // Validate both pages before committing any byte of the store.
+            let pa0 =
+                translate_rvv_addr(cpu, gva, AccessType::Write, first_len)?;
+            let pa1 = translate_rvv_addr(
+                cpu,
+                second_gva,
+                AccessType::Write,
+                second_len,
+            )?;
+            for b in 0..first_len {
+                let byte = (val >> (b * 8)) & 0xff;
+                write_phys_sized(cpu, pa0 + u64::from(b), byte, 1);
+            }
+            for b in 0..second_len {
+                let byte = (val >> ((first_len + b) * 8)) & 0xff;
+                write_phys_sized(cpu, pa1 + u64::from(b), byte, 1);
+            }
             Ok(())
         },
     );

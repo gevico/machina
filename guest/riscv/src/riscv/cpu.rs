@@ -340,9 +340,14 @@ impl RiscvCpu {
         let profile = self.profile;
         self.csr
             .write_for_profile(addr, val, self.priv_level, &profile)?;
-        if matches!(addr, CSR_FFLAGS | CSR_FRM | CSR_FCSR) {
-            self.fflags = self.csr.fflags;
-            self.frm = self.csr.frm;
+        match addr {
+            CSR_FFLAGS => self.fflags = self.csr.fflags,
+            CSR_FRM => self.frm = self.csr.frm,
+            CSR_FCSR => {
+                self.fflags = self.csr.fflags;
+                self.frm = self.csr.frm;
+            }
+            _ => {}
         }
         let is_pmp = (CSR_PMPCFG0..=CSR_PMPCFG0 + 3).contains(&addr)
             || (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_COUNT as u16).contains(&addr);

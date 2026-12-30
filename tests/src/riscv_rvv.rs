@@ -292,7 +292,7 @@ fn test_rvv_integer_alu_mul_div_macc_carry_fixedpoint() {
     assert_eq!(cpu.vec.get_elem_i64(8, 1, 4, 16), -20);
     assert_eq!(cpu.vec.get_elem_i64(8, 2, 4, 16), -1);
     assert_eq!(cpu.vec.get_elem_u64(9, 0, 4, 16), 14); // 10 + 3 + 1
-    assert_eq!(cpu.vec.mask_bit(10, 1), true); // (-20u) + (-1u) overflows u32
+    assert!(cpu.vec.mask_bit(10, 1)); // (-20u) + (-1u) overflows u32
 }
 
 #[test]
@@ -376,13 +376,21 @@ fn test_rvv_mask_ops_permute_and_reductions() {
     assert_eq!(cpu.vec.get_elem_u64(10, 0, 2, 16), 3);
     assert_eq!(cpu.vec.get_elem_u64(10, 5, 2, 16), 0);
 
-    // Whole-register move vmv2r.v works even when vill == 1!
-    cpu.csr.vtype = 1u64 << 63;
+    // Whole-register move vmv1r.v respects vstart scaled by SEW and traps
+    // when vill == 1 (RVV §3.4.4, §16.6).
+    cpu.vec.vreg[12] = [0xaaaa_aaaa_aaaa_aaaa; 4];
+    cpu.vec.vreg[14] = [0x5555_5555_5555_5555; 4];
+    cpu.csr.vtype = 0x10; // SEW=32, LMUL=1
+    cpu.csr.vstart = 1; // preserves first 4 bytes of vd
+    let exit =
+        run_rvv_tb(&mut cpu, &[enc_opv(0x27, 1, 14, 0, 0b011, 12)], &mut mem);
+    assert_eq!(exit, 0);
+    assert_eq!(cpu.vec.get_elem_u64(12, 0, 4, 16), 0xaaaa_aaaa);
+    assert_eq!(cpu.vec.get_elem_u64(12, 1, 4, 16), 0x5555_5555);
+    cpu.csr.vtype = 1u64 << 63; // vill = 1
     let exit =
         run_rvv_tb(&mut cpu, &[enc_opv(0x27, 1, 6, 1, 0b011, 12)], &mut mem);
-    assert_eq!(exit, 0);
-    assert_eq!(cpu.vec.vreg[12], cpu.vec.vreg[6]);
-    assert_eq!(cpu.vec.vreg[13], cpu.vec.vreg[7]);
+    assert_eq!(exit, EXCP_UNDEF);
 }
 
 #[test]
@@ -654,4 +662,230 @@ fn test_rvv_memory_modes_segments_fof_and_fullsystem_vstart_restart() {
     assert_eq!(fc.cpu.csr.vstart, 0);
     assert_eq!(fc.cpu.vec.get_elem_u64(7, 2, 4, 16), 52);
     assert_eq!(fc.cpu.vec.get_elem_u64(7, 3, 4, 16), 53);
+}
+
+#[test]
+fn test_rvv_round6b_review_regressions() {
+    use machina_guest_riscv::riscv::csr::{
+        CSR_MHPMEVENT3, CSR_MIDELEG, CSR_MSTATEEN0, CSR_SIP, CSR_SIREG,
+        CSR_SISELECT, MSTATEEN_CSRIND, MSTATEEN_SE0,
+    };
+
+    let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
+    let mut mem = vec![0u8; 4096];
+
+    // 1. Exact vfrec7 bit pattern for all 128 table indices, including
+    //    index 117 (0x3ff5_0000 -> 0x3f05_0000).
+    cpu.csr.vtype = 0x10; // SEW=32, LMUL=1
+    cpu.csr.vl = 1;
+    for idx in 0..128u32 {
+        let input = 0x3f80_0000u32 | (idx << 16);
+        let expected_sig =
+            ((32768.0f64 / (128.0 + f64::from(idx) + 0.5) + 0.5) as u32) - 128;
+        let expected = 0x3f00_0000u32 | (expected_sig << 16);
+        cpu.vec.set_elem_u64(1, 0, 4, 16, u64::from(input));
+        let exit =
+            run_rvv_tb(&mut cpu, &[enc_opv(0x13, 1, 1, 5, 0b001, 2)], &mut mem);
+        assert_eq!(exit, 0);
+        assert_eq!(
+            cpu.vec.get_elem_u64(2, 0, 4, 16) as u32,
+            expected,
+            "vfrec7 mismatch at idx {idx}"
+        );
+    }
+
+    // 2. All 8 FMA variants with vs1=2.0, vs2=3.0, vd=5.0 ->
+    //    [13, -13, 7, -7, 11, -11, 1, -1].
+    let expected_fma = [13.0f32, -13.0, 7.0, -7.0, 11.0, -11.0, 1.0, -1.0];
+    for (k, &exp) in expected_fma.iter().enumerate() {
+        cpu.vec
+            .set_elem_u64(1, 0, 4, 16, u64::from(2.0f32.to_bits()));
+        cpu.vec
+            .set_elem_u64(2, 0, 4, 16, u64::from(3.0f32.to_bits()));
+        cpu.vec
+            .set_elem_u64(3, 0, 4, 16, u64::from(5.0f32.to_bits()));
+        let f6 = 0x28 + k as u32;
+        let exit =
+            run_rvv_tb(&mut cpu, &[enc_opv(f6, 1, 2, 1, 0b001, 3)], &mut mem);
+        assert_eq!(exit, 0);
+        assert_eq!(
+            f32::from_bits(cpu.vec.get_elem_u64(3, 0, 4, 16) as u32),
+            exp
+        );
+    }
+
+    // 3. Directed rounding of |x| < 0.5 in vfcvt.x.f.v:
+    //    RUP(+0.25) -> 1, NX; RDN(-0.25) -> -1, NX.
+    cpu.frm = 3; // RUP
+    cpu.fflags = 0;
+    cpu.vec
+        .set_elem_u64(1, 0, 4, 16, u64::from(0.25f32.to_bits()));
+    assert_eq!(
+        run_rvv_tb(&mut cpu, &[enc_opv(0x12, 1, 1, 1, 0b001, 2)], &mut mem),
+        0
+    );
+    assert_eq!(cpu.vec.get_elem_i64(2, 0, 4, 16), 1);
+    assert_eq!(cpu.fflags, 1); // NX
+
+    cpu.frm = 2; // RDN
+    cpu.fflags = 0;
+    cpu.vec
+        .set_elem_u64(1, 0, 4, 16, u64::from((-0.25f32).to_bits()));
+    assert_eq!(
+        run_rvv_tb(&mut cpu, &[enc_opv(0x12, 1, 1, 1, 0b001, 2)], &mut mem),
+        0
+    );
+    assert_eq!(cpu.vec.get_elem_i64(2, 0, 4, 16), -1);
+    assert_eq!(cpu.fflags, 1); // NX
+
+    // 4. Narrowing vfncvt.x.f.w(32767.5) at SEW=16 raises ONLY NV (no NX).
+    cpu.frm = 0; // RNE
+    cpu.fflags = 0;
+    cpu.csr.vtype = 0x08; // SEW=16, LMUL=1
+    cpu.csr.vl = 1;
+    cpu.vec
+        .set_elem_u64(2, 0, 4, 16, u64::from(32767.5f32.to_bits()));
+    assert_eq!(
+        run_rvv_tb(&mut cpu, &[enc_opv(0x12, 1, 2, 17, 0b001, 1)], &mut mem),
+        0
+    );
+    assert_eq!(cpu.vec.get_elem_u64(1, 0, 2, 16), 0x7fff);
+    assert_eq!(cpu.fflags, 1 << 4); // NV only!
+
+    // 5. Zvfhmin must NOT allow vfmv.f.s at SEW=16.
+    assert_eq!(
+        run_rvv_tb(&mut cpu, &[enc_opv(0x10, 1, 1, 0, 0b001, 1)], &mut mem),
+        EXCP_UNDEF
+    );
+
+    // 6. Legal narrowing indexed load overlap: e16,m1 vluxei32.v v4,(a0),v4.
+    mem[0x100..0x102].copy_from_slice(&0x1234u16.to_le_bytes());
+    mem[0x104..0x106].copy_from_slice(&0x5678u16.to_le_bytes());
+    cpu.csr.vtype = 0x08; // SEW=16, LMUL=1
+    cpu.csr.vl = 2;
+    cpu.gpr[10] = 0x100;
+    cpu.vec.set_elem_u64(4, 0, 4, 16, 0);
+    cpu.vec.set_elem_u64(4, 1, 4, 16, 4);
+    assert_eq!(
+        run_rvv_tb(
+            &mut cpu,
+            &[enc_vmem(false, 1, 0b01, 1, 4, 10, 6, 4)],
+            &mut mem
+        ),
+        0
+    );
+    assert_eq!(cpu.vec.get_elem_u64(4, 0, 2, 16), 0x1234);
+    assert_eq!(cpu.vec.get_elem_u64(4, 1, 2, 16), 0x5678);
+
+    // 7. Reserved overlap rejected: e32,m2 vzext.vf4 v4,v5 (src EMUL=1/2)
+    //    and vmseq.vv v3,v2,v4.
+    cpu.csr.vtype = 0x11; // SEW=32, LMUL=2
+    cpu.csr.vl = 2;
+    assert_eq!(
+        run_rvv_tb(&mut cpu, &[enc_opv(0x12, 1, 5, 0x04, 0b010, 4)], &mut mem),
+        EXCP_UNDEF
+    );
+    assert_eq!(
+        run_rvv_tb(&mut cpu, &[enc_opv(0x18, 1, 2, 4, 0b000, 3)], &mut mem),
+        EXCP_UNDEF
+    );
+
+    // 8. Sscofpmf SINH is bit 61, AIA sireg requires both CSRIND & AIA,
+    //    and S-mode sip cannot write SEIP/STIP.
+    let mut cpu_csr = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
+    cpu_csr
+        .try_csr_write(CSR_MHPMEVENT3, (1u64 << 61) | 2)
+        .unwrap();
+    cpu_csr
+        .csr
+        .advance_hpm_counters(3, 3, PrivLevel::Supervisor, true);
+    assert_eq!(cpu_csr.csr.mhpmcounter[0], 0);
+    cpu_csr
+        .csr
+        .advance_hpm_counters(3, 3, PrivLevel::Machine, true);
+    assert_eq!(cpu_csr.csr.mhpmcounter[0], 3);
+
+    cpu_csr
+        .try_csr_write(CSR_MSTATEEN0, MSTATEEN_SE0 | MSTATEEN_CSRIND)
+        .unwrap();
+    cpu_csr.try_csr_write(CSR_MIDELEG, 0x222).unwrap();
+    cpu_csr.set_priv(PrivLevel::Supervisor);
+    cpu_csr.try_csr_write(CSR_SISELECT, 0x30).unwrap();
+    assert!(cpu_csr.try_csr_read(CSR_SIREG).is_err());
+    cpu_csr.try_csr_write(CSR_SIP, 0x222).unwrap();
+    assert_eq!(cpu_csr.csr.mip & 0x222, 0x002); // only SSIP writable
+
+    // 9. Cross-page Sv39 vector load + store fault VS=Dirty check.
+    let ram = Arc::new(RamBlock::new(0x10000));
+    let ram_ptr = ram.as_ptr();
+    let mut root = MemoryRegion::container("root", u64::MAX);
+    root.add_subregion(
+        MemoryRegion::ram_from_block("ram", Arc::clone(&ram)),
+        GPA::new(0x0),
+    );
+    let aspace = Arc::new(AddressSpace::new(root));
+    // Build Sv39 page tables at 0x4000 (L2), 0x5000 (L1), 0x6000 (L0):
+    //   VA 0x1000 -> PA 0x8000 (R/W/A/D), VA 0x2000 -> PA 0xc000 (R/A).
+    let pte_ptr = |pa: u64| ((pa >> 12) << 10) | 0x1;
+    let pte_leaf = |pa: u64, perm: u64| ((pa >> 12) << 10) | perm;
+    aspace.write(GPA::new(0x4000), 8, pte_ptr(0x5000));
+    aspace.write(GPA::new(0x5000), 8, pte_ptr(0x6000));
+    aspace.write(GPA::new(0x6008), 8, pte_leaf(0x8000, 0xc7)); // R|W|V|A|D
+    aspace.write(GPA::new(0x6010), 8, pte_leaf(0xc000, 0x43)); // R|V|A (RO)
+    aspace.write(GPA::new(0x8ffe), 2, 0xbeef);
+    aspace.write(GPA::new(0xc000), 2, 0xdead);
+    aspace.write(GPA::new(0x9000), 2, 0x1111); // poison contiguous page
+
+    let mut fc = unsafe {
+        FullSystemCpu::new(
+            RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
+            ram_ptr,
+            0x0,
+            0x10000,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(WfiWaker::new()),
+            Arc::as_ptr(&aspace),
+            Arc::new(AtomicBool::new(true)),
+        )
+    };
+    fc.cpu.try_csr_write(0x3b0, u64::MAX).unwrap();
+    fc.cpu.try_csr_write(0x3a0, 0x1f).unwrap();
+    fc.cpu
+        .try_csr_write(0x180, (8u64 << 60) | (0x4000 >> 12))
+        .unwrap();
+    fc.cpu.set_priv(PrivLevel::Supervisor);
+    fc.cpu.csr.vtype = 0x10;
+    fc.cpu.csr.vl = 1;
+    fc.cpu.gpr[10] = 0x1ffe;
+
+    let vle32 = enc_vmem(false, 1, 0b00, 1, 0x00, 10, 6, 3);
+    assert_eq!(
+        unsafe {
+            machina_rvv_mem(
+                &mut fc.cpu as *mut RiscvCpu as *mut u8,
+                u64::from(vle32),
+            )
+        },
+        0
+    );
+    assert_eq!(fc.cpu.vec.get_elem_u64(3, 0, 4, 16), 0xdead_beef);
+
+    // Cross-page store where page 1 is RO must fault without modifying page 0
+    // and mark VS=Dirty when vstart changes.
+    fc.cpu.csr.mstatus = (fc.cpu.csr.mstatus & !MSTATUS_VS) | (2 << 9); // Clean
+    fc.cpu.csr.vl = 2;
+    fc.cpu.gpr[10] = 0x1ffa; // elem 0 at 0x1ffa (OK), elem 1 at 0x1ffe (RO p1)
+    let vse32 = enc_vmem(true, 1, 0b00, 1, 0x00, 10, 6, 3);
+    assert_eq!(
+        unsafe {
+            machina_rvv_mem(
+                &mut fc.cpu as *mut RiscvCpu as *mut u8,
+                u64::from(vse32),
+            )
+        },
+        1
+    );
+    assert_eq!(fc.cpu.csr.vstart, 1);
+    assert_eq!(fc.cpu.csr.mstatus & MSTATUS_VS, MSTATUS_VS);
+    assert_eq!(aspace.read(GPA::new(0x8ffe), 2), 0xbeef); // untouched!
 }

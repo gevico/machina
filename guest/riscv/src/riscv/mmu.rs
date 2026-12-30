@@ -458,37 +458,71 @@ impl Mmu {
         mem_read: &impl Fn(u64) -> u64,
         mem_write: &mut impl FnMut(u64, u64),
     ) -> Result<u64, Exception> {
+        self.translate_miss_cas(
+            gva,
+            access,
+            priv_level,
+            mstatus,
+            access_size,
+            pmp,
+            mem_read,
+            &mut |pa, _old, new| {
+                mem_write(pa, new);
+                true
+            },
+        )
+    }
+
+    /// Translate on TLB miss using an atomic compare-and-swap callback for
+    /// hardware A/D updates, retrying the page table walk if a concurrent
+    /// writer modifies the leaf PTE before the update commits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_miss_cas(
+        &mut self,
+        gva: u64,
+        access: AccessType,
+        priv_level: PrivLevel,
+        mstatus: u64,
+        access_size: u64,
+        pmp: Option<&Pmp>,
+        mem_read: &impl Fn(u64) -> u64,
+        mem_cas: &mut impl FnMut(u64, u64, u64) -> bool,
+    ) -> Result<u64, Exception> {
         self.stats.tlb_misses += 1;
-        self.stats.page_walks += 1;
+        let (ppn, pg_size, updated_perm) = loop {
+            self.stats.page_walks += 1;
+            let (ppn, perm, pg_size, pte_addr, pte) =
+                self.walk_page_table(gva, access, pmp, priv_level, mem_read)?;
 
-        let (ppn, perm, pg_size, pte_addr, pte) =
-            self.walk_page_table(gva, access, pmp, priv_level, mem_read)?;
+            self.check_perm(perm, access, priv_level, mstatus)?;
 
-        self.check_perm(perm, access, priv_level, mstatus)?;
-
-        // Hardware A/D bit management (Svadu) vs page fault (Svade).
-        let need_a = (pte & (PTE_A as u64)) == 0;
-        let need_d = access == AccessType::Write && (pte & (PTE_D as u64)) == 0;
-        if !self.hw_ad_update && (need_a || need_d) {
-            return Err(page_fault(access));
-        }
-        let mut new_pte = pte | (PTE_A as u64);
-        if access == AccessType::Write {
-            new_pte |= PTE_D as u64;
-        }
-        if new_pte != pte {
-            if let Some(p) = pmp {
-                p.check_access(
-                    pte_addr,
-                    PTE_SIZE,
-                    AccessType::Write,
-                    priv_level,
-                )
-                .map_err(|_| access_fault(access))?;
+            // Hardware A/D bit management (Svadu) vs page fault (Svade).
+            let need_a = (pte & (PTE_A as u64)) == 0;
+            let need_d =
+                access == AccessType::Write && (pte & (PTE_D as u64)) == 0;
+            if !self.hw_ad_update && (need_a || need_d) {
+                return Err(page_fault(access));
             }
-            mem_write(pte_addr, new_pte);
-        }
-        let updated_perm = (new_pte & 0xFF) as u8;
+            let mut new_pte = pte | (PTE_A as u64);
+            if access == AccessType::Write {
+                new_pte |= PTE_D as u64;
+            }
+            if new_pte != pte {
+                if let Some(p) = pmp {
+                    p.check_access(
+                        pte_addr,
+                        PTE_SIZE,
+                        AccessType::Write,
+                        priv_level,
+                    )
+                    .map_err(|_| access_fault(access))?;
+                }
+                if !mem_cas(pte_addr, pte, new_pte) {
+                    continue;
+                }
+            }
+            break (ppn, pg_size, (new_pte & 0xFF) as u8);
+        };
 
         let offset = gva & (pg_size - 1);
         let pa = (ppn << 12) | offset;

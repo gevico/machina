@@ -5,8 +5,7 @@ use super::super::cpu::RiscvCpu;
 use super::decode::VecOpInsn;
 use super::{
     active_vtype, check_fs_enabled, check_mask_vd_overlap, check_reg_align,
-    check_widen_overlap, mark_fs_dirty, mark_vs_dirty, regs_overlap, sext_elem,
-    zext_elem, VtypeCfg,
+    mark_fs_dirty, mark_vs_dirty, regs_overlap, sext_elem, zext_elem, VtypeCfg,
 };
 
 #[inline]
@@ -17,17 +16,19 @@ fn uimm5(rs1: usize) -> usize {
 /// Execute mask, integer reduction, permute, scalar-move, or whole-reg move.
 pub fn exec_mask_perm(cpu: &mut RiscvCpu, op: VecOpInsn) -> Result<(), ()> {
     // Whole-register move: vmv{1,2,4,8}r.v (OPIVI funct6=0x27, vm=1)
-    // Ignores vtype/vill and vl (RVV 1.0 §16.6).
+    // Uses EEW = SEW for vstart scaling and traps when vill = 1 (RVV §16.6).
     if op.funct3 == 0b011 && op.funct6 == 0x27 && op.vm {
+        let vt = active_vtype(cpu)?;
         let nreg = op.rs1 + 1;
         if !matches!(nreg, 1 | 2 | 4 | 8) {
             return Err(());
         }
         check_reg_align(op.vd, nreg)?;
         check_reg_align(op.vs2, nreg)?;
-        let vlenb = cpu.profile.cfg.effective_vlen() / 8;
+        let vlenb = vt.vlenb;
         let total_bytes = nreg * vlenb;
-        let vstart_bytes = cpu.csr.vstart as usize;
+        let vstart_bytes =
+            (cpu.csr.vstart as usize).saturating_mul(vt.sew_bytes);
         if op.vd != op.vs2 && vstart_bytes < total_bytes {
             let mut out = cpu.vec.clone();
             for b in vstart_bytes..total_bytes {
@@ -189,7 +190,6 @@ fn check_vec_fp_sew(cpu: &RiscvCpu, sew_bits: usize) -> Result<(), ()> {
     check_fs_enabled(cpu)?;
     let cfg = &cpu.profile.cfg;
     match sew_bits {
-        16 if cfg.ext_zvfhmin => Ok(()),
         32 if cfg.has_vec_fp32() => Ok(()),
         64 if cfg.has_vec_fp64() => Ok(()),
         _ => Err(()),
@@ -646,7 +646,6 @@ fn exec_vcompress(
     {
         return Err(());
     }
-    let _ = check_widen_overlap;
     let vl = cpu.csr.vl as usize;
     let sb = vt.sew_bytes;
     let mut out = cpu.vec.clone();

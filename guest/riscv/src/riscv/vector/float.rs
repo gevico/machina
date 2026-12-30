@@ -1,4 +1,4 @@
-//! RVV 1.0 & Zvfhmin floating-point vector operations using `machina-softfloat`.
+//! RVV 1.0 and Zvfhmin floating-point vector ops using `machina-softfloat`.
 
 use core::cmp::Ordering;
 
@@ -38,7 +38,7 @@ const REC7_TABLE: [u8; 128] = [
     54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 40, 39, 38, 37,
     36, 35, 35, 34, 33, 32, 31, 31, 30, 29, 28, 28, 27, 26, 25, 25, 24, 23, 23,
     22, 21, 21, 20, 19, 19, 18, 17, 17, 16, 15, 15, 14, 14, 13, 12, 12, 11, 11,
-    10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 0,
+    10, 9, 9, 8, 8, 7, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,
 ];
 
 fn make_fp_env(
@@ -304,8 +304,10 @@ fn exec_fp_compare(
     check_fp_width_supported(cpu, vt.sew_bits)?;
     let regs = vt.lmul_regs();
     check_reg_align(op.vs2, regs)?;
+    check_narrow_overlap(op.vd, 1, op.vs2, regs)?;
     if op.funct3 == 0b001 {
         check_reg_align(op.rs1, regs)?;
+        check_narrow_overlap(op.vd, 1, op.rs1, regs)?;
     }
 
     let mut fe = make_fp_env(cpu, Some(RoundMode::NearEven))?;
@@ -734,12 +736,18 @@ fn exec_fp_convert(
                 (8, 10 | 11) => return Err(()), // f16 arithmetic not enabled
                 _ => return Err(()),
             }
-            let (wide_num, wide_den) = vt.emul_for_eew(wide_bits).ok_or(())?;
+            let (wide_num, _wide_den) = vt.emul_for_eew(wide_bits).ok_or(())?;
             let wide_regs = wide_num;
             check_reg_align(op.vd, wide_regs)?;
             check_reg_align(op.vs2, regs)?;
             check_mask_vd_overlap(op.vm, op.vd, wide_regs)?;
-            check_widen_overlap(op.vd, wide_regs, op.vs2, regs, wide_den == 1)?;
+            check_widen_overlap(
+                op.vd,
+                wide_regs,
+                op.vs2,
+                regs,
+                vt.lmul_den == 1,
+            )?;
 
             let sb = vt.sew_bytes;
             let wsb = wide_bits / 8;
@@ -854,29 +862,44 @@ fn exec_fp_convert(
                     let v = cpu.vec.get_elem_u64(op.vs2, i, wsb, vt.vlenb);
                     let res = match (vt.sew_bits, op.rs1) {
                         (16, 16 | 22) => {
+                            let mut elem_fe = FloatEnv::new(fe.round_mode());
+                            elem_fe.set_default_nan(true);
                             let u = convert::to_u32(
                                 Float32::from_bits(v as u32),
-                                &mut fe,
+                                &mut elem_fe,
                             );
-                            if u > u32::from(u16::MAX) {
+                            if elem_fe.flags().contains(ExcFlags::INVALID)
+                                || u > u32::from(u16::MAX)
+                            {
                                 fe.raise(ExcFlags::INVALID);
                                 u64::from(u16::MAX)
                             } else {
+                                fe.raise(elem_fe.flags());
                                 u64::from(u as u16)
                             }
                         }
                         (16, 17 | 23) => {
+                            let mut elem_fe = FloatEnv::new(fe.round_mode());
+                            elem_fe.set_default_nan(true);
                             let s = convert::to_i32(
                                 Float32::from_bits(v as u32),
-                                &mut fe,
+                                &mut elem_fe,
                             );
-                            if s < i32::from(i16::MIN) {
+                            if elem_fe.flags().contains(ExcFlags::INVALID) {
+                                fe.raise(ExcFlags::INVALID);
+                                if s < 0 {
+                                    i16::MIN as u16 as u64
+                                } else {
+                                    i16::MAX as u16 as u64
+                                }
+                            } else if s < i32::from(i16::MIN) {
                                 fe.raise(ExcFlags::INVALID);
                                 i16::MIN as u16 as u64
                             } else if s > i32::from(i16::MAX) {
                                 fe.raise(ExcFlags::INVALID);
                                 i16::MAX as u16 as u64
                             } else {
+                                fe.raise(elem_fe.flags());
                                 s as i16 as u16 as u64
                             }
                         }
@@ -945,9 +968,9 @@ fn exec_fp_widening(
     check_fp_width_supported(cpu, 64)?;
 
     let narrow_regs = vt.lmul_regs();
-    let (wide_num, wide_den) = vt.emul_for_eew(64).ok_or(())?;
+    let (wide_num, _wide_den) = vt.emul_for_eew(64).ok_or(())?;
     let wide_regs = wide_num;
-    let emul_ge_one = wide_den == 1;
+    let emul_ge_one = vt.lmul_den == 1;
     let is_w_src2 = matches!(op.funct6, 0x34 | 0x36);
 
     check_reg_align(op.vd, wide_regs)?;
