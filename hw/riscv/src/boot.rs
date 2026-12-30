@@ -87,22 +87,24 @@ pub fn find_firmware(name: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
 
     if let Ok(d) = std::env::var("MACHINA_DATADIR") {
+        dirs.push(PathBuf::from(&d).join("firmware"));
         dirs.push(PathBuf::from(d));
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin) = exe.parent() {
+        let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(bin) = canon.parent() {
             let base = bin.join("..");
-            dirs.push(base.join("pc-bios"));
-            dirs.push(base.join("share/machina"));
             dirs.push(base.join("share/machina/firmware"));
+            dirs.push(base.join("share/machina"));
         }
     }
 
-    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../pc-bios"));
-    dirs.push(PathBuf::from("/usr/share/machina"));
+    dirs.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../catalog/firmware"),
+    );
     dirs.push(PathBuf::from("/usr/share/machina/firmware"));
-    dirs.push(PathBuf::from("/usr/local/share/machina"));
     dirs.push(PathBuf::from("/usr/local/share/machina/firmware"));
 
     for dir in &dirs {

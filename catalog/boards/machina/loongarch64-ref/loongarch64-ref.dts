@@ -2,7 +2,7 @@
 
 /dts-v1/;
 
-#include <loongarch/machina/ref-la64.dtsi>
+#include <machina/ref-la64/ref-la64.dtsi>
 
 / {
 	compatible = "machina,loongarch64-ref";

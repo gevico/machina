@@ -982,7 +982,7 @@ qdev bridge 外，不再提供额外兼容层或迁移层。
 - `MTypeRegistry` 拒绝重复类型，并可强制父类型先于子类型注册
 - 设备 factory 返回 `Box<dyn MDevice>`，测试和后续 machine
   assembly 可以通过元数据创建设备
-- Machina 不引入 QEMU C QOM 的布局机制：没有 `ParentField`、
+- Machina 不引入 C 风格对象布局机制：没有 `ParentField`、
   `ParentInit`、`Opaque`、`ObjectType`、C ABI layout inheritance、
   unsafe upcast/downcast，也不把 BQL 当作同步前提
 
@@ -998,9 +998,8 @@ qdev bridge 外，不再提供额外兼容层或迁移层。
 
 #### 2.7 易用性宏和 derive
 
-当前宏层的目标和 Rust-in-QEMU 里大量使用 attribute 封装 QOM
-的方向一致：设备作者不应该重复编写 trait forwarding 和标准
-accessor 胶水代码。
+当前宏层用于消除样板代码，使设备作者不需要重复编写 trait forwarding 和标准
+accessor 胶水代码：
 
 - `machina_impl_mobject!` 为直接持有 `MObjectState` 的类型实现
   `MObject`
@@ -1029,9 +1028,8 @@ schema builder。设备源码使用 derive/attribute 入口，底层 helper macr
 
 #### 2.8 寄存器状态
 
-客户可见的 register bank 默认使用内部可变性。这与 Rust-in-QEMU 的
-QOM 规则一致：设备对象通常通过共享引用访问，可变寄存器状态需要通过
-cell-like wrapper 进入。
+客户可见的 register bank 默认使用内部可变性：设备对象通过共享引用
+（`Arc<T>`）访问，可变寄存器状态通过 cell-like wrapper 进入。
 
 - `DeviceRegs<T>` 是 `FooRegs` 这类 register bank 的默认容器
 - 单独的 `Copy` 标量寄存器仍可使用 `DeviceCell<T>` 表达独立的内部可变性

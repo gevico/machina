@@ -14,7 +14,7 @@ use machina_platform::HwRoot;
 use machina_platform::PlatformError;
 use machina_platform::ResolvedTarget;
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const SNAPSHOT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/fixtures/boards/riscv64-ref_default.dts"
@@ -91,7 +91,7 @@ fn uart_status(tree: &DeviceTree) -> Option<String> {
 /// A catalog whose `snippets/` is private to the test and whose boards,
 /// SoCs and dts directories are the real ones.
 fn temp_catalog(dir: &Path) -> HwRoot {
-    for sub in ["boards", "soc", "dts"] {
+    for sub in ["boards", "socs", "include"] {
         symlink(Path::new(PLATFORM).join(sub), dir.join(sub))
             .expect("link catalog directory");
     }

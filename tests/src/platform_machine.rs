@@ -19,7 +19,7 @@ use machina_platform::{
     HwRoot, Machine, MachineOptions, PlatformError, SerialSpec,
 };
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const MEMMAP: &str = include_str!("../fixtures/boards/riscv64-ref_memmap.txt");
 const IRQ: &str = include_str!("../fixtures/boards/riscv64-ref_irq.txt");
 

@@ -11,7 +11,7 @@ use machina_platform::CliFixups;
 use machina_platform::HwRoot;
 use machina_platform::PlatformError;
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const OVERLAP_MEMORY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/fixtures/platform/validate/overlap-memory.dts"

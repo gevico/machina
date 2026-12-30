@@ -42,7 +42,7 @@ use machina_platform::{
 
 const HWI1: u64 = 1 << 3;
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 
 const EIOINTC: &str = "/eiointc@2000000";
 const PCH_PIC: &str = "/platic@10000000";
@@ -258,8 +258,8 @@ fn cpu_list_naming_a_node_without_a_cpu_is_rejected() {
 fn board_tree() -> DeviceTree {
     let root = std::path::Path::new(PLATFORM);
     let board = root.join("boards/machina/loongarch64-ref/loongarch64-ref.dts");
-    let dts_dir = root.join("dts");
-    let include = root.join("dts/include");
+    let dts_dir = root.join("socs");
+    let include = root.join("include");
     let input = DtsInput {
         file: &board,
         fragments: &[],

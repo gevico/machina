@@ -15,7 +15,7 @@
 RUSTSBI_DIR = rustsbi/prototyper
 TARGET = riscv64gc-unknown-none-elf
 PROFILE = release
-OUT_DIR = ../pc-bios
+OUT_DIR = ../catalog/firmware
 
 # Prototyper ELF is placed under the workspace target dir
 PROTOTYPER_ELF = $(RUSTSBI_DIR)/../target/$(TARGET)/$(PROFILE)/rustsbi-prototyper

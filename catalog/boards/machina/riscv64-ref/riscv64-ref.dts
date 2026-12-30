@@ -2,7 +2,7 @@
 
 /dts-v1/;
 
-#include <riscv/machina/ref-rv64.dtsi>
+#include <machina/ref-rv64/ref-rv64.dtsi>
 
 / {
 	model = "Machina RISC-V Reference Platform";

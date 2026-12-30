@@ -2,7 +2,7 @@
 
 use machina_platform::{HwRoot, PlatformError};
 
-const REAL_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const REAL_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const MALFORMED_ROOT: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/platform/malformed");
 const VARIANT_ROOT: &str =

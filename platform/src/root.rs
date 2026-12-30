@@ -11,11 +11,43 @@ use crate::embedded::materialise_embedded;
 use crate::error::PlatformError;
 use crate::model::{Board, BoardFile, SnippetFile, SocFile, SocRef};
 
+/// Where a catalog root originates in the lookup chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootOrigin {
+    /// Project directory named directly via `-M <dir>`.
+    Project,
+    /// Directory passed explicitly via `--board-root`.
+    Cli,
+    /// Directory listed in `MACHINA_BOARD_ROOT`.
+    Env,
+    /// Per-user catalog directory (`dirs::data_dir()/machina`).
+    User,
+    /// Installed system catalog (`$MACHINA_DATADIR` or `exe/../share/machina`).
+    System,
+    /// Built-in catalog embedded inside the binary.
+    Embedded,
+}
+
+impl RootOrigin {
+    /// Short lowercase label printed by `--list-boards` and `--list-roots`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Cli => "cli",
+            Self::Env => "env",
+            Self::User => "user",
+            Self::System => "system",
+            Self::Embedded => "builtin",
+        }
+    }
+}
+
 /// Where a catalog's files come from.
 #[derive(Debug, Clone)]
 enum Source {
     /// A directory on disk.
-    Dir(PathBuf),
+    Dir { path: PathBuf, origin: RootOrigin },
     /// The tree embedded in the binary, written to the cache directory
     /// the first time a path is needed.
     Embedded(Arc<OnceLock<PathBuf>>),
@@ -24,6 +56,9 @@ enum Source {
 /// Environment variable holding extra catalog roots, separated like the
 /// entries of `PATH`.
 pub const BOARD_ROOT_ENV: &str = "MACHINA_BOARD_ROOT";
+
+/// Environment variable overriding the installed system data directory.
+pub const DATADIR_ENV: &str = "MACHINA_DATADIR";
 
 /// A catalog search list. Each root holds `boards/`, `soc/`, `snippets/`
 /// and `dts/`, and is either a directory or the tree embedded in the
@@ -75,7 +110,7 @@ impl HwRoot {
     /// Open a catalog rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PlatformError> {
         Ok(Self {
-            sources: vec![dir_source(root.into())?],
+            sources: vec![dir_source(root.into(), RootOrigin::Cli)?],
         })
     }
 
@@ -86,6 +121,53 @@ impl HwRoot {
         Self {
             sources: vec![Source::Embedded(Arc::new(OnceLock::new()))],
         }
+    }
+
+    /// Builds the standard catalog search chain in strict precedence order:
+    /// 1. `cli_roots` (`--board-root`, in argument order)
+    /// 2. `MACHINA_BOARD_ROOT` (unless `isolated`)
+    /// 3. User catalog `dirs::data_dir()/machina` if present (unless `isolated`)
+    /// 4. System catalog (`$MACHINA_DATADIR` or `exe/../share/machina`) if
+    ///    present and its `VERSION` matches this binary (unless `isolated`)
+    /// 5. Embedded `machina-catalog` fallback (when system catalog is absent
+    ///    or mismatched, or when `isolated` is true)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an explicit CLI or `MACHINA_BOARD_ROOT` entry is
+    /// not a directory.
+    pub fn from_standard_search(
+        cli_roots: &[PathBuf],
+        isolated: bool,
+    ) -> Result<Self, PlatformError> {
+        let mut root = Self {
+            sources: Vec::new(),
+        };
+        for dir in cli_roots {
+            root.add_root_with_origin(dir, RootOrigin::Cli)?;
+        }
+        if !isolated {
+            if let Some(list) = env::var_os(BOARD_ROOT_ENV) {
+                for dir in env::split_paths(&list) {
+                    if !dir.as_os_str().is_empty() {
+                        root.add_root_with_origin(dir, RootOrigin::Env)?;
+                    }
+                }
+            }
+            if let Some(user_dir) = dirs::data_dir().map(|d| d.join("machina"))
+            {
+                if user_dir.is_dir() {
+                    root.add_root_with_origin(user_dir, RootOrigin::User)?;
+                }
+            }
+            if let Some(sys_dir) = matching_system_datadir() {
+                root.add_root_with_origin(sys_dir, RootOrigin::System)?;
+                return Ok(root);
+            }
+        }
+        root.sources
+            .push(Source::Embedded(Arc::new(OnceLock::new())));
+        Ok(root)
     }
 
     /// Append the directory `root` to the search list.
@@ -102,15 +184,30 @@ impl HwRoot {
         &mut self,
         root: impl Into<PathBuf>,
     ) -> Result<(), PlatformError> {
-        let src = dir_source(root.into())?;
+        self.add_root_with_origin(root, RootOrigin::Cli)
+    }
+
+    /// Append the directory `root` with an explicit [`RootOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `root` is not a directory.
+    pub fn add_root_with_origin(
+        &mut self,
+        root: impl Into<PathBuf>,
+        origin: RootOrigin,
+    ) -> Result<(), PlatformError> {
+        let src = dir_source(root.into(), origin)?;
         let new_canon = match &src {
-            Source::Dir(p) => fs::canonicalize(p).unwrap_or_else(|_| p.clone()),
+            Source::Dir { path, .. } => {
+                fs::canonicalize(path).unwrap_or_else(|_| path.clone())
+            }
             Source::Embedded(_) => unreachable!(),
         };
         let already_present =
             self.sources.iter().any(|existing| match existing {
-                Source::Dir(p) => {
-                    fs::canonicalize(p).unwrap_or_else(|_| p.clone())
+                Source::Dir { path, .. } => {
+                    fs::canonicalize(path).unwrap_or_else(|_| path.clone())
                         == new_canon
                 }
                 Source::Embedded(cell) => cell.get().is_some_and(|p| {
@@ -174,6 +271,127 @@ impl HwRoot {
     /// Returns an error when the embedded tree cannot be written.
     pub fn dirs(&self) -> Result<Vec<&Path>, PlatformError> {
         self.sources.iter().map(source_dir).collect()
+    }
+
+    /// Returns every root together with its [`RootOrigin`] in search order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedded tree cannot be written.
+    pub fn list_roots(
+        &self,
+    ) -> Result<Vec<(RootOrigin, PathBuf)>, PlatformError> {
+        let mut out = Vec::with_capacity(self.sources.len());
+        for src in &self.sources {
+            let origin = match src {
+                Source::Dir { origin, .. } => *origin,
+                Source::Embedded(_) => RootOrigin::Embedded,
+            };
+            out.push((origin, source_dir(src)?.to_path_buf()));
+        }
+        Ok(out)
+    }
+
+    /// Searches every root's `firmware/<name>` in precedence order and returns
+    /// the first matching file path.
+    #[must_use]
+    pub fn find_firmware(&self, name: &str) -> Option<PathBuf> {
+        let dirs = self.dirs().ok()?;
+        for dir in dirs {
+            let candidate = dir.join("firmware").join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Lists boards across all roots using precedence-based override: a board
+    /// defined in a higher-priority root shadows the same name in lower roots
+    /// (returned with `overridden = true`). Duplicate names within the same
+    /// root still fail with [`PlatformError::DuplicateName`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any root contains malformed YAML or intra-root
+    /// duplicate board names.
+    pub fn list_boards_resolved(
+        &self,
+    ) -> Result<Vec<(BoardEntry, RootOrigin, bool)>, PlatformError> {
+        let mut seen: HashMap<String, PathBuf> = HashMap::new();
+        let mut out = Vec::new();
+        for (origin, root) in self.list_roots()? {
+            let mut seen_in_root: HashMap<String, PathBuf> = HashMap::new();
+            for entry in boards_in(&root)? {
+                let name = entry.file.board.name.clone();
+                if let Some(first) = seen_in_root.get(&name) {
+                    return Err(PlatformError::DuplicateName {
+                        kind: "board",
+                        name,
+                        first: first.clone(),
+                        second: entry.dir,
+                    });
+                }
+                seen_in_root.insert(name.clone(), entry.dir.clone());
+                let overridden = seen.contains_key(&name);
+                seen.entry(name).or_insert_with(|| entry.dir.clone());
+                out.push((entry, origin, overridden));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Exports `target` together with its referenced SoC definitions and
+    /// `include/` bindings into a self-contained project directory at `dest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns target resolution or filesystem I/O errors.
+    pub fn export_board(
+        &self,
+        target: &str,
+        dest: &Path,
+    ) -> Result<(), PlatformError> {
+        let resolved = self.resolve_target(target)?;
+        fs::create_dir_all(dest).map_err(|source| PlatformError::Io {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+        copy_dir_recursive(&resolved.board.dir, dest)?;
+
+        // Copy matching SoC directories and dt-bindings include headers so the
+        // exported project compiles standalone with `-M <dest>`.
+        let socs_dest = dest.join("socs");
+        for soc in self.list_socs()? {
+            let matches_soc = soc
+                .file
+                .family
+                .iter()
+                .flat_map(|f| &f.series)
+                .flat_map(|s| &s.socs)
+                .any(|s| s.name == resolved.soc);
+            if matches_soc {
+                let vendor = soc
+                    .dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .unwrap_or_else(|| OsStr::new("local"));
+                let name = soc
+                    .dir
+                    .file_name()
+                    .unwrap_or_else(|| OsStr::new(&resolved.soc));
+                let target_dir = socs_dest.join(vendor).join(name);
+                copy_dir_recursive(&soc.dir, &target_dir)?;
+            }
+        }
+        let inc_dest = dest.join("include");
+        for dir in self.dirs()? {
+            let inc_src = dir.join("include");
+            if inc_src.is_dir() {
+                copy_dir_recursive(&inc_src, &inc_dest)?;
+            }
+        }
+        Ok(())
     }
 
     /// List every `boards/<vendor>/<board>/board.yml` of every root,
@@ -355,7 +573,10 @@ impl HwRoot {
 }
 
 /// A directory source for `root`, which must be an existing directory.
-fn dir_source(root: PathBuf) -> Result<Source, PlatformError> {
+fn dir_source(
+    root: PathBuf,
+    origin: RootOrigin,
+) -> Result<Source, PlatformError> {
     let meta = fs::metadata(&root).map_err(|source| PlatformError::Io {
         path: root.clone(),
         source,
@@ -369,14 +590,59 @@ fn dir_source(root: PathBuf) -> Result<Source, PlatformError> {
             ),
         });
     }
-    Ok(Source::Dir(root))
+    Ok(Source::Dir { path: root, origin })
+}
+
+/// Locates an installed system catalog (`$MACHINA_DATADIR` or
+/// `canonicalize(current_exe())/../share/machina`) and returns it only when
+/// its `VERSION` file matches this binary's embedded catalog version stamp.
+fn matching_system_datadir() -> Option<PathBuf> {
+    let candidate = if let Some(dir) = env::var_os(DATADIR_ENV) {
+        PathBuf::from(dir)
+    } else {
+        let exe = env::current_exe().ok()?;
+        let canon = fs::canonicalize(&exe).unwrap_or(exe);
+        canon.parent()?.parent()?.join("share").join("machina")
+    };
+    let version_file = candidate.join("VERSION");
+    let text = fs::read_to_string(&version_file).ok()?;
+    if text.trim() == crate::embedded::catalog_version_stamp() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PlatformError> {
+    fs::create_dir_all(dst).map_err(|source| PlatformError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    for entry in fs::read_dir(src).map_err(|source| PlatformError::Io {
+        path: src.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PlatformError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)
+                .map_err(|source| PlatformError::Io { path: to, source })?;
+        }
+    }
+    Ok(())
 }
 
 /// Directory of `source`, writing the embedded tree to the cache
 /// directory on first use.
 fn source_dir(source: &Source) -> Result<&Path, PlatformError> {
     match source {
-        Source::Dir(dir) => Ok(dir),
+        Source::Dir { path, .. } => Ok(path),
         Source::Embedded(cell) => {
             if let Some(dir) = cell.get() {
                 return Ok(dir);
@@ -389,7 +655,10 @@ fn source_dir(source: &Source) -> Result<&Path, PlatformError> {
 
 /// Reserved catalog subdirectory names skipped when auto-discovering
 /// standalone DTS project folders under a `--board-root` directory.
-const CATALOG_DIRS: &[&str] = &["boards", "soc", "dts", "snippets"];
+const CATALOG_DIRS: &[&str] = &[
+    "boards", "socs", "soc", "include", "dts", "snippets", "firmware",
+    "overlays",
+];
 
 fn synthetic_dts_board(name: String, dir: PathBuf) -> BoardEntry {
     let soc = SocRef {
@@ -517,10 +786,15 @@ fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
 }
 
 fn socs_in(root: &Path) -> Result<Vec<SocEntry>, PlatformError> {
-    load_all(root, "soc", "soc.yml", 2, |dir, file| SocEntry {
+    let mut out = load_all(root, "socs", "soc.yml", 2, |dir, file| SocEntry {
         dir,
         file,
-    })
+    })?;
+    out.extend(load_all(root, "soc", "soc.yml", 2, |dir, file| SocEntry {
+        dir,
+        file,
+    })?);
+    Ok(out)
 }
 
 fn snippets_in(root: &Path) -> Result<Vec<SnippetEntry>, PlatformError> {

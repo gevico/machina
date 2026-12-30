@@ -2,7 +2,7 @@
 
 /dts-v1/;
 
-#include <riscv/canaan/k230.dtsi>
+#include <canaan/k230/k230.dtsi>
 
 / {
 	model = "Canaan Kendryte K230";

@@ -67,26 +67,35 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Publish order follows the dependency DAG (leaf -> root).
-CRATES=(
-    machina-core
-    machina-decode
-    machina-disas
-    machina-util
-    machina-difftest
-    machina-memory
-    machina-hw-core
-    machina-monitor
-    machina-accel
-    machina-hw-char
-    machina-hw-intc
-    machina-hw-virtio
-    machina-softfloat
-    machina-guest-riscv
-    machina-system
-    machina-hw-riscv
-    machina-emu
-)
+# Auto-discover publishable workspace crates in topological dependency order
+# via `cargo metadata` so newly added crates are never missed.
+mapfile -t CRATES < <(python3 -c '
+import json, subprocess, sys
+meta = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+    text=True,
+))
+pkgs = {
+    p["name"]: p for p in meta["packages"]
+    if p.get("publish") != []
+}
+order, state = [], {}
+def visit(name):
+    s = state.get(name, 0)
+    if s == 2:
+        return
+    if s == 1:
+        sys.exit(f"dependency cycle involving {name}")
+    state[name] = 1
+    for dep in pkgs[name]["dependencies"]:
+        if dep.get("kind") is None and dep["name"] in pkgs:
+            visit(dep["name"])
+    state[name] = 2
+    order.append(name)
+for name in sorted(pkgs):
+    visit(name)
+print("\n".join(order))
+')
 
 echo "Publishing ${#CRATES[@]} crates (sleep=${SLEEP_SECS}s between each)..."
 echo

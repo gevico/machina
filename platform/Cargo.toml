@@ -9,6 +9,7 @@ description = "Board and SoC catalog for Machina"
 
 [dependencies]
 machina-accel = { workspace = true }
+machina-catalog = { workspace = true }
 machina-core = { workspace = true }
 machina-dt = { workspace = true }
 machina-guest-loongarch = { workspace = true }
@@ -35,10 +36,8 @@ machina-memory = { workspace = true }
 machina-system = { workspace = true }
 dirs = { workspace = true }
 flate2 = { workspace = true }
-include_dir = { workspace = true }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }
-sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

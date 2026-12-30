@@ -13,7 +13,7 @@ use machina_platform::BoardFile;
 use machina_platform::CliFixups;
 use machina_platform::HwRoot;
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 
 /// The `-smp` values the riscv64-ref snapshots cover.
 const RV_SMP_CASES: [u32; 2] = [1, 2];
@@ -77,8 +77,8 @@ fn rv_board_file() -> BoardFile {
 /// Returns the board source as compiled, before any fixup.
 fn board_source_tree() -> DeviceTree {
     let board = platform_path("boards/machina/riscv64-ref/riscv64-ref.dts");
-    let dts_dir = platform_path("dts");
-    let include = platform_path("dts/include");
+    let dts_dir = platform_path("socs");
+    let include = platform_path("include");
     compile_tree(&board, &[dts_dir.as_path(), include.as_path()])
 }
 
@@ -536,8 +536,8 @@ fn la_board_file() -> BoardFile {
 fn la_source_tree() -> DeviceTree {
     let board =
         platform_path("boards/machina/loongarch64-ref/loongarch64-ref.dts");
-    let dts_dir = platform_path("dts");
-    let include = platform_path("dts/include");
+    let dts_dir = platform_path("socs");
+    let include = platform_path("include");
     compile_tree(&board, &[dts_dir.as_path(), include.as_path()])
 }
 
@@ -869,8 +869,8 @@ const K230_MEMORY_COMPATIBLES: [&str; 2] = ["mmio-sram", "machina,rom"];
 
 fn k230_board_tree() -> DeviceTree {
     let board = platform_path("boards/canaan/k230/k230.dts");
-    let dts_dir = platform_path("dts");
-    let include = platform_path("dts/include");
+    let dts_dir = platform_path("socs");
+    let include = platform_path("include");
     compile_tree(&board, &[dts_dir.as_path(), include.as_path()])
 }
 

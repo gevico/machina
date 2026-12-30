@@ -33,8 +33,17 @@ fn usage() {
          .dts/.dtb file, project dir, or '?' to list"
     );
     eprintln!("  --board-root dir  Add external board / DTS project root");
-    eprintln!("  -dt-overlay file  Apply .dts/.dtsi/.overlay/.dtbo overlay");
-    eprintln!("  -snippet name     Apply catalog snippet");
+    eprintln!("  --isolated        Ignore env, user, and system board roots");
+    eprintln!(
+        "  --overlay file    Apply .dts/.dtsi/.overlay/.dtbo overlay \
+         (-dt-overlay)"
+    );
+    eprintln!("  --snippet name    Apply catalog snippet (-snippet)");
+    eprintln!("  --list-boards     List available boards and root precedence");
+    eprintln!("  --list-roots      List active board catalog roots");
+    eprintln!(
+        "  --export-board name dir  Export board into a standalone project dir"
+    );
     eprintln!(
         "  -serial spec      Serial backend (stdio|null|file:..|pipe:..)"
     );
@@ -113,10 +122,15 @@ struct CliArgs {
     initrd: Option<PathBuf>,
     platform_loaders: Vec<PlatformLoaderSpec>,
     board_roots: Vec<PathBuf>,
+    isolated: bool,
     overlays: Vec<PathBuf>,
     snippets: Vec<String>,
     serials: Vec<String>,
     dump_dts: bool,
+    list_boards: bool,
+    list_roots: bool,
+    catalog_version: bool,
+    export_board: Option<(String, PathBuf)>,
     list_compatibles: bool,
     #[cfg(target_os = "linux")]
     netdev_raw: Option<String>,
@@ -148,10 +162,15 @@ impl Default for CliArgs {
             initrd: None,
             platform_loaders: Vec::new(),
             board_roots: Vec::new(),
+            isolated: false,
             overlays: Vec::new(),
             snippets: Vec::new(),
             serials: Vec::new(),
             dump_dts: false,
+            list_boards: false,
+            list_roots: false,
+            catalog_version: false,
+            export_board: None,
             list_compatibles: false,
             #[cfg(target_os = "linux")]
             netdev_raw: None,
@@ -204,15 +223,39 @@ fn parse_args() -> Result<CliArgs, String> {
                 let s = args.get(i).ok_or("--board-root requires argument")?;
                 cli.board_roots.push(PathBuf::from(s));
             }
-            "-dt-overlay" => {
+            "--isolated" => {
+                cli.isolated = true;
+            }
+            "-dt-overlay" | "--overlay" => {
                 i += 1;
-                let s = args.get(i).ok_or("-dt-overlay requires argument")?;
+                let s = args.get(i).ok_or("--overlay requires argument")?;
                 cli.overlays.push(PathBuf::from(s));
             }
-            "-snippet" => {
+            "-snippet" | "--snippet" => {
                 i += 1;
-                let s = args.get(i).ok_or("-snippet requires argument")?;
+                let s = args.get(i).ok_or("--snippet requires argument")?;
                 cli.snippets.push(s.clone());
+            }
+            "--list-boards" => {
+                cli.list_boards = true;
+            }
+            "--list-roots" => {
+                cli.list_roots = true;
+            }
+            "--catalog-version" => {
+                cli.catalog_version = true;
+            }
+            "--export-board" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or("--export-board requires <name> <dir>")?
+                    .clone();
+                i += 1;
+                let dir = args
+                    .get(i)
+                    .ok_or("--export-board requires <name> <dir>")?;
+                cli.export_board = Some((name, PathBuf::from(dir)));
             }
             "-serial" => {
                 i += 1;
@@ -566,13 +609,12 @@ extern "C" fn crash_handler(
     std::process::exit(139);
 }
 
-fn open_hw_root(extra_roots: &[PathBuf]) -> Result<HwRoot, String> {
-    let mut root = HwRoot::embedded();
-    root.add_roots_from_env().map_err(|e| e.to_string())?;
-    for dir in extra_roots {
-        root.add_root(dir).map_err(|e| e.to_string())?;
-    }
-    Ok(root)
+fn open_hw_root(
+    extra_roots: &[PathBuf],
+    isolated: bool,
+) -> Result<HwRoot, String> {
+    HwRoot::from_standard_search(extra_roots, isolated)
+        .map_err(|e| e.to_string())
 }
 
 enum PlatformTarget {
@@ -787,7 +829,7 @@ fn run_platform_cli(
         return 1;
     }
 
-    let root = match open_hw_root(&cli.board_roots) {
+    let root = match open_hw_root(&cli.board_roots, cli.isolated) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("machina: {e}");
@@ -852,7 +894,8 @@ fn run_platform_cli(
     if cli.dump_dts {
         let rendered = match &target {
             PlatformTarget::Dts { path, .. } => {
-                let inc_root = open_hw_root(&cli.board_roots).ok();
+                let inc_root =
+                    open_hw_root(&cli.board_roots, cli.isolated).ok();
                 dump_dts_from_dts(path, inc_root.as_ref(), &options)
             }
             PlatformTarget::Dtb(path) => dump_dts_from_dtb(path, &options),
@@ -940,7 +983,7 @@ fn run_platform_cli(
         backends.netdevs.push(nd);
     }
 
-    let inc_root = open_hw_root(&cli.board_roots).ok();
+    let inc_root = open_hw_root(&cli.board_roots, cli.isolated).ok();
     let mut machine = match &target {
         PlatformTarget::Dts { path, .. } => {
             build_machine_from_dts(path, inc_root.as_ref(), &options, &backends)
@@ -1128,19 +1171,66 @@ fn main() {
         process::exit(0);
     }
 
-    if cli.machine == "?" {
-        match open_hw_root(&cli.board_roots)
-            .and_then(|r| r.list_boards().map_err(|e| e.to_string()))
+    if cli.catalog_version {
+        println!("{}", machina_platform::catalog_version_stamp());
+        machina_hw_core::chardev::restore_terminal();
+        process::exit(0);
+    }
+
+    if cli.list_roots {
+        match open_hw_root(&cli.board_roots, cli.isolated)
+            .and_then(|r| r.list_roots().map_err(|e| e.to_string()))
+        {
+            Ok(roots) => {
+                for (origin, dir) in roots {
+                    println!("{:<10} {}", origin.label(), dir.display());
+                }
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("machina: {e}");
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some((ref name, ref dest)) = cli.export_board {
+        match open_hw_root(&cli.board_roots, cli.isolated)
+            .and_then(|r| r.export_board(name, dest).map_err(|e| e.to_string()))
+        {
+            Ok(()) => {
+                println!("exported {name} to {}", dest.display());
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("machina: {e}");
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(1);
+            }
+        }
+    }
+
+    if cli.list_boards || cli.machine == "?" {
+        match open_hw_root(&cli.board_roots, cli.isolated)
+            .and_then(|r| r.list_boards_resolved().map_err(|e| e.to_string()))
         {
             Ok(boards) => {
                 eprintln!("Available machines:");
-                for b in boards {
+                for (b, origin, overridden) in boards {
                     let desc = if b.file.board.full_name.is_empty() {
                         b.dir.display().to_string()
                     } else {
                         b.file.board.full_name.clone()
                     };
-                    eprintln!("  {:<16} {desc}", b.file.board.name);
+                    let tag = if overridden {
+                        format!("[{}, overridden]", origin.label())
+                    } else {
+                        format!("[{}]", origin.label())
+                    };
+                    eprintln!("  {:<16} {:<16} {desc}", b.file.board.name, tag);
                 }
                 machina_hw_core::chardev::restore_terminal();
                 process::exit(0);

@@ -39,10 +39,10 @@ fn tree(file: &str) -> DeviceTree {
 }
 
 fn board_tree() -> DeviceTree {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
     let board = Path::new(root).join("boards/machina/riscv64-ref");
-    let dts_dir = Path::new(root).join("dts");
-    let include = dts_dir.join("include");
+    let dts_dir = Path::new(root).join("socs");
+    let include = Path::new(root).join("include");
     let input = DtsInput {
         file: &board.join("riscv64-ref.dts"),
         fragments: &[],

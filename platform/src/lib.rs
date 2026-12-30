@@ -24,7 +24,7 @@ pub use build::{
     build_devicetree, build_devicetree_from_dtb, build_devicetree_from_dts,
     discover_project_overlays,
 };
-pub use embedded::materialise_embedded;
+pub use embedded::{catalog_version_stamp, materialise_embedded};
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
 pub use loader::{apply_loaders, LoaderError, LoaderSpec};
@@ -39,7 +39,8 @@ pub use model::{
 };
 pub use registry::{driver_registry, list_compatibles, CompatibleEntry};
 pub use root::{
-    BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry, BOARD_ROOT_ENV,
+    BoardEntry, HwRoot, ResolvedTarget, RootOrigin, SnippetEntry, SocEntry,
+    BOARD_ROOT_ENV, DATADIR_ENV,
 };
 pub use runtime::{MachineRunResult, RunHooks};
 pub use serial::{

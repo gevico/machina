@@ -32,7 +32,7 @@ use machina_platform::{
     CliFixups, HwRoot, Machine, MachineOptions,
 };
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const K230_MEMMAP: &str = include_str!("../fixtures/boards/k230_memmap.txt");
 const K230_IRQ: &str = include_str!("../fixtures/boards/k230_irq.txt");
 const K230_IRQ_PATHS: &str =

@@ -100,21 +100,34 @@ pub fn build_devicetree(
         overlays.add(path.clone())?;
     }
 
-    // Board directory + board-local `dts/` (if present), followed by every
-    // catalog root's `dts/` and `dts/include/` in search order.
+    // Board directory + board-local `socs/`/`include/`/`dts/` (if present),
+    // followed by every catalog root's `socs/`, `include/`, `dts/`, and
+    // `dts/include/` in search order.
     let mut include_dirs: Vec<PathBuf> = Vec::new();
     include_dirs.push(target.board.dir.clone());
-    let board_dts = target.board.dir.join("dts");
-    if board_dts.is_dir() {
-        include_dirs.push(board_dts.clone());
-        let board_inc = board_dts.join("include");
-        if board_inc.is_dir() {
-            include_dirs.push(board_inc);
+    for sub in ["socs", "include", "dts"] {
+        let dir = target.board.dir.join(sub);
+        if dir.is_dir() {
+            include_dirs.push(dir.clone());
+            if sub == "dts" {
+                let inc = dir.join("include");
+                if inc.is_dir() {
+                    include_dirs.push(inc);
+                }
+            }
         }
     }
     for dir in root.dirs()? {
-        include_dirs.push(dir.join("dts"));
-        include_dirs.push(dir.join("dts").join("include"));
+        for candidate in [
+            dir.join("socs"),
+            dir.join("include"),
+            dir.join("dts"),
+            dir.join("dts").join("include"),
+        ] {
+            if candidate.is_dir() {
+                include_dirs.push(candidate);
+            }
+        }
     }
     let include_dirs: Vec<&Path> =
         include_dirs.iter().map(PathBuf::as_path).collect();
@@ -165,14 +178,13 @@ fn standalone_board_file(path: &Path) -> BoardFile {
 }
 
 /// Discovers project overlays inside `project_dir`:
-/// 1. Check board-specific overlays under `boards/` from most specific to
-///    least specific (`<board>_<soc>_<variant>.overlay`,
-///    `<board>_<soc>.overlay`, `<board>.overlay`). If a matching board
-///    overlay is found, return it and stop.
-/// 2. Otherwise fall back to `app.overlay` if present.
+/// 1. `project.overlay` (applied first when present).
+/// 2. Target-specific overlay under `overlays/` (or `boards/`) from most
+///    specific to least specific (`<board>_<soc>_<variant>.overlay`,
+///    `<board>_<soc>.overlay`, `<board>.overlay`).
 ///
-/// Explicit `-dt-overlay` arguments supplied on the command line are always
-/// appended after these auto-discovered overlays.
+/// Explicit `--overlay` / `-dt-overlay` arguments supplied on the command
+/// line are always appended after these auto-discovered overlays.
 #[must_use]
 pub fn discover_project_overlays(
     project_dir: &Path,
@@ -180,26 +192,34 @@ pub fn discover_project_overlays(
     soc: Option<&str>,
     variant: Option<&str>,
 ) -> Vec<PathBuf> {
-    let boards_dir = project_dir.join("boards");
-    let candidates: Vec<PathBuf> = [
-        soc.zip(variant)
-            .map(|(s, v)| boards_dir.join(format!("{board}_{s}_{v}.overlay"))),
-        soc.map(|s| boards_dir.join(format!("{board}_{s}.overlay"))),
-        Some(boards_dir.join(format!("{board}.overlay"))),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for path in candidates {
-        if path.is_file() {
-            return vec![path];
+    let mut out = Vec::new();
+    let project = project_dir.join("project.overlay");
+    if project.is_file() {
+        out.push(project);
+    }
+    for subdir in ["overlays", "boards"] {
+        let dir = project_dir.join(subdir);
+        let candidates: Vec<PathBuf> = [
+            soc.zip(variant)
+                .map(|(s, v)| dir.join(format!("{board}_{s}_{v}.overlay"))),
+            soc.map(|s| dir.join(format!("{board}_{s}.overlay"))),
+            Some(dir.join(format!("{board}.overlay"))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            out.push(found);
+            return out;
         }
     }
-    let app = project_dir.join("app.overlay");
-    if app.is_file() {
-        return vec![app];
+    if out.is_empty() {
+        let legacy = project_dir.join("app.overlay");
+        if legacy.is_file() {
+            out.push(legacy);
+        }
     }
-    Vec::new()
+    out
 }
 
 /// Builds a devicetree directly from an arbitrary `.dts` file.
@@ -251,18 +271,30 @@ pub fn build_devicetree_from_dts(
         _ => PathBuf::from("."),
     };
     include_dirs.push(base_dir.clone());
-    let local_dts = base_dir.join("dts");
-    if local_dts.is_dir() {
-        include_dirs.push(local_dts.clone());
-        let local_inc = local_dts.join("include");
-        if local_inc.is_dir() {
-            include_dirs.push(local_inc);
+    for sub in ["socs", "include", "dts"] {
+        let dir = base_dir.join(sub);
+        if dir.is_dir() {
+            include_dirs.push(dir.clone());
+            if sub == "dts" {
+                let inc = dir.join("include");
+                if inc.is_dir() {
+                    include_dirs.push(inc);
+                }
+            }
         }
     }
     if let Some(root) = root {
         for dir in root.dirs()? {
-            include_dirs.push(dir.join("dts"));
-            include_dirs.push(dir.join("dts").join("include"));
+            for candidate in [
+                dir.join("socs"),
+                dir.join("include"),
+                dir.join("dts"),
+                dir.join("dts").join("include"),
+            ] {
+                if candidate.is_dir() {
+                    include_dirs.push(candidate);
+                }
+            }
         }
     }
     let include_dirs: Vec<&Path> =

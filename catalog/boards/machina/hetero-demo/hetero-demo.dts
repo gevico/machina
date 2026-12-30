@@ -2,7 +2,7 @@
 
 /dts-v1/;
 
-#include <hetero/machina/hetero-demo.dtsi>
+#include <machina/hetero-demo/hetero-demo.dtsi>
 
 / {
     model = "Machina Heterogeneous Demo (RISC-V + LoongArch)";

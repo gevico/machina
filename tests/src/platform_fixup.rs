@@ -13,7 +13,7 @@ use machina_platform::HwRoot;
 use machina_platform::PlatformError;
 use machina_platform::SmpRule;
 
-const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const FIXUP_DTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/fixtures/platform/fixup/fixup.dts"
@@ -53,16 +53,16 @@ fn fixed_memory() -> DeviceTree {
 fn riscv64_ref() -> DeviceTree {
     let root = Path::new(PLATFORM);
     let file = root.join("boards/machina/riscv64-ref/riscv64-ref.dts");
-    let dts = root.join("dts");
-    let include = root.join("dts/include");
+    let dts = root.join("socs");
+    let include = root.join("include");
     compile_tree(&file, &[dts.as_path(), include.as_path()])
 }
 
 fn loongarch64_ref() -> DeviceTree {
     let root = Path::new(PLATFORM);
     let file = root.join("boards/machina/loongarch64-ref/loongarch64-ref.dts");
-    let dts = root.join("dts");
-    let include = root.join("dts/include");
+    let dts = root.join("socs");
+    let include = root.join("include");
     compile_tree(&file, &[dts.as_path(), include.as_path()])
 }
 

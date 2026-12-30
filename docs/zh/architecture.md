@@ -1173,4 +1173,4 @@ satp.PPN --> L2 PTE --> L1 PTE --> L0 PTE --> Physical Page
 | `target/riscv/cpu_helper.c` (MMU) | `Sv39Mmu` | `guest/riscv/src/riscv/mmu.rs` |
 | `target/riscv/pmp.c` | `Pmp` | `guest/riscv/src/riscv/pmp.rs` |
 | `cpus.c` (cpu_thread) | `CpuManager` | `system/src/lib.rs` |
-| `Machine` (QOM) | `Machine` trait | `core/src/machine.rs` |
+| `MachineClass` | `Machine` 与 `DtDriver` | `platform/src/machine.rs`, `hw/core/src/dt/` |

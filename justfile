@@ -1,5 +1,8 @@
 set shell := ["bash", "-cu"]
 
+PREFIX := env("PREFIX", "/usr/local")
+DESTDIR := env("DESTDIR", "")
+
 default: build
 
 # Build all crates (debug); same as `build`
@@ -68,3 +71,25 @@ clippy-windows:
 
 # Full pre-submit gate: fmt-check, clippy, test
 check: fmt-check clippy test
+
+# Install machina binary and catalog data into DESTDIR/PREFIX
+install:
+    cargo build --release -p machina-emu
+    mkdir -p "{{DESTDIR}}{{PREFIX}}/bin"
+    mkdir -p "{{DESTDIR}}{{PREFIX}}/share/machina"
+    mkdir -p "{{DESTDIR}}{{PREFIX}}/share/doc/machina"
+    install -m 755 target/release/machina "{{DESTDIR}}{{PREFIX}}/bin/machina"
+    rm -rf "{{DESTDIR}}{{PREFIX}}/share/machina/boards" \
+           "{{DESTDIR}}{{PREFIX}}/share/machina/socs" \
+           "{{DESTDIR}}{{PREFIX}}/share/machina/include" \
+           "{{DESTDIR}}{{PREFIX}}/share/machina/snippets" \
+           "{{DESTDIR}}{{PREFIX}}/share/machina/firmware"
+    cp -R catalog/boards catalog/socs catalog/include catalog/snippets catalog/firmware "{{DESTDIR}}{{PREFIX}}/share/machina/"
+    target/release/machina --catalog-version > "{{DESTDIR}}{{PREFIX}}/share/machina/VERSION"
+    install -m 644 README.md LICENSE "{{DESTDIR}}{{PREFIX}}/share/doc/machina/"
+
+# Remove installed machina binary and catalog data from DESTDIR/PREFIX
+uninstall:
+    rm -f "{{DESTDIR}}{{PREFIX}}/bin/machina"
+    rm -rf "{{DESTDIR}}{{PREFIX}}/share/machina"
+    rm -rf "{{DESTDIR}}{{PREFIX}}/share/doc/machina"

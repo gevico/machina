@@ -363,7 +363,7 @@ fn elf_boot_without_a_kernel_is_an_error() {
 
 // -- riscv-fw-dynamic protocol --
 
-const PLATFORM_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../platform");
+const PLATFORM_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../catalog");
 const GOLDEN_DIR: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/boards");
 const REF_MROM_BASE: u64 = 0x0000_1000;
@@ -388,8 +388,8 @@ fn compile_dts_source(source: &str) -> DeviceTree {
 fn compile_riscv64_ref(smp: u32) -> DeviceTree {
     let root = Path::new(PLATFORM_DIR);
     let board_dts = root.join("boards/machina/riscv64-ref/riscv64-ref.dts");
-    let dts_dir = root.join("dts");
-    let inc_dir = root.join("dts/include");
+    let dts_dir = root.join("socs");
+    let inc_dir = root.join("include");
     let input = DtsInput {
         file: &board_dts,
         fragments: &[],
@@ -983,8 +983,8 @@ const K230_BOOTROM_SIZE: u64 = 0x0001_0000;
 fn compile_k230(smp: u32) -> DeviceTree {
     let root = Path::new(PLATFORM_DIR);
     let board_dts = root.join("boards/canaan/k230/k230.dts");
-    let dts_dir = root.join("dts");
-    let inc_dir = root.join("dts/include");
+    let dts_dir = root.join("socs");
+    let inc_dir = root.join("include");
     let input = DtsInput {
         file: &board_dts,
         fragments: &[],

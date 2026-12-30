@@ -1168,7 +1168,7 @@ satp.PPN --> L2 PTE --> L1 PTE --> L0 PTE --> Physical Page
 | `hw/core/qdev.c` | `Device` trait | `hw/core/src/qdev.rs` |
 | `hw/core/irq.c` | `IrqSink/IrqLine` | `hw/core/src/irq.rs` |
 | `chardev/char.c` | `Chardev` trait | `hw/core/src/chardev.rs` |
-| `hw/riscv/virt.c` | `RefMachine` | `hw/riscv/src/ref_machine.rs` |
+| `hw/riscv/virt.c` | `catalog/boards/machina/riscv64-ref` + `Machine` | `platform/src/machine.rs` |
 | `hw/intc/sifive_plic.c` | `Plic` | `hw/intc/src/plic.rs` |
 | `hw/intc/sifive_clint.c` | `Aclint` | `hw/intc/src/aclint.rs` |
 | `hw/char/serial.c` | `Uart16550` | `hw/char/src/uart.rs` |
@@ -1177,4 +1177,4 @@ satp.PPN --> L2 PTE --> L1 PTE --> L0 PTE --> Physical Page
 | `target/riscv/cpu_helper.c` (MMU) | `Sv39Mmu` | `guest/riscv/src/riscv/mmu.rs` |
 | `target/riscv/pmp.c` | `Pmp` | `guest/riscv/src/riscv/pmp.rs` |
 | `cpus.c` (cpu_thread) | `CpuManager` | `system/src/lib.rs` |
-| `Machine` (QOM) | `Machine` trait | `core/src/machine.rs` |
+| `MachineClass` | `Machine` + `DtDriver` | `platform/src/machine.rs`, `hw/core/src/dt/` |

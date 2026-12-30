@@ -10,6 +10,7 @@ members = [
     "memory",
     "system",
     "platform",
+    "catalog",
     "monitor",
     "gdbstub",
     "libs/core",
@@ -67,6 +68,7 @@ machina-guest-riscv     = { version = "0.1.2", path = "guest/riscv" }
 machina-guest-loongarch = { version = "0.1.2", path = "guest/loongarch" }
 machina-system          = { version = "0.1.2", path = "system" }
 machina-platform        = { version = "0.1.2", path = "platform" }
+machina-catalog         = { version = "0.1.2", path = "catalog" }
 machina-monitor         = { version = "0.1.2", path = "monitor" }
 machina-gdbstub         = { version = "0.1.2", path = "gdbstub" }
 machina-hw-core         = { version = "0.1.2", path = "hw/core" }

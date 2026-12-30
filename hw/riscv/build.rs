@@ -11,7 +11,9 @@ fn main() {
     let embed_firmware = std::env::var("CARGO_FEATURE_EMBED_FIRMWARE").is_ok();
 
     for name in FW_NAMES {
-        let src = Path::new(&manifest).join("../../pc-bios").join(name);
+        let src = Path::new(&manifest)
+            .join("../../catalog/firmware")
+            .join(name);
         println!("cargo:rerun-if-changed={}", src.display());
 
         if !embed_firmware {

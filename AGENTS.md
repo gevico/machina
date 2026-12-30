@@ -49,20 +49,33 @@ just check-agent-skills
 
 ## Source Code Layout
 
-- **`accel/`**: Execution loop, DBT control, CPU run state.
-- **`core/`**: Core traits and shared emulator interfaces.
-- **`decode/`**: Guest instruction decoding.
-- **`disas/`**: Disassembly helpers.
-- **`gdbstub/`**: GDB remote protocol support.
-- **`guest/`**: Guest architecture support code.
-- **`hw/`**: Device models and machine-specific hardware.
-- **`memory/`**: Address spaces, regions, and memory transactions.
+Machina is a pure virtual Cargo workspace (`default-members = ["cli"]`) with no
+top-level `src/` directory:
+
+- **`cli/`**: `machina` CLI executable, difftest runner, and argument handling.
+- **`catalog/`**: Embedded & installable hardware catalog (`boards/`, `socs/`,
+  `include/`, `snippets/`, `firmware/`).
+- **`platform/`**: Devicetree-driven board discovery, fixups, boot protocols,
+  and machine assembly (`Machine`, `HwRoot`).
+- **`accel/`**: Execution loop, DBT compiler (AArch64 and x86_64 backends),
+  IR optimizer, register allocator, and CPU run state.
+- **`guest/`**: Guest architecture decoders, translators, MMU, and CPU state
+  (`riscv/`, `loongarch/`).
+- **`hw/`**: Device models and devicetree drivers (`core/`, `char/`, `intc/`,
+  `virtio/`, `riscv/`, `loongarch/`, `dma/`, `firmware/`, `gpio/`, `i2c/`,
+  `misc/`, `rtc/`, `sd/`, `sensor/`, `ssi/`, `storage/`, `timer/`, `watchdog/`).
+- **`memory/`**: Address spaces, memory regions, and transactions.
+- **`system/`**: Multi-vCPU execution, power state, GDB/monitor hooks, and
+  SMP orchestration.
 - **`monitor/`**: QMP/HMP monitor handling.
-- **`softfloat/`**: Floating-point helpers.
-- **`system/`**: Machine assembly and CPU orchestration.
-- **`tests/`**: Centralized `machina-tests` crate.
+- **`gdbstub/`**: GDB remote protocol support.
+- **`libs/`**: Foundational low-level libraries (`core/`, `util/`, `decode/`,
+  `disas/`, `softfloat/`, `dt/`).
+- **`firmware/`**: Boot firmware sources (RustSBI) and build scripts.
+- **`tests/`**: Centralized `machina-tests` crate, `tests/mtest`, and
+  `tests/images/`.
 - **`tools/`**: Developer and oracle tooling.
-- **`util/`**: Shared low-level utilities.
+- **`scripts/`**: CI, smoke test, and release scripts.
 
 ## Quick Start
 
@@ -81,7 +94,9 @@ just clean          # clean build artifacts
 
 ### Unsafe Rust
 
-`unsafe` is only permitted in these scenarios:
+All safe crates enforce `#![forbid(unsafe_code)]` (`catalog`, `monitor`,
+`gdbstub`, `libs/{util,decode,disas,softfloat,dt}`, and safe `hw/*` crates).
+Outside those crates, `unsafe` is only permitted in these scenarios:
 
 - JIT code buffer allocation and execution (`mmap` plus `mprotect` RWX).
 - Calling generated host code.
@@ -90,7 +105,10 @@ just clean          # clean build artifacts
 - FFI interfaces to external libraries.
 
 Everything else must be safe Rust. Every `unsafe` block requires a short
-justification comment and must remain narrowly scoped.
+`// SAFETY:` justification comment and must remain narrowly scoped.
+
+Role-specific coding and review guidelines live in `docs/en/guidelines/` and
+`docs/zh/guidelines/`.
 
 ### Test Centralization
 

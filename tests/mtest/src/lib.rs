@@ -69,7 +69,7 @@ mod tests {
     }
 
     fn bundled_k230_linux_dir() -> PathBuf {
-        repo_root().join("pc-bios/k230-linux")
+        repo_root().join("tests/images/k230-linux")
     }
 
     fn read_prefix(path: &Path, len: usize) -> Vec<u8> {
