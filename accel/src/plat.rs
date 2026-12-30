@@ -98,7 +98,16 @@ pub unsafe fn free_rwx(ptr: *mut u8, size: usize) {
 }
 
 /// Change permissions to read-execute only.
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn set_rx(ptr: *mut u8, size: usize) -> std::io::Result<()> {
+    // MAP_JIT pages reject mprotect W^X toggles with EACCES; Apple
+    // Silicon enforces W^X per-thread via pthread_jit_write_protect_np.
+    jit_write_end(ptr, size);
+    Ok(())
+}
+
+/// Change permissions to read-execute only.
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
 pub fn set_rx(ptr: *mut u8, size: usize) -> std::io::Result<()> {
     let ret = unsafe {
         libc::mprotect(
@@ -115,7 +124,16 @@ pub fn set_rx(ptr: *mut u8, size: usize) -> std::io::Result<()> {
 }
 
 /// Change permissions to read-write only.
-#[cfg(unix)]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn set_rw(_ptr: *mut u8, _size: usize) -> std::io::Result<()> {
+    // MAP_JIT pages reject mprotect W^X toggles with EACCES; lift the
+    // current thread's JIT write protection instead.
+    jit_write_begin();
+    Ok(())
+}
+
+/// Change permissions to read-write only.
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
 pub fn set_rw(ptr: *mut u8, size: usize) -> std::io::Result<()> {
     let ret = unsafe {
         libc::mprotect(

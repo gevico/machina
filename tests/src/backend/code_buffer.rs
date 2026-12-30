@@ -25,6 +25,9 @@ fn test_permissions() {
     let buf = CodeBuffer::new(4096).unwrap();
     buf.set_executable().unwrap();
     buf.set_writable().unwrap();
+    // Leave the thread in execute mode so subsequent JIT tests on
+    // macOS arm64 (MAP_JIT per-thread write protection) stay valid.
+    buf.set_executable().unwrap();
 }
 
 #[test]

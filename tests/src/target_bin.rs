@@ -10,6 +10,7 @@
 //! target-local binaries. Without `--target` the layout is
 //! unchanged: binaries live in `<target-dir>/<profile>/`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -86,15 +87,24 @@ pub fn machina_bin() -> PathBuf {
 /// (a build panic in another test) must not cascade into
 /// unrelated failures, so the guard recovers from poisoning.
 pub fn ensure_bins_built(packages: &[&str]) {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK
+    static BUILT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut built = BUILT
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
+    let missing: Vec<&str> = packages
+        .iter()
+        .copied()
+        .filter(|pkg| !built.contains(*pkg))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+
     let mut cmd = Command::new("cargo");
     cmd.arg("build");
-    for package in packages {
+    for package in &missing {
         cmd.arg("-p").arg(package);
     }
     if let Some((_, Some(triple))) = harness_layout() {
@@ -105,6 +115,9 @@ pub fn ensure_bins_built(packages: &[&str]) {
         .status()
         .expect("cargo build failed");
     assert!(status.success(), "cargo build failed");
+    for package in missing {
+        built.insert(package.to_string());
+    }
 }
 
 /// Build the `machina` emulator for this test's target.
