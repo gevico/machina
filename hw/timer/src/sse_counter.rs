@@ -127,10 +127,13 @@ impl SseCounter {
 
     #[must_use]
     pub fn new_with_freq(freq_hz: u64) -> Self {
+        Self::new_named_with_freq("sse_counter", freq_hz)
+    }
+
+    #[must_use]
+    pub fn new_named_with_freq(local_id: &str, freq_hz: u64) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new(
-                "sse_counter",
-            )),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SseCounterRegs::new(freq_hz)),
             callbacks: parking_lot::Mutex::new(Vec::new()),
         }

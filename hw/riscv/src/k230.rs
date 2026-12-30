@@ -1,7 +1,7 @@
 // K230 machine skeleton compatible with the Kendryte SDK memory map.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use machina_core::address::GPA;
@@ -33,6 +33,7 @@ use crate::k230_gzip_dma::{
 };
 use crate::k230_kpu::{K230Kpu, K230KpuCfgMmio, K230KpuL2Mmio};
 use crate::k230_pufs::{K230Pufs, K230PufsMmio, K230_PUFS_MMIO_SIZE};
+pub use crate::ref_machine::{CpuExitRequest, RiscvCpuIrqSink};
 
 #[derive(Clone, Copy)]
 pub struct MemMapEntry {
@@ -416,8 +417,9 @@ pub struct K230Machine {
     kpu: Option<Arc<K230Kpu>>,
     unimp: Vec<Arc<Unimp>>,
     pub(crate) cpus: Arc<Mutex<Vec<Option<RiscvCpu>>>>,
-    pub(crate) shared_mip: Arc<AtomicU64>,
-    pub(crate) wfi_waker: Arc<WfiWaker>,
+    pub(crate) shared_mips: Vec<Arc<AtomicU64>>,
+    pub(crate) wfi_wakers: Vec<Arc<WfiWaker>>,
+    cpu_irq_sinks: Vec<Arc<RiscvCpuIrqSink>>,
     pub(crate) bios_path: Option<PathBuf>,
     pub(crate) bios_builtin: bool,
     pub(crate) kernel_path: Option<PathBuf>,
@@ -455,8 +457,9 @@ impl K230Machine {
             kpu: None,
             unimp: Vec::new(),
             cpus: Arc::new(Mutex::new(Vec::new())),
-            shared_mip: Arc::new(AtomicU64::new(0)),
-            wfi_waker: Arc::new(WfiWaker::new()),
+            shared_mips: Vec::new(),
+            wfi_wakers: Vec::new(),
+            cpu_irq_sinks: Vec::new(),
             bios_path: None,
             bios_builtin: false,
             kernel_path: None,
@@ -517,11 +520,40 @@ impl K230Machine {
     }
 
     pub fn shared_mip(&self) -> Arc<AtomicU64> {
-        self.shared_mip.clone()
+        self.shared_mips
+            .first()
+            .expect("machine not initialized")
+            .clone()
+    }
+
+    pub fn shared_mip_for_hart(&self, hart: usize) -> Option<Arc<AtomicU64>> {
+        self.shared_mips.get(hart).cloned()
     }
 
     pub fn wfi_waker(&self) -> Arc<WfiWaker> {
-        self.wfi_waker.clone()
+        self.wfi_wakers
+            .first()
+            .expect("machine not initialized")
+            .clone()
+    }
+
+    pub fn wfi_waker_for_hart(&self, hart: usize) -> Option<Arc<WfiWaker>> {
+        self.wfi_wakers.get(hart).cloned()
+    }
+
+    pub fn connect_exit_request(&self, hart: u32, request: CpuExitRequest) {
+        if let Some(sink) = self.cpu_irq_sinks.get(hart as usize) {
+            sink.set_exit_request(Some(request));
+        }
+    }
+
+    pub fn clear_exit_requests(&self) {
+        for sink in &self.cpu_irq_sinks {
+            sink.set_exit_request(None);
+        }
+        if let Some(ref aclint) = self.aclint {
+            aclint.clear_exit_requests();
+        }
     }
 
     pub fn ram_block(&self) -> &Arc<RamBlock> {
@@ -800,47 +832,29 @@ impl K230Machine {
         plic: &Arc<Plic>,
         aclint: &Arc<Aclint>,
         cpu_count: u32,
-        shared_mip: &Arc<AtomicU64>,
-        wfi_waker: &Arc<WfiWaker>,
+        wfi_wakers: &[Arc<WfiWaker>],
+        cpu_irq_sinks: &[Arc<RiscvCpuIrqSink>],
     ) {
         for hart in 0..cpu_count as usize {
-            let mei_sink: Arc<dyn IrqSink> = Arc::new(RiscvCpuIrqSink::new(
-                shared_mip.clone(),
-                wfi_waker.clone(),
-            ));
+            let sink: Arc<dyn IrqSink> =
+                Arc::clone(&cpu_irq_sinks[hart]) as Arc<dyn IrqSink>;
             plic.connect_context_output(
                 (2 * hart) as u32,
-                InterruptSource::new(mei_sink, IRQ_MEI),
+                InterruptSource::new(Arc::clone(&sink), IRQ_MEI),
             );
-
-            let sei_sink: Arc<dyn IrqSink> = Arc::new(RiscvCpuIrqSink::new(
-                shared_mip.clone(),
-                wfi_waker.clone(),
-            ));
             plic.connect_context_output(
                 (2 * hart + 1) as u32,
-                InterruptSource::new(sei_sink, IRQ_SEI),
+                InterruptSource::new(Arc::clone(&sink), IRQ_SEI),
             );
-        }
-
-        aclint.connect_wfi_waker(wfi_waker.clone());
-        for hart in 0..cpu_count as usize {
-            let mti_sink = Arc::new(RiscvCpuIrqSink::new(
-                shared_mip.clone(),
-                wfi_waker.clone(),
-            ));
+            aclint.connect_hart_wfi_waker(
+                hart as u32,
+                Arc::clone(&wfi_wakers[hart]),
+            );
             aclint.connect_mti(
                 hart as u32,
-                IrqLine::new(mti_sink as Arc<dyn IrqSink>, IRQ_MTI),
+                IrqLine::new(Arc::clone(&sink), IRQ_MTI),
             );
-            let msi_sink = Arc::new(RiscvCpuIrqSink::new(
-                shared_mip.clone(),
-                wfi_waker.clone(),
-            ));
-            aclint.connect_msi(
-                hart as u32,
-                IrqLine::new(msi_sink as Arc<dyn IrqSink>, IRQ_MSI),
-            );
+            aclint.connect_msi(hart as u32, IrqLine::new(sink, IRQ_MSI));
         }
     }
 
@@ -936,11 +950,25 @@ impl Machine for K230Machine {
         self.dtb_blob = None;
         self.kernel_cmdline = opts.append.clone();
 
-        let mut cpus = Vec::with_capacity(opts.cpu_count as usize);
-        for _ in 0..opts.cpu_count {
-            cpus.push(Some(RiscvCpu::new_with_model(RiscvCpuModel::TheadC908)));
+        let n = opts.cpu_count as usize;
+        let mut cpus = Vec::with_capacity(n);
+        for hart in 0..opts.cpu_count {
+            let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::TheadC908);
+            cpu.csr.hart_id = u64::from(hart);
+            cpus.push(Some(cpu));
         }
         self.cpus = Arc::new(Mutex::new(cpus));
+        self.shared_mips =
+            (0..n).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        self.wfi_wakers = (0..n).map(|_| Arc::new(WfiWaker::new())).collect();
+        self.cpu_irq_sinks = (0..n)
+            .map(|hart| {
+                Arc::new(RiscvCpuIrqSink::new(
+                    Arc::clone(&self.shared_mips[hart]),
+                    Arc::clone(&self.wfi_wakers[hart]),
+                ))
+            })
+            .collect();
 
         let mut sysbus = SysBus::new("sysbus0");
         let mut root = MemoryRegion::container("system", u64::MAX);
@@ -986,8 +1014,8 @@ impl Machine for K230Machine {
             &plic,
             &aclint,
             opts.cpu_count,
-            &self.shared_mip,
-            &self.wfi_waker,
+            &self.wfi_wakers,
+            &self.cpu_irq_sinks,
         );
 
         let mut uarts = Vec::with_capacity(K230_UART_COUNT);
@@ -1177,31 +1205,5 @@ impl Machine for K230Machine {
 
     fn ram_size(&self) -> u64 {
         self.ram_size
-    }
-}
-
-pub struct RiscvCpuIrqSink {
-    shared_mip: Arc<AtomicU64>,
-    wfi_waker: Arc<WfiWaker>,
-}
-
-impl RiscvCpuIrqSink {
-    pub fn new(shared_mip: Arc<AtomicU64>, wfi_waker: Arc<WfiWaker>) -> Self {
-        Self {
-            shared_mip,
-            wfi_waker,
-        }
-    }
-}
-
-impl IrqSink for RiscvCpuIrqSink {
-    fn set_irq(&self, irq: u32, level: bool) {
-        let bit = 1u64 << irq;
-        if level {
-            self.shared_mip.fetch_or(bit, Ordering::SeqCst);
-            self.wfi_waker.wake();
-        } else {
-            self.shared_mip.fetch_and(!bit, Ordering::SeqCst);
-        }
     }
 }

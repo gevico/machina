@@ -6,16 +6,18 @@
 //! interrupt controllers and mapped into one address space, and the boot
 //! protocol the tree names loads the guest and reports how each CPU starts.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use machina_dt::DeviceTree;
+use machina_core::mobject::MObjectInfo;
+use machina_dt::{DeviceTree, NodeId};
 use machina_hw_core::block::BlockBackend;
 use machina_hw_core::bus::SysBus;
 use machina_hw_core::chardev::ChardevResolver;
 use machina_hw_core::chardev::{CharFrontend, ChardevResolveError};
 use machina_hw_core::dt::{
-    DtBackends, DtBuild, DtInstance, IrqDomainMap, PowerHandle,
+    DtBackends, DtBuild, DtDevice, DtInstance, IrqDomainMap, PowerHandle,
 };
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
@@ -118,6 +120,60 @@ impl Machine {
         &self.instances
     }
 
+    /// Returns the probed device of `label_or_path` as its concrete
+    /// type `T`.
+    ///
+    /// The argument resolves like a devicetree reference: a string
+    /// starting with `/` names the node by its full tree path, any
+    /// other string names a node by its DTS label from `__symbols__`.
+    ///
+    /// Returns `None` when no node matches, when the node has no
+    /// probed instance, or when the instance is not a `T`.
+    #[must_use]
+    pub fn device<T: DtDevice + 'static>(
+        &self,
+        label_or_path: &str,
+    ) -> Option<Arc<T>> {
+        let node = if label_or_path.starts_with('/') {
+            self.tree.node_by_path(label_or_path)?
+        } else {
+            self.tree.node_by_label(label_or_path)?
+        };
+        let device = self
+            .instances
+            .iter()
+            .find(|instance| instance.node == node)?
+            .device
+            .clone();
+        let any: Arc<dyn std::any::Any + Send + Sync> = device;
+        any.downcast::<T>().ok()
+    }
+
+    /// The MOM metadata of every probed device that reports one, in
+    /// build order.
+    ///
+    /// An object's local id prefers the DTS label of its node, then
+    /// the node name; the id the device reports stands when neither
+    /// is available.
+    #[must_use]
+    pub fn object_infos(&self) -> Vec<MObjectInfo> {
+        let labels = node_labels(&self.tree);
+        self.instances
+            .iter()
+            .filter_map(|instance| {
+                let mut info = instance.device.object_info()?;
+                let local_id =
+                    labels.get(&instance.node).cloned().or_else(|| {
+                        self.tree.name(instance.node).ok().map(str::to_string)
+                    });
+                if let Some(local_id) = local_id {
+                    info.local_id = local_id;
+                }
+                Some(info)
+            })
+            .collect()
+    }
+
     /// The interrupt domains the controllers registered, by node.
     #[must_use]
     pub fn irq_domains(&self) -> &IrqDomainMap {
@@ -165,6 +221,27 @@ fn tree_to_dts(tree: &DeviceTree) -> Result<String, PlatformError> {
         node: String::from("/"),
         source,
     })
+}
+
+/// Maps every labeled node to its DTS label, read from `__symbols__`.
+fn node_labels(tree: &DeviceTree) -> HashMap<NodeId, String> {
+    let mut labels = HashMap::new();
+    let Some(symbols) = tree.node_by_path("/__symbols__") else {
+        return labels;
+    };
+    let Ok(names) = tree.property_names(symbols) else {
+        return labels;
+    };
+    for name in names {
+        // Each __symbols__ value is the path of the labeled node.
+        let Ok(path) = tree.get_str(symbols, name) else {
+            continue;
+        };
+        if let Some(node) = tree.node_by_path(path) {
+            labels.insert(node, name.to_string());
+        }
+    }
+    labels
 }
 
 /// Builds the board devicetree for `options`.

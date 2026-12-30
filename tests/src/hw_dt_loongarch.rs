@@ -2,27 +2,42 @@
 //! interrupt controller.
 
 use std::any::Any;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use machina_core::address::GPA;
+use machina_core::machine::NetdevOpts;
 use machina_dt::{compile, DeviceTree, DtsInput, PropValue};
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::csr::{
     CRMD_DA, CRMD_IE, CSR_CPUID, CSR_CRMD, CSR_ECFG,
 };
+use machina_hw_core::block::BlockBackend;
 use machina_hw_core::bus::{SysBus, SysBusMapping};
+use machina_hw_core::chardev::CharFrontend;
 use machina_hw_core::dt::{
-    DriverRegistry, DtBuild, DtDevice, DtError, NoBackends,
+    DriverRegistry, DtBackends, DtBuild, DtDevice, DtError, NoBackends,
+    PowerHandle, PowerRequest,
 };
+use machina_hw_firmware::keys;
+use machina_hw_intc::dt::LiointcDt;
 use machina_hw_loongarch::dt::{
-    EiointcDt, LoongArchCpuDt, LoongArchCpuIcDt, LoongArchIpiDt, PchMsiDt,
-    PchPicDt,
+    EiointcDt, LoongArchCpuDt, LoongArchCpuIcDt, LoongArchIpiDt,
+    LoongArchTestFinisherDt, PchMsiDt, PchPicDt,
 };
 use machina_hw_loongarch::interrupt::{
     LoongArchInterruptCascade, LOONGARCH_DEVICE_HWI,
 };
+use machina_hw_loongarch::test_finisher::{
+    TEST_FINISHER_FAIL, TEST_FINISHER_PASS,
+};
+use machina_hw_rtc::dt::Ls7aRtcDt;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
+use machina_platform::{
+    build_machine, driver_registry, CliFixups, HwRoot, Machine, MachineOptions,
+};
 
 const HWI1: u64 = 1 << 3;
 
@@ -705,4 +720,355 @@ fn pch_pic_domain_rejects_what_the_model_cannot_serve() {
             }
         }
     }
+}
+
+/// Embedder that records guest power requests.
+#[derive(Default)]
+struct PowerLog {
+    requests: Arc<Mutex<Vec<PowerRequest>>>,
+}
+
+impl DtBackends for PowerLog {
+    fn drive(&self, _index: u32) -> Option<Arc<dyn BlockBackend>> {
+        None
+    }
+
+    fn netdev(&self, _index: u32) -> Option<NetdevOpts> {
+        None
+    }
+
+    fn chardev(&self, _path: &str) -> Option<CharFrontend> {
+        None
+    }
+
+    fn power(&self) -> Option<PowerHandle> {
+        let requests = Arc::clone(&self.requests);
+        Some(Arc::new(move |req| requests.lock().unwrap().push(req)))
+    }
+}
+
+fn compile_inline(dir: &Path, source: &str) -> DeviceTree {
+    let path = dir.join("test.dts");
+    std::fs::write(&path, source).expect("write dts");
+    let input = DtsInput {
+        file: &path,
+        fragments: &[],
+        include_dirs: &[],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile dts");
+    DeviceTree::from_dtb(&dtb).expect("parse dtb")
+}
+
+/// Writes a minimal LoongArch ET_EXEC ELF at `addr` for `build_machine`.
+fn write_loongarch_elf(dir: &Path, addr: u64) -> PathBuf {
+    const PHDR_OFFSET: u64 = 64;
+    const PAYLOAD_OFFSET: u64 = 0x1000;
+    let mut elf = Vec::new();
+    elf.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    elf.extend_from_slice(&[0; 8]);
+    elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf.extend_from_slice(&258u16.to_le_bytes()); // EM_LOONGARCH
+    elf.extend_from_slice(&1u32.to_le_bytes());
+    elf.extend_from_slice(&addr.to_le_bytes());
+    elf.extend_from_slice(&PHDR_OFFSET.to_le_bytes());
+    elf.extend_from_slice(&0u64.to_le_bytes());
+    elf.extend_from_slice(&0u32.to_le_bytes());
+    elf.extend_from_slice(&64u16.to_le_bytes());
+    elf.extend_from_slice(&56u16.to_le_bytes());
+    elf.extend_from_slice(&1u16.to_le_bytes());
+    elf.extend_from_slice(&64u16.to_le_bytes());
+    elf.extend_from_slice(&[0; 4]);
+    assert_eq!(elf.len() as u64, PHDR_OFFSET);
+    elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf.extend_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    elf.extend_from_slice(&PAYLOAD_OFFSET.to_le_bytes());
+    elf.extend_from_slice(&addr.to_le_bytes());
+    elf.extend_from_slice(&addr.to_le_bytes());
+    elf.extend_from_slice(&4u64.to_le_bytes());
+    elf.extend_from_slice(&4u64.to_le_bytes());
+    elf.extend_from_slice(&PAYLOAD_OFFSET.to_le_bytes());
+    elf.resize(PAYLOAD_OFFSET as usize, 0);
+    elf.extend_from_slice(&0x5000_0000u32.to_le_bytes()); // b 0
+    let path = dir.join("kernel.elf");
+    std::fs::write(&path, elf).expect("write elf");
+    path
+}
+
+fn build_loongarch_machine(dir: &Path, smp: Option<u32>) -> Machine {
+    let kernel = write_loongarch_elf(dir, 0);
+    let root = HwRoot::open(PLATFORM).expect("open catalog");
+    let target = root
+        .resolve_target("loongarch64-ref")
+        .expect("resolve loongarch64-ref");
+    let options = MachineOptions {
+        fixups: CliFixups {
+            smp,
+            ..CliFixups::default()
+        },
+        kernel: Some(kernel),
+        ..MachineOptions::default()
+    };
+    build_machine(&root, &target, &options, &NoBackends)
+        .expect("build loongarch64-ref")
+}
+
+fn machine_device_at<T: DtDevice>(machine: &Machine, path: &str) -> Arc<T> {
+    let node = machine.tree().node_by_path(path).expect("node");
+    let inst = machine
+        .instances()
+        .iter()
+        .find(|inst| inst.node == node)
+        .unwrap_or_else(|| panic!("no instance for {path}"));
+    let any: Arc<dyn Any + Send + Sync> = inst.device.clone();
+    any.downcast::<T>()
+        .unwrap_or_else(|_| panic!("{path} has another device type"))
+}
+
+#[test]
+fn loongarch_test_finisher_requests_shutdown_and_fail() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tree = compile_inline(
+        dir.path(),
+        r#"
+        /dts-v1/;
+        / {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            finisher@1fe08000 {
+                compatible = "machina,loongarch-test-finisher";
+                reg = <0x0 0x1fe08000 0x0 0x8>;
+            };
+        };
+        "#,
+    );
+    let reg = driver_registry().expect("registry");
+
+    // Missing power backend is rejected naming the node.
+    let mut sysbus = SysBus::new("sysbus0");
+    let err = match DtBuild::probe_all(&tree, &reg, &mut sysbus, &NoBackends) {
+        Ok(_) => panic!("finisher requires power handle"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, DtError::MissingBackend { node, resource }
+            if node == "/finisher@1fe08000" && resource == "power"),
+        "{err:?}"
+    );
+
+    let backends = PowerLog::default();
+    let requests = Arc::clone(&backends.requests);
+    let mut sysbus = SysBus::new("sysbus0");
+    let build =
+        DtBuild::probe_all(&tree, &reg, &mut sysbus, &backends).expect("probe");
+    build.connect_all(&mut sysbus).expect("connect");
+    let mut space =
+        AddressSpace::new(MemoryRegion::container("root", 0x1_0000_0000));
+    build
+        .post_build_all(&mut sysbus, &mut space)
+        .expect("post-build");
+
+    let _: Arc<LoongArchTestFinisherDt> =
+        device_at(&build, &tree, "/finisher@1fe08000");
+    let base = GPA::new(0x1fe0_8000);
+    assert_eq!(space.read(base, 4), 0);
+    // Stray offset or wrong width has no effect.
+    space.write(GPA::new(0x1fe0_8004), 4, u64::from(TEST_FINISHER_PASS));
+    space.write(base, 2, u64::from(TEST_FINISHER_PASS));
+    assert!(requests.lock().unwrap().is_empty());
+
+    space.write(base, 4, u64::from(TEST_FINISHER_PASS));
+    space.write(base, 4, u64::from(TEST_FINISHER_FAIL));
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [PowerRequest::Shutdown, PowerRequest::Fail(1)]
+    );
+}
+
+#[test]
+fn liointc_maps_and_routes_irq_to_cpu_hwi() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tree = compile_inline(
+        dir.path(),
+        r#"
+        /dts-v1/;
+        / {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            cpus {
+                #address-cells = <1>;
+                #size-cells = <0>;
+                cpu0: cpu@0 {
+                    device_type = "cpu";
+                    compatible = "loongarch,la464";
+                    reg = <0>;
+                };
+            };
+            cpuic: cpuic {
+                compatible = "loongson,cpu-interrupt-controller";
+                cpus = <&cpu0>;
+                interrupt-controller;
+                #interrupt-cells = <1>;
+            };
+            liointc: liointc@1fe01400 {
+                compatible = "loongson,liointc-2.0";
+                reg = <0x0 0x1fe01400 0x0 0x60>;
+                interrupt-controller;
+                #interrupt-cells = <2>;
+                interrupt-parent = <&cpuic>;
+                interrupts = <3>;
+            };
+        };
+        "#,
+    );
+    let reg = driver_registry().expect("registry");
+    let mut sysbus = SysBus::new("sysbus0");
+    let build = DtBuild::probe_all(&tree, &reg, &mut sysbus, &NoBackends)
+        .expect("probe");
+    build.connect_all(&mut sysbus).expect("connect");
+    let mut space =
+        AddressSpace::new(MemoryRegion::container("root", 0x1_0000_0000));
+    build
+        .post_build_all(&mut sysbus, &mut space)
+        .expect("post-build");
+
+    let cpu0: Arc<LoongArchCpuDt> = device_at(&build, &tree, "/cpus/cpu@0");
+    enable_hwi1(&cpu0.cpu());
+    let lio_dt: Arc<LiointcDt> = device_at(&build, &tree, "/liointc@1fe01400");
+    let lio_node = tree.node_by_path("/liointc@1fe01400").expect("lio node");
+    let domain = &build.irq_domains()[&lio_node];
+    let line = domain.map(&[5, LEVEL_HIGH]).expect("map irq 5");
+    assert!(domain.map(&[32, LEVEL_HIGH]).is_err());
+    assert!(domain.map(&[5]).is_err());
+
+    let base = 0x1fe0_1400u64;
+    // Route IRQ 5 to core 0 (bit 0) and IP 0 (bit 4) -> parent index 0.
+    space.write(GPA::new(base + 5), 1, 0x11);
+    // Enable IRQ 5 via IEN_SET (0x28).
+    space.write(GPA::new(base + 0x28), 4, 1 << 5);
+    line.raise();
+    assert_eq!(space.read(GPA::new(base + 0x20), 4), 1 << 5);
+    assert_eq!(pending(&cpu0.cpu()), Some(3));
+
+    lio_dt.reset();
+    assert_eq!(pending(&cpu0.cpu()), None);
+}
+
+#[test]
+fn loongarch64_ref_catalog_binds_every_peripheral_and_matches_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    for smp in [1u32, 4] {
+        let machine = build_loongarch_machine(dir.path(), Some(smp));
+        let mut unbound = machine.unbound().to_vec();
+        unbound.sort();
+        // Only the board root and the empty ISA bus container stay unbound.
+        assert_eq!(unbound, ["/", "/isa@8000"], "smp {smp}");
+        assert_eq!(machine.cpus().len(), smp as usize);
+
+        // Compare every sysbus window against the WP6 golden snapshot DTS.
+        let snap_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("fixtures/boards/loongarch64-ref_smp{smp}.dts"));
+        let snap = compile_fixture(snap_path.to_str().unwrap());
+        let mut expected_windows: Vec<(u64, u64)> = Vec::new();
+        for path in [
+            "/ipi@1000000",
+            "/eiointc@2000000",
+            "/platic@10000000",
+            "/rtc@100d0100",
+            "/flash@1c000000",
+            "/fw_cfg@1e020000",
+            "/serial@1fe001e0",
+            "/msi@2ff00000",
+        ] {
+            let node = snap.node_by_path(path).expect("snapshot node");
+            for reg in snap.mmio_ranges(node).expect("snapshot reg") {
+                expected_windows.push((reg.addr, reg.size));
+            }
+        }
+        expected_windows.sort();
+
+        let mut actual_windows: Vec<(u64, u64)> = machine
+            .sysbus()
+            .mappings()
+            .iter()
+            .map(|m| (m.base.0, m.size))
+            .collect();
+        actual_windows.sort();
+        assert_eq!(actual_windows, expected_windows, "smp {smp} windows");
+
+        // All 4 RAM windows from /memory@0 are mapped and usable.
+        let space = machine.address_space();
+        for addr in [0x0100u64, 0x1_8000, 0x100_1000, 0x201_0000] {
+            space.write_u32(GPA::new(addr), 0x1357_2468);
+            assert_eq!(space.read_u32(GPA::new(addr)), 0x1357_2468);
+        }
+
+        // Real devices respond at their snapshot addresses.
+        assert_eq!(space.read(GPA::new(0x1fe0_01e0 + 5), 1), 0x60);
+        space.write(GPA::new(0x1e02_0000 + 8), 2, u64::from(keys::SIGNATURE));
+        assert_eq!(space.read(GPA::new(0x1e02_0000), 4), 0x5145_4d55);
+        assert_eq!(space.read(GPA::new(0x1c00_0000), 4), 0xffff_ffff);
+        assert_eq!(space.read(GPA::new(0x1d00_0000), 4), 0xffff_ffff);
+
+        let owners: BTreeSet<&str> = machine
+            .sysbus()
+            .mappings()
+            .iter()
+            .map(|m| m.owner.as_str())
+            .collect();
+        for expected in [
+            "ipi@1000000",
+            "eiointc@2000000",
+            "platic@10000000",
+            "rtc@100d0100",
+            "flash@1c000000.0",
+            "flash@1c000000.1",
+            "fw_cfg@1e020000",
+            "serial@1fe001e0",
+            "msi@2ff00000",
+        ] {
+            assert!(owners.contains(expected), "missing {expected}");
+        }
+    }
+}
+
+#[test]
+fn loongarch64_ref_machine_delivers_rtc_and_uart_irqs_through_pch_pic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let machine = build_loongarch_machine(dir.path(), Some(4));
+    let space = machine.address_space();
+
+    let cores: Vec<Arc<Mutex<LoongArchCpu>>> = (0..4)
+        .map(|id| {
+            let cpu: Arc<LoongArchCpuDt> =
+                machine_device_at(&machine, &format!("/cpus/cpu@{id}"));
+            enable_hwi1(&cpu.cpu());
+            cpu.cpu()
+        })
+        .collect();
+
+    // Route PCH-PIC source 6 (LS7A RTC) -> EIOINTC vector 6 -> core 2 HWI1.
+    space.write(GPA::new(PCH_PIC_BASE + PCH_HTMSI_VEC + 6), 1, 6);
+    // Route PCH-PIC source 2 (UART0) -> EIOINTC vector 2 -> core 1 HWI1.
+    space.write(GPA::new(PCH_PIC_BASE + PCH_HTMSI_VEC + 2), 1, 2);
+    space.write(GPA::new(PCH_PIC_BASE + PCH_INT_MASK), 8, 0);
+    route_vector(space, 6, 2);
+    route_vector(space, 2, 1);
+
+    // Enable LS7A RTC (EO | RTCEN) and set RTCMATCH0 = 32768 ticks (1s).
+    let rtc_base = 0x100d_0100u64;
+    space.write(GPA::new(rtc_base + 0x40), 4, (1 << 8) | (1 << 13));
+    space.write(GPA::new(rtc_base + 0x6c), 4, 32768);
+    let rtc: Arc<Ls7aRtcDt> = machine_device_at(&machine, "/rtc@100d0100");
+    rtc.device().tick(1);
+    assert_eq!(pending_cores(&cores), [2]);
+    rtc.reset();
+    assert!(pending_cores(&cores).is_empty());
+
+    // Enable UART0 THRE interrupt (IER = 0x02) -> reaches core 1 HWI1.
+    space.write(GPA::new(0x1fe0_01e0 + 1), 1, 0x02);
+    assert_eq!(pending_cores(&cores), [1]);
+    space.write(GPA::new(0x1fe0_01e0 + 1), 1, 0x00);
+    assert!(pending_cores(&cores).is_empty());
 }

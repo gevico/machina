@@ -1,5 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+
+use crate::power::CpuPowerState;
 
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
@@ -51,6 +53,7 @@ pub struct LoongArchFullSystemCpu {
     pub cpu: LoongArchCpu,
     stop_flag: Arc<AtomicBool>,
     run_gate: Option<Arc<AtomicBool>>,
+    power_state: Arc<CpuPowerState>,
     interrupts: Option<Arc<LoongArchCpuInterruptState>>,
 }
 
@@ -78,6 +81,7 @@ impl LoongArchFullSystemCpu {
             cpu,
             stop_flag,
             run_gate: None,
+            power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: None,
         }
     }
@@ -104,12 +108,58 @@ impl LoongArchFullSystemCpu {
             cpu,
             stop_flag,
             run_gate: None,
+            power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: Some(interrupts),
         }
     }
 
     pub fn set_run_gate(&mut self, run_gate: Option<Arc<AtomicBool>>) {
         self.run_gate = run_gate;
+    }
+
+    /// Replace the per-vCPU power state (for example, to start powered off).
+    pub fn set_power_state(&mut self, power_state: Arc<CpuPowerState>) {
+        self.power_state = power_state;
+    }
+
+    /// Return a shareable handle to this vCPU's power state.
+    #[must_use]
+    pub fn power_state(&self) -> Arc<CpuPowerState> {
+        Arc::clone(&self.power_state)
+    }
+
+    /// Return the raw address of `neg_align` for cross-thread exit requests.
+    #[must_use]
+    pub fn neg_align_ptr(&self) -> u64 {
+        self.cpu.neg_align_ptr()
+    }
+
+    /// Return a shareable callback that requests an exec-loop exit.
+    #[must_use]
+    pub fn exit_request_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let ptr = self.neg_align_ptr();
+        Arc::new(move || {
+            // SAFETY: `ptr` points to this CPU's inline AtomicI32 neg_align
+            // field; callers unregister before CPU teardown.
+            let neg_align = unsafe { &*(ptr as *const AtomicI32) };
+            neg_align.store(-1, Ordering::SeqCst);
+        })
+    }
+
+    /// Apply a fresh power-on entry PC before re-entering the exec loop.
+    pub(crate) fn apply_power_on_entry(&mut self, entry_pc: u64) {
+        self.cpu.set_pc(entry_pc);
+        self.cpu.set_halted_flag(false);
+        let _ = self.cpu.take_translation_fault_pending();
+    }
+
+    /// Set code-page bitmap pointer for store helper dirty tracking.
+    pub fn set_code_pages(
+        &mut self,
+        ptr: *const std::sync::atomic::AtomicU8,
+        len: usize,
+    ) {
+        self.cpu.set_code_pages(ptr, len);
     }
 
     fn run_gate_open(&self) -> bool {
@@ -252,10 +302,16 @@ impl GuestCpu for LoongArchFullSystemCpu {
         if self.cpu.masked_interrupt_line().is_some()
             || self.async_has_pending_irq()
             || loongarch_timer_counting(&self.cpu)
+            || self.should_exit()
         {
             self.cpu.set_exit_request();
         } else {
             self.cpu.reset_exit_request();
+            // Re-check after clearing neg_align (Dekker's protocol) so an
+            // asynchronous stop, run_gate pause, or power_off cannot be lost.
+            if self.should_exit() {
+                self.cpu.set_exit_request();
+            }
         }
     }
 
@@ -271,19 +327,24 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn should_exit(&self) -> bool {
-        !self.stop_flag.load(Ordering::Relaxed) || !self.run_gate_open()
+        !self.stop_flag.load(Ordering::Acquire)
+            || !self.run_gate_open()
+            || !self.power_state.should_run()
     }
 
     fn wait_for_interrupt(&self) -> bool {
         self.interrupts.as_ref().is_some_and(|interrupts| {
-            interrupts
-                .wait_for_irq_or_stop(&self.stop_flag, self.run_gate.as_deref())
+            interrupts.wait_for_irq_until(|| self.should_exit())
         })
     }
 
     fn take_tb_flush_pending(&mut self) -> bool {
         self.apply_async_interrupts();
         self.cpu.take_tb_flush()
+    }
+
+    fn take_dirty_pages(&mut self) -> Vec<u64> {
+        self.cpu.take_dirty_pages()
     }
 }
 
@@ -494,6 +555,27 @@ unsafe fn read_phys_bytes(cpu: *const LoongArchCpu, pa: u64, size: u32) -> u64 {
     val
 }
 
+unsafe fn record_code_page_write(cpu: *mut LoongArchCpu, pa: u64) {
+    let cpu_ref = &*cpu;
+    let cp = cpu_ref.code_pages_ptr();
+    if cp == 0 {
+        return;
+    }
+    let page = pa >> 12;
+    let idx = page as usize;
+    let len = cpu_ref.code_pages_len() as usize;
+    if idx < len {
+        use std::sync::atomic::AtomicU8;
+        let bp = cp as *const AtomicU8;
+        // SAFETY: `cp` points to the platform code-page bitmap of
+        // length `len`, and `idx < len`.
+        let v = (*bp.add(idx)).load(Ordering::Acquire);
+        if v != 0 {
+            (*cpu).record_dirty_page(page);
+        }
+    }
+}
+
 unsafe fn write_phys_sized(
     cpu: *mut LoongArchCpu,
     pa: u64,
@@ -505,6 +587,7 @@ unsafe fn write_phys_sized(
     if let Some(as_) = address_space {
         if as_.is_mapped(GPA::new(pa), size) {
             as_.write(GPA::new(pa), size, val);
+            record_code_page_write(cpu, pa);
             return;
         }
     }
@@ -521,8 +604,10 @@ unsafe fn write_phys_sized(
             8 => (ptr as *mut u64).write_unaligned(val),
             _ => {}
         }
+        record_code_page_write(cpu, pa);
     } else if let Some(as_) = address_space {
         as_.write(GPA::new(pa), size, val);
+        record_code_page_write(cpu, pa);
     }
 }
 

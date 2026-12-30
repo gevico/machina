@@ -11,6 +11,7 @@
 //! callbacks; each callback calls `Ptimer::tick()`. For periodic
 //! timers the callback re-schedules itself.
 
+pub mod dt;
 pub mod sifive_pwm;
 pub mod sse_counter;
 pub mod sse_timer;

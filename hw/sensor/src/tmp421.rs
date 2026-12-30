@@ -117,11 +117,19 @@ impl Tmp421 {
     }
 
     pub fn new_tmp422(address: u8) -> Arc<Self> {
-        Self::new_model_named("tmp422", address, Tmp421Model::Tmp422)
+        Self::new_tmp422_named("tmp422", address)
+    }
+
+    pub fn new_tmp422_named(local_id: &str, address: u8) -> Arc<Self> {
+        Self::new_model_named(local_id, address, Tmp421Model::Tmp422)
     }
 
     pub fn new_tmp423(address: u8) -> Arc<Self> {
-        Self::new_model_named("tmp423", address, Tmp421Model::Tmp423)
+        Self::new_tmp423_named("tmp423", address)
+    }
+
+    pub fn new_tmp423_named(local_id: &str, address: u8) -> Arc<Self> {
+        Self::new_model_named(local_id, address, Tmp421Model::Tmp423)
     }
 
     fn new_model_named(

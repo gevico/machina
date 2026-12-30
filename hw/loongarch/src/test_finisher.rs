@@ -18,6 +18,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use machina_hw_core::bus::SysBusDeviceState;
 use machina_memory::region::MmioOps;
 
 /// MMIO write value that ends the run with a passing result.
@@ -28,14 +29,23 @@ pub const TEST_FINISHER_FAIL: u32 = 0x3333;
 type FinishFn = Mutex<Option<Box<dyn Fn(bool) + Send>>>;
 
 /// Test-completion device. `on_finish` receives `true` on pass.
+#[derive(machina_hw_core::SysBusDevice)]
+#[mom(state = state, lock = "std")]
 pub struct LoongArchTestFinisher {
+    state: Mutex<SysBusDeviceState>,
     on_finish: FinishFn,
 }
 
 impl LoongArchTestFinisher {
     #[must_use]
     pub fn new() -> Arc<Self> {
+        Self::new_named("test-finisher")
+    }
+
+    #[must_use]
+    pub fn new_named(local_id: &str) -> Arc<Self> {
         Arc::new(Self {
+            state: Mutex::new(SysBusDeviceState::new(local_id)),
             on_finish: Mutex::new(None),
         })
     }

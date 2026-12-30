@@ -1,6 +1,7 @@
 //! Integration tests for the execution loop.
 
 mod code_buffer_limit;
+mod consistency;
 mod multi_vcpu;
 
 use std::sync::atomic::Ordering;

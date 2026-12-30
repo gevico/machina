@@ -1036,3 +1036,253 @@ fn test_ref_machine_blk_and_net_coexist() {
     assert_eq!(blk_id, 2); // block
     assert_eq!(net_id, 1); // net
 }
+
+#[test]
+fn test_ref_machine_per_hart_interrupt_routing_and_hart_id() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut m = RefMachine::new();
+    let opts = MachineOpts {
+        cpu_count: 2,
+        ..default_opts()
+    };
+    m.init(&opts).expect("init failed");
+
+    {
+        let cpus = m.cpus_lock();
+        assert_eq!(cpus[0].as_ref().unwrap().csr.hart_id, 0);
+        assert_eq!(cpus[1].as_ref().unwrap().csr.hart_id, 1);
+    }
+
+    let mip0 = m.shared_mip_for_hart(0).expect("hart 0 mip");
+    let mip1 = m.shared_mip_for_hart(1).expect("hart 1 mip");
+    let wk0 = m.wfi_waker_for_hart(0).expect("hart 0 waker");
+    let wk1 = m.wfi_waker_for_hart(1).expect("hart 1 waker");
+    assert!(m.shared_mip_for_hart(2).is_none());
+    assert!(m.wfi_waker_for_hart(2).is_none());
+
+    let exits0 = Arc::new(AtomicUsize::new(0));
+    let exits1 = Arc::new(AtomicUsize::new(0));
+    let e0 = Arc::clone(&exits0);
+    m.connect_exit_request(
+        0,
+        Arc::new(move || {
+            e0.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    let e1 = Arc::clone(&exits1);
+    m.connect_exit_request(
+        1,
+        Arc::new(move || {
+            e1.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+
+    let as_ = m.address_space();
+    let plic_base = 0x0C00_0000u64;
+    // Enable UART source 10 on PLIC context 2 (M-mode hart 1) only.
+    as_.write(GPA::new(plic_base + 4 * 10), 4, 1);
+    as_.write(GPA::new(plic_base + 0x2000 + 2 * 0x80), 4, 1 << 10);
+    as_.write(GPA::new(plic_base + 0x20_0000 + 2 * 0x1000), 4, 0);
+
+    m.uart_irq().raise();
+    assert_eq!(mip1.load(Ordering::SeqCst), 1 << 11);
+    assert_eq!(mip0.load(Ordering::SeqCst), 0);
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    assert!(wk1.wait(), "PLIC IRQ must wake hart 1 WFI");
+
+    // Claim and complete UART IRQ on context 2.
+    assert_eq!(
+        as_.read(GPA::new(plic_base + 0x20_0000 + 2 * 0x1000 + 4), 4),
+        10
+    );
+    m.uart_irq().lower();
+    as_.write(GPA::new(plic_base + 0x20_0000 + 2 * 0x1000 + 4), 4, 10);
+    assert_eq!(mip1.load(Ordering::SeqCst), 0);
+
+    // ACLINT MSIP for hart 1 routes to hart 1 only.
+    let aclint_base = 0x0200_0000u64;
+    as_.write(GPA::new(aclint_base + 4), 4, 1);
+    assert_eq!(mip1.load(Ordering::SeqCst), 1 << 3);
+    assert_eq!(mip0.load(Ordering::SeqCst), 0);
+    assert_eq!(exits1.load(Ordering::Acquire), 2);
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    assert!(wk1.wait(), "ACLINT MSIP must wake hart 1 WFI");
+    as_.write(GPA::new(aclint_base + 4), 4, 0);
+
+    // ACLINT MTIMECMP for hart 1 routes to hart 1 only.
+    m.aclint().set_virtual_clock(true);
+    as_.write(GPA::new(aclint_base + 0xBFF8), 8, 100);
+    as_.write(GPA::new(aclint_base + 0x4008), 8, 100);
+    assert_eq!(mip1.load(Ordering::SeqCst), 1 << 7);
+    assert_eq!(mip0.load(Ordering::SeqCst), 0);
+    assert_eq!(exits1.load(Ordering::Acquire), 3);
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    assert!(wk1.wait(), "ACLINT MTI must wake hart 1 WFI");
+
+    wk0.stop();
+    assert!(!wk0.wait(), "hart 0 WFI must never be woken");
+
+    // Clearing exit requests prevents further callback invocations.
+    m.clear_exit_requests();
+    as_.write(GPA::new(aclint_base + 4), 4, 1);
+    assert_eq!(exits1.load(Ordering::Acquire), 3);
+}
+
+#[test]
+fn test_builtin_sbi_set_timer_routes_by_hart_id() {
+    use machina_guest_riscv::riscv::cpu::RiscvCpu;
+    use machina_hw_char::uart::Uart16550;
+    use machina_hw_intc::aclint::Aclint;
+    use machina_hw_riscv::sbi::SbiBackend;
+    use std::sync::Arc;
+
+    let uart = Arc::new(Uart16550::new());
+    let aclint = Arc::new(Aclint::new(4));
+    aclint.set_virtual_clock(true);
+    let backend = SbiBackend::new(uart, Arc::clone(&aclint), Arc::new(|_| {}));
+
+    // Modern TIME extension on hart 1 programs mtimecmp[1] only.
+    let mut cpu1 = RiscvCpu::new();
+    cpu1.csr.hart_id = 1;
+    cpu1.csr.mip = 1 << 5; // STIP
+    cpu1.pc = 0x8020_0000;
+    cpu1.gpr[17] = sbi_spec::time::EID_TIME as u64;
+    cpu1.gpr[16] = sbi_spec::time::SET_TIMER as u64;
+    cpu1.gpr[10] = 0x1234_5678;
+
+    backend.handle_call(&mut cpu1);
+
+    assert_eq!(cpu1.gpr[10], 0, "TIME set_timer should return SBI_SUCCESS");
+    assert_eq!(cpu1.csr.mip & (1 << 5), 0, "STIP must be cleared");
+    assert_eq!(cpu1.pc, 0x8020_0004);
+    assert_eq!(aclint.read(0x4008, 8), 0x1234_5678);
+    assert_eq!(
+        aclint.read(0x4000, 8),
+        u64::MAX,
+        "hart 0 mtimecmp untouched"
+    );
+
+    // Legacy SET_TIMER on hart 2 programs mtimecmp[2] only.
+    let mut cpu2 = RiscvCpu::new();
+    cpu2.csr.hart_id = 2;
+    cpu2.csr.mip = 1 << 5;
+    cpu2.gpr[17] = sbi_spec::legacy::LEGACY_SET_TIMER as u64;
+    cpu2.gpr[10] = 0x9ABC_DEF0;
+
+    backend.handle_call(&mut cpu2);
+
+    assert_eq!(cpu2.gpr[10], 0);
+    assert_eq!(cpu2.csr.mip & (1 << 5), 0);
+    assert_eq!(aclint.read(0x4010, 8), 0x9ABC_DEF0);
+    assert_eq!(aclint.read(0x4008, 8), 0x1234_5678);
+    assert_eq!(aclint.read(0x4000, 8), u64::MAX);
+}
+
+#[test]
+fn test_builtin_sbi_send_ipi_and_clear_ipi() {
+    use machina_guest_riscv::riscv::cpu::RiscvCpu;
+    use machina_hw_char::uart::Uart16550;
+    use machina_hw_intc::aclint::Aclint;
+    use machina_hw_riscv::sbi::SbiBackend;
+    use std::sync::Arc;
+
+    let uart = Arc::new(Uart16550::new());
+    let aclint = Arc::new(Aclint::new(4));
+    let backend = SbiBackend::new(uart, Arc::clone(&aclint), Arc::new(|_| {}));
+
+    let mut cpu = RiscvCpu::new();
+    cpu.csr.hart_id = 0;
+
+    // Send IPI to hart 1 via hart_mask=0b10, hart_mask_base=0.
+    cpu.gpr[17] = sbi_spec::spi::EID_SPI as u64;
+    cpu.gpr[16] = sbi_spec::spi::SEND_IPI as u64;
+    cpu.gpr[10] = 0b10;
+    cpu.gpr[11] = 0;
+    backend.handle_call(&mut cpu);
+    assert_eq!(cpu.gpr[10] as i64, 0);
+    assert_eq!(aclint.read(0x0000, 4), 0);
+    assert_eq!(aclint.read(0x0004, 4), 1);
+    assert_eq!(aclint.read(0x0008, 4), 0);
+    assert_eq!(aclint.read(0x000C, 4), 0);
+
+    // Clear hart 1 MSIP, then target harts 1 and 3 with base=1, mask=0b101.
+    aclint.set_msip(1, false);
+    cpu.gpr[17] = sbi_spec::spi::EID_SPI as u64;
+    cpu.gpr[16] = sbi_spec::spi::SEND_IPI as u64;
+    cpu.gpr[10] = 0b101;
+    cpu.gpr[11] = 1;
+    backend.handle_call(&mut cpu);
+    assert_eq!(cpu.gpr[10] as i64, 0);
+    assert_eq!(aclint.read(0x0000, 4), 0);
+    assert_eq!(aclint.read(0x0004, 4), 1);
+    assert_eq!(aclint.read(0x0008, 4), 0);
+    assert_eq!(aclint.read(0x000C, 4), 1);
+
+    // Invalid bit in mask must fail atomically with SBI_ERR_INVALID_PARAM.
+    for hart in 0..4 {
+        aclint.set_msip(hart, false);
+    }
+    cpu.gpr[17] = sbi_spec::spi::EID_SPI as u64;
+    cpu.gpr[16] = sbi_spec::spi::SEND_IPI as u64;
+    cpu.gpr[10] = 0b1001; // harts 1 and 4 (hart 4 out of range)
+    cpu.gpr[11] = 1;
+    backend.handle_call(&mut cpu);
+    assert_eq!(
+        cpu.gpr[10] as i64,
+        sbi_spec::binary::RET_ERR_INVALID_PARAM as i64
+    );
+    for hart in 0..4 {
+        assert_eq!(
+            aclint.read(hart * 4, 4),
+            0,
+            "invalid IPI mask must not partially set MSIP"
+        );
+    }
+
+    // Invalid hart_mask_base returns SBI_ERR_INVALID_PARAM.
+    cpu.gpr[17] = sbi_spec::spi::EID_SPI as u64;
+    cpu.gpr[16] = sbi_spec::spi::SEND_IPI as u64;
+    cpu.gpr[10] = 0;
+    cpu.gpr[11] = 4;
+    backend.handle_call(&mut cpu);
+    assert_eq!(
+        cpu.gpr[10] as i64,
+        sbi_spec::binary::RET_ERR_INVALID_PARAM as i64
+    );
+
+    // hart_mask_base == u64::MAX broadcasts to all harts.
+    cpu.gpr[17] = sbi_spec::spi::EID_SPI as u64;
+    cpu.gpr[16] = sbi_spec::spi::SEND_IPI as u64;
+    cpu.gpr[10] = 0;
+    cpu.gpr[11] = u64::MAX;
+    backend.handle_call(&mut cpu);
+    assert_eq!(cpu.gpr[10] as i64, 0);
+    for hart in 0..4 {
+        assert_eq!(aclint.read(hart * 4, 4), 1);
+    }
+
+    // Unknown IPI FID returns SBI_ERR_NOT_SUPPORTED.
+    cpu.gpr[17] = sbi_spec::spi::EID_SPI as u64;
+    cpu.gpr[16] = 1;
+    backend.handle_call(&mut cpu);
+    assert_eq!(
+        cpu.gpr[10] as i64,
+        sbi_spec::binary::RET_ERR_NOT_SUPPORTED as i64
+    );
+
+    // Legacy CLEAR_IPI on hart 2 clears SSIP and msip[2] only.
+    let mut cpu2 = RiscvCpu::new();
+    cpu2.csr.hart_id = 2;
+    cpu2.csr.mip = 1 << 1; // SSIP
+    cpu2.gpr[17] = sbi_spec::legacy::LEGACY_CLEAR_IPI as u64;
+    backend.handle_call(&mut cpu2);
+    assert_eq!(cpu2.gpr[10], 0);
+    assert_eq!(cpu2.csr.mip & (1 << 1), 0);
+    assert_eq!(aclint.read(0x0000, 4), 1);
+    assert_eq!(aclint.read(0x0004, 4), 1);
+    assert_eq!(aclint.read(0x0008, 4), 0);
+    assert_eq!(aclint.read(0x000C, 4), 1);
+}

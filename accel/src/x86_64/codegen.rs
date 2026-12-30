@@ -426,14 +426,29 @@ impl HostCodeGen for X86_64CodeGen {
                 let s = Reg::from_u8(iregs[0]);
                 let ofs = cargs[0];
                 let len = cargs[1];
-                assert!(ofs == 0, "Extract: only ofs=0 supported");
-                match len {
-                    8 => emit_movzx(buf, OPC_MOVZBL, d, s),
-                    16 => emit_movzx(buf, OPC_MOVZWL, d, s),
-                    32 => {
-                        emit_mov_rr(buf, false, d, s);
+                let bits = if rexw { 64 } else { 32 };
+                assert!(
+                    len >= 1 && ofs + len <= bits,
+                    "Extract: invalid ofs={ofs} len={len} for {bits}-bit op"
+                );
+                if ofs == 0 && len == 8 {
+                    emit_movzx(buf, OPC_MOVZBL | P_REXB_RM, d, s);
+                } else if ofs == 0 && len == 16 {
+                    emit_movzx(buf, OPC_MOVZWL, d, s);
+                } else if ofs == 0 && len == 32 && rexw {
+                    emit_mov_rr(buf, false, d, s);
+                } else {
+                    if d != s {
+                        emit_mov_rr(buf, rexw, d, s);
                     }
-                    _ => panic!("Extract: unsupported len={len}"),
+                    let shl = bits - (ofs + len);
+                    let shr = bits - len;
+                    if shl > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shl, rexw, d, shl as u8);
+                    }
+                    if shr > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shr, rexw, d, shr as u8);
+                    }
                 }
             }
             // -- Bit-field extract (signed) --
@@ -442,52 +457,102 @@ impl HostCodeGen for X86_64CodeGen {
                 let s = Reg::from_u8(iregs[0]);
                 let ofs = cargs[0];
                 let len = cargs[1];
-                assert!(ofs == 0, "SExtract: only ofs=0 supported");
-                match len {
-                    8 => {
-                        let opc = if rexw {
-                            OPC_MOVSBL | P_REXW
-                        } else {
-                            OPC_MOVSBL
-                        };
-                        emit_movsx(buf, opc, d, s);
+                let bits = if rexw { 64 } else { 32 };
+                assert!(
+                    len >= 1 && ofs + len <= bits,
+                    "SExtract: invalid ofs={ofs} len={len} for {bits}-bit op"
+                );
+                if ofs == 0 && len == 8 {
+                    let opc = if rexw {
+                        OPC_MOVSBL | P_REXW | P_REXB_RM
+                    } else {
+                        OPC_MOVSBL | P_REXB_RM
+                    };
+                    emit_movsx(buf, opc, d, s);
+                } else if ofs == 0 && len == 16 {
+                    let opc = if rexw {
+                        OPC_MOVSWL | P_REXW
+                    } else {
+                        OPC_MOVSWL
+                    };
+                    emit_movsx(buf, opc, d, s);
+                } else if ofs == 0 && len == 32 && rexw {
+                    emit_movsx(buf, OPC_MOVSLQ, d, s);
+                } else {
+                    if d != s {
+                        emit_mov_rr(buf, rexw, d, s);
                     }
-                    16 => {
-                        let opc = if rexw {
-                            OPC_MOVSWL | P_REXW
-                        } else {
-                            OPC_MOVSWL
-                        };
-                        emit_movsx(buf, opc, d, s);
+                    let shl = bits - (ofs + len);
+                    let sar = bits - len;
+                    if shl > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shl, rexw, d, shl as u8);
                     }
-                    32 => {
-                        emit_movsx(buf, OPC_MOVSLQ, d, s);
+                    if sar > 0 {
+                        emit_shift_ri(buf, ShiftOp::Sar, rexw, d, sar as u8);
                     }
-                    _ => panic!("SExtract: unsupported len={len}"),
                 }
             }
-            // -- Deposit: bit-field store (ofs=0, len=8/16) --
+            // -- Deposit: bit-field insert for arbitrary ofs/len --
             Opcode::Deposit => {
                 let d = Reg::from_u8(oregs[0]);
-                let src = Reg::from_u8(iregs[1]);
+                let a = Reg::from_u8(iregs[0]);
+                let b = Reg::from_u8(iregs[1]);
                 let ofs = cargs[0];
                 let len = cargs[1];
-                assert!(ofs == 0, "Deposit: only ofs=0 supported");
-                match len {
-                    8 => {
-                        // MOV byte: overwrite low 8 bits
-                        emit_modrm(
+                let bits = if rexw { 64 } else { 32 };
+                assert!(
+                    len >= 1 && ofs + len <= bits,
+                    "Deposit: invalid ofs={ofs} len={len} for {bits}-bit op"
+                );
+                if len == bits {
+                    if d != b {
+                        emit_mov_rr(buf, rexw, d, b);
+                    }
+                } else {
+                    // n1_i2 guarantees d != a and d != b.
+                    // Compute d = a ^ (((b << ofs) ^ a) & mask).
+                    assert!(
+                        d != a && d != b,
+                        "Deposit requires output distinct from inputs"
+                    );
+                    emit_mov_rr(buf, rexw, d, b);
+                    if ofs > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shl, rexw, d, ofs as u8);
+                    }
+                    emit_arith_rr(buf, ArithOp::Xor, rexw, d, a);
+                    let mask = ((1u64 << len) - 1) << ofs;
+                    if !rexw || mask <= i32::MAX as u64 {
+                        emit_arith_ri(buf, ArithOp::And, rexw, d, mask as i32);
+                    } else {
+                        let shl_top = bits - (ofs + len);
+                        let shr_all = bits - len;
+                        if shl_top > 0 {
+                            emit_shift_ri(
+                                buf,
+                                ShiftOp::Shl,
+                                rexw,
+                                d,
+                                shl_top as u8,
+                            );
+                        }
+                        emit_shift_ri(
                             buf,
-                            OPC_MOVB_EvGv | P_REXB_R | P_REXB_RM,
-                            src,
+                            ShiftOp::Shr,
+                            rexw,
                             d,
+                            shr_all as u8,
                         );
+                        if ofs > 0 {
+                            emit_shift_ri(
+                                buf,
+                                ShiftOp::Shl,
+                                rexw,
+                                d,
+                                ofs as u8,
+                            );
+                        }
                     }
-                    16 => {
-                        // MOV word: overwrite low 16 bits
-                        emit_modrm(buf, P_DATA16 | OPC_MOVL_EvGv, src, d);
-                    }
-                    _ => panic!("Deposit: unsupported len={len}"),
+                    emit_arith_rr(buf, ArithOp::Xor, rexw, d, a);
                 }
             }
             // -- Extract2: SHRD dst, src, imm --
@@ -537,14 +602,18 @@ impl HostCodeGen for X86_64CodeGen {
             Opcode::Clz => {
                 let d = Reg::from_u8(oregs[0]);
                 let a = Reg::from_u8(iregs[0]);
-                // Assume LZCNT available (BMI1)
+                let fallback = Reg::from_u8(iregs[1]);
+                // LZCNT sets CF=1 iff the source operand is zero.
                 emit_lzcnt(buf, rexw, d, a);
+                emit_cmovcc(buf, X86Cond::Jb, rexw, d, fallback);
             }
             Opcode::Ctz => {
                 let d = Reg::from_u8(oregs[0]);
                 let a = Reg::from_u8(iregs[0]);
-                // Assume TZCNT available (BMI1)
+                let fallback = Reg::from_u8(iregs[1]);
+                // TZCNT sets CF=1 iff the source operand is zero.
                 emit_tzcnt(buf, rexw, d, a);
+                emit_cmovcc(buf, X86Cond::Jb, rexw, d, fallback);
             }
             Opcode::CtPop => {
                 let d = Reg::from_u8(oregs[0]);

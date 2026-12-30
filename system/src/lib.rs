@@ -1,13 +1,15 @@
-// machina-system: CPU management and GuestCpu bridge.
+// machina-system: CPU management, power state, and GuestCpu bridge.
 
 pub mod builtin;
 pub mod cpus;
 pub mod gdb;
 pub mod gdb_csr;
 pub mod loongarch_cpu;
+pub mod power;
 
 pub use builtin::FirmwareCallFn;
 pub use cpus::FullSystemCpu;
+pub use power::{CpuPowerState, PowerWaitOutcome, StopSignal, WakeCallback};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -21,29 +23,200 @@ use machina_core::wfi::WfiWaker;
 
 use crate::loongarch_cpu::LoongArchFullSystemCpu;
 
+/// Post-join cleanup callback invoked at step 5 of the WP5 stop protocol
+/// (after all vCPU threads join and before CPU state is dropped).
+pub type StopHookFn = Box<dyn FnMut() + Send>;
+
 enum ManagedCpu {
     Riscv(Box<FullSystemCpu>),
     LoongArch(Box<LoongArchFullSystemCpu>),
 }
 
+impl ManagedCpu {
+    fn set_run_gate(&mut self, run_gate: Option<Arc<AtomicBool>>) {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.set_run_gate(run_gate),
+            ManagedCpu::LoongArch(cpu) => cpu.set_run_gate(run_gate),
+        }
+    }
+
+    fn power_state(&self) -> Arc<CpuPowerState> {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.power_state(),
+            ManagedCpu::LoongArch(cpu) => cpu.power_state(),
+        }
+    }
+
+    fn exit_request_handle(&self) -> WakeCallback {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.exit_request_handle(),
+            ManagedCpu::LoongArch(cpu) => cpu.exit_request_handle(),
+        }
+    }
+
+    fn transient_wfi_waker(&self) -> WakeCallback {
+        match self {
+            ManagedCpu::Riscv(cpu) => {
+                let wk = cpu.wfi_waker();
+                Arc::new(move || wk.notify())
+            }
+            ManagedCpu::LoongArch(cpu) => {
+                let intr = cpu.interrupt_state();
+                Arc::new(move || {
+                    if let Some(ref state) = intr {
+                        state.wake_waiters();
+                    }
+                })
+            }
+        }
+    }
+
+    fn transient_pause_waiter(&self) -> WakeCallback {
+        let wake_wfi = self.transient_wfi_waker();
+        let power = self.power_state();
+        Arc::new(move || {
+            wake_wfi();
+            power.wake_waiters();
+        })
+    }
+
+    fn permanent_stop_waiter(&self) -> WakeCallback {
+        let power = self.power_state();
+        match self {
+            ManagedCpu::Riscv(cpu) => {
+                let wk = cpu.wfi_waker();
+                Arc::new(move || {
+                    wk.stop();
+                    power.request_stop();
+                })
+            }
+            ManagedCpu::LoongArch(cpu) => {
+                let intr = cpu.interrupt_state();
+                Arc::new(move || {
+                    if let Some(ref state) = intr {
+                        state.wake_waiters();
+                    }
+                    power.request_stop();
+                })
+            }
+        }
+    }
+
+    fn apply_power_on_entry(&mut self, entry_pc: u64) {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.apply_power_on_entry(entry_pc),
+            ManagedCpu::LoongArch(cpu) => cpu.apply_power_on_entry(entry_pc),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpochOutcome {
+    Paused,
+    Stopped,
+    BufferFull,
+    Exit(ExitReason),
+}
+
+struct RuntimeHooksGuard {
+    stop_signal: Arc<StopSignal>,
+    exit_reg_ids: Vec<u64>,
+    waiter_reg_ids: Vec<u64>,
+    power_states: Vec<Arc<CpuPowerState>>,
+}
+
+impl RuntimeHooksGuard {
+    fn install(
+        stop_signal: Arc<StopSignal>,
+        extra_wfi: Option<&Arc<WfiWaker>>,
+        cpus: &[ManagedCpu],
+    ) -> Self {
+        let mut exit_reg_ids = Vec::with_capacity(cpus.len());
+        let mut waiter_reg_ids = Vec::with_capacity(cpus.len() + 1);
+        let mut power_states = Vec::with_capacity(cpus.len());
+
+        for cpu in cpus {
+            let ps = cpu.power_state();
+            let exit_req = cpu.exit_request_handle();
+            let wake_wfi = cpu.transient_wfi_waker();
+            let stop_waiter = cpu.permanent_stop_waiter();
+
+            ps.attach_runtime_hooks(Arc::clone(&exit_req), wake_wfi);
+            exit_reg_ids.push(stop_signal.register_exit_request(exit_req));
+            waiter_reg_ids.push(stop_signal.register_waiter(stop_waiter));
+            power_states.push(ps);
+        }
+
+        if let Some(wk) = extra_wfi {
+            let wk = Arc::clone(wk);
+            waiter_reg_ids
+                .push(stop_signal.register_waiter(Arc::new(move || wk.stop())));
+        }
+
+        Self {
+            stop_signal,
+            exit_reg_ids,
+            waiter_reg_ids,
+            power_states,
+        }
+    }
+}
+
+impl Drop for RuntimeHooksGuard {
+    fn drop(&mut self) {
+        for ps in &self.power_states {
+            ps.detach_runtime_hooks();
+        }
+        self.stop_signal
+            .unregister_exit_requests(&self.exit_reg_ids);
+        self.stop_signal.unregister_waiters(&self.waiter_reg_ids);
+    }
+}
+
 pub struct CpuManager {
-    running: Arc<AtomicBool>,
+    stop_signal: Arc<StopSignal>,
     wfi_waker: Option<Arc<WfiWaker>>,
     cpus: Vec<ManagedCpu>,
     /// Optional firmware call handler for builtin mode.
     /// When set, S-mode ecalls are dispatched here instead
     /// of being delivered as CPU trap exceptions.
     firmware_handler: Option<FirmwareCallFn>,
+    /// Cleanup hooks invoked after all vCPU threads join (step 5 of stop).
+    stop_hooks: Vec<StopHookFn>,
 }
 
 impl CpuManager {
+    #[must_use]
     pub fn new() -> Self {
+        Self::with_stop_signal(Arc::new(StopSignal::new()))
+    }
+
+    /// Create a manager sharing a cluster/multi-cluster [`StopSignal`].
+    /// When any cluster sharing `stop_signal` shuts down, resets, or exits,
+    /// all other clusters sharing it are stopped cleanly in WP5 order.
+    #[must_use]
+    pub fn with_stop_signal(stop_signal: Arc<StopSignal>) -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(true)),
+            stop_signal,
             wfi_waker: None,
             cpus: Vec::new(),
             firmware_handler: None,
+            stop_hooks: Vec::new(),
         }
+    }
+
+    /// Return a clone of this manager's [`StopSignal`] so external devices,
+    /// shutdown handlers, or sibling clusters can trigger a coordinated stop.
+    #[must_use]
+    pub fn stop_signal(&self) -> Arc<StopSignal> {
+        Arc::clone(&self.stop_signal)
+    }
+
+    /// Register a post-join cleanup hook (for example, cancelling ACLINT
+    /// device timers) invoked after all vCPU threads join and before `run`
+    /// returns.
+    pub fn add_stop_hook(&mut self, hook: StopHookFn) {
+        self.stop_hooks.push(hook);
     }
 
     /// Install a firmware call handler for builtin mode.
@@ -58,8 +231,15 @@ impl CpuManager {
     }
 
     /// Get a clone of the running flag for external stop.
+    #[must_use]
     pub fn running_flag(&self) -> Arc<AtomicBool> {
-        self.running.clone()
+        self.stop_signal.running_flag()
+    }
+
+    /// Number of managed vCPUs in this cluster.
+    #[must_use]
+    pub fn cpu_count(&self) -> usize {
+        self.cpus.len()
     }
 
     /// Add a CPU to be managed. Ownership is transferred.
@@ -76,6 +256,19 @@ impl CpuManager {
     pub fn loongarch_cpu(&self, idx: usize) -> &LoongArchFullSystemCpu {
         match &self.cpus[idx] {
             ManagedCpu::LoongArch(cpu) => cpu.as_ref(),
+            ManagedCpu::Riscv(_) => {
+                panic!("managed CPU {idx} is not a LoongArch CPU")
+            }
+        }
+    }
+
+    /// Access a managed LoongArch CPU mutably by index.
+    pub fn loongarch_cpu_mut(
+        &mut self,
+        idx: usize,
+    ) -> &mut LoongArchFullSystemCpu {
+        match &mut self.cpus[idx] {
+            ManagedCpu::LoongArch(cpu) => cpu.as_mut(),
             ManagedCpu::Riscv(_) => {
                 panic!("managed CPU {idx} is not a LoongArch CPU")
             }
@@ -102,216 +295,206 @@ impl CpuManager {
         }
     }
 
+    /// Return a shareable handle to a managed vCPU's [`CpuPowerState`].
+    #[must_use]
+    pub fn power_state(&self, idx: usize) -> Arc<CpuPowerState> {
+        self.cpus[idx].power_state()
+    }
+
+    /// Execute WP5 stop steps 1-3:
+    /// 1) clear the global running flag,
+    /// 2) send exit requests to all managed vCPUs,
+    /// 3) wake all WFI wakers and `CpuPowerState` waiters.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
+        self.stop_signal.stop();
+        for cpu in &self.cpus {
+            (cpu.exit_request_handle())();
+        }
         if let Some(ref wk) = self.wfi_waker {
             wk.stop();
         }
         for cpu in &self.cpus {
-            if let ManagedCpu::LoongArch(cpu) = cpu {
-                cpu.wake_waiters();
-            }
+            (cpu.permanent_stop_waiter())();
         }
     }
 
+    #[must_use]
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.stop_signal.is_running()
     }
 
-    /// Run all owned CPUs. For single-CPU, runs on the
-    /// current thread. Blocks until execution exits.
-    ///
-    /// When GDB is active, after the exec loop pauses,
-    /// this method hands control to the GDB server to
-    /// process commands synchronously on this thread.
+    /// Run all owned CPUs using one OS thread per vCPU for both RISC-V and
+    /// LoongArch clusters. Blocks until execution exits, joins all vCPU
+    /// threads, and invokes all registered stop hooks before returning.
     ///
     /// # Safety
     /// Each CPU's `env_ptr()` must return a valid pointer
-    /// to its RiscvCpu struct matching translation globals.
+    /// to its guest CPU struct matching translation globals.
     pub unsafe fn run<B>(&mut self, shared: &SharedState<B>) -> ExitReason
     where
         B: HostCodeGen + Send + Sync,
     {
         if self.cpus.is_empty() {
+            self.run_stop_hooks();
             return ExitReason::Exit(0);
         }
-        if self.cpus.len() > 1
-            && self
-                .cpus
-                .iter()
-                .all(|cpu| matches!(cpu, ManagedCpu::LoongArch(_)))
-        {
-            return Self::run_loongarch_cpus(
+
+        let stop_signal = Arc::clone(&self.stop_signal);
+        let runtime_guard = RuntimeHooksGuard::install(
+            Arc::clone(&stop_signal),
+            self.wfi_waker.as_ref(),
+            &self.cpus,
+        );
+
+        let exit = if !stop_signal.is_running() {
+            stop_signal.stop();
+            ExitReason::Halted
+        } else {
+            let firmware_handler = self.firmware_handler.clone();
+            Self::run_cpus(
                 shared,
-                &self.running,
-                &mut self.cpus,
-            );
-        }
-        let running = Arc::clone(&self.running);
-        let firmware_handler = self.firmware_handler.clone();
-        let cpu = &mut self.cpus[0];
-        match cpu {
-            ManagedCpu::Riscv(cpu) => Self::run_riscv_cpu(
-                shared,
-                &running,
+                &stop_signal,
                 firmware_handler.as_ref(),
-                cpu.as_mut(),
-            ),
-            ManagedCpu::LoongArch(cpu) => {
-                Self::run_loongarch_cpu(shared, &running, cpu, true)
-            }
+                &mut self.cpus,
+            )
+        };
+
+        // Detach runtime exit/wake hooks before running step-5 cleanup hooks
+        // and returning to the caller.
+        drop(runtime_guard);
+
+        // Step 5: invoke cleanup hooks (e.g. cancel device timers) after all
+        // vCPU threads have joined and before CPU state can be dropped.
+        self.run_stop_hooks();
+
+        exit
+    }
+
+    fn run_stop_hooks(&mut self) {
+        for hook in &mut self.stop_hooks {
+            hook();
         }
     }
 
-    unsafe fn run_riscv_cpu<B>(
+    unsafe fn run_cpus<B>(
         shared: &SharedState<B>,
-        running: &Arc<AtomicBool>,
+        stop_signal: &Arc<StopSignal>,
         firmware_handler: Option<&FirmwareCallFn>,
-        cpu: &mut FullSystemCpu,
-    ) -> ExitReason
-    where
-        B: HostCodeGen,
-    {
-        let mut per_cpu = PerCpuState::new();
-        loop {
-            let r = cpu_exec_loop(shared, &mut per_cpu, cpu);
-            if !running.load(Ordering::SeqCst) {
-                return ExitReason::Halted;
-            }
-            match r {
-                ExitReason::Halted => {}
-                ExitReason::BufferFull => {
-                    let _guard = shared.translate_lock.lock().unwrap();
-                    shared
-                        .tb_store
-                        .invalidate_all(shared.code_buf(), &shared.backend);
-                    shared.tb_store.flush();
-                    shared.code_buf_mut().set_offset(shared.code_gen_start);
-                    per_cpu.jump_cache.invalidate();
-                }
-                ExitReason::Ecall { priv_level } => {
-                    // In builtin mode, S-mode ecalls (priv 1)
-                    // are dispatched to the host firmware
-                    // handler instead of being raised as traps.
-                    if priv_level == 1 {
-                        if let Some(fw) = firmware_handler {
-                            fw(&mut cpu.cpu);
-                            if !running.load(Ordering::Relaxed) {
-                                return ExitReason::Halted;
-                            }
-                            continue;
-                        }
-                    }
-                    // Route ECALL as trap exception.
-                    // 8=EcallFromU, 9=EcallFromS,
-                    // 11=EcallFromM.
-                    let cause = match priv_level {
-                        0 => 8,
-                        1 => 9,
-                        3 => 11,
-                        _ => 11,
-                    };
-                    cpu.handle_exception(cause, 0);
-                }
-                other => return other,
-            }
-        }
-    }
-
-    unsafe fn run_loongarch_cpu<B>(
-        shared: &SharedState<B>,
-        running: &Arc<AtomicBool>,
-        cpu: &mut LoongArchFullSystemCpu,
-        recover_buffer_full: bool,
-    ) -> ExitReason
-    where
-        B: HostCodeGen,
-    {
-        let mut per_cpu = PerCpuState::new();
-        loop {
-            let r = cpu_exec_loop(shared, &mut per_cpu, cpu);
-            if !running.load(Ordering::SeqCst) {
-                return ExitReason::Halted;
-            }
-            match r {
-                ExitReason::BufferFull => {
-                    if !recover_buffer_full {
-                        return ExitReason::BufferFull;
-                    }
-                    let _guard = shared.translate_lock.lock().unwrap();
-                    shared
-                        .tb_store
-                        .invalidate_all(shared.code_buf(), &shared.backend);
-                    shared.tb_store.flush();
-                    shared.code_buf_mut().set_offset(shared.code_gen_start);
-                    per_cpu.jump_cache.invalidate();
-                }
-                other => return other,
-            }
-        }
-    }
-
-    unsafe fn run_loongarch_cpus<B>(
-        shared: &SharedState<B>,
-        running: &Arc<AtomicBool>,
         cpus: &mut [ManagedCpu],
     ) -> ExitReason
     where
         B: HostCodeGen + Sync,
     {
-        let wake_states: Vec<_> = cpus
+        let pause_exit_requests: Vec<WakeCallback> =
+            cpus.iter().map(ManagedCpu::exit_request_handle).collect();
+        let pause_waiters: Vec<WakeCallback> = cpus
             .iter()
-            .filter_map(|cpu| match cpu {
-                ManagedCpu::LoongArch(cpu) => cpu.interrupt_state(),
-                ManagedCpu::Riscv(_) => None,
-            })
+            .map(ManagedCpu::transient_pause_waiter)
             .collect();
         let run_gate = Arc::new(AtomicBool::new(true));
 
         for cpu in cpus.iter_mut() {
-            if let ManagedCpu::LoongArch(cpu) = cpu {
-                cpu.set_run_gate(Some(Arc::clone(&run_gate)));
-            }
+            cpu.set_run_gate(Some(Arc::clone(&run_gate)));
         }
 
         let exit = loop {
+            if !stop_signal.is_running() {
+                stop_signal.stop();
+                break ExitReason::Halted;
+            }
             run_gate.store(true, Ordering::SeqCst);
-            let (tx, rx) = mpsc::channel();
-            let exit = std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<(usize, EpochOutcome)>();
+
+            let first_outcome = std::thread::scope(|scope| {
                 for (idx, cpu) in cpus.iter_mut().enumerate() {
-                    let ManagedCpu::LoongArch(cpu) = cpu else {
-                        continue;
-                    };
                     let tx = tx.clone();
-                    let running = Arc::clone(running);
+                    let stop_signal = Arc::clone(stop_signal);
+                    let run_gate = Arc::clone(&run_gate);
                     scope.spawn(move || {
-                        let exit = unsafe {
-                            Self::run_loongarch_cpu(
-                                shared, &running, cpu, false,
+                        let outcome = unsafe {
+                            Self::run_vcpu_epoch(
+                                shared,
+                                &stop_signal,
+                                &run_gate,
+                                firmware_handler,
+                                cpu,
                             )
                         };
-                        let _ = tx.send((idx, exit));
+                        let _ = tx.send((idx, outcome));
                     });
                 }
                 drop(tx);
 
-                let (_, exit) = rx.recv().unwrap_or((0, ExitReason::Halted));
-                run_gate.store(false, Ordering::SeqCst);
-                for interrupts in &wake_states {
-                    interrupts.wake_waiters();
+                let first = rx
+                    .recv()
+                    .map(|(_, outcome)| outcome)
+                    .unwrap_or(EpochOutcome::Stopped);
+
+                match first {
+                    EpochOutcome::BufferFull if stop_signal.is_running() => {
+                        // Transient pause for BufferFull TB flush:
+                        // close run_gate, break goto_tb chains, and wake WFI
+                        // and power-state waiters without permanent stop.
+                        run_gate.store(false, Ordering::SeqCst);
+                        for cb in &pause_exit_requests {
+                            cb();
+                        }
+                        for cb in &pause_waiters {
+                            cb();
+                        }
+                    }
+                    _ => {
+                        // WP5 stop steps 1-3 across this cluster and any
+                        // sibling clusters sharing `stop_signal`.
+                        run_gate.store(false, Ordering::SeqCst);
+                        stop_signal.stop();
+                    }
                 }
-                exit
+
+                first
             });
 
-            if !matches!(exit, ExitReason::BufferFull) {
-                break exit;
+            // Step 4 complete: all scoped vCPU threads have joined here.
+            let mut final_exit: Option<ExitReason> = match first_outcome {
+                EpochOutcome::Exit(reason) => Some(reason),
+                EpochOutcome::Stopped => Some(ExitReason::Halted),
+                EpochOutcome::BufferFull | EpochOutcome::Paused => None,
+            };
+            let mut saw_stopped =
+                matches!(first_outcome, EpochOutcome::Stopped);
+            let mut saw_buffer_full =
+                matches!(first_outcome, EpochOutcome::BufferFull);
+
+            while let Ok((_, outcome)) = rx.try_recv() {
+                match outcome {
+                    EpochOutcome::Exit(reason) => {
+                        if final_exit.is_none()
+                            || matches!(final_exit, Some(ExitReason::Halted))
+                        {
+                            final_exit = Some(reason);
+                        }
+                    }
+                    EpochOutcome::Stopped => saw_stopped = true,
+                    EpochOutcome::BufferFull => saw_buffer_full = true,
+                    EpochOutcome::Paused => {}
+                }
             }
-            if !running.load(Ordering::SeqCst) {
+
+            if let Some(reason) = final_exit {
+                stop_signal.stop();
+                break reason;
+            }
+            if saw_stopped || !stop_signal.is_running() {
+                stop_signal.stop();
+                break ExitReason::Halted;
+            }
+            if !saw_buffer_full {
+                stop_signal.stop();
                 break ExitReason::Halted;
             }
 
-            // All scoped vCPU threads have joined here, so no thread is
-            // executing or looking up TBs while the store is cleared.
+            // All vCPU threads are joined here, so no thread is executing or
+            // looking up TBs while the store and code buffer are flushed.
             let _guard = shared.translate_lock.lock().unwrap();
             shared
                 .tb_store
@@ -321,12 +504,108 @@ impl CpuManager {
         };
 
         for cpu in cpus.iter_mut() {
-            if let ManagedCpu::LoongArch(cpu) = cpu {
-                cpu.set_run_gate(None);
-            }
+            cpu.set_run_gate(None);
         }
 
         exit
+    }
+
+    unsafe fn run_vcpu_epoch<B>(
+        shared: &SharedState<B>,
+        stop_signal: &StopSignal,
+        run_gate: &AtomicBool,
+        firmware_handler: Option<&FirmwareCallFn>,
+        cpu: &mut ManagedCpu,
+    ) -> EpochOutcome
+    where
+        B: HostCodeGen,
+    {
+        let mut per_cpu = PerCpuState::new();
+        loop {
+            if !stop_signal.is_running() {
+                return EpochOutcome::Stopped;
+            }
+            if !run_gate.load(Ordering::Acquire) {
+                return EpochOutcome::Paused;
+            }
+
+            match cpu.power_state().wait_until_powered_on(
+                stop_signal.running_flag_ref(),
+                Some(run_gate),
+            ) {
+                PowerWaitOutcome::Run { entry_pc } => {
+                    if let Some(pc) = entry_pc {
+                        cpu.apply_power_on_entry(pc);
+                        per_cpu.jump_cache.invalidate();
+                    }
+                }
+                PowerWaitOutcome::Paused => return EpochOutcome::Paused,
+                PowerWaitOutcome::Stopped => return EpochOutcome::Stopped,
+            }
+
+            if !stop_signal.is_running() {
+                return EpochOutcome::Stopped;
+            }
+            if !run_gate.load(Ordering::Acquire) {
+                return EpochOutcome::Paused;
+            }
+
+            let exit = match cpu {
+                ManagedCpu::Riscv(rv) => {
+                    cpu_exec_loop(shared, &mut per_cpu, rv.as_mut())
+                }
+                ManagedCpu::LoongArch(la) => {
+                    cpu_exec_loop(shared, &mut per_cpu, la.as_mut())
+                }
+            };
+
+            if !stop_signal.is_running() {
+                return EpochOutcome::Stopped;
+            }
+            if !run_gate.load(Ordering::Acquire) {
+                return EpochOutcome::Paused;
+            }
+
+            match exit {
+                ExitReason::BufferFull => return EpochOutcome::BufferFull,
+                ExitReason::Halted => {
+                    if !cpu.power_state().should_run() {
+                        continue;
+                    }
+                    return EpochOutcome::Exit(ExitReason::Halted);
+                }
+                ExitReason::Ecall { priv_level } => {
+                    if let ManagedCpu::Riscv(rv) = cpu {
+                        // In builtin mode, S-mode ecalls (priv 1) are
+                        // dispatched to the host firmware handler instead of
+                        // being raised as traps.
+                        if priv_level == 1 {
+                            if let Some(fw) = firmware_handler {
+                                fw(&mut rv.cpu);
+                                if !stop_signal.is_running() {
+                                    return EpochOutcome::Stopped;
+                                }
+                                continue;
+                            }
+                        }
+                        // Route ECALL as trap exception:
+                        // 8=EcallFromU, 9=EcallFromS, 11=EcallFromM.
+                        let cause = match priv_level {
+                            0 => 8,
+                            1 => 9,
+                            3 => 11,
+                            _ => 11,
+                        };
+                        rv.handle_exception(cause, 0);
+                        continue;
+                    }
+                    return EpochOutcome::Exit(ExitReason::Ecall {
+                        priv_level,
+                    });
+                }
+                other => return EpochOutcome::Exit(other),
+            }
+        }
     }
 }
 

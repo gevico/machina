@@ -77,10 +77,17 @@ impl SiFiveEAon {
 
     #[must_use]
     pub fn with_freq(clock: Arc<VirtualClock>, wdogclk_freq: u64) -> Self {
+        Self::new_named_with_freq("sifive_e_aon", clock, wdogclk_freq)
+    }
+
+    #[must_use]
+    pub fn new_named_with_freq(
+        local_id: &str,
+        clock: Arc<VirtualClock>,
+        wdogclk_freq: u64,
+    ) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new(
-                "sifive_e_aon",
-            )),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SiFiveEAonRegs::new(wdogclk_freq)),
             irq: parking_lot::Mutex::new(None),
             clock,

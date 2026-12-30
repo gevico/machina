@@ -53,7 +53,9 @@ impl std::fmt::Debug for BuildPlan {
 ///
 /// # Errors
 ///
-/// Returns [`DtError::InvalidProperty`] when a `phandle_deps` property
+/// Returns [`DtError::Bus`] when a node's binding declares `on_bus`
+/// and its parent does not provide that bus,
+/// [`DtError::InvalidProperty`] when a `phandle_deps` property
 /// holds a phandle that does not resolve, and
 /// [`DtError::DependencyCycle`] when nodes remain after the stable
 /// topological sort.
@@ -67,6 +69,11 @@ pub fn plan_build(
 
     let bound_set: HashSet<NodeId> =
         bound.iter().map(|(node, _)| *node).collect();
+    let bound_drivers: HashMap<NodeId, &'static dyn DtDriver> =
+        bound.iter().copied().collect();
+    for &(node, driver) in &bound {
+        check_on_bus(tree, node, driver, &bound_drivers)?;
+    }
     let mut deps: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
     for &(node, driver) in &bound {
         let node_deps = node_dependencies(tree, node, driver, &bound_set)?;
@@ -183,6 +190,57 @@ fn node_dependencies(
     }
 
     Ok(deps)
+}
+
+fn check_on_bus(
+    tree: &DeviceTree,
+    node: NodeId,
+    driver: &'static dyn DtDriver,
+    bound: &HashMap<NodeId, &'static dyn DtDriver>,
+) -> Result<(), DtError> {
+    let Some(expected) = driver.binding().on_bus else {
+        return Ok(());
+    };
+    let path = tree.path(node)?.to_string();
+    let Some(parent) = tree.parent(node)? else {
+        return Err(DtError::Bus {
+            node: path,
+            reason: format!(
+                "requires parent bus '{expected}', but node has no parent"
+            ),
+        });
+    };
+    let parent_path = tree.path(parent)?;
+    match bound.get(&parent) {
+        Some(parent_driver)
+            if parent_driver.binding().provides_bus == Some(expected) =>
+        {
+            Ok(())
+        }
+        Some(parent_driver) => match parent_driver.binding().provides_bus {
+            Some(actual) => Err(DtError::Bus {
+                node: path,
+                reason: format!(
+                    "requires parent bus '{expected}', but parent \
+                     {parent_path} provides '{actual}'"
+                ),
+            }),
+            None => Err(DtError::Bus {
+                node: path,
+                reason: format!(
+                    "requires parent bus '{expected}', but parent \
+                     {parent_path} provides no bus"
+                ),
+            }),
+        },
+        None => Err(DtError::Bus {
+            node: path,
+            reason: format!(
+                "requires parent bus '{expected}', but parent {parent_path} \
+                 has no bus driver"
+            ),
+        }),
+    }
 }
 
 fn nearest_bound_ancestor(

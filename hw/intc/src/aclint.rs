@@ -32,12 +32,16 @@ pub(crate) const MTIME_OFFSET: u64 = 0xBFF8;
 const TIMER_WORKER_POLL: Duration = Duration::from_millis(1);
 const TIMER_DISABLED: u64 = u64::MAX;
 
-type ExitRequest = Arc<dyn Fn() + Send + Sync>;
+pub type ExitRequest = Arc<dyn Fn() + Send + Sync>;
 
-/// Shared timer state for the background timer thread.
+/// Shared timer state for background timer threads.
 struct TimerState {
     worker_active: Vec<AtomicBool>,
     deadline_ns: Vec<AtomicU64>,
+    fire_locks: Vec<parking_lot::Mutex<()>>,
+    mti_outputs: parking_lot::Mutex<Vec<Option<IrqLine>>>,
+    wfi_wakers: parking_lot::Mutex<Vec<Option<Arc<WfiWaker>>>>,
+    exit_requests: parking_lot::Mutex<Vec<Option<ExitRequest>>>,
     epoch: Instant,
 }
 
@@ -51,16 +55,10 @@ struct AclintRegs {
 
 fn timer_epoch_ns(epoch: Instant) -> u64 {
     let ns = epoch.elapsed().as_nanos();
-    ns.min(u128::from(u64::MAX)) as u64
+    ns.min(u128::from(TIMER_DISABLED - 1)) as u64
 }
 
-fn timer_worker_loop(
-    hart: usize,
-    state: Arc<TimerState>,
-    line: IrqLine,
-    waker: Option<Arc<WfiWaker>>,
-    exit_request: Option<ExitRequest>,
-) {
+fn timer_worker_loop(hart: usize, state: Arc<TimerState>) {
     loop {
         let deadline = state.deadline_ns[hart].load(Ordering::Acquire);
         if deadline == TIMER_DISABLED {
@@ -85,6 +83,7 @@ fn timer_worker_loop(
 
         let now = timer_epoch_ns(state.epoch);
         if now >= deadline {
+            let _guard = state.fire_locks[hart].lock();
             if state.deadline_ns[hart]
                 .compare_exchange(
                     deadline,
@@ -94,11 +93,16 @@ fn timer_worker_loop(
                 )
                 .is_ok()
             {
-                line.set(true);
-                if let Some(ref request) = exit_request {
+                let line = state.mti_outputs.lock()[hart].clone();
+                if let Some(line) = line {
+                    line.set(true);
+                }
+                let request = state.exit_requests.lock()[hart].clone();
+                if let Some(request) = request {
                     request();
                 }
-                if let Some(ref wk) = waker {
+                let waker = state.wfi_wakers.lock()[hart].clone();
+                if let Some(wk) = waker {
                     wk.wake();
                 }
             }
@@ -122,16 +126,10 @@ pub struct Aclint {
     num_harts: u32,
     // Runtime register state.
     regs: DeviceRegs<AclintRegs>,
-    // Output lines. Written only during init (behind
-    // parking_lot::Mutex), read at runtime via the lock.
-    mti_outputs: parking_lot::Mutex<Vec<Option<IrqLine>>>,
+    // MSI output lines. Written during init, read at runtime.
     msi_outputs: parking_lot::Mutex<Vec<Option<IrqLine>>>,
-    wfi_waker: parking_lot::Mutex<Option<Arc<WfiWaker>>>,
     timer_state: Arc<TimerState>,
     virtual_clock: AtomicBool,
-    /// Per-hart callback used by the timer thread to break
-    /// goto_tb chains so the exec loop can deliver timer IRQs.
-    exit_requests: parking_lot::Mutex<Vec<Option<ExitRequest>>>,
 }
 
 impl Aclint {
@@ -145,11 +143,13 @@ impl Aclint {
         let mut msi = Vec::with_capacity(n);
         let mut workers = Vec::with_capacity(n);
         let mut deadlines = Vec::with_capacity(n);
+        let mut fire_locks = Vec::with_capacity(n);
         for _ in 0..n {
             mti.push(None);
             msi.push(None);
             workers.push(AtomicBool::new(false));
             deadlines.push(AtomicU64::new(TIMER_DISABLED));
+            fire_locks.push(parking_lot::Mutex::new(()));
         }
         Self {
             state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
@@ -160,26 +160,28 @@ impl Aclint {
                 mtimecmp: vec![u64::MAX; n],
                 msip: vec![0u32; n],
             }),
-            mti_outputs: parking_lot::Mutex::new(mti),
             msi_outputs: parking_lot::Mutex::new(msi),
-            wfi_waker: parking_lot::Mutex::new(None),
             timer_state: Arc::new(TimerState {
                 worker_active: workers,
                 deadline_ns: deadlines,
+                fire_locks,
+                mti_outputs: parking_lot::Mutex::new(mti),
+                wfi_wakers: parking_lot::Mutex::new(vec![None; n]),
+                exit_requests: parking_lot::Mutex::new(vec![None; n]),
                 epoch: Instant::now(),
             }),
             virtual_clock: AtomicBool::new(false),
-            exit_requests: parking_lot::Mutex::new(vec![None; n]),
         }
     }
 
     fn cancel_timer(&self, hart: usize) {
+        let _guard = self.timer_state.fire_locks[hart].lock();
         self.timer_state.deadline_ns[hart]
             .store(TIMER_DISABLED, Ordering::Release);
     }
 
     pub fn connect_mti(&self, hart: u32, irq: IrqLine) {
-        let mut outputs = self.mti_outputs.lock();
+        let mut outputs = self.timer_state.mti_outputs.lock();
         if (hart as usize) < outputs.len() {
             outputs[hart as usize] = Some(irq);
         }
@@ -199,7 +201,7 @@ impl Aclint {
 
     /// Downstream input number driven by the MTI of `hart`.
     pub fn mti_output_irq(&self, hart: u32) -> Option<u32> {
-        let outputs = self.mti_outputs.lock();
+        let outputs = self.timer_state.mti_outputs.lock();
         outputs.get(hart as usize)?.as_ref().map(IrqLine::irq_num)
     }
 
@@ -210,16 +212,35 @@ impl Aclint {
     }
 
     /// Register an exit-request callback for a hart so timer
-    /// interrupts can break goto_tb chains.
+    /// and software interrupts can break goto_tb chains.
     pub fn connect_exit_request(&self, hart: u32, request: ExitRequest) {
-        let mut requests = self.exit_requests.lock();
+        let mut requests = self.timer_state.exit_requests.lock();
         if (hart as usize) < requests.len() {
             requests[hart as usize] = Some(request);
         }
     }
 
+    /// Remove all registered per-hart exit-request callbacks.
+    pub fn clear_exit_requests(&self) {
+        self.timer_state.exit_requests.lock().fill(None);
+    }
+
+    /// Register a per-hart WFI waker for timer and MSIP wakeups.
+    pub fn connect_hart_wfi_waker(&self, hart: u32, wk: Arc<WfiWaker>) {
+        let idx = hart as usize;
+        {
+            let mut wakers = self.timer_state.wfi_wakers.lock();
+            if idx >= wakers.len() {
+                return;
+            }
+            wakers[idx] = Some(wk);
+        }
+        self.update_wfi_deadline(idx);
+    }
+
+    /// Register a WFI waker for hart 0.
     pub fn connect_wfi_waker(&self, wk: Arc<WfiWaker>) {
-        *self.wfi_waker.lock() = Some(wk);
+        self.connect_hart_wfi_waker(0, wk);
     }
 
     pub fn set_virtual_clock(&self, enabled: bool) {
@@ -249,12 +270,7 @@ impl Aclint {
             regs.msip.fill(0);
         }
         self.lower_outputs();
-        {
-            let wk = self.wfi_waker.lock();
-            if let Some(ref w) = *wk {
-                w.clear_deadline();
-            }
-        }
+        self.clear_wfi_deadline();
     }
 
     /// Set mtimecmp[hart] directly (for SBI SET_TIMER).
@@ -263,8 +279,16 @@ impl Aclint {
     /// hart * 8; used by the host SBI backend in builtin mode
     /// so it does not need to go through MMIO decode.
     pub fn set_mtimecmp(&self, hart: usize, val: u64) {
-        const MTIMECMP_OFF: u64 = 0x4000;
-        self.write(MTIMECMP_OFF + hart as u64 * 8, 8, val);
+        if hart < self.num_harts as usize {
+            self.write(MTIMECMP_BASE + hart as u64 * 8, 8, val);
+        }
+    }
+
+    /// Set or clear msip[hart] directly (for SBI IPI).
+    pub fn set_msip(&self, hart: usize, pending: bool) {
+        if hart < self.num_harts as usize {
+            self.write(MSIP_BASE + hart as u64 * 4, 4, u64::from(pending));
+        }
     }
 
     /// Current mtime value derived from wall clock.
@@ -308,27 +332,22 @@ impl Aclint {
             let regs = self.regs.borrow();
             (regs.mtimecmp[hart], self.read_mtime_live(&regs))
         };
-        if cmp == u64::MAX {
+        if cmp == u64::MAX || cmp <= now {
             return;
         }
-        if cmp <= now {
+        let has_listener = self.timer_state.mti_outputs.lock()[hart].is_some()
+            || self.timer_state.exit_requests.lock()[hart].is_some()
+            || self.timer_state.wfi_wakers.lock()[hart].is_some();
+        if !has_listener {
             return;
         }
+
         let delta_ticks = cmp - now;
-
-        let line = {
-            let outputs = self.mti_outputs.lock();
-            match &outputs[hart] {
-                Some(l) => l.clone(),
-                None => return,
-            }
-        };
-        let waker = self.wfi_waker.lock().clone();
         let state = Arc::clone(&self.timer_state);
-        let exit_request = self.exit_requests.lock()[hart].clone();
-
         let delta_ns = delta_ticks.saturating_mul(100).min(100_000_000_000);
-        let deadline = timer_epoch_ns(state.epoch).saturating_add(delta_ns);
+        let deadline = timer_epoch_ns(state.epoch)
+            .saturating_add(delta_ns)
+            .min(TIMER_DISABLED - 1);
         state.deadline_ns[hart].store(deadline, Ordering::Release);
 
         if state.worker_active[hart]
@@ -342,39 +361,41 @@ impl Aclint {
         let spawn = std::thread::Builder::new()
             .name(format!("aclint-timer-{hart}"))
             .spawn(move || {
-                timer_worker_loop(
-                    hart,
-                    worker_state,
-                    line,
-                    waker,
-                    exit_request,
-                );
+                timer_worker_loop(hart, worker_state);
             });
         if spawn.is_err() {
             state.worker_active[hart].store(false, Ordering::Release);
         }
     }
 
-    /// Set the WFI condvar deadline for timer wakeup.
-    fn update_wfi_deadline(&self) {
-        let wk = self.wfi_waker.lock();
-        if let Some(ref w) = *wk {
-            let regs = self.regs.borrow();
-            let nearest =
-                regs.mtimecmp.iter().copied().min().unwrap_or(u64::MAX);
-            if nearest == u64::MAX {
-                w.clear_deadline();
-                return;
-            }
-            let now = self.read_mtime_live(&regs);
-            if nearest <= now {
-                return;
-            }
-            let delta_ticks = nearest - now;
-            let delta_ns = delta_ticks.saturating_mul(100).min(100_000_000_000);
-            let deadline = Instant::now() + Duration::from_nanos(delta_ns);
-            w.set_deadline(deadline);
+    /// Set the per-hart WFI condvar deadline for timer wakeup.
+    fn update_wfi_deadline(&self, hart: usize) {
+        let waker = self
+            .timer_state
+            .wfi_wakers
+            .lock()
+            .get(hart)
+            .cloned()
+            .flatten();
+        let Some(w) = waker else {
+            return;
+        };
+        if self.virtual_clock.load(Ordering::Relaxed) {
+            w.clear_deadline();
+            return;
         }
+        let (cmp, now) = {
+            let regs = self.regs.borrow();
+            (regs.mtimecmp[hart], self.read_mtime_live(&regs))
+        };
+        if cmp == u64::MAX || cmp <= now {
+            w.clear_deadline();
+            return;
+        }
+        let delta_ticks = cmp - now;
+        let delta_ns = delta_ticks.saturating_mul(100).min(100_000_000_000);
+        let deadline = Instant::now() + Duration::from_nanos(delta_ns);
+        w.set_deadline(deadline);
     }
 
     fn update_mti(&self) {
@@ -385,33 +406,31 @@ impl Aclint {
                 .map(|hart| mtime >= regs.mtimecmp[hart])
                 .collect::<Vec<_>>()
         };
-        let outputs = self.mti_outputs.lock();
+        let outputs = self.timer_state.mti_outputs.lock().clone();
         for hart in 0..self.num_harts as usize {
             if let Some(ref line) = outputs[hart] {
                 line.set(pending[hart]);
             }
         }
-        drop(outputs);
 
-        let requests = self.exit_requests.lock();
+        let requests = self.timer_state.exit_requests.lock().clone();
+        let wakers = self.timer_state.wfi_wakers.lock().clone();
         for hart in 0..self.num_harts as usize {
             if pending[hart] {
                 if let Some(ref request) = requests[hart] {
                     request();
                 }
-            }
-        }
-        if pending.iter().any(|p| *p) {
-            if let Some(ref wk) = *self.wfi_waker.lock() {
-                wk.wake();
+                if let Some(ref wk) = wakers[hart] {
+                    wk.wake();
+                }
             }
         }
     }
 
-    /// Cancel all pending timer deadlines.  After this call
-    /// any sleeping timer thread that wakes up will find its
-    /// stored deadline stale and return without requesting an
-    /// exec-loop exit.
+    /// Cancel all pending timer deadlines and clear per-hart WFI
+    /// deadlines. After this call returns, no timer worker is in
+    /// the middle of firing and any sleeping worker will observe
+    /// `TIMER_DISABLED` and exit without invoking callbacks.
     ///
     /// Must be called before CPU teardown so stale timer
     /// callbacks cannot target a dropped runtime.
@@ -419,23 +438,33 @@ impl Aclint {
         for hart in 0..self.num_harts as usize {
             self.cancel_timer(hart);
         }
+        self.clear_wfi_deadline();
     }
 
     fn lower_outputs(&self) {
-        let mti = self.mti_outputs.lock();
+        let mti = self.timer_state.mti_outputs.lock().clone();
         for line in mti.iter().flatten() {
             line.lower();
         }
-        let msi = self.msi_outputs.lock();
+        let msi = self.msi_outputs.lock().clone();
         for line in msi.iter().flatten() {
             line.lower();
         }
     }
 
     fn clear_wfi_deadline(&self) {
-        let wk = self.wfi_waker.lock();
-        if let Some(ref w) = *wk {
-            w.clear_deadline();
+        let wakers = self.timer_state.wfi_wakers.lock().clone();
+        for wk in wakers.iter().flatten() {
+            wk.clear_deadline();
+        }
+    }
+
+    fn reschedule_all_timers(&self) {
+        for hart in 0..self.num_harts as usize {
+            if !self.timer_irq_pending(hart as u32) {
+                self.schedule_timer(hart);
+            }
+            self.update_wfi_deadline(hart);
         }
     }
 
@@ -503,6 +532,7 @@ impl Aclint {
                 regs.epoch = Instant::now();
             }
             self.update_mti();
+            self.reschedule_all_timers();
             return;
         }
         if offset == MTIME_OFFSET + 4 {
@@ -518,6 +548,7 @@ impl Aclint {
                 regs.epoch = Instant::now();
             }
             self.update_mti();
+            self.reschedule_all_timers();
             return;
         }
         if offset >= MTIMECMP_BASE {
@@ -542,27 +573,25 @@ impl Aclint {
                     regs.mtimecmp[hart] = new_val;
                     self.read_mtime_live(&regs) >= regs.mtimecmp[hart]
                 };
-                {
-                    let outputs = self.mti_outputs.lock();
-                    if let Some(ref line) = outputs[hart] {
-                        line.set(pending);
-                    }
+                let line = self.timer_state.mti_outputs.lock()[hart].clone();
+                if let Some(line) = line {
+                    line.set(pending);
                 }
                 if pending {
-                    {
-                        let requests = self.exit_requests.lock();
-                        if let Some(ref request) = requests[hart] {
-                            request();
-                        }
+                    let request =
+                        self.timer_state.exit_requests.lock()[hart].clone();
+                    if let Some(request) = request {
+                        request();
                     }
-                    if let Some(ref wk) = *self.wfi_waker.lock() {
+                    let waker =
+                        self.timer_state.wfi_wakers.lock()[hart].clone();
+                    if let Some(wk) = waker {
                         wk.wake();
                     }
-                }
-                if !pending {
+                } else {
                     self.schedule_timer(hart);
                 }
-                self.update_wfi_deadline();
+                self.update_wfi_deadline(hart);
             }
             return;
         }
@@ -573,11 +602,28 @@ impl Aclint {
         {
             let v = (val as u32) & 1;
             self.regs.borrow().msip[hart] = v;
-            let outputs = self.msi_outputs.lock();
-            if let Some(ref line) = outputs[hart] {
+            let line = self.msi_outputs.lock()[hart].clone();
+            if let Some(line) = line {
                 line.set(v != 0);
             }
+            if v != 0 {
+                let request =
+                    self.timer_state.exit_requests.lock()[hart].clone();
+                if let Some(request) = request {
+                    request();
+                }
+                let waker = self.timer_state.wfi_wakers.lock()[hart].clone();
+                if let Some(wk) = waker {
+                    wk.wake();
+                }
+            }
         }
+    }
+}
+
+impl Drop for Aclint {
+    fn drop(&mut self) {
+        self.cancel_timers();
     }
 }
 

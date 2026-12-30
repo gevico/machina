@@ -89,6 +89,8 @@ pub fn run_difftest(opts: &MachineOpts, ram_mib: u64) {
         let mrom_ptr = machine.mrom_block().as_ptr() as *const u8;
         fs_cpu.set_mrom(mrom_ptr, MROM_BASE, MROM_SIZE);
     }
+    fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+    fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
 
     // Capture DUT initial PC.
     let init_pc = fs_cpu.get_pc();
@@ -462,6 +464,8 @@ fn exec_one_insn<B: HostCodeGen>(
     // Execute the single-instruction TB.
     let raw_exit = unsafe {
         let tb = shared.tb_store.get(tb_idx);
+        let _atomic_guard =
+            tb.contains_atomic.then(|| shared.atomic_lock.lock());
         let tb_ptr = shared.code_buf().ptr_at(tb.host_offset);
         let env_ptr = cpu.env_ptr();
         let prologue_fn: machina_accel::TbEntryFn =
@@ -500,11 +504,7 @@ fn exec_one_insn<B: HostCodeGen>(
                     .invalidate_all(shared.code_buf(), &shared.backend);
             } else {
                 for page in &dirty {
-                    shared.tb_store.invalidate_phys_page(
-                        *page,
-                        shared.code_buf(),
-                        &shared.backend,
-                    );
+                    shared.notify_code_page_write(*page);
                 }
             }
             per_cpu.jump_cache.invalidate();

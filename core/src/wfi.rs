@@ -80,6 +80,17 @@ impl WfiWaker {
         self.cv.notify_all();
     }
 
+    /// Wake waiting CPUs transiently (e.g. for `run_gate` pause or
+    /// `power_off`) without latching `irq_pending` or permanently
+    /// setting `stopped`.
+    pub fn notify(&self) {
+        let _s = self
+            .state
+            .lock()
+            .expect("WFI state mutex poisoned in notify");
+        self.cv.notify_all();
+    }
+
     /// Set the nearest timer deadline. Notifies the
     /// condvar so an ongoing wait() recalculates its
     /// timeout, but does NOT set irq_pending.
@@ -104,8 +115,19 @@ impl WfiWaker {
     /// Block until woken by `wake()`, `stop()`,
     /// `monitor_wake()`, or timer deadline expiry.
     /// Returns true if woken by IRQ or timer, false if
-    /// stopped or monitor wake.
+    /// stopped.
     pub fn wait(&self) -> bool {
+        self.wait_until(|| false)
+    }
+
+    /// Block until woken by `wake()`, `stop()`, `monitor_wake()`,
+    /// timer deadline expiry, or `should_abort()` returning true.
+    /// Returns true if woken by IRQ, timer, or monitor wake; false if
+    /// stopped or aborted by `should_abort`.
+    pub fn wait_until<F>(&self, should_abort: F) -> bool
+    where
+        F: Fn() -> bool,
+    {
         let mut s =
             self.state.lock().expect("WFI state mutex poisoned in wait");
         loop {
@@ -113,7 +135,7 @@ impl WfiWaker {
                 s.irq_pending = false;
                 return true;
             }
-            if s.stopped {
+            if s.stopped || should_abort() {
                 return false;
             }
             if s.monitor_wake {

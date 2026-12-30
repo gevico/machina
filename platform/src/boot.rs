@@ -26,8 +26,13 @@ use machina_memory::AddressSpace;
 use crate::error::PlatformError;
 
 mod elf;
+mod k230_sdk;
+mod riscv_common;
+mod riscv_fw_dynamic;
 
 pub use elf::ElfBoot;
+pub use k230_sdk::K230SdkBoot;
+pub use riscv_fw_dynamic::RiscvFwDynamicBoot;
 
 const CHOSEN: &str = "/chosen";
 const CPUS: &str = "/cpus";
@@ -228,6 +233,33 @@ pub enum BootPrivilege {
     Supervisor,
 }
 
+/// How `-bios` selects firmware for protocols that use one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BiosMode {
+    /// Load the board's default firmware (embedded or from the data dirs).
+    #[default]
+    Default,
+    /// Skip external firmware and start the kernel in supervisor mode under
+    /// the host's built-in SBI handler (`-bios builtin`).
+    Builtin,
+    /// Load no firmware (`-bios none`).
+    None,
+    /// Load firmware from a host file (`-bios <path>`).
+    File(PathBuf),
+}
+
+impl BiosMode {
+    /// Parses a `-bios` argument string.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "none" => Self::None,
+            "builtin" => Self::Builtin,
+            other => Self::File(PathBuf::from(other)),
+        }
+    }
+}
+
 /// The state one CPU starts in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuBootState {
@@ -241,6 +273,9 @@ pub struct CpuBootState {
     /// index is the ISA register number, `a0` being 10 on RISC-V and 4 on
     /// LoongArch.
     pub gprs: Vec<(u32, u64)>,
+    /// Initial control/status registers as `(address, value)`, e.g. RISC-V
+    /// `medeleg`/`mideleg`/`mie`/PMP registers in builtin SBI mode.
+    pub csrs: Vec<(u32, u64)>,
 }
 
 impl CpuBootState {
@@ -252,6 +287,7 @@ impl CpuBootState {
             entry: 0,
             privilege: BootPrivilege::Reset,
             gprs: Vec::new(),
+            csrs: Vec::new(),
         }
     }
 
@@ -263,6 +299,7 @@ impl CpuBootState {
             entry,
             privilege: BootPrivilege::Reset,
             gprs: Vec::new(),
+            csrs: Vec::new(),
         }
     }
 }
@@ -273,6 +310,11 @@ pub struct BootState {
     /// One entry per enabled CPU in devicetree order, indexed by
     /// [`CpuRef::index`].
     pub cpus: Vec<CpuBootState>,
+    /// Finalized guest DTB blob placed into guest memory, if the protocol
+    /// built or fixed up one.
+    pub guest_dtb: Option<Vec<u8>>,
+    /// Guest physical address where [`Self::guest_dtb`] was placed, if any.
+    pub dtb_addr: Option<u64>,
 }
 
 impl BootState {
@@ -281,6 +323,8 @@ impl BootState {
     pub fn all_off(count: usize) -> Self {
         Self {
             cpus: vec![CpuBootState::off(); count],
+            guest_dtb: None,
+            dtb_addr: None,
         }
     }
 }
@@ -288,12 +332,17 @@ impl BootState {
 /// What a boot needs besides the devicetree and the address space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootOptions {
+    /// The `-bios` firmware selection.
+    pub bios: BiosMode,
     /// The `-kernel` image.
     pub kernel: Option<PathBuf>,
     /// The `-initrd` image.
     pub initrd: Option<PathBuf>,
     /// The `-append` command line.
     pub cmdline: Option<String>,
+    /// The `-dtb` external devicetree blob to fix up instead of the board
+    /// tree.
+    pub dtb: Option<PathBuf>,
     /// The CPU that runs the boot flow.
     pub boot_cpu: CpuRef,
 }
@@ -303,9 +352,11 @@ impl BootOptions {
     #[must_use]
     pub const fn new(boot_cpu: CpuRef) -> Self {
         Self {
+            bios: BiosMode::Default,
             kernel: None,
             initrd: None,
             cmdline: None,
+            dtb: None,
             boot_cpu,
         }
     }
@@ -343,9 +394,9 @@ pub fn boot_protocol(
 ) -> Result<Box<dyn BootProtocol>, PlatformError> {
     match id {
         BootProtocolId::Elf => Ok(Box::new(ElfBoot)),
-        BootProtocolId::RiscvFwDynamic
-        | BootProtocolId::K230Sdk
-        | BootProtocolId::LoongarchLinux => {
+        BootProtocolId::RiscvFwDynamic => Ok(Box::new(RiscvFwDynamicBoot)),
+        BootProtocolId::K230Sdk => Ok(Box::new(K230SdkBoot)),
+        BootProtocolId::LoongarchLinux => {
             Err(PlatformError::BootProtocolUnavailable {
                 protocol: id.name(),
             })

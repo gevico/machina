@@ -43,6 +43,7 @@ parking_lot = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 flate2 = { workspace = true }
+sbi-spec = { workspace = true }
 sha2 = { workspace = true }
 
 [lints]
