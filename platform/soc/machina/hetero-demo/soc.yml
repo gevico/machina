@@ -1,0 +1,9 @@
+family:
+  - name: machina-hetero
+    series:
+      - name: hetero
+        socs:
+          - name: hetero-demo
+            cpuclusters:
+              - name: rv_cluster
+              - name: la_cluster

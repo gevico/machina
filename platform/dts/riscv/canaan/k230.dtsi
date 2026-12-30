@@ -34,6 +34,7 @@
 			compatible = "thead,c908", "riscv";
 			reg = <1>;
 			status = "okay";
+			machina,start-powered-off;
 			mmu-type = "riscv,sv39";
 			riscv,isa = "rv64imafdc_zicbom_zicboz_zicsr_zifencei_zba_zbb_zbc_zbs_sscofpmf_sstc_svinval_svnapot_svpbmt";
 
