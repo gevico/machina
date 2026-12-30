@@ -27,6 +27,7 @@ const SATP_MODE_SHIFT: u32 = 60;
 const SATP_MODE_BARE: u64 = 0;
 const SATP_MODE_SV39: u64 = 8;
 const SATP_MODE_SV48: u64 = 9;
+const SATP_MODE_SV57: u64 = 10;
 
 /// SATP ASID field: bits [59:44].
 const SATP_ASID_SHIFT: u32 = 44;
@@ -149,7 +150,7 @@ pub struct MmuStats {
     pub tlb_misses: u64,
 }
 
-/// RISC-V Sv39/Sv48 MMU with software TLB.
+/// RISC-V Sv39/Sv48/Sv57 MMU with software TLB.
 pub struct Mmu {
     satp: u64,
     pub tlb: Box<[TlbEntry; TLB_SIZE]>,
@@ -158,6 +159,9 @@ pub struct Mmu {
     ext_svpbmt: bool,
     ext_ssvnapot: bool,
     ext_xtheadmaee: bool,
+    /// When true, hardware updates PTE A/D bits (Svadu).
+    /// When false, missing A/D bits raise page faults (Svade).
+    hw_ad_update: bool,
     /// Reusable buffer for dirty page collection.
     /// Avoids per-call Vec allocation.
     dirty_pages_buf: Vec<u64>,
@@ -203,15 +207,16 @@ pub fn access_fault(access: AccessType) -> Exception {
     }
 }
 
-/// Compute TLB index from a virtual address.
-/// Check canonical-address invariant for Sv39/Sv48.
+/// Check canonical-address invariant for Sv39/Sv48/Sv57.
 ///
 /// For Sv39 (va_bits=39), bits 63:39 must equal bit 38.
 /// For Sv48 (va_bits=48), bits 63:48 must equal bit 47.
+/// For Sv57 (va_bits=57), bits 63:57 must equal bit 56.
 fn is_canonical_sv(gva: u64, satp_mode: u64) -> bool {
     let va_bits = match satp_mode {
         SATP_MODE_SV39 => 39u32,
         SATP_MODE_SV48 => 48u32,
+        SATP_MODE_SV57 => 57u32,
         _ => return true, // BARE / unsupported: no canonical check
     };
     let shift = va_bits - 1;
@@ -237,6 +242,7 @@ impl Mmu {
             ext_svpbmt: false,
             ext_ssvnapot: false,
             ext_xtheadmaee: false,
+            hw_ad_update: true,
             dirty_pages_buf: Vec::with_capacity(16),
         }
     }
@@ -252,6 +258,16 @@ impl Mmu {
         self.ext_svpbmt = ext_svpbmt;
         self.ext_ssvnapot = ext_ssvnapot;
         self.ext_xtheadmaee = ext_xtheadmaee;
+    }
+
+    /// Control hardware A/D bit updates (Svadu) vs faulting (Svade).
+    pub fn set_hw_ad_update(&mut self, enable: bool) {
+        self.hw_ad_update = enable;
+    }
+
+    /// Return whether hardware A/D updates are currently active.
+    pub fn hw_ad_update(&self) -> bool {
+        self.hw_ad_update
     }
 
     pub fn set_satp(&mut self, val: u64) {
@@ -371,7 +387,10 @@ impl Mmu {
         if mode == SATP_MODE_BARE {
             return Ok(gva);
         }
-        if mode != SATP_MODE_SV39 && mode != SATP_MODE_SV48 {
+        if mode != SATP_MODE_SV39
+            && mode != SATP_MODE_SV48
+            && mode != SATP_MODE_SV57
+        {
             return Err(page_fault(access));
         }
         if mode > self.max_satp_mode {
@@ -447,11 +466,12 @@ impl Mmu {
 
         self.check_perm(perm, access, priv_level, mstatus)?;
 
-        // Hardware A/D bit management (Svadu): set A
-        // unconditionally, set D on writes.  This matches
-        // the default behaviour expected by most OSes
-        // (Linux, rCore) that do not handle A/D page
-        // faults themselves.
+        // Hardware A/D bit management (Svadu) vs page fault (Svade).
+        let need_a = (pte & (PTE_A as u64)) == 0;
+        let need_d = access == AccessType::Write && (pte & (PTE_D as u64)) == 0;
+        if !self.hw_ad_update && (need_a || need_d) {
+            return Err(page_fault(access));
+        }
         let mut new_pte = pte | (PTE_A as u64);
         if access == AccessType::Write {
             new_pte |= PTE_D as u64;
@@ -566,7 +586,11 @@ impl Mmu {
         let root_ppn = self.satp & SATP_PPN_MASK;
         let mut a = root_ppn * PAGE_SIZE;
 
-        let levels = if mode == SATP_MODE_SV48 { 4 } else { LEVELS };
+        let levels = match mode {
+            SATP_MODE_SV57 => 5,
+            SATP_MODE_SV48 => 4,
+            _ => LEVELS,
+        };
 
         for level in (0..levels).rev() {
             let idx = vpn_index(gva, level);

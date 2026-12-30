@@ -1626,46 +1626,7 @@ fn test_fcvt_fadd_sequence() {
 
 /// Helper: RV64I-only config (no M/A/F/D/C).
 fn cfg_rv64i_only() -> RiscvCfg {
-    RiscvCfg {
-        misa: MisaExt::I,
-        ext_zicsr: false,
-        ext_zifencei: false,
-        ext_zicntr: false,
-        ext_ziccid: false,
-        ext_ziccif: false,
-        ext_zicclsm: false,
-        ext_ziccamoa: false,
-        ext_zicbom: false,
-        ext_zicbop: false,
-        ext_zicboz: false,
-        ext_zba: false,
-        ext_zbb: false,
-        ext_zbc: false,
-        ext_zbkb: false,
-        ext_zbkx: false,
-        ext_zbs: false,
-        ext_zfh: false,
-        ext_zfhmin: false,
-        ext_svpbmt: false,
-        ext_ssvnapot: false,
-        ext_svadu: false,
-        ext_svinval: false,
-        ext_sstc: false,
-        ext_smepmp: false,
-        ext_sscofpmf: false,
-        ext_xtheadba: false,
-        ext_xtheadbb: false,
-        ext_xtheadbs: false,
-        ext_xtheadcmo: false,
-        ext_xtheadcondmov: false,
-        ext_xtheadfmv: false,
-        ext_xtheadfmemidx: false,
-        ext_xtheadmac: false,
-        ext_xtheadmaee: false,
-        ext_xtheadmemidx: false,
-        ext_xtheadmempair: false,
-        ext_xtheadsync: false,
-    }
+    RiscvCfg::RV64I_MIN
 }
 
 #[test]

@@ -17,17 +17,56 @@ pub const CSR_MIDELEG: u16 = 0x303;
 pub const CSR_MIE: u16 = 0x304;
 pub const CSR_MTVEC: u16 = 0x305;
 pub const CSR_MCOUNTEREN: u16 = 0x306;
+pub const CSR_MENVCFG: u16 = 0x30A;
+pub const CSR_MSTATEEN0: u16 = 0x30C;
+pub const CSR_MSTATEEN1: u16 = 0x30D;
+pub const CSR_MSTATEEN2: u16 = 0x30E;
+pub const CSR_MSTATEEN3: u16 = 0x30F;
+pub const CSR_MCOUNTINHIBIT: u16 = 0x320;
+pub const CSR_MHPMEVENT3: u16 = 0x323;
+pub const CSR_MHPMEVENT31: u16 = 0x33F;
 pub const CSR_MSCRATCH: u16 = 0x340;
 pub const CSR_MEPC: u16 = 0x341;
 pub const CSR_MCAUSE: u16 = 0x342;
 pub const CSR_MTVAL: u16 = 0x343;
 pub const CSR_MIP: u16 = 0x344;
-pub const CSR_MENVCFG: u16 = 0x30A;
-pub const CSR_MCOUNTINHIBIT: u16 = 0x320;
+pub const CSR_MISELECT: u16 = 0x350;
+pub const CSR_MIREG: u16 = 0x351;
+pub const CSR_MTOPEI: u16 = 0x35C;
+pub const CSR_MSECCFG: u16 = 0x747;
+pub const CSR_MTOPI: u16 = 0xFB0;
 pub const CSR_MHARTID: u16 = 0xF14;
 pub const CSR_MVENDORID: u16 = 0xF11;
 pub const CSR_MARCHID: u16 = 0xF12;
 pub const CSR_MIMPID: u16 = 0xF13;
+
+// Entropy source CSR (Zkr)
+pub const CSR_SEED: u16 = 0x015;
+
+// MENVCFG / SENVCFG bit masks
+pub const MENVCFG_FIOM: u64 = 1 << 0;
+pub const MENVCFG_CBIE_MASK: u64 = 3 << 4;
+pub const MENVCFG_CBIE_SHIFT: u32 = 4;
+pub const MENVCFG_CBCFE: u64 = 1 << 6;
+pub const MENVCFG_CBZE: u64 = 1 << 7;
+pub const MENVCFG_ADUE: u64 = 1 << 61;
+pub const MENVCFG_PBMTE: u64 = 1 << 62;
+pub const MENVCFG_STCE: u64 = 1 << 63;
+
+// MSECCFG bit masks (Smepmp + Zkr)
+pub const MSECCFG_MML: u64 = 1 << 0;
+pub const MSECCFG_MMWP: u64 = 1 << 1;
+pub const MSECCFG_RLB: u64 = 1 << 2;
+pub const MSECCFG_USEED: u64 = 1 << 8;
+pub const MSECCFG_SSEED: u64 = 1 << 9;
+
+// MSTATEEN bit 63 (SE0): enables S-mode access to sstateen*
+pub const MSTATEEN_SE0: u64 = 1 << 63;
+pub const MSTATEEN_ENVCFG: u64 = 1 << 62;
+pub const MSTATEEN_CSRIND: u64 = 1 << 60;
+pub const MSTATEEN_AIA: u64 = 1 << 59;
+pub const MSTATEEN_IMSIC: u64 = 1 << 58;
+pub const MSTATEEN_CONTEXT: u64 = 1 << 57;
 
 // PMP CSRs
 pub const CSR_PMPCFG0: u16 = 0x3A0;
@@ -42,21 +81,36 @@ pub const CSR_SSTATUS: u16 = 0x100;
 pub const CSR_SIE: u16 = 0x104;
 pub const CSR_STVEC: u16 = 0x105;
 pub const CSR_SCOUNTEREN: u16 = 0x106;
+pub const CSR_SENVCFG: u16 = 0x10A;
+pub const CSR_SSTATEEN0: u16 = 0x10C;
+pub const CSR_SSTATEEN1: u16 = 0x10D;
+pub const CSR_SSTATEEN2: u16 = 0x10E;
+pub const CSR_SSTATEEN3: u16 = 0x10F;
 pub const CSR_SSCRATCH: u16 = 0x140;
 pub const CSR_SEPC: u16 = 0x141;
 pub const CSR_SCAUSE: u16 = 0x142;
 pub const CSR_STVAL: u16 = 0x143;
 pub const CSR_SIP: u16 = 0x144;
+pub const CSR_STIMECMP: u16 = 0x14D;
+pub const CSR_SISELECT: u16 = 0x150;
+pub const CSR_SIREG: u16 = 0x151;
+pub const CSR_STOPEI: u16 = 0x15C;
 pub const CSR_SATP: u16 = 0x180;
+pub const CSR_SCOUNTOVF: u16 = 0xDA0;
+pub const CSR_STOPI: u16 = 0xDB0;
 
 // Machine counter CSRs (read-write)
 pub const CSR_MCYCLE: u16 = 0xB00;
 pub const CSR_MINSTRET: u16 = 0xB02;
+pub const CSR_MHPMCOUNTER3: u16 = 0xB03;
+pub const CSR_MHPMCOUNTER31: u16 = 0xB1F;
 
 // Counter CSRs (read-only)
 pub const CSR_CYCLE: u16 = 0xC00;
 pub const CSR_TIME: u16 = 0xC01;
 pub const CSR_INSTRET: u16 = 0xC02;
+pub const CSR_HPMCOUNTER3: u16 = 0xC03;
+pub const CSR_HPMCOUNTER31: u16 = 0xC1F;
 
 // Vector CSRs (read-only)
 pub const CSR_VLENB: u16 = 0xC22;
@@ -224,6 +278,12 @@ pub struct CsrFile {
     pub mip: u64,
     pub menvcfg: u64,
     pub mcountinhibit: u64,
+    pub mseccfg: u64,
+    pub mstateen: [u64; 4],
+    pub mhpmevent: [u64; 29],
+    pub mhpmcounter: [u64; 29],
+    pub miselect: u64,
+    pub miprio: [u64; 16],
 
     // PMP
     pub pmpcfg: [u64; 4],
@@ -237,6 +297,11 @@ pub struct CsrFile {
     pub stval: u64,
     pub stvec: u64,
     pub scounteren: u64,
+    pub senvcfg: u64,
+    pub sstateen: [u64; 4],
+    pub stimecmp: u64,
+    pub siselect: u64,
+    pub siprio: [u64; 16],
 
     // Counters
     pub cycle: u64,
@@ -256,8 +321,7 @@ pub struct CsrFile {
 impl CsrFile {
     pub fn new() -> Self {
         // FS = Initial (01) so FP instructions are legal
-        // when F/D extensions are present (matches QEMU's
-        // reset behaviour).
+        // when F/D extensions are present.
         let mstatus_init: u64 = 1 << 13;
         Self {
             mstatus: mstatus_init,
@@ -274,6 +338,12 @@ impl CsrFile {
             mip: 0,
             menvcfg: 0,
             mcountinhibit: 0,
+            mseccfg: 0,
+            mstateen: [0u64; 4],
+            mhpmevent: [0u64; 29],
+            mhpmcounter: [0u64; 29],
+            miselect: 0,
+            miprio: [0u64; 16],
             pmpcfg: [0u64; 4],
             pmpaddr: [0u64; PMP_COUNT],
             satp: 0,
@@ -283,6 +353,11 @@ impl CsrFile {
             stval: 0,
             stvec: 0,
             scounteren: 0,
+            senvcfg: 0,
+            sstateen: [0u64; 4],
+            stimecmp: u64::MAX,
+            siselect: 0,
+            siprio: [0u64; 16],
             cycle: 0,
             instret: 0,
             fflags: 0,
@@ -294,6 +369,10 @@ impl CsrFile {
         }
     }
 
+    pub fn set_misa_ext(&mut self, misa: super::ext::MisaExt) {
+        self.misa = MXL_64 | u64::from(misa.bits());
+    }
+
     pub fn set_machine_ids(&mut self, mvendorid: u64, marchid: u64) {
         self.mvendorid = mvendorid;
         self.marchid = marchid;
@@ -303,12 +382,123 @@ impl CsrFile {
         self.max_satp_mode = max_satp_mode;
     }
 
+    /// Return true when Sstc hardware STIP control is active.
+    #[inline]
+    pub fn sstc_active(&self, profile: &RiscvCpuProfile) -> bool {
+        profile.cfg.ext_sstc && (self.menvcfg & MENVCFG_STCE) != 0
+    }
+
+    /// Compute highest-priority pending enabled interrupt for MTOPI/STOPI.
+    fn compute_topi(&self, supervisor: bool) -> u64 {
+        let pending = if supervisor {
+            self.mip & self.mie & self.mideleg & SIP_MASK
+        } else {
+            self.mip & self.mie & !self.mideleg
+        };
+        if pending == 0 {
+            return 0;
+        }
+        // Standard major interrupt priority order: MEI, MSI, MTI, SEI, SSI, STI.
+        let order: [u64; 6] = if supervisor {
+            [9, 1, 5, 0, 0, 0]
+        } else {
+            [11, 3, 7, 9, 1, 5]
+        };
+        let mut best_iid = 0u64;
+        let mut best_prio = 256u64;
+        for &iid in &order {
+            if iid == 0 || (pending & (1u64 << iid)) == 0 {
+                continue;
+            }
+            let iprio = self.aia_major_iprio(supervisor, iid as usize);
+            let eff = if iprio == 0 { 1 } else { iprio };
+            if eff < best_prio {
+                best_prio = eff;
+                best_iid = iid;
+            }
+        }
+        if best_iid == 0 {
+            0
+        } else {
+            (best_iid << 16) | (best_prio & 0xff)
+        }
+    }
+
+    fn aia_major_iprio(&self, supervisor: bool, iid: usize) -> u64 {
+        let reg_idx = (iid / 8) * 2;
+        let byte_idx = iid % 8;
+        let arr = if supervisor {
+            &self.siprio
+        } else {
+            &self.miprio
+        };
+        (arr.get(reg_idx).copied().unwrap_or(0) >> (byte_idx * 8)) & 0xff
+    }
+
+    fn read_aia_ireg(
+        &self,
+        supervisor: bool,
+        iselect: u64,
+    ) -> Result<u64, u64> {
+        // Major interrupt priority arrays: 0x30..=0x3F (even indices on RV64).
+        if (0x30..=0x3f).contains(&iselect) {
+            if iselect & 1 != 0 {
+                return Err(CAUSE_ILLEGAL_INSN);
+            }
+            let idx = (iselect - 0x30) as usize;
+            let arr = if supervisor {
+                &self.siprio
+            } else {
+                &self.miprio
+            };
+            return Ok(arr[idx]);
+        }
+        Err(CAUSE_ILLEGAL_INSN)
+    }
+
+    fn write_aia_ireg(
+        &mut self,
+        supervisor: bool,
+        iselect: u64,
+        val: u64,
+    ) -> Result<(), u64> {
+        if (0x30..=0x3f).contains(&iselect) {
+            if iselect & 1 != 0 {
+                return Err(CAUSE_ILLEGAL_INSN);
+            }
+            let idx = (iselect - 0x30) as usize;
+            let arr = if supervisor {
+                &mut self.siprio
+            } else {
+                &mut self.miprio
+            };
+            arr[idx] = val;
+            return Ok(());
+        }
+        Err(CAUSE_ILLEGAL_INSN)
+    }
+
+    /// Generate a 16-bit entropy word for Zkr `seed` CSR (OPST = ES16).
+    pub fn read_seed_entropy() -> u64 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let state = RandomState::new();
+        let mut h = state.build_hasher();
+        h.write_u64(0x5249_5343_565A_4B52);
+        let entropy = h.finish() & 0xffff;
+        // OPST[31:30] = 0b10 (ES16: 16 bits of valid entropy in [15:0]).
+        (0b10u64 << 30) | entropy
+    }
+
     pub fn read_for_profile(
         &self,
         addr: u16,
         priv_level: PrivLevel,
         profile: &RiscvCpuProfile,
     ) -> Result<u64, u64> {
+        if let Some(res) = self.read_ext_csr(addr, priv_level, profile) {
+            return res;
+        }
         match self.read(addr, priv_level) {
             Ok(value) => Ok(value),
             Err(err) => {
@@ -324,11 +514,388 @@ impl CsrFile {
         priv_level: PrivLevel,
         profile: &RiscvCpuProfile,
     ) -> Result<(), u64> {
+        if let Some(res) = self.write_ext_csr(addr, val, priv_level, profile) {
+            return res;
+        }
         match self.write(addr, val, priv_level) {
             Ok(()) => Ok(()),
             Err(err) => {
                 vendor::thead::write(addr, priv_level, profile).map_err(|_| err)
             }
+        }
+    }
+
+    fn read_ext_csr(
+        &self,
+        addr: u16,
+        priv_level: PrivLevel,
+        profile: &RiscvCpuProfile,
+    ) -> Option<Result<u64, u64>> {
+        let cfg = &profile.cfg;
+        match addr {
+            CSR_SEED => {
+                if !cfg.ext_zkr {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let allowed = match priv_level {
+                    PrivLevel::Machine => true,
+                    PrivLevel::Supervisor => {
+                        (self.mseccfg & MSECCFG_SSEED) != 0
+                    }
+                    PrivLevel::User => (self.mseccfg & MSECCFG_USEED) != 0,
+                };
+                if !allowed {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(Self::read_seed_entropy()))
+            }
+            CSR_MSECCFG => {
+                if priv_level < PrivLevel::Machine
+                    || (!cfg.ext_smepmp && !cfg.ext_zkr)
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.mseccfg))
+            }
+            CSR_SENVCFG => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_ENVCFG) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.senvcfg))
+            }
+            CSR_STIMECMP => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_sstc {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if priv_level == PrivLevel::Supervisor
+                    && (self.menvcfg & MENVCFG_STCE) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.stimecmp))
+            }
+            CSR_MSTATEEN0..=CSR_MSTATEEN3 => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smstateen {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let idx = (addr - CSR_MSTATEEN0) as usize;
+                Some(Ok(self.mstateen[idx]))
+            }
+            CSR_SSTATEEN0..=CSR_SSTATEEN3 => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_smstateen {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let idx = (addr - CSR_SSTATEEN0) as usize;
+                if priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[idx] & MSTATEEN_SE0) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.sstateen[idx] & self.mstateen[idx]))
+            }
+            CSR_SCOUNTOVF => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_sscofpmf {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mut ovf = 0u64;
+                for i in 0..29 {
+                    if (self.mhpmevent[i] & (1u64 << 63)) != 0 {
+                        ovf |= 1u64 << (i + 3);
+                    }
+                }
+                if priv_level == PrivLevel::Supervisor {
+                    ovf &= self.mcounteren;
+                }
+                Some(Ok(ovf))
+            }
+            CSR_HPMCOUNTER3..=CSR_HPMCOUNTER31 => {
+                let bit = 1u64 << ((addr - CSR_CYCLE) as u32);
+                if priv_level == PrivLevel::Supervisor
+                    && (self.mcounteren & bit) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if priv_level == PrivLevel::User
+                    && ((self.mcounteren & bit) == 0
+                        || (self.scounteren & bit) == 0)
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let idx = (addr - CSR_HPMCOUNTER3) as usize;
+                Some(Ok(self.mhpmcounter[idx]))
+            }
+            CSR_MISELECT => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.miselect))
+            }
+            CSR_MIREG => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(self.read_aia_ireg(false, self.miselect))
+            }
+            CSR_MTOPEI => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(0))
+            }
+            CSR_MTOPI => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.compute_topi(false)))
+            }
+            CSR_SISELECT => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.siselect))
+            }
+            CSR_SIREG => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(self.read_aia_ireg(true, self.siselect))
+            }
+            CSR_STOPEI => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(0))
+            }
+            CSR_STOPI => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(self.compute_topi(true)))
+            }
+            _ => None,
+        }
+    }
+
+    fn write_ext_csr(
+        &mut self,
+        addr: u16,
+        val: u64,
+        priv_level: PrivLevel,
+        profile: &RiscvCpuProfile,
+    ) -> Option<Result<(), u64>> {
+        let cfg = &profile.cfg;
+        match addr {
+            CSR_SEED => {
+                // Writing seed is legal (and required by Zkr) when allowed;
+                // written bits are ignored.
+                if !cfg.ext_zkr {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let allowed = match priv_level {
+                    PrivLevel::Machine => true,
+                    PrivLevel::Supervisor => {
+                        (self.mseccfg & MSECCFG_SSEED) != 0
+                    }
+                    PrivLevel::User => (self.mseccfg & MSECCFG_USEED) != 0,
+                };
+                if !allowed {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(()))
+            }
+            CSR_MENVCFG => {
+                if priv_level < PrivLevel::Machine {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mut mask = MENVCFG_FIOM;
+                if cfg.ext_zicbom {
+                    mask |= MENVCFG_CBIE_MASK | MENVCFG_CBCFE;
+                }
+                if cfg.ext_zicboz {
+                    mask |= MENVCFG_CBZE;
+                }
+                if cfg.ext_svadu {
+                    mask |= MENVCFG_ADUE;
+                }
+                if cfg.ext_svpbmt {
+                    mask |= MENVCFG_PBMTE;
+                }
+                if cfg.ext_sstc {
+                    mask |= MENVCFG_STCE;
+                }
+                let mut next = val & mask;
+                // CBIE = 0b10 is reserved -> map to 0b00.
+                if ((next & MENVCFG_CBIE_MASK) >> MENVCFG_CBIE_SHIFT) == 0b10 {
+                    next &= !MENVCFG_CBIE_MASK;
+                }
+                self.menvcfg = next;
+                Some(Ok(()))
+            }
+            CSR_MSECCFG => {
+                if priv_level < PrivLevel::Machine
+                    || (!cfg.ext_smepmp && !cfg.ext_zkr)
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mut next = self.mseccfg;
+                if cfg.ext_smepmp {
+                    // MML and MMWP are sticky (cannot be cleared once set).
+                    next |= val & (MSECCFG_MML | MSECCFG_MMWP);
+                    // RLB cannot be set from 0 -> 1 if any PMP entry has L=1.
+                    let any_locked = (0..PMP_COUNT)
+                        .any(|i| self.pmpcfg_byte(i) & PMPCFG_L != 0);
+                    if (val & MSECCFG_RLB) != 0 {
+                        if (self.mseccfg & MSECCFG_RLB) != 0 || !any_locked {
+                            next |= MSECCFG_RLB;
+                        }
+                    } else {
+                        next &= !MSECCFG_RLB;
+                    }
+                }
+                if cfg.ext_zkr {
+                    let seed_mask = MSECCFG_USEED | MSECCFG_SSEED;
+                    next = (next & !seed_mask) | (val & seed_mask);
+                }
+                self.mseccfg = next;
+                Some(Ok(()))
+            }
+            CSR_SENVCFG => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_ENVCFG) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mask = MENVCFG_FIOM
+                    | MENVCFG_CBIE_MASK
+                    | MENVCFG_CBCFE
+                    | MENVCFG_CBZE;
+                let mut next = val & mask;
+                // CBIE = 0b10 is reserved -> map to 0b00.
+                if ((next & MENVCFG_CBIE_MASK) >> MENVCFG_CBIE_SHIFT) == 0b10 {
+                    next &= !MENVCFG_CBIE_MASK;
+                }
+                self.senvcfg = next;
+                Some(Ok(()))
+            }
+            CSR_STIMECMP => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_sstc {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if priv_level == PrivLevel::Supervisor
+                    && (self.menvcfg & MENVCFG_STCE) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                self.stimecmp = val;
+                Some(Ok(()))
+            }
+            CSR_MSTATEEN0..=CSR_MSTATEEN3 => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smstateen {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let idx = (addr - CSR_MSTATEEN0) as usize;
+                let mask = if idx == 0 {
+                    MSTATEEN_SE0
+                        | MSTATEEN_ENVCFG
+                        | MSTATEEN_CSRIND
+                        | MSTATEEN_AIA
+                        | MSTATEEN_IMSIC
+                        | MSTATEEN_CONTEXT
+                        | 0x7
+                } else {
+                    MSTATEEN_SE0
+                };
+                self.mstateen[idx] = val & mask;
+                Some(Ok(()))
+            }
+            CSR_SSTATEEN0..=CSR_SSTATEEN3 => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_smstateen {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let idx = (addr - CSR_SSTATEEN0) as usize;
+                if priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[idx] & MSTATEEN_SE0) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                self.sstateen[idx] = val & self.mstateen[idx] & 0x7;
+                Some(Ok(()))
+            }
+            CSR_MIP => {
+                if priv_level < PrivLevel::Machine {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                // When Sstc is active (menvcfg.STCE = 1), STIP (bit 5) is RO.
+                let mut mask = SIP_MASK;
+                if self.sstc_active(profile) {
+                    mask &= !(1u64 << 5);
+                }
+                self.mip = (self.mip & !mask) | (val & mask);
+                Some(Ok(()))
+            }
+            CSR_SIP => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mut mask = self.mideleg & SIP_MASK;
+                if self.sstc_active(profile) {
+                    mask &= !(1u64 << 5);
+                }
+                self.mip = (self.mip & !mask) | (val & mask);
+                Some(Ok(()))
+            }
+            CSR_MISELECT => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                self.miselect = val;
+                Some(Ok(()))
+            }
+            CSR_MIREG => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(self.write_aia_ireg(false, self.miselect, val))
+            }
+            CSR_MTOPEI => {
+                if priv_level < PrivLevel::Machine || !cfg.ext_smaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(()))
+            }
+            CSR_SISELECT => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                self.siselect = val;
+                Some(Ok(()))
+            }
+            CSR_SIREG => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(self.write_aia_ireg(true, self.siselect, val))
+            }
+            CSR_STOPEI => {
+                if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                Some(Ok(()))
+            }
+            CSR_SCOUNTOVF | CSR_MTOPI | CSR_STOPI => {
+                Some(Err(CAUSE_ILLEGAL_INSN))
+            }
+            _ => None,
         }
     }
 
@@ -422,11 +989,12 @@ impl CsrFile {
             }
 
             // Machine HPM counters (0xB03-0xB1F) and
-            // event selectors (0x323-0x33F): return 0.
-            addr if (0xB03..=0xB1F).contains(&addr)
-                || (0x323..=0x33F).contains(&addr) =>
-            {
-                Ok(0)
+            // event selectors (0x323-0x33F).
+            CSR_MHPMCOUNTER3..=CSR_MHPMCOUNTER31 => {
+                Ok(self.mhpmcounter[(addr - CSR_MHPMCOUNTER3) as usize])
+            }
+            CSR_MHPMEVENT3..=CSR_MHPMEVENT31 => {
+                Ok(self.mhpmevent[(addr - CSR_MHPMEVENT3) as usize])
             }
 
             // Vector CSRs (read-only, return 0 when V is not
@@ -479,7 +1047,7 @@ impl CsrFile {
                 Ok(())
             }
             CSR_MCOUNTEREN => {
-                self.mcounteren = val & 0x7;
+                self.mcounteren = val & 0xFFFF_FFFF;
                 Ok(())
             }
             CSR_MSCRATCH => {
@@ -507,7 +1075,7 @@ impl CsrFile {
                 Ok(())
             }
             CSR_MCOUNTINHIBIT => {
-                self.mcountinhibit = val & 0x7;
+                self.mcountinhibit = val & 0xFFFF_FFFD;
                 Ok(())
             }
             // PMP config (RV64: pmpcfg0 and pmpcfg2)
@@ -547,7 +1115,7 @@ impl CsrFile {
                 Ok(())
             }
             CSR_SCOUNTEREN => {
-                self.scounteren = val & 0x7;
+                self.scounteren = val & 0xFFFF_FFFF;
                 Ok(())
             }
             CSR_SSCRATCH => {
@@ -613,11 +1181,13 @@ impl CsrFile {
             CSR_TSELECT | CSR_TDATA1 | CSR_TDATA2 | CSR_TDATA3
             | CSR_TCONTROL => Ok(()),
 
-            // Machine HPM counters and event selectors:
-            // silently ignore writes.
-            addr if (0xB03..=0xB1F).contains(&addr)
-                || (0x323..=0x33F).contains(&addr) =>
-            {
+            // Machine HPM counters and event selectors.
+            CSR_MHPMCOUNTER3..=CSR_MHPMCOUNTER31 => {
+                self.mhpmcounter[(addr - CSR_MHPMCOUNTER3) as usize] = val;
+                Ok(())
+            }
+            CSR_MHPMEVENT3..=CSR_MHPMEVENT31 => {
+                self.mhpmevent[(addr - CSR_MHPMEVENT3) as usize] = val;
                 Ok(())
             }
 
@@ -645,13 +1215,33 @@ impl CsrFile {
     }
 
     fn write_pmpcfg(&mut self, csr: usize, val: u64) {
+        let rlb = (self.mseccfg & MSECCFG_RLB) != 0;
+        let mml = (self.mseccfg & MSECCFG_MML) != 0;
         let mut next = self.pmpcfg[csr];
         for byte in 0..8 {
             let entry = csr * 8 + byte;
             let shift = byte * 8;
             let mask = 0xffu64 << shift;
-            if self.pmpcfg_byte(entry) & PMPCFG_L != 0 {
+            if !rlb && (self.pmpcfg_byte(entry) & PMPCFG_L != 0) {
                 continue;
+            }
+            let new_byte = (val >> shift) & 0xff;
+            // Under Smepmp MML=1 without RLB, adding a new rule that grants
+            // M-mode execute permission is ignored:
+            //   (L,R,W,X) in {1001, 1010, 1011, 1101}.
+            if mml && !rlb && (new_byte & PMPCFG_L) != 0 {
+                let rwx = new_byte & 0x7;
+                // rwx bit0=R, bit1=W, bit2=X.
+                let grants_m_exec = matches!(
+                    rwx,
+                    0b100 /* R=0,W=0,X=1 */
+                        | 0b010 /* R=0,W=1,X=0 */
+                        | 0b110 /* R=0,W=1,X=1 */
+                        | 0b101 /* R=1,W=0,X=1 */
+                );
+                if grants_m_exec {
+                    continue;
+                }
             }
             next = (next & !mask) | (val & mask);
         }
@@ -659,6 +1249,9 @@ impl CsrFile {
     }
 
     fn pmpaddr_locked(&self, entry: usize) -> bool {
+        if (self.mseccfg & MSECCFG_RLB) != 0 {
+            return false;
+        }
         if self.pmpcfg_byte(entry) & PMPCFG_L != 0 {
             return true;
         }

@@ -28,9 +28,14 @@ mod gen_zbs;
 mod helpers;
 
 use self::gen_common::{
-    TCG_BAR_SC, TCG_MO_LD_LD, TCG_MO_LD_ST, TCG_MO_ST_LD, TCG_MO_ST_ST,
+    TCG_BAR_SC, TCG_MO_ALL, TCG_MO_LD_LD, TCG_MO_LD_ST, TCG_MO_ST_LD,
+    TCG_MO_ST_ST,
 };
-use self::gen_rva::{AMO_ADD, AMO_AND, AMO_OR, AMO_XOR};
+use self::gen_rva::{
+    AMO_ADD, AMO_AND, AMO_OR, AMO_XOR, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
+    CBO_ZERO,
+};
+use super::crypto;
 use super::ext::MisaExt;
 use super::fpu;
 use super::insn_decode::*;
@@ -458,9 +463,51 @@ impl Decode<Context> for RiscvDisasContext {
 
     fn trans_sinval_vma(&mut self, ir: &mut Context, _a: &ArgsR) -> bool {
         require_cfg!(self, ext_svinval);
-        // QEMU currently treats Svinval's page invalidation
-        // like sfence.vma.
         self.trans_sfence_vma(ir, _a)
+    }
+
+    fn trans_sfence_w_inval(
+        &mut self,
+        ir: &mut Context,
+        _a: &ArgsEmpty,
+    ) -> bool {
+        require_cfg!(self, ext_svinval);
+        ir.gen_mb(TCG_MO_ALL | TCG_BAR_SC);
+        true
+    }
+
+    fn trans_sfence_inval_ir(
+        &mut self,
+        ir: &mut Context,
+        _a: &ArgsEmpty,
+    ) -> bool {
+        require_cfg!(self, ext_svinval);
+        ir.gen_mb(TCG_MO_ALL | TCG_BAR_SC);
+        true
+    }
+
+    fn trans_wrs_nto(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+        require_cfg!(self, ext_zawrs);
+        true
+    }
+
+    fn trans_wrs_sto(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+        require_cfg!(self, ext_zawrs);
+        true
+    }
+
+    fn trans_mop_r(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zimop);
+        let zero = ir.new_const(Type::I64, 0);
+        self.gen_set_gpr(ir, a.rd, zero);
+        true
+    }
+
+    fn trans_mop_rr(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zimop);
+        let zero = ir.new_const(Type::I64, 0);
+        self.gen_set_gpr(ir, a.rd, zero);
+        true
     }
 
     // T-HEAD custom fence/inval cache operations. Treat as NOP
@@ -1050,12 +1097,16 @@ impl Decode<Context> for RiscvDisasContext {
     // ============================================================
 
     fn trans_clmul(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
-        require_cfg!(self, ext_zbc);
+        if !self.cfg.ext_zbc && !self.cfg.ext_zbkc {
+            return false;
+        }
         self.gen_clmul_op(ir, a, helpers::helper_clmul)
     }
 
     fn trans_clmulh(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
-        require_cfg!(self, ext_zbc);
+        if !self.cfg.ext_zbc && !self.cfg.ext_zbkc {
+            return false;
+        }
         self.gen_clmul_op(ir, a, helpers::helper_clmulh)
     }
 
@@ -1143,27 +1194,767 @@ impl Decode<Context> for RiscvDisasContext {
     }
 
     // ============================================================
-    // Zicbom / Zicboz — Cache Block Operations (NOP)
+    // Zicbom / Zicboz — Cache Block Operations
     // ============================================================
 
-    fn trans_cbo_inval(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+    fn trans_cbo_inval(&mut self, ir: &mut Context, a: &ArgsR1) -> bool {
         require_cfg!(self, ext_zicbom);
-        true // NOP — no cache simulation
+        self.gen_cbo(ir, a, CBO_INVAL)
     }
 
-    fn trans_cbo_clean(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+    fn trans_cbo_clean(&mut self, ir: &mut Context, a: &ArgsR1) -> bool {
         require_cfg!(self, ext_zicbom);
-        true // NOP — no cache simulation
+        self.gen_cbo(ir, a, CBO_CLEAN)
     }
 
-    fn trans_cbo_flush(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+    fn trans_cbo_flush(&mut self, ir: &mut Context, a: &ArgsR1) -> bool {
         require_cfg!(self, ext_zicbom);
-        true // NOP — no cache simulation
+        self.gen_cbo(ir, a, CBO_FLUSH)
     }
 
-    fn trans_cbo_zero(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+    fn trans_cbo_zero(&mut self, ir: &mut Context, a: &ArgsR1) -> bool {
         require_cfg!(self, ext_zicboz);
-        true // NOP — no cache simulation
+        self.gen_cbo(ir, a, CBO_ZERO)
+    }
+
+    // ============================================================
+    // Zicond — Integer Conditional Operations
+    // ============================================================
+
+    fn trans_czero_eqz(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zicond);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let zero = ir.new_const(Type::I64, 0);
+        let dst = ir.new_temp(Type::I64);
+        ir.gen_movcond(Type::I64, dst, s2, zero, zero, s1, Cond::Eq);
+        self.gen_set_gpr(ir, a.rd, dst);
+        true
+    }
+
+    fn trans_czero_nez(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zicond);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let zero = ir.new_const(Type::I64, 0);
+        let dst = ir.new_temp(Type::I64);
+        ir.gen_movcond(Type::I64, dst, s2, zero, zero, s1, Cond::Ne);
+        self.gen_set_gpr(ir, a.rd, dst);
+        true
+    }
+
+    // ============================================================
+    // Zabha — Byte and Halfword Atomic Memory Operations
+    // ============================================================
+
+    fn trans_amoswap_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_swap(ir, a, MemOp::sb())
+    }
+    fn trans_amoadd_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_ADD, MemOp::sb())
+    }
+    fn trans_amoxor_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_XOR, MemOp::sb())
+    }
+    fn trans_amoand_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_AND, MemOp::sb())
+    }
+    fn trans_amoor_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_OR, MemOp::sb())
+    }
+    fn trans_amomin_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Lt, MemOp::sb())
+    }
+    fn trans_amomax_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Gt, MemOp::sb())
+    }
+    fn trans_amominu_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Ltu, MemOp::sb())
+    }
+    fn trans_amomaxu_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Gtu, MemOp::sb())
+    }
+
+    fn trans_amoswap_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_swap(ir, a, MemOp::sw())
+    }
+    fn trans_amoadd_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_ADD, MemOp::sw())
+    }
+    fn trans_amoxor_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_XOR, MemOp::sw())
+    }
+    fn trans_amoand_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_AND, MemOp::sw())
+    }
+    fn trans_amoor_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo(ir, a, AMO_OR, MemOp::sw())
+    }
+    fn trans_amomin_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Lt, MemOp::sw())
+    }
+    fn trans_amomax_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Gt, MemOp::sw())
+    }
+    fn trans_amominu_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Ltu, MemOp::sw())
+    }
+    fn trans_amomaxu_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zabha);
+        self.gen_amo_minmax(ir, a, Cond::Gtu, MemOp::sw())
+    }
+
+    // ============================================================
+    // Zacas — Atomic Compare-and-Swap
+    // ============================================================
+
+    fn trans_amocas_b(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zacas);
+        require_cfg!(self, ext_zabha);
+        self.gen_amocas(ir, a, 1)
+    }
+    fn trans_amocas_h(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zacas);
+        require_cfg!(self, ext_zabha);
+        self.gen_amocas(ir, a, 2)
+    }
+    fn trans_amocas_w(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zacas);
+        self.gen_amocas(ir, a, 4)
+    }
+    fn trans_amocas_d(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zacas);
+        self.gen_amocas(ir, a, 8)
+    }
+    fn trans_amocas_q(&mut self, ir: &mut Context, a: &ArgsAtomic) -> bool {
+        require_ext!(self, MisaExt::A);
+        require_cfg!(self, ext_zacas);
+        self.gen_amocas(ir, a, 16)
+    }
+
+    // ============================================================
+    // Zfa — Additional Floating-Point Instructions
+    // ============================================================
+
+    fn trans_fli_s(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let bits = fpu::FLI_S_TABLE[(a.rs1 & 0x1f) as usize];
+        let val =
+            ir.new_const(Type::I64, 0xffff_ffff_0000_0000u64 | bits as u64);
+        self.fpr_store(ir, a.rd, val);
+        true
+    }
+    fn trans_fli_d(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let bits = fpu::FLI_D_TABLE[(a.rs1 & 0x1f) as usize];
+        let val = ir.new_const(Type::I64, bits);
+        self.fpr_store(ir, a.rd, val);
+        true
+    }
+    fn trans_fli_h(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let bits = fpu::FLI_H_TABLE[(a.rs1 & 0x1f) as usize];
+        let val =
+            ir.new_const(Type::I64, 0xffff_ffff_ffff_0000u64 | bits as u64);
+        self.fpr_store(ir, a.rd, val);
+        true
+    }
+
+    fn trans_fminm_s(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fminm_s as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fmaxm_s(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fmaxm_s as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fminm_d(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fminm_d as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fmaxm_d(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fmaxm_d as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fminm_h(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zfh);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fminm_h as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fmaxm_h(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zfh);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fmaxm_h as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+
+    fn trans_fround_s(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fround_s as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_froundnx_s(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_froundnx_s as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fround_d(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fround_d as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_froundnx_d(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_froundnx_d as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fround_h(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_cfg!(self, ext_zfh);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fround_h as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_froundnx_h(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_cfg!(self, ext_zfh);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_froundnx_h as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+
+    fn trans_fcvtmod_w_d(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fcvtmod_w_d as *const ()) as usize,
+            &[self.env, rs1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+
+    fn trans_fltq_s(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fltq_s as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_fleq_s(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fleq_s as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_fltq_d(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fltq_d as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_fleq_d(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_ext!(self, MisaExt::D);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fleq_d as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_fltq_h(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zfh);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fltq_h as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_fleq_h(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zfh);
+        require_cfg!(self, ext_zfa);
+        self.gen_fp_check(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rs2 = self.fpr_load(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fleq_h as *const ()) as usize,
+            &[self.env, rs1, rs2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+
+    // ============================================================
+    // Zfbfmin — Scalar BF16 Conversions
+    // ============================================================
+
+    fn trans_fcvt_s_bf16(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfbfmin);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fcvt_s_bf16 as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+    fn trans_fcvt_bf16_s(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
+        require_ext!(self, MisaExt::F);
+        require_cfg!(self, ext_zfbfmin);
+        self.gen_fp_check(ir);
+        self.gen_set_fs_dirty(ir);
+        let rs1 = self.fpr_load(ir, a.rs1);
+        let rm = ir.new_const(Type::I64, a.rm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (fpu::helper_fcvt_bf16_s as *const ()) as usize,
+            &[self.env, rs1, rm],
+        );
+        self.fpr_store(ir, a.rd, res);
+        true
+    }
+
+    // ============================================================
+    // Scalar Cryptography (Zkne / Zknd / Zknh / Zksed / Zksh)
+    // ============================================================
+
+    fn trans_aes64ks1i(&mut self, ir: &mut Context, a: &ArgsR2Imm) -> bool {
+        if (!self.cfg.ext_zkne && !self.cfg.ext_zknd) || a.imm > 0xa {
+            return false;
+        }
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let rnum = ir.new_const(Type::I64, a.imm as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64ks1i as *const ()) as usize,
+            &[s1, rnum],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_aes64ks2(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        if !self.cfg.ext_zkne && !self.cfg.ext_zknd {
+            return false;
+        }
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64ks2 as *const ()) as usize,
+            &[s1, s2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_aes64es(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zkne);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64es as *const ()) as usize,
+            &[s1, s2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_aes64esm(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zkne);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64esm as *const ()) as usize,
+            &[s1, s2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_aes64ds(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zknd);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64ds as *const ()) as usize,
+            &[s1, s2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_aes64dsm(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zknd);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64dsm as *const ()) as usize,
+            &[s1, s2],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_aes64im(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknd);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_aes64im as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+
+    fn trans_sha256sum0(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha256sum0 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha256sum1(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha256sum1 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha256sig0(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha256sig0 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha256sig1(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha256sig1 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha512sum0(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha512sum0 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha512sum1(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha512sum1 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha512sig0(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha512sig0 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sha512sig1(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zknh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sha512sig1 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+
+    fn trans_sm4ed(&mut self, ir: &mut Context, a: &ArgsRBs) -> bool {
+        require_cfg!(self, ext_zksed);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let bs = ir.new_const(Type::I64, a.bs as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sm4ed as *const ()) as usize,
+            &[s1, s2, bs],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sm4ks(&mut self, ir: &mut Context, a: &ArgsRBs) -> bool {
+        require_cfg!(self, ext_zksed);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let s2 = self.gpr_or_zero(ir, a.rs2);
+        let bs = ir.new_const(Type::I64, a.bs as u64);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sm4ks as *const ()) as usize,
+            &[s1, s2, bs],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sm3p0(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zksh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sm3p0 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
+    }
+    fn trans_sm3p1(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zksh);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let res = self.gen_helper_call(
+            ir,
+            (crypto::helper_sm3p1 as *const ()) as usize,
+            &[s1],
+        );
+        self.gen_set_gpr(ir, a.rd, res);
+        true
     }
 
     // ============================================================
@@ -2012,11 +2803,15 @@ impl Decode<Context> for RiscvDisasContext {
     // ============================================================
 
     fn trans_flh(&mut self, ir: &mut Context, a: &ArgsI) -> bool {
-        require_cfg!(self, ext_zfh);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_load_h(ir, a)
     }
     fn trans_fsh(&mut self, ir: &mut Context, a: &ArgsS) -> bool {
-        require_cfg!(self, ext_zfh);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_store_h(ir, a)
     }
 
@@ -2400,7 +3195,9 @@ impl Decode<Context> for RiscvDisasContext {
     // -- Cross-format conversions (half) -------------
 
     fn trans_fcvt_s_h(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
-        require_cfg!(self, ext_zfh);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_check(ir);
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
@@ -2414,7 +3211,9 @@ impl Decode<Context> for RiscvDisasContext {
         true
     }
     fn trans_fcvt_h_s(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
-        require_cfg!(self, ext_zfh);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_check(ir);
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
@@ -2428,7 +3227,10 @@ impl Decode<Context> for RiscvDisasContext {
         true
     }
     fn trans_fcvt_d_h(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
-        require_cfg!(self, ext_zfh);
+        require_ext!(self, MisaExt::D);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_check(ir);
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
@@ -2442,7 +3244,10 @@ impl Decode<Context> for RiscvDisasContext {
         true
     }
     fn trans_fcvt_h_d(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
-        require_cfg!(self, ext_zfh);
+        require_ext!(self, MisaExt::D);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_check(ir);
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
@@ -2459,7 +3264,9 @@ impl Decode<Context> for RiscvDisasContext {
     // -- Bitcast moves (half) ------------------------
 
     fn trans_fmv_x_h(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
-        require_cfg!(self, ext_zfh);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_check(ir);
         let val = self.fpr_load(ir, a.rs1);
         // Sign-extend low 16 bits to XLEN
@@ -2472,7 +3279,9 @@ impl Decode<Context> for RiscvDisasContext {
         true
     }
     fn trans_fmv_h_x(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
-        require_cfg!(self, ext_zfh);
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+            return false;
+        }
         self.gen_fp_check(ir);
         self.gen_set_fs_dirty(ir);
         let src = self.gpr_or_zero(ir, a.rs1);
@@ -2607,5 +3416,92 @@ impl Decode16<Context> for RiscvDisasContext {
 
     fn trans_add(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
         <Self as Decode<Context>>::trans_add(self, ir, a)
+    }
+
+    // -- Zcmop --
+
+    fn trans_c_mop(&mut self, _ir: &mut Context, _a: &ArgsEmpty) -> bool {
+        require_cfg!(self, ext_zcmop);
+        true
+    }
+
+    // -- Zcb --
+
+    fn trans_c_lbu(&mut self, ir: &mut Context, a: &ArgsI) -> bool {
+        require_cfg!(self, ext_zcb);
+        <Self as Decode<Context>>::trans_lbu(self, ir, a)
+    }
+
+    fn trans_c_lhu(&mut self, ir: &mut Context, a: &ArgsI) -> bool {
+        require_cfg!(self, ext_zcb);
+        <Self as Decode<Context>>::trans_lhu(self, ir, a)
+    }
+
+    fn trans_c_lh(&mut self, ir: &mut Context, a: &ArgsI) -> bool {
+        require_cfg!(self, ext_zcb);
+        <Self as Decode<Context>>::trans_lh(self, ir, a)
+    }
+
+    fn trans_c_sb(&mut self, ir: &mut Context, a: &ArgsS) -> bool {
+        require_cfg!(self, ext_zcb);
+        <Self as Decode<Context>>::trans_sb(self, ir, a)
+    }
+
+    fn trans_c_sh(&mut self, ir: &mut Context, a: &ArgsS) -> bool {
+        require_cfg!(self, ext_zcb);
+        <Self as Decode<Context>>::trans_sh(self, ir, a)
+    }
+
+    fn trans_c_mul(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
+        require_cfg!(self, ext_zcb);
+        <Self as Decode<Context>>::trans_mul(self, ir, a)
+    }
+
+    fn trans_c_zext_b(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zcb);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let mask = ir.new_const(Type::I64, 0xff);
+        let dst = ir.new_temp(Type::I64);
+        ir.gen_and(Type::I64, dst, s1, mask);
+        self.gen_set_gpr(ir, a.rd, dst);
+        true
+    }
+
+    fn trans_c_sext_b(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zcb);
+        require_cfg!(self, ext_zbb);
+        self.gen_sext_b(ir, a)
+    }
+
+    fn trans_c_zext_h(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zcb);
+        require_cfg!(self, ext_zbb);
+        self.gen_zext_h(ir, a)
+    }
+
+    fn trans_c_sext_h(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zcb);
+        require_cfg!(self, ext_zbb);
+        self.gen_sext_h(ir, a)
+    }
+
+    fn trans_c_zext_w(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zcb);
+        require_cfg!(self, ext_zba);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let mask = ir.new_const(Type::I64, 0xffff_ffff);
+        let dst = ir.new_temp(Type::I64);
+        ir.gen_and(Type::I64, dst, s1, mask);
+        self.gen_set_gpr(ir, a.rd, dst);
+        true
+    }
+
+    fn trans_c_not(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
+        require_cfg!(self, ext_zcb);
+        let s1 = self.gpr_or_zero(ir, a.rs1);
+        let dst = ir.new_temp(Type::I64);
+        ir.gen_not(Type::I64, dst, s1);
+        self.gen_set_gpr(ir, a.rd, dst);
+        true
     }
 }

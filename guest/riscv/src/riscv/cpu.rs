@@ -128,6 +128,8 @@ pub struct RiscvCpu {
     /// and leave the value for rd here, so the generated code
     /// only reads it after the status check.
     pub helper_result: u64,
+    /// Upper 64 bits of a 128-bit helper result (e.g. AMOCAS.Q).
+    pub helper_result_hi: u64,
 
     /// Exit flag for breaking goto_tb chains. When
     /// negative, JIT-generated goto_tb skips the direct
@@ -194,6 +196,10 @@ pub const NEG_ALIGN_OFFSET: i64 = offset_of!(RiscvCpu, neg_align) as i64;
 pub const HELPER_RESULT_OFFSET: i64 =
     offset_of!(RiscvCpu, helper_result) as i64;
 
+/// Byte offset of `helper_result_hi`.
+pub const HELPER_RESULT_HI_OFFSET: i64 =
+    offset_of!(RiscvCpu, helper_result_hi) as i64;
+
 /// Byte offset of `csr.mstatus`.
 pub const MSTATUS_OFFSET: i64 =
     (offset_of!(RiscvCpu, csr) + offset_of!(CsrFile, mstatus)) as i64;
@@ -211,8 +217,10 @@ impl RiscvCpu {
     pub fn new_with_model(model: RiscvCpuModel) -> Self {
         let profile = model.profile();
         let mut csr = CsrFile::new();
+        csr.set_misa_ext(profile.misa);
         csr.set_machine_ids(profile.mvendorid, profile.marchid);
         csr.set_max_satp_mode(profile.max_satp_mode);
+        let hw_ad = profile.cfg.ext_svadu && !profile.cfg.ext_svade;
         Self {
             gpr: [0u64; NUM_GPRS],
             fpr: [0u64; NUM_FPRS],
@@ -244,6 +252,7 @@ impl RiscvCpu {
                     profile.cfg.ext_ssvnapot,
                     profile.cfg.ext_xtheadmaee,
                 );
+                mmu.set_hw_ad_update(hw_ad);
                 mmu
             },
             mem_fault_cause: 0,
@@ -259,6 +268,7 @@ impl RiscvCpu {
             last_phys_pc: 0,
             fault_pc: 0,
             helper_result: 0,
+            helper_result_hi: 0,
             neg_align: AtomicI32::new(0),
             dirty_pages: Vec::new(),
         }
@@ -266,6 +276,19 @@ impl RiscvCpu {
 
     pub fn profile(&self) -> &RiscvCpuProfile {
         &self.profile
+    }
+
+    /// Re-sync runtime MMU/PMP knobs from CSRs (called after menvcfg/mseccfg
+    /// writes).
+    pub fn sync_csr_runtime(&mut self) {
+        let cfg = self.profile.cfg;
+        let hw_ad = if cfg.ext_svade {
+            cfg.ext_svadu && (self.csr.menvcfg & super::csr::MENVCFG_ADUE) != 0
+        } else {
+            cfg.ext_svadu
+        };
+        self.mmu.set_hw_ad_update(hw_ad);
+        self.pmp.set_mseccfg(self.csr.mseccfg);
     }
 
     /// Set the current privilege level.

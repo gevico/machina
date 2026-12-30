@@ -13,6 +13,8 @@ pub enum RiscvVendor {
 pub enum RiscvCpuModel {
     GenericRv64,
     TheadC908,
+    Rva22,
+    MaxRv64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +61,30 @@ impl RiscvCpuProfile {
             max_satp_mode: 9,
         }
     }
+
+    pub const fn rva22() -> Self {
+        Self {
+            name: "rva22s64",
+            vendor: RiscvVendor::Generic,
+            misa: RiscvCfg::RVA22U64.misa,
+            cfg: RiscvCfg::RVA22U64,
+            mvendorid: 0,
+            marchid: 0,
+            max_satp_mode: 9,
+        }
+    }
+
+    pub const fn max_rv64() -> Self {
+        Self {
+            name: "max-rv64",
+            vendor: RiscvVendor::Generic,
+            misa: RiscvCfg::MAX_RV64.misa,
+            cfg: RiscvCfg::MAX_RV64,
+            mvendorid: 0,
+            marchid: 0,
+            max_satp_mode: 10,
+        }
+    }
 }
 
 impl RiscvCpuModel {
@@ -66,6 +92,8 @@ impl RiscvCpuModel {
         match self {
             Self::GenericRv64 => RiscvCpuProfile::generic_rv64(),
             Self::TheadC908 => RiscvCpuProfile::thead_c908(),
+            Self::Rva22 => RiscvCpuProfile::rva22(),
+            Self::MaxRv64 => RiscvCpuProfile::max_rv64(),
         }
     }
 }

@@ -26,10 +26,14 @@ fn current_thread_id() -> u64 {
 }
 
 /// Platform-wide spin lock serializing guest atomic operations across
-/// all engines and clusters.
+/// all engines and clusters, plus a shared LR/SC reservation table.
 pub struct AtomicTbLock {
     /// Owning thread ID (0 = unlocked, nonzero = locked by that thread).
     owner: AtomicU64,
+    /// Number of currently active LR/SC reservations (fast-path check).
+    active_reservations: AtomicU64,
+    /// Active `(owner_key, cache_line_pa)` reservations.
+    reservations: Mutex<Vec<(u64, u64)>>,
 }
 
 /// Guard releasing an [`AtomicTbLock`] when dropped.
@@ -40,11 +44,80 @@ pub struct AtomicTbLockGuard<'a> {
 /// Shareable handle to a platform-wide [`AtomicTbLock`].
 pub type SharedAtomicLock = Arc<AtomicTbLock>;
 
+/// Reservation granule size (64-byte cache line).
+pub const RESERVATION_GRANULE_MASK: u64 = !63u64;
+
 impl AtomicTbLock {
     pub fn new() -> Self {
         Self {
             owner: AtomicU64::new(0),
+            active_reservations: AtomicU64::new(0),
+            reservations: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Return true if any hart currently holds a live LR/SC reservation.
+    #[inline]
+    pub fn has_active_reservations(&self) -> bool {
+        self.active_reservations.load(Ordering::Acquire) != 0
+    }
+
+    /// Record or replace the LR reservation for `owner_key` at `phys_addr`.
+    pub fn reserve(&self, owner_key: u64, phys_addr: u64) {
+        let line = phys_addr & RESERVATION_GRANULE_MASK;
+        let mut table = self.reservations.lock().unwrap();
+        if let Some(entry) = table.iter_mut().find(|(k, _)| *k == owner_key) {
+            entry.1 = line;
+        } else {
+            table.push((owner_key, line));
+            self.active_reservations
+                .store(table.len() as u64, Ordering::Release);
+        }
+    }
+
+    /// Check and consume `owner_key`'s reservation for `phys_addr`.
+    /// Returns true only if `owner_key` still holds an uninvalidated
+    /// reservation on `phys_addr`'s 64-byte granule.
+    pub fn consume_reservation(&self, owner_key: u64, phys_addr: u64) -> bool {
+        let line = phys_addr & RESERVATION_GRANULE_MASK;
+        let mut table = self.reservations.lock().unwrap();
+        let mut matched = false;
+        table.retain(|&(k, reserved_line)| {
+            if k == owner_key {
+                if reserved_line == line {
+                    matched = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.active_reservations
+            .store(table.len() as u64, Ordering::Release);
+        matched
+    }
+
+    /// Clear any reservation held by `owner_key`.
+    pub fn clear_reservation(&self, owner_key: u64) {
+        if !self.has_active_reservations() {
+            return;
+        }
+        let mut table = self.reservations.lock().unwrap();
+        table.retain(|&(k, _)| k != owner_key);
+        self.active_reservations
+            .store(table.len() as u64, Ordering::Release);
+    }
+
+    /// Invalidate all reservations covering `phys_addr`'s 64-byte granule.
+    pub fn invalidate_line(&self, phys_addr: u64) {
+        if !self.has_active_reservations() {
+            return;
+        }
+        let line = phys_addr & RESERVATION_GRANULE_MASK;
+        let mut table = self.reservations.lock().unwrap();
+        table.retain(|&(_, reserved_line)| reserved_line != line);
+        self.active_reservations
+            .store(table.len() as u64, Ordering::Release);
     }
 
     /// Acquire the lock exclusively. Non-reentrant.

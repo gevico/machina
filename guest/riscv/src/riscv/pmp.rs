@@ -58,23 +58,51 @@ pub struct PmpEntry {
 
 // ── PMP unit ───────────────────────────────────────────────────
 
-/// 16-entry PMP unit.
+/// 16-entry PMP unit with optional Smepmp (`mseccfg`) enforcement.
 pub struct Pmp {
     entries: [PmpEntry; PMP_COUNT],
+    mseccfg: u64,
+    enforced: bool,
 }
+
+const MSECCFG_MML: u64 = 1 << 0;
+const MSECCFG_MMWP: u64 = 1 << 1;
 
 impl Pmp {
     /// Create a PMP unit with all entries disabled.
     pub fn new() -> Self {
         Self {
             entries: [PmpEntry::default(); PMP_COUNT],
+            mseccfg: 0,
+            enforced: false,
         }
+    }
+
+    fn refresh_enforced(&mut self) {
+        self.enforced = (self.mseccfg & (MSECCFG_MML | MSECCFG_MMWP)) != 0
+            || self
+                .entries
+                .iter()
+                .any(|e| PmpAddrMatch::from_cfg(e.cfg) != PmpAddrMatch::Off);
+    }
+
+    /// Return true if any PMP rule or Smepmp lockdown bit is active.
+    #[inline]
+    pub fn is_enforced(&self) -> bool {
+        self.enforced
+    }
+
+    /// Sync Smepmp `mseccfg` state.
+    pub fn set_mseccfg(&mut self, mseccfg: u64) {
+        self.mseccfg = mseccfg;
+        self.refresh_enforced();
     }
 
     /// Set the pmpcfg byte for entry `idx`.
     pub fn set_cfg(&mut self, idx: usize, cfg: u8) {
         assert!(idx < PMP_COUNT);
         self.entries[idx].cfg = cfg;
+        self.refresh_enforced();
     }
 
     /// Set the pmpaddr value for entry `idx`.
@@ -111,6 +139,7 @@ impl Pmp {
             entry.cfg = ((raw >> cfg_shift) & 0xFF) as u8;
             entry.addr = addr;
         }
+        self.refresh_enforced();
     }
 
     /// Check whether a memory access is permitted.
@@ -125,8 +154,22 @@ impl Pmp {
         access: AccessType,
         priv_level: PrivLevel,
     ) -> Result<(), Exception> {
-        // M-mode with no locked entries bypasses PMP entirely.
-        if priv_level == PrivLevel::Machine {
+        let mml = (self.mseccfg & MSECCFG_MML) != 0;
+        let mmwp = (self.mseccfg & MSECCFG_MMWP) != 0;
+
+        // Fast bypass when no PMP entries are configured and
+        // Smepmp lockdown/whitelist is inactive.
+        if !self.enforced {
+            return if priv_level == PrivLevel::Machine {
+                Ok(())
+            } else {
+                Err(access_fault(access))
+            };
+        }
+
+        // Standard M-mode bypass when Smepmp MML/MMWP are off
+        // and no entry is locked.
+        if priv_level == PrivLevel::Machine && !mml && !mmwp {
             let has_locked = self.entries.iter().any(|e| e.cfg & PMP_L != 0);
             if !has_locked {
                 return Ok(());
@@ -164,8 +207,8 @@ impl Pmp {
             }
         }
 
-        // No entry matched.
-        if priv_level == PrivLevel::Machine {
+        // No entry matched. Under Smepmp MMWP, M-mode also faults.
+        if priv_level == PrivLevel::Machine && !mmwp {
             Ok(())
         } else {
             Err(access_fault(access))
@@ -180,6 +223,50 @@ impl Pmp {
         priv_level: PrivLevel,
     ) -> Result<(), Exception> {
         let locked = entry.cfg & PMP_L != 0;
+        let mml = (self.mseccfg & MSECCFG_MML) != 0;
+
+        if mml {
+            let l = u8::from(locked);
+            let r = u8::from(entry.cfg & PMP_R != 0);
+            let w = u8::from(entry.cfg & PMP_W != 0);
+            let x = u8::from(entry.cfg & PMP_X != 0);
+            let key = (l << 3) | (r << 2) | (w << 1) | x;
+            // Smepmp Table 2: (M perms, S/U perms) as (R|W|X) bitmasks.
+            let (m_perm, su_perm) = match key {
+                0b0000 => (0, 0),
+                0b0001 => (0, PMP_X),
+                0b0010 => (PMP_R | PMP_W, PMP_R),
+                0b0011 => (PMP_R | PMP_W, PMP_R | PMP_W),
+                0b0100 => (0, PMP_R),
+                0b0101 => (0, PMP_R | PMP_X),
+                0b0110 => (0, PMP_R | PMP_W),
+                0b0111 => (0, PMP_R | PMP_W | PMP_X),
+                0b1000 => (0, 0),
+                0b1001 => (PMP_X, 0),
+                0b1010 => (PMP_X, PMP_X),
+                0b1011 => (PMP_R | PMP_X, PMP_X),
+                0b1100 => (PMP_R, 0),
+                0b1101 => (PMP_R | PMP_X, 0),
+                0b1110 => (PMP_R | PMP_W, 0),
+                0b1111 => (PMP_R, PMP_R),
+                _ => unreachable!(),
+            };
+            let mask = if priv_level == PrivLevel::Machine {
+                m_perm
+            } else {
+                su_perm
+            };
+            let need = match access {
+                AccessType::Read => PMP_R,
+                AccessType::Write => PMP_W,
+                AccessType::Execute => PMP_X,
+            };
+            return if mask & need != 0 {
+                Ok(())
+            } else {
+                Err(access_fault(access))
+            };
+        }
 
         // M-mode is only restricted by locked entries.
         if priv_level == PrivLevel::Machine && !locked {

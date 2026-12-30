@@ -234,3 +234,90 @@ pub fn helper_sc(
     cpu.load_res = u64::MAX;
     0
 }
+
+/// User-mode fallback helper for `cbo.zero` (64-byte cache block zeroing).
+#[no_mangle]
+#[jit_abi]
+pub fn helper_cbo_zero(
+    env: *mut super::super::cpu::RiscvCpu,
+    addr: u64,
+) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let block_va = addr & !63u64;
+    let host =
+        (cpu.guest_base as usize).wrapping_add(block_va as usize) as *mut u8;
+    // SAFETY: Caller uses direct user-mode memory mapping at `guest_base`.
+    unsafe {
+        core::ptr::write_bytes(host, 0, 64);
+    }
+    0
+}
+
+/// User-mode fallback helper for Zacas `amocas.{b,h,w,d,q}`.
+#[no_mangle]
+#[jit_abi]
+pub fn helper_amocas(
+    env: *mut super::super::cpu::RiscvCpu,
+    addr: u64,
+    rd: u64,
+    rs2: u64,
+    size: u64,
+) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let rd = rd as usize;
+    let rs2 = rs2 as usize;
+    let host = (cpu.guest_base as usize).wrapping_add(addr as usize) as *mut u8;
+    let exp_lo = if rd == 0 { 0 } else { cpu.gpr[rd] };
+    let des_lo = if rs2 == 0 { 0 } else { cpu.gpr[rs2] };
+    // SAFETY: Direct user-mode memory access at `guest_base + addr`.
+    unsafe {
+        match size {
+            1 => {
+                let old = *host;
+                if old == exp_lo as u8 {
+                    *host = des_lo as u8;
+                }
+                cpu.helper_result = (old as i8) as i64 as u64;
+            }
+            2 => {
+                let p = host as *mut u16;
+                let old = p.read_unaligned();
+                if old == exp_lo as u16 {
+                    p.write_unaligned(des_lo as u16);
+                }
+                cpu.helper_result = (old as i16) as i64 as u64;
+            }
+            4 => {
+                let p = host as *mut u32;
+                let old = p.read_unaligned();
+                if old == exp_lo as u32 {
+                    p.write_unaligned(des_lo as u32);
+                }
+                cpu.helper_result = (old as i32) as i64 as u64;
+            }
+            8 => {
+                let p = host as *mut u64;
+                let old = p.read_unaligned();
+                if old == exp_lo {
+                    p.write_unaligned(des_lo);
+                }
+                cpu.helper_result = old;
+            }
+            16 => {
+                let exp_hi = if rd == 0 { 0 } else { cpu.gpr[rd + 1] };
+                let des_hi = if rs2 == 0 { 0 } else { cpu.gpr[rs2 + 1] };
+                let p = host as *mut u64;
+                let old_lo = p.read_unaligned();
+                let old_hi = p.add(1).read_unaligned();
+                if old_lo == exp_lo && old_hi == exp_hi {
+                    p.write_unaligned(des_lo);
+                    p.add(1).write_unaligned(des_hi);
+                }
+                cpu.helper_result = old_lo;
+                cpu.helper_result_hi = old_hi;
+            }
+            _ => {}
+        }
+    }
+    0
+}

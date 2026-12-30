@@ -223,6 +223,8 @@ mod riscv_csr;
 #[cfg(test)]
 mod riscv_exception;
 #[cfg(test)]
+mod riscv_ext;
+#[cfg(test)]
 mod riscv_mmu;
 #[cfg(test)]
 mod riscv_pmp;

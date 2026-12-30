@@ -2,6 +2,7 @@
 
 pub mod cpu;
 pub mod cpu_model;
+pub mod crypto;
 pub mod csr;
 pub mod exception;
 pub mod ext;
@@ -69,6 +70,10 @@ pub struct RiscvDisasContext {
     pub sc_helper: u64,
     /// Address of the full-system AMO helper function.
     pub amo_helper: u64,
+    /// Address of the full-system AMOCAS helper function.
+    pub amocas_helper: u64,
+    /// Address of the full-system CBO helper function.
+    pub cbo_helper: u64,
 }
 
 impl RiscvDisasContext {
@@ -101,6 +106,8 @@ impl RiscvDisasContext {
             lr_helper: 0,
             sc_helper: 0,
             amo_helper: 0,
+            amocas_helper: 0,
+            cbo_helper: 0,
         }
     }
 

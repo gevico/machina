@@ -48,6 +48,19 @@ unsafe fn acquire_cpu_atomic_lock(
     lock.lock_if_not_held()
 }
 
+#[inline]
+unsafe fn cpu_atomic_lock_ref(
+    atomic_lock_ptr: u64,
+) -> Option<&'static AtomicTbLock> {
+    if atomic_lock_ptr == 0 {
+        None
+    } else {
+        // SAFETY: `atomic_lock_ptr` points to the live `AtomicTbLock` owned
+        // by `FullSystemCpu` for the duration of helper execution.
+        Some(&*(atomic_lock_ptr as *const AtomicTbLock))
+    }
+}
+
 fn effective_data_priv(priv_level: PrivLevel, mstatus: u64) -> PrivLevel {
     if priv_level == PrivLevel::Machine && (mstatus & MSTATUS_MPRV) != 0 {
         return match (mstatus & MSTATUS_MPP_MASK) >> MSTATUS_MPP_SHIFT {
@@ -60,8 +73,13 @@ fn effective_data_priv(priv_level: PrivLevel, mstatus: u64) -> PrivLevel {
 }
 
 fn should_flush_data_tlb_on_status_write(csr_addr: u16) -> bool {
-    use machina_guest_riscv::riscv::csr::{CSR_MSTATUS, CSR_SSTATUS};
-    matches!(csr_addr, CSR_MSTATUS | CSR_SSTATUS)
+    use machina_guest_riscv::riscv::csr::{
+        CSR_MENVCFG, CSR_MSECCFG, CSR_MSTATUS, CSR_SSTATUS,
+    };
+    matches!(
+        csr_addr,
+        CSR_MSTATUS | CSR_SSTATUS | CSR_MENVCFG | CSR_MSECCFG
+    )
 }
 
 fn writes_instret_counter(csr_addr: u16, funct3: u32, rs1_idx: usize) -> bool {
@@ -164,6 +182,7 @@ pub struct FullSystemCpu {
 
 impl Drop for FullSystemCpu {
     fn drop(&mut self) {
+        self.clear_cpu_reservation();
         *self.exit_guard.lock().expect("exit_guard lock") = 0;
     }
 }
@@ -343,6 +362,32 @@ impl FullSystemCpu {
         !self.stop_flag.load(Ordering::Acquire)
             || !self.run_gate_open()
             || !self.power_state.should_run()
+    }
+
+    /// Compute effective `mip` incorporating shared device IRQs and Sstc STIP.
+    fn effective_mip(&self) -> u64 {
+        let mut dev_mip = self.shared_mip.load(Ordering::Relaxed);
+        // In builtin mode, treat MTIP (bit 7) as STIP
+        // (bit 5) so the mie gate opens for S-mode guests.
+        if self.builtin_mode && dev_mip & (1 << 7) != 0 {
+            dev_mip = (dev_mip & !(1u64 << 7)) | (1u64 << 5);
+        }
+        let mut mip = self.cpu.csr.mip | dev_mip;
+        if self.cpu.csr.sstc_active(self.cpu.profile()) {
+            if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+                mip |= 1u64 << 5;
+            } else {
+                mip &= !(1u64 << 5);
+            }
+        }
+        mip
+    }
+
+    fn clear_cpu_reservation(&self) {
+        if let Some(ref lock) = self.atomic_lock {
+            let key = &self.cpu as *const RiscvCpu as u64;
+            lock.clear_reservation(key);
+        }
     }
 
     /// Read the board-configured time CSR source via MMIO.
@@ -677,6 +722,8 @@ impl GuestCpu for FullSystemCpu {
             d.lr_helper = machina_lr_op as *const () as u64;
             d.sc_helper = machina_sc_op as *const () as u64;
             d.amo_helper = machina_amo_op as *const () as u64;
+            d.amocas_helper = machina_amocas_op as *const () as u64;
+            d.cbo_helper = machina_cbo_op as *const () as u64;
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
@@ -736,6 +783,8 @@ impl GuestCpu for FullSystemCpu {
             d.lr_helper = machina_lr_op as *const () as u64;
             d.sc_helper = machina_sc_op as *const () as u64;
             d.amo_helper = machina_amo_op as *const () as u64;
+            d.amocas_helper = machina_amocas_op as *const () as u64;
+            d.cbo_helper = machina_cbo_op as *const () as u64;
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
@@ -771,13 +820,7 @@ impl GuestCpu for FullSystemCpu {
     // -- Full-system hooks --
 
     fn pending_interrupt(&self) -> bool {
-        let mut dev_mip = self.shared_mip.load(Ordering::Relaxed);
-        // In builtin mode, treat MTIP (bit 7) as STIP
-        // (bit 5) so the mie gate opens for S-mode guests.
-        if self.builtin_mode && dev_mip & (1 << 7) != 0 {
-            dev_mip = (dev_mip & !(1u64 << 7)) | (1u64 << 5);
-        }
-        let pending = (self.cpu.csr.mip | dev_mip) & self.cpu.csr.mie;
+        let pending = self.effective_mip() & self.cpu.csr.mie;
         if pending == 0 {
             return false;
         }
@@ -806,11 +849,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn pending_wfi_wakeup(&self) -> bool {
-        let mut dev_mip = self.shared_mip.load(Ordering::Relaxed);
-        if self.builtin_mode && dev_mip & (1 << 7) != 0 {
-            dev_mip = (dev_mip & !(1u64 << 7)) | (1u64 << 5);
-        }
-        ((self.cpu.csr.mip | dev_mip) & self.cpu.csr.mie) != 0
+        (self.effective_mip() & self.cpu.csr.mie) != 0
     }
 
     fn is_halted(&self) -> bool {
@@ -828,7 +867,7 @@ impl GuestCpu for FullSystemCpu {
     fn handle_interrupt(&mut self) {
         // Precise mirror of hardware-controlled mip bits
         // from shared_mip. Software bits (STIP=5, SSIP=1)
-        // are left untouched.
+        // are left untouched unless Sstc drives STIP.
         let hw_mask: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
         let mut shared = self.shared_mip.load(Ordering::SeqCst);
 
@@ -842,6 +881,14 @@ impl GuestCpu for FullSystemCpu {
         }
 
         self.cpu.csr.mip = (self.cpu.csr.mip & !hw_mask) | (shared & hw_mask);
+        if self.cpu.csr.sstc_active(self.cpu.profile()) {
+            if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+                self.cpu.csr.mip |= 1u64 << 5;
+            } else {
+                self.cpu.csr.mip &= !(1u64 << 5);
+            }
+        }
+        self.clear_cpu_reservation();
         self.cpu.handle_interrupt();
     }
 
@@ -864,6 +911,7 @@ impl GuestCpu for FullSystemCpu {
             15 => Exception::StorePageFault,
             _ => Exception::IllegalInstruction,
         };
+        self.clear_cpu_reservation();
         self.cpu.raise_exception(e, tval);
     }
 
@@ -876,10 +924,12 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn execute_mret(&mut self) {
+        self.clear_cpu_reservation();
         self.cpu.execute_mret();
     }
 
     fn execute_sret(&mut self) -> bool {
+        self.clear_cpu_reservation();
         self.cpu.execute_sret()
     }
 
@@ -899,11 +949,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn has_pending_irq(&self) -> bool {
-        let mut dev_mip = self.shared_mip.load(Ordering::Relaxed);
-        if self.builtin_mode && dev_mip & (1 << 7) != 0 {
-            dev_mip = (dev_mip & !(1u64 << 7)) | (1u64 << 5);
-        }
-        ((self.cpu.csr.mip | dev_mip) & self.cpu.csr.mie) != 0
+        (self.effective_mip() & self.cpu.csr.mie) != 0
     }
 
     fn set_exit_request(&mut self) {
@@ -1174,11 +1220,33 @@ impl GuestCpu for FullSystemCpu {
             csr_addr,
             machina_guest_riscv::riscv::csr::CSR_MIP
                 | machina_guest_riscv::riscv::csr::CSR_SIP
+                | machina_guest_riscv::riscv::csr::CSR_MTOPI
+                | machina_guest_riscv::riscv::csr::CSR_STOPI
         ) {
             let hw_mask: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
             let shared = self.shared_mip.load(Ordering::SeqCst);
             self.cpu.csr.mip =
                 (self.cpu.csr.mip & !hw_mask) | (shared & hw_mask);
+            if self.cpu.csr.sstc_active(self.cpu.profile()) {
+                if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+                    self.cpu.csr.mip |= 1u64 << 5;
+                } else {
+                    self.cpu.csr.mip &= !(1u64 << 5);
+                }
+            }
+        }
+
+        // Write only if rs1 != 0 for RS/RC variants,
+        // always for RW.
+        let do_write = match funct3 {
+            1 | 5 => true,
+            2 | 3 | 6 | 7 => rs1_idx != 0,
+            _ => false,
+        };
+
+        // Zkr: read-only access to CSR_SEED is illegal.
+        if csr_addr == machina_guest_riscv::riscv::csr::CSR_SEED && !do_write {
+            return false;
         }
 
         let old = match csr_addr {
@@ -1206,14 +1274,6 @@ impl GuestCpu for FullSystemCpu {
             _ => return false,
         };
 
-        // Write only if rs1 != 0 for RS/RC variants,
-        // always for RW.
-        let do_write = match funct3 {
-            1 | 5 => true,
-            2 | 3 | 6 | 7 => rs1_idx != 0,
-            _ => false,
-        };
-
         if do_write {
             let profile = *self.cpu.profile();
             if self
@@ -1239,7 +1299,8 @@ impl GuestCpu for FullSystemCpu {
         // Sync runtime state after privileged CSR writes.
         if do_write {
             use machina_guest_riscv::riscv::csr::{
-                CSR_PMPADDR0, CSR_PMPCFG0, CSR_SATP, PMP_COUNT,
+                CSR_MENVCFG, CSR_MSECCFG, CSR_PMPADDR0, CSR_PMPCFG0, CSR_SATP,
+                CSR_STIMECMP, PMP_COUNT,
             };
             let is_pmp = (CSR_PMPCFG0..=CSR_PMPCFG0 + 3).contains(&csr_addr)
                 || (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_COUNT as u16)
@@ -1249,16 +1310,24 @@ impl GuestCpu for FullSystemCpu {
                     .pmp
                     .sync_from_csr(&self.cpu.csr.pmpcfg, &self.cpu.csr.pmpaddr);
             }
+            if matches!(csr_addr, CSR_MENVCFG | CSR_MSECCFG) {
+                self.cpu.sync_csr_runtime();
+            }
+            if csr_addr == CSR_STIMECMP
+                && self.cpu.csr.sstc_active(self.cpu.profile())
+            {
+                if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+                    self.cpu.csr.mip |= 1u64 << 5;
+                } else {
+                    self.cpu.csr.mip &= !(1u64 << 5);
+                }
+            }
             if csr_addr == CSR_SATP {
                 // Use csr.satp (post-validation) not
                 // new_val, which may have been rejected
                 // for unsupported modes (e.g. Sv48/Sv57).
                 self.cpu.mmu.set_satp(self.cpu.csr.satp);
                 self.cpu.mmu.flush();
-                // No TB flush: matches QEMU behavior.
-                // TLB flush ensures slow-path page walk
-                // on next access. TB correctness relies
-                // on phys_pc validation in tb_find.
             } else if should_flush_data_tlb_on_status_write(csr_addr) {
                 self.cpu.mmu.flush();
             }
@@ -1464,6 +1533,9 @@ unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
             record_code_page_write(cpu, pa);
         }
     }
+    if let Some(lock) = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr) {
+        lock.invalidate_line(pa);
+    }
 }
 
 /// Read 8 bytes from guest physical memory (for page
@@ -1493,7 +1565,24 @@ fn is_phys_backed(cpu: &RiscvCpu, pa: u64, size: u32) -> bool {
         return false;
     }
     let as_ = unsafe { &*(asp as *const AddressSpace) };
-    as_.is_mapped(GPA::new(pa), size)
+    if size <= 8 {
+        return as_.is_mapped(GPA::new(pa), size);
+    }
+    // Check wider accesses (e.g. 16-byte AMOCAS.Q or 64-byte CBO) in
+    // 8-byte chunks because `AddressSpace::is_mapped` accepts 1/2/4/8.
+    let mut off = 0u64;
+    let total = u64::from(size);
+    while off < total {
+        let Some(addr) = pa.checked_add(off) else {
+            return false;
+        };
+        let step = (total - off).min(8) as u32;
+        if !as_.is_mapped(GPA::new(addr), step) {
+            return false;
+        }
+        off += u64::from(step);
+    }
+    true
 }
 
 /// JIT slow path: guest load (TLB miss or MMIO).
@@ -1605,6 +1694,10 @@ unsafe fn lr_op(cpu: &mut RiscvCpu, gva: u64, size: u64) -> HelperResult {
         };
         cpu.load_res = pa;
         cpu.load_val = val;
+        if let Some(lock) = cpu_atomic_lock_ref(cpu.atomic_lock_ptr) {
+            let owner_key = cpu as *const RiscvCpu as u64;
+            lock.reserve(owner_key, pa);
+        }
         Ok(val)
     }
 }
@@ -1658,16 +1751,29 @@ unsafe fn sc_op(
 
     if cpu.load_res != pa {
         cpu.load_res = u64::MAX;
+        if let Some(lock) = cpu_atomic_lock_ref(cpu.atomic_lock_ptr) {
+            lock.clear_reservation(cpu as *const RiscvCpu as u64);
+        }
         return Ok(1);
     }
 
     if !is_phys_backed(cpu, pa, size as u32) {
         cpu.load_res = u64::MAX;
+        if let Some(lock) = cpu_atomic_lock_ref(cpu.atomic_lock_ptr) {
+            lock.clear_reservation(cpu as *const RiscvCpu as u64);
+        }
         return Err((Exception::StoreAccessFault, gva));
     }
 
     {
         let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
+        if let Some(lock) = cpu_atomic_lock_ref(cpu.atomic_lock_ptr) {
+            let owner_key = cpu as *const RiscvCpu as u64;
+            if !lock.consume_reservation(owner_key, pa) {
+                cpu.load_res = u64::MAX;
+                return Ok(1);
+            }
+        }
         let current = if size == 4 {
             (read_phys_sized(cpu, pa, 4) as u32 as i32) as i64 as u64
         } else {
@@ -1722,7 +1828,7 @@ unsafe fn amo_op(
     const AMO_MAXU: u64 = 8;
 
     let size = size as u32;
-    if size != 4 && size != 8 {
+    if !matches!(size, 1 | 2 | 4 | 8) {
         return Err((Exception::StoreAccessFault, gva));
     }
     if gva & (u64::from(size) - 1) != 0 {
@@ -1754,11 +1860,27 @@ unsafe fn amo_op(
     let old_raw = read_phys_sized(cpu, pa, size);
     let new_raw = match (op, size) {
         (AMO_SWAP, _) => val,
+        (AMO_ADD, 1) => (old_raw as u8).wrapping_add(val as u8) as u64,
+        (AMO_ADD, 2) => (old_raw as u16).wrapping_add(val as u16) as u64,
         (AMO_ADD, 4) => (old_raw as u32).wrapping_add(val as u32) as u64,
         (AMO_ADD, _) => old_raw.wrapping_add(val),
         (AMO_XOR, _) => old_raw ^ val,
         (AMO_AND, _) => old_raw & val,
         (AMO_OR, _) => old_raw | val,
+        (AMO_MIN, 1) => {
+            if (old_raw as u8 as i8) <= (val as u8 as i8) {
+                old_raw
+            } else {
+                val
+            }
+        }
+        (AMO_MIN, 2) => {
+            if (old_raw as u16 as i16) <= (val as u16 as i16) {
+                old_raw
+            } else {
+                val
+            }
+        }
         (AMO_MIN, 4) => {
             if (old_raw as u32 as i32) <= (val as u32 as i32) {
                 old_raw
@@ -1768,6 +1890,20 @@ unsafe fn amo_op(
         }
         (AMO_MIN, _) => {
             if (old_raw as i64) <= (val as i64) {
+                old_raw
+            } else {
+                val
+            }
+        }
+        (AMO_MAX, 1) => {
+            if (old_raw as u8 as i8) >= (val as u8 as i8) {
+                old_raw
+            } else {
+                val
+            }
+        }
+        (AMO_MAX, 2) => {
+            if (old_raw as u16 as i16) >= (val as u16 as i16) {
                 old_raw
             } else {
                 val
@@ -1787,6 +1923,20 @@ unsafe fn amo_op(
                 val
             }
         }
+        (AMO_MINU, 1) => {
+            if (old_raw as u8) <= (val as u8) {
+                old_raw
+            } else {
+                val
+            }
+        }
+        (AMO_MINU, 2) => {
+            if (old_raw as u16) <= (val as u16) {
+                old_raw
+            } else {
+                val
+            }
+        }
         (AMO_MINU, 4) => {
             if (old_raw as u32) <= (val as u32) {
                 old_raw
@@ -1796,6 +1946,20 @@ unsafe fn amo_op(
         }
         (AMO_MINU, _) => {
             if old_raw <= val {
+                old_raw
+            } else {
+                val
+            }
+        }
+        (AMO_MAXU, 1) => {
+            if (old_raw as u8) >= (val as u8) {
+                old_raw
+            } else {
+                val
+            }
+        }
+        (AMO_MAXU, 2) => {
+            if (old_raw as u16) >= (val as u16) {
                 old_raw
             } else {
                 val
@@ -1819,11 +1983,212 @@ unsafe fn amo_op(
     };
 
     write_phys_sized(cpu, pa, new_raw, size);
-    Ok(if size == 4 {
-        (old_raw as u32 as i32) as i64 as u64
-    } else {
-        old_raw
+    Ok(match size {
+        1 => (old_raw as u8 as i8) as i64 as u64,
+        2 => (old_raw as u16 as i16) as i64 as u64,
+        4 => (old_raw as u32 as i32) as i64 as u64,
+        _ => old_raw,
     })
+}
+
+/// JIT helper: RISC-V Zacas atomic compare-and-swap (b/h/w/d/q).
+///
+/// # Safety
+/// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
+#[no_mangle]
+pub unsafe fn machina_amocas_op(
+    env: *mut u8,
+    gva: u64,
+    rd: u64,
+    rs2: u64,
+    size: u64,
+) -> u64 {
+    let cpu = &mut *(env as *mut RiscvCpu);
+    let res = amocas_op(cpu, gva, rd as usize, rs2 as usize, size as u32);
+    helper_finish(cpu, res)
+}
+
+unsafe fn amocas_op(
+    cpu: &mut RiscvCpu,
+    gva: u64,
+    rd: usize,
+    rs2: usize,
+    size: u32,
+) -> HelperResult {
+    if !matches!(size, 1 | 2 | 4 | 8 | 16) {
+        return Err((Exception::StoreAccessFault, gva));
+    }
+    if gva & (u64::from(size) - 1) != 0 {
+        return Err((Exception::StoreMisaligned, gva));
+    }
+    let Some(pa) = translate_for_helper(cpu, gva, AccessType::Write, size)
+    else {
+        let cause = cpu.mem_fault_cause;
+        let tval = cpu.mem_fault_tval;
+        cpu.mem_fault_cause = 0;
+        cpu.mem_fault_tval = 0;
+        let excp = match cause {
+            7 => Exception::StoreAccessFault,
+            15 => Exception::StorePageFault,
+            _ => Exception::StorePageFault,
+        };
+        return Err((excp, tval));
+    };
+    if !is_phys_backed(cpu, pa, size) {
+        return Err((Exception::StoreAccessFault, gva));
+    }
+    let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
+    let exp_lo = if rd == 0 { 0 } else { cpu.gpr[rd] };
+    let des_lo = if rs2 == 0 { 0 } else { cpu.gpr[rs2] };
+    match size {
+        1 => {
+            let old = read_phys_sized(cpu, pa, 1) as u8;
+            if old == exp_lo as u8 {
+                write_phys_sized(cpu, pa, des_lo, 1);
+            }
+            Ok((old as i8) as i64 as u64)
+        }
+        2 => {
+            let old = read_phys_sized(cpu, pa, 2) as u16;
+            if old == exp_lo as u16 {
+                write_phys_sized(cpu, pa, des_lo, 2);
+            }
+            Ok((old as i16) as i64 as u64)
+        }
+        4 => {
+            let old = read_phys_sized(cpu, pa, 4) as u32;
+            if old == exp_lo as u32 {
+                write_phys_sized(cpu, pa, des_lo, 4);
+            }
+            Ok((old as i32) as i64 as u64)
+        }
+        8 => {
+            let old = read_phys_sized(cpu, pa, 8);
+            if old == exp_lo {
+                write_phys_sized(cpu, pa, des_lo, 8);
+            }
+            Ok(old)
+        }
+        16 => {
+            let exp_hi = if rd == 0 { 0 } else { cpu.gpr[rd + 1] };
+            let des_hi = if rs2 == 0 { 0 } else { cpu.gpr[rs2 + 1] };
+            let old_lo = read_phys_sized(cpu, pa, 8);
+            let old_hi = read_phys_sized(cpu, pa + 8, 8);
+            if old_lo == exp_lo && old_hi == exp_hi {
+                write_phys_sized(cpu, pa, des_lo, 8);
+                write_phys_sized(cpu, pa + 8, des_hi, 8);
+            }
+            cpu.helper_result_hi = old_hi;
+            Ok(old_lo)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// JIT helper: RISC-V Zicbom / Zicboz cache-block operation.
+///
+/// # Safety
+/// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
+#[no_mangle]
+pub unsafe fn machina_cbo_op(env: *mut u8, gva: u64, kind: u64) -> u64 {
+    let cpu = &mut *(env as *mut RiscvCpu);
+    let res = cbo_op(cpu, gva, kind);
+    helper_finish(cpu, res)
+}
+
+unsafe fn cbo_op(cpu: &mut RiscvCpu, gva: u64, kind: u64) -> HelperResult {
+    use machina_guest_riscv::riscv::csr::{
+        MENVCFG_CBCFE, MENVCFG_CBIE_MASK, MENVCFG_CBZE,
+    };
+    const CBO_INVAL: u64 = 0;
+    const CBO_CLEAN: u64 = 1;
+    const CBO_FLUSH: u64 = 2;
+    const CBO_ZERO: u64 = 3;
+
+    // Privilege and envcfg gating per RISC-V CMO specification.
+    let menv = cpu.csr.menvcfg;
+    let senv = cpu.csr.senvcfg;
+    let permitted = match kind {
+        CBO_INVAL => match cpu.priv_level {
+            PrivLevel::Machine => true,
+            PrivLevel::Supervisor => (menv & MENVCFG_CBIE_MASK) != 0,
+            PrivLevel::User => {
+                (menv & MENVCFG_CBIE_MASK) != 0
+                    && (senv & MENVCFG_CBIE_MASK) != 0
+            }
+        },
+        CBO_CLEAN | CBO_FLUSH => match cpu.priv_level {
+            PrivLevel::Machine => true,
+            PrivLevel::Supervisor => (menv & MENVCFG_CBCFE) != 0,
+            PrivLevel::User => {
+                (menv & MENVCFG_CBCFE) != 0 && (senv & MENVCFG_CBCFE) != 0
+            }
+        },
+        CBO_ZERO => match cpu.priv_level {
+            PrivLevel::Machine => true,
+            PrivLevel::Supervisor => (menv & MENVCFG_CBZE) != 0,
+            PrivLevel::User => {
+                (menv & MENVCFG_CBZE) != 0 && (senv & MENVCFG_CBZE) != 0
+            }
+        },
+        _ => false,
+    };
+    if !permitted {
+        return Err((Exception::IllegalInstruction, 0));
+    }
+
+    let block_va = gva & !63u64;
+    if kind == CBO_ZERO {
+        let Some(pa) =
+            translate_for_helper(cpu, block_va, AccessType::Write, 64)
+        else {
+            let cause = cpu.mem_fault_cause;
+            cpu.mem_fault_cause = 0;
+            cpu.mem_fault_tval = 0;
+            let excp = match cause {
+                7 => Exception::StoreAccessFault,
+                _ => Exception::StorePageFault,
+            };
+            return Err((excp, gva));
+        };
+        if !is_phys_backed(cpu, pa, 64) {
+            return Err((Exception::StoreAccessFault, gva));
+        }
+        let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
+        for off in (0..64u64).step_by(8) {
+            write_phys_sized(cpu, pa + off, 0, 8);
+        }
+        return Ok(0);
+    }
+
+    // cbo.inval / cbo.clean / cbo.flush: permitted if either Read or Write
+    // access to the cache block is allowed; otherwise raise Store fault.
+    if let Some(pa) = translate_for_helper(cpu, block_va, AccessType::Read, 64)
+    {
+        if is_phys_backed(cpu, pa, 64) {
+            return Ok(0);
+        }
+        return Err((Exception::StoreAccessFault, gva));
+    }
+    cpu.mem_fault_cause = 0;
+    cpu.mem_fault_tval = 0;
+    if let Some(pa) = translate_for_helper(cpu, block_va, AccessType::Write, 64)
+    {
+        if is_phys_backed(cpu, pa, 64) {
+            return Ok(0);
+        }
+        return Err((Exception::StoreAccessFault, gva));
+    }
+    let cause = cpu.mem_fault_cause;
+    cpu.mem_fault_cause = 0;
+    cpu.mem_fault_tval = 0;
+    let excp = match cause {
+        7 => Exception::StoreAccessFault,
+        _ => Exception::StorePageFault,
+    };
+    Err((excp, gva))
 }
 
 // ---- CSR helper for JIT ----
@@ -1861,24 +2226,37 @@ unsafe fn csr_op(
     funct3: u64,
 ) -> HelperResult {
     use machina_guest_riscv::riscv::csr::{
-        CSR_PMPADDR0, CSR_PMPCFG0, CSR_SATP, PMP_COUNT,
+        CSR_MENVCFG, CSR_MSECCFG, CSR_PMPADDR0, CSR_PMPCFG0, CSR_SATP,
+        CSR_SEED, CSR_STIMECMP, PMP_COUNT,
     };
     let csr_addr = csr as u16;
     let priv_level = cpu.priv_level;
     let profile = cpu.profile;
 
+    let do_write = match funct3 {
+        1 | 5 => true,
+        _ => rs1_idx != 0,
+    };
+
+    // Zkr: read-only access to CSR_SEED is illegal.
+    if csr_addr == CSR_SEED && !do_write {
+        return Err((Exception::IllegalInstruction, 0));
+    }
+
+    let read_time = |cpu: &RiscvCpu| -> u64 {
+        let asp = cpu.as_ptr;
+        let addr = cpu.time_mmio_addr;
+        if asp != 0 && addr != 0 {
+            let a = &*(asp as *const AddressSpace);
+            a.read(GPA::new(addr), 8)
+        } else {
+            0
+        }
+    };
+
     let old = match csr_addr {
         machina_guest_riscv::riscv::csr::CSR_TIME
-        | machina_guest_riscv::riscv::csr::CSR_CYCLE => {
-            let asp = cpu.as_ptr;
-            let addr = cpu.time_mmio_addr;
-            if asp != 0 && addr != 0 {
-                let a = &*(asp as *const AddressSpace);
-                a.read(GPA::new(addr), 8)
-            } else {
-                0
-            }
-        }
+        | machina_guest_riscv::riscv::csr::CSR_CYCLE => read_time(cpu),
         machina_guest_riscv::riscv::csr::CSR_INSTRET => cpu.csr.instret,
         _ => match cpu.csr.read_for_profile(csr_addr, priv_level, &profile) {
             Ok(v) => v,
@@ -1891,11 +2269,6 @@ unsafe fn csr_op(
         2 | 6 => old | rs1_val,
         3 | 7 => old & !rs1_val,
         _ => return Ok(old),
-    };
-
-    let do_write = match funct3 {
-        1 | 5 => true,
-        _ => rs1_idx != 0,
     };
 
     if do_write {
@@ -1912,8 +2285,18 @@ unsafe fn csr_op(
         if is_pmp {
             cpu.pmp.sync_from_csr(&cpu.csr.pmpcfg, &cpu.csr.pmpaddr);
         }
+        if matches!(csr_addr, CSR_MENVCFG | CSR_MSECCFG) {
+            cpu.sync_csr_runtime();
+        }
+        if csr_addr == CSR_STIMECMP && cpu.csr.sstc_active(&profile) {
+            if read_time(cpu) >= cpu.csr.stimecmp {
+                cpu.csr.mip |= 1u64 << 5;
+            } else {
+                cpu.csr.mip &= !(1u64 << 5);
+            }
+        }
         if csr_addr == CSR_SATP {
-            cpu.mmu.set_satp(new_val);
+            cpu.mmu.set_satp(cpu.csr.satp);
             cpu.mmu.flush();
             cpu.tb_flush_pending = true;
         } else if should_flush_data_tlb_on_status_write(csr_addr) {

@@ -3,10 +3,12 @@
 // All arithmetic, conversion, comparison, and classification
 // operations use machina_softfloat instead of host FPU / C fenv.
 
+use core::cmp::Ordering;
+
 use machina_accel::jit_abi;
 use machina_softfloat::env::{ExcFlags, FloatEnv, RoundMode};
-use machina_softfloat::ops::{compare, convert, minmax};
-use machina_softfloat::types::{Float16, Float32, Float64};
+use machina_softfloat::ops::{compare, convert, minmax, round};
+use machina_softfloat::types::{BFloat16, Float16, Float32, Float64};
 
 use super::cpu::RiscvCpu;
 
@@ -1280,6 +1282,459 @@ pub fn helper_fcvt_h_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float16 = convert::convert(Float64::from_bits(a), &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox_h(res.to_bits())
+}
+
+// ===============================================================
+// Zfa (Additional Floating-Point Instructions) helpers
+// ===============================================================
+
+/// Zfa FLI.H 32-entry constant lookup table (IEEE 754 binary16).
+pub const FLI_H_TABLE: [u16; 32] = [
+    0xbc00, //  0: -1.0
+    0x0400, //  1: min normal (2^-14)
+    0x0100, //  2: 2^-16 (subnormal in f16)
+    0x0200, //  3: 2^-15 (subnormal in f16)
+    0x1c00, //  4: 2^-8
+    0x2000, //  5: 2^-7
+    0x2c00, //  6: 2^-4
+    0x3000, //  7: 2^-3
+    0x3400, //  8: 0.25
+    0x3500, //  9: 0.3125
+    0x3600, // 10: 0.375
+    0x3700, // 11: 0.4375
+    0x3800, // 12: 0.5
+    0x3900, // 13: 0.625
+    0x3a00, // 14: 0.75
+    0x3b00, // 15: 0.875
+    0x3c00, // 16: 1.0
+    0x3d00, // 17: 1.25
+    0x3e00, // 18: 1.5
+    0x3f00, // 19: 1.75
+    0x4000, // 20: 2.0
+    0x4100, // 21: 2.5
+    0x4200, // 22: 3.0
+    0x4400, // 23: 4.0
+    0x4800, // 24: 8.0
+    0x4c00, // 25: 16.0
+    0x5800, // 26: 128.0
+    0x5c00, // 27: 256.0
+    0x7800, // 28: 2^15
+    0x7c00, // 29: +Inf (2^16 overflows binary16)
+    0x7c00, // 30: +Inf
+    0x7e00, // 31: canonical qNaN
+];
+
+/// Zfa FLI.S 32-entry constant lookup table (IEEE 754 binary32).
+pub const FLI_S_TABLE: [u32; 32] = [
+    0xbf80_0000, //  0: -1.0
+    0x0080_0000, //  1: min normal (2^-126)
+    0x3780_0000, //  2: 2^-16
+    0x3800_0000, //  3: 2^-15
+    0x3b80_0000, //  4: 2^-8
+    0x3c00_0000, //  5: 2^-7
+    0x3d80_0000, //  6: 2^-4
+    0x3e00_0000, //  7: 2^-3
+    0x3e80_0000, //  8: 0.25
+    0x3ea0_0000, //  9: 0.3125
+    0x3ec0_0000, // 10: 0.375
+    0x3ee0_0000, // 11: 0.4375
+    0x3f00_0000, // 12: 0.5
+    0x3f20_0000, // 13: 0.625
+    0x3f40_0000, // 14: 0.75
+    0x3f60_0000, // 15: 0.875
+    0x3f80_0000, // 16: 1.0
+    0x3fa0_0000, // 17: 1.25
+    0x3fc0_0000, // 18: 1.5
+    0x3fe0_0000, // 19: 1.75
+    0x4000_0000, // 20: 2.0
+    0x4020_0000, // 21: 2.5
+    0x4040_0000, // 22: 3.0
+    0x4080_0000, // 23: 4.0
+    0x4100_0000, // 24: 8.0
+    0x4180_0000, // 25: 16.0
+    0x4300_0000, // 26: 128.0
+    0x4380_0000, // 27: 256.0
+    0x4700_0000, // 28: 32768.0
+    0x4780_0000, // 29: 65536.0
+    0x7f80_0000, // 30: +Inf
+    0x7fc0_0000, // 31: canonical qNaN
+];
+
+/// Zfa FLI.D 32-entry constant lookup table (IEEE 754 binary64).
+pub const FLI_D_TABLE: [u64; 32] = [
+    0xbff0_0000_0000_0000, //  0: -1.0
+    0x0010_0000_0000_0000, //  1: min normal (2^-1022)
+    0x3ef0_0000_0000_0000, //  2: 2^-16
+    0x3f00_0000_0000_0000, //  3: 2^-15
+    0x3f70_0000_0000_0000, //  4: 2^-8
+    0x3f80_0000_0000_0000, //  5: 2^-7
+    0x3fb0_0000_0000_0000, //  6: 2^-4
+    0x3fc0_0000_0000_0000, //  7: 2^-3
+    0x3fd0_0000_0000_0000, //  8: 0.25
+    0x3fd4_0000_0000_0000, //  9: 0.3125
+    0x3fd8_0000_0000_0000, // 10: 0.375
+    0x3fdc_0000_0000_0000, // 11: 0.4375
+    0x3fe0_0000_0000_0000, // 12: 0.5
+    0x3fe4_0000_0000_0000, // 13: 0.625
+    0x3fe8_0000_0000_0000, // 14: 0.75
+    0x3fec_0000_0000_0000, // 15: 0.875
+    0x3ff0_0000_0000_0000, // 16: 1.0
+    0x3ff4_0000_0000_0000, // 17: 1.25
+    0x3ff8_0000_0000_0000, // 18: 1.5
+    0x3ffc_0000_0000_0000, // 19: 1.75
+    0x4000_0000_0000_0000, // 20: 2.0
+    0x4004_0000_0000_0000, // 21: 2.5
+    0x4008_0000_0000_0000, // 22: 3.0
+    0x4010_0000_0000_0000, // 23: 4.0
+    0x4020_0000_0000_0000, // 24: 8.0
+    0x4030_0000_0000_0000, // 25: 16.0
+    0x4060_0000_0000_0000, // 26: 128.0
+    0x4070_0000_0000_0000, // 27: 256.0
+    0x40e0_0000_0000_0000, // 28: 32768.0
+    0x40f0_0000_0000_0000, // 29: 65536.0
+    0x7ff0_0000_0000_0000, // 30: +Inf
+    0x7ff8_0000_0000_0000, // 31: canonical qNaN
+];
+
+fn is_nan_f16(b: u16) -> (bool, bool) {
+    let nan = (b & 0x7c00) == 0x7c00 && (b & 0x03ff) != 0;
+    let snan = nan && (b & 0x0200) == 0;
+    (nan, snan)
+}
+
+fn is_nan_f32(b: u32) -> (bool, bool) {
+    let nan = (b & 0x7f80_0000) == 0x7f80_0000 && (b & 0x007f_ffff) != 0;
+    let snan = nan && (b & 0x0040_0000) == 0;
+    (nan, snan)
+}
+
+fn is_nan_f64(b: u64) -> (bool, bool) {
+    let nan = (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000
+        && (b & 0x000f_ffff_ffff_ffff) != 0;
+    let snan = nan && (b & 0x0008_0000_0000_0000) == 0;
+    (nan, snan)
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fminm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let af = unbox_f32(a);
+    let bf = unbox_f32(b);
+    let (an, asn) = is_nan_f32(af.to_bits());
+    let (bn, bsn) = is_nan_f32(bf.to_bits());
+    if an || bn {
+        if asn || bsn {
+            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+        }
+        return nanbox(0x7fc0_0000);
+    }
+    let mut fe = make_cmp_env();
+    let res = minmax::min(af, bf, &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fmaxm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let af = unbox_f32(a);
+    let bf = unbox_f32(b);
+    let (an, asn) = is_nan_f32(af.to_bits());
+    let (bn, bsn) = is_nan_f32(bf.to_bits());
+    if an || bn {
+        if asn || bsn {
+            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+        }
+        return nanbox(0x7fc0_0000);
+    }
+    let mut fe = make_cmp_env();
+    let res = minmax::max(af, bf, &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fminm_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let (an, asn) = is_nan_f64(a);
+    let (bn, bsn) = is_nan_f64(b);
+    if an || bn {
+        if asn || bsn {
+            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+        }
+        return 0x7ff8_0000_0000_0000;
+    }
+    let mut fe = make_cmp_env();
+    let res =
+        minmax::min(Float64::from_bits(a), Float64::from_bits(b), &mut fe);
+    commit_flags(cpu, &fe);
+    res.to_bits()
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fmaxm_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let (an, asn) = is_nan_f64(a);
+    let (bn, bsn) = is_nan_f64(b);
+    if an || bn {
+        if asn || bsn {
+            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+        }
+        return 0x7ff8_0000_0000_0000;
+    }
+    let mut fe = make_cmp_env();
+    let res =
+        minmax::max(Float64::from_bits(a), Float64::from_bits(b), &mut fe);
+    commit_flags(cpu, &fe);
+    res.to_bits()
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fminm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let af = unbox_f16(a);
+    let bf = unbox_f16(b);
+    let (an, asn) = is_nan_f16(af.to_bits());
+    let (bn, bsn) = is_nan_f16(bf.to_bits());
+    if an || bn {
+        if asn || bsn {
+            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+        }
+        return nanbox_h(0x7e00);
+    }
+    let mut fe = make_cmp_env();
+    let res = minmax::min(af, bf, &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox_h(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fmaxm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let af = unbox_f16(a);
+    let bf = unbox_f16(b);
+    let (an, asn) = is_nan_f16(af.to_bits());
+    let (bn, bsn) = is_nan_f16(bf.to_bits());
+    if an || bn {
+        if asn || bsn {
+            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+        }
+        return nanbox_h(0x7e00);
+    }
+    let mut fe = make_cmp_env();
+    let res = minmax::max(af, bf, &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox_h(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fround_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res = round::round_to_int(unbox_f32(a), &mut fe);
+    let rv = flags_to_rv(fe.flags()) & !FFLAGS_NX;
+    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    nanbox(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_froundnx_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res = round::round_to_int(unbox_f32(a), &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fround_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res = round::round_to_int(Float64::from_bits(a), &mut fe);
+    let rv = flags_to_rv(fe.flags()) & !FFLAGS_NX;
+    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    res.to_bits()
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_froundnx_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res = round::round_to_int(Float64::from_bits(a), &mut fe);
+    commit_flags(cpu, &fe);
+    res.to_bits()
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fround_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res = round::round_to_int(unbox_f16(a), &mut fe);
+    let rv = flags_to_rv(fe.flags()) & !FFLAGS_NX;
+    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    nanbox_h(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_froundnx_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res = round::round_to_int(unbox_f16(a), &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox_h(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fcvtmod_w_d(env: *mut RiscvCpu, a: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = FloatEnv::new(RoundMode::ToZero);
+    fe.set_default_nan(true);
+    let _ = convert::to_i32(Float64::from_bits(a), &mut fe);
+    commit_flags(cpu, &fe);
+
+    let sign = (a >> 63) != 0;
+    let raw_exp = ((a >> 52) & 0x7ff) as i32;
+    let mant = a & 0x000f_ffff_ffff_ffff;
+    if raw_exp == 0x7ff || (raw_exp == 0 && mant == 0) {
+        return 0;
+    }
+    let sig = if raw_exp == 0 {
+        mant
+    } else {
+        (1u64 << 52) | mant
+    };
+    let e = if raw_exp == 0 {
+        -1022 - 52
+    } else {
+        (raw_exp - 1023) - 52
+    };
+    let mag: u32 = if e >= 32 {
+        0
+    } else if e >= 0 {
+        (sig as u32).wrapping_shl(e as u32)
+    } else {
+        let shift = (-e) as u32;
+        if shift >= 64 {
+            0
+        } else {
+            (sig >> shift) as u32
+        }
+    };
+    let res_u32 = if sign { mag.wrapping_neg() } else { mag };
+    (res_u32 as i32) as i64 as u64
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fltq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_cmp_env();
+    let ord = compare::compare_quiet(unbox_f32(a), unbox_f32(b), &mut fe);
+    commit_flags(cpu, &fe);
+    u64::from(ord == Some(Ordering::Less))
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fleq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_cmp_env();
+    let ord = compare::compare_quiet(unbox_f32(a), unbox_f32(b), &mut fe);
+    commit_flags(cpu, &fe);
+    u64::from(matches!(ord, Some(Ordering::Less) | Some(Ordering::Equal)))
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fltq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_cmp_env();
+    let ord = compare::compare_quiet(
+        Float64::from_bits(a),
+        Float64::from_bits(b),
+        &mut fe,
+    );
+    commit_flags(cpu, &fe);
+    u64::from(ord == Some(Ordering::Less))
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fleq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_cmp_env();
+    let ord = compare::compare_quiet(
+        Float64::from_bits(a),
+        Float64::from_bits(b),
+        &mut fe,
+    );
+    commit_flags(cpu, &fe);
+    u64::from(matches!(ord, Some(Ordering::Less) | Some(Ordering::Equal)))
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fltq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_cmp_env();
+    let ord = compare::compare_quiet(unbox_f16(a), unbox_f16(b), &mut fe);
+    commit_flags(cpu, &fe);
+    u64::from(ord == Some(Ordering::Less))
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fleq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_cmp_env();
+    let ord = compare::compare_quiet(unbox_f16(a), unbox_f16(b), &mut fe);
+    commit_flags(cpu, &fe);
+    u64::from(matches!(ord, Some(Ordering::Less) | Some(Ordering::Equal)))
+}
+
+// ===============================================================
+// Zfbfmin (Scalar BF16 conversions) helpers
+// ===============================================================
+
+fn unbox_bf16(raw: u64) -> BFloat16 {
+    if (raw >> 16) != 0xffff_ffff_ffff {
+        BFloat16::from_bits(0x7fc0) // canonical BF16 qNaN
+    } else {
+        BFloat16::from_bits(raw as u16)
+    }
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fcvt_s_bf16(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res: Float32 = convert::convert(unbox_bf16(a), &mut fe);
+    commit_flags(cpu, &fe);
+    nanbox(res.to_bits())
+}
+
+#[no_mangle]
+#[jit_abi]
+pub fn helper_fcvt_bf16_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    let cpu = unsafe { &mut *env };
+    let mut fe = make_env_or_invalid(cpu, rm);
+    let res: BFloat16 = convert::convert(unbox_f32(a), &mut fe);
     commit_flags(cpu, &fe);
     nanbox_h(res.to_bits())
 }
