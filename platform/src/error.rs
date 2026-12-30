@@ -148,6 +148,13 @@ pub enum PlatformError {
     },
     /// The driver registry cannot be built.
     Registry { source: DriverError },
+    /// A `.dts`/`.dtsi`/`.overlay` source overlay was supplied with a
+    /// prebuilt `.dtb` input (only `.dtbo` overlays are valid for `.dtb`).
+    DtbSourceOverlay { path: PathBuf },
+    /// `-device loader` failed.
+    Loader { source: crate::loader::LoaderError },
+    /// Machine runtime assembly or execution failed.
+    Runtime { reason: String },
 }
 
 impl fmt::Display for PlatformError {
@@ -354,6 +361,16 @@ impl fmt::Display for PlatformError {
             Self::Registry { source } => {
                 write!(f, "device driver registry: {source}")
             }
+            Self::DtbSourceOverlay { path } => write!(
+                f,
+                "cannot apply DTS source overlay {} to a prebuilt .dtb \
+                 (only .dtbo overlays are supported)",
+                path.display()
+            ),
+            Self::Loader { source } => write!(f, "{source}"),
+            Self::Runtime { reason } => {
+                write!(f, "machine runtime: {reason}")
+            }
         }
     }
 }
@@ -368,6 +385,7 @@ impl std::error::Error for PlatformError {
             Self::Driver { source, .. } | Self::Registry { source } => {
                 Some(source)
             }
+            Self::Loader { source } => Some(source),
             _ => None,
         }
     }

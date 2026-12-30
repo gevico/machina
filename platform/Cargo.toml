@@ -8,8 +8,11 @@ authors.workspace = true
 description = "Board and SoC catalog for Machina"
 
 [dependencies]
+machina-accel = { workspace = true }
 machina-core = { workspace = true }
 machina-dt = { workspace = true }
+machina-guest-loongarch = { workspace = true }
+machina-guest-riscv = { workspace = true }
 machina-hw-char = { workspace = true }
 machina-hw-core = { workspace = true }
 machina-hw-dma = { workspace = true }
@@ -29,6 +32,7 @@ machina-hw-timer = { workspace = true }
 machina-hw-virtio = { workspace = true }
 machina-hw-watchdog = { workspace = true }
 machina-memory = { workspace = true }
+machina-system = { workspace = true }
 dirs = { workspace = true }
 include_dir = { workspace = true }
 serde = { workspace = true }

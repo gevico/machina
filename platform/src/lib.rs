@@ -5,10 +5,12 @@ mod build;
 mod embedded;
 mod error;
 mod fixup;
+pub mod loader;
 mod machine;
 mod model;
 mod registry;
 mod root;
+mod runtime;
 mod serial;
 mod validate;
 
@@ -17,11 +19,18 @@ pub use boot::{
     BootOptions, BootPrivilege, BootProtocol, BootProtocolId, BootState,
     CpuBootState, CpuPower, CpuRef, ElfBoot, K230SdkBoot, RiscvFwDynamicBoot,
 };
-pub use build::build_devicetree;
+pub use build::{
+    build_devicetree, build_devicetree_from_dtb, build_devicetree_from_dts,
+};
 pub use embedded::materialise_embedded;
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
-pub use machine::{build_machine, dump_dts, Machine, MachineOptions};
+pub use loader::{apply_loaders, LoaderError, LoaderSpec};
+pub use machine::{
+    build_machine, build_machine_from_dtb, build_machine_from_dts, dump_dts,
+    dump_dts_from_dtb, dump_dts_from_dts, Machine, MachineOptions,
+    RuntimeBackends,
+};
 pub use model::{
     Board, BoardFile, CpuCluster, Machina, SmpRule, SnippetAppend, SnippetFile,
     SocEntryDef, SocFamily, SocFile, SocRef, SocSeries, SocVariant,
@@ -30,6 +39,7 @@ pub use registry::{driver_registry, list_compatibles, CompatibleEntry};
 pub use root::{
     BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry, BOARD_ROOT_ENV,
 };
+pub use runtime::MachineRunResult;
 pub use serial::{
     parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
 };

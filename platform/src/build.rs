@@ -13,6 +13,7 @@ use machina_dt::DtsInput;
 
 use crate::error::PlatformError;
 use crate::fixup::{apply, CliFixups};
+use crate::model::{Board, BoardFile};
 use crate::root::{HwRoot, ResolvedTarget};
 use crate::validate::validate_memory;
 
@@ -130,6 +131,146 @@ pub fn build_devicetree(
     let mut tree =
         DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(&board, e))?;
     apply(&mut tree, &target.board.file, fixups)?;
+    validate_memory(&tree)?;
+    Ok(tree)
+}
+
+/// Synthetic board metadata used when building directly from a standalone
+/// `.dts` or `.dtb` file outside the board catalog.
+fn standalone_board_file(path: &Path) -> BoardFile {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom")
+        .to_string();
+    BoardFile {
+        board: Board {
+            name,
+            full_name: String::new(),
+            vendor: String::new(),
+            socs: Vec::new(),
+        },
+        machina: None,
+    }
+}
+
+/// Builds a devicetree directly from an arbitrary `.dts` file.
+///
+/// The file's parent directory plus every root's `dts/` and `dts/include/`
+/// directories (when `root` is supplied) are added to the preprocessor
+/// include path, so standalone boards can `#include` built-in SoC `.dtsi`
+/// headers or stay completely self-contained.
+///
+/// # Errors
+///
+/// Returns an error when the DTS file, a snippet or an overlay is missing
+/// or fails to compile/apply, or when CLI fixups or memory validation fail.
+pub fn build_devicetree_from_dts(
+    dts_path: &Path,
+    root: Option<&HwRoot>,
+    snippets: &[&str],
+    extra_overlays: &[PathBuf],
+    fixups: &CliFixups,
+) -> Result<DeviceTree, PlatformError> {
+    if !dts_path.is_file() {
+        return Err(PlatformError::BoardSourceMissing {
+            board: dts_path.display().to_string(),
+            path: dts_path.to_path_buf(),
+        });
+    }
+    let mut overlays = Overlays::default();
+    if let Some(root) = root {
+        for name in snippets {
+            let snippet = root.snippet(name)?;
+            let files = snippet.file.append.iter().flat_map(|a| &a.overlays);
+            for file in files {
+                overlays.add(snippet.dir.join(file))?;
+            }
+        }
+    }
+    for path in extra_overlays {
+        overlays.add(path.clone())?;
+    }
+
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = dts_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            include_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(root) = root {
+        for dir in root.dirs()? {
+            include_dirs.push(dir.join("dts"));
+            include_dirs.push(dir.join("dts").join("include"));
+        }
+    }
+    let include_dirs: Vec<&Path> =
+        include_dirs.iter().map(PathBuf::as_path).collect();
+    let fragments: Vec<&Path> =
+        overlays.sources.iter().map(PathBuf::as_path).collect();
+    let input = DtsInput {
+        file: dts_path,
+        fragments: &fragments,
+        include_dirs: &include_dirs,
+        defines: &[],
+    };
+    let mut dtb =
+        machina_dt::compile(&input).map_err(|e| dt_compile_err(dts_path, e))?;
+
+    for path in &overlays.blobs {
+        let blob = fs::read(path).map_err(|source| PlatformError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
+            .map_err(|e| dt_compile_err(path, e))?;
+    }
+
+    let mut tree =
+        DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(dts_path, e))?;
+    let board_file = standalone_board_file(dts_path);
+    apply(&mut tree, &board_file, fixups)?;
+    validate_memory(&tree)?;
+    Ok(tree)
+}
+
+/// Builds a devicetree directly from a prebuilt `.dtb` file.
+///
+/// Only `.dtbo` overlays may be applied to a `.dtb` input.
+///
+/// # Errors
+///
+/// Returns [`PlatformError::DtbSourceOverlay`] if a DTS source overlay is
+/// supplied, or any I/O, DTB parsing, fixup or memory validation error.
+pub fn build_devicetree_from_dtb(
+    dtb_path: &Path,
+    extra_overlays: &[PathBuf],
+    fixups: &CliFixups,
+) -> Result<DeviceTree, PlatformError> {
+    let mut dtb = fs::read(dtb_path).map_err(|source| PlatformError::Io {
+        path: dtb_path.to_path_buf(),
+        source,
+    })?;
+    let mut overlays = Overlays::default();
+    for path in extra_overlays {
+        overlays.add(path.clone())?;
+    }
+    if let Some(src) = overlays.sources.first() {
+        return Err(PlatformError::DtbSourceOverlay { path: src.clone() });
+    }
+    for path in &overlays.blobs {
+        let blob = fs::read(path).map_err(|source| PlatformError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
+            .map_err(|e| dt_compile_err(path, e))?;
+    }
+
+    let mut tree =
+        DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(dtb_path, e))?;
+    let board_file = standalone_board_file(dtb_path);
+    apply(&mut tree, &board_file, fixups)?;
     validate_memory(&tree)?;
     Ok(tree)
 }

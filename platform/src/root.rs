@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 
 use crate::embedded::materialise_embedded;
 use crate::error::PlatformError;
-use crate::model::{BoardFile, SnippetFile, SocFile};
+use crate::model::{Board, BoardFile, SnippetFile, SocFile, SocRef};
 
 /// Where a catalog's files come from.
 #[derive(Debug, Clone)]
@@ -366,11 +366,105 @@ fn source_dir(source: &Source) -> Result<&Path, PlatformError> {
     }
 }
 
-fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
-    load_all(root, "boards", "board.yml", 2, |dir, file| BoardEntry {
+/// Reserved catalog subdirectory names skipped when auto-discovering
+/// standalone DTS project folders under a `--board-root` directory.
+const CATALOG_DIRS: &[&str] = &["boards", "soc", "dts", "snippets"];
+
+fn synthetic_dts_board(name: String, dir: PathBuf) -> BoardEntry {
+    let soc = SocRef {
+        name: name.clone(),
+        variants: Vec::new(),
+    };
+    let full_name = format!(
+        "DTS project ({})",
+        dir.join(format!("{name}.dts")).display()
+    );
+    BoardEntry {
         dir,
-        file,
-    })
+        file: BoardFile {
+            board: Board {
+                name,
+                full_name,
+                vendor: String::from("local"),
+                socs: vec![soc],
+            },
+            machina: None,
+        },
+    }
+}
+
+fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
+    let mut out = load_all(root, "boards", "board.yml", 2, |dir, file| {
+        BoardEntry { dir, file }
+    })?;
+
+    // 1. `<root>/board.yml` (root itself is a single board project).
+    let root_yml = root.join("board.yml");
+    if root_yml.is_file() {
+        let file = load_yaml(&root_yml)?;
+        out.push(BoardEntry {
+            dir: root.to_path_buf(),
+            file,
+        });
+    }
+
+    // 2. Flat project folders and top-level `.dts` files directly inside
+    // `<root>` (like Zephyr samples/projects bound via `--board-root`).
+    let mut entries: Vec<PathBuf> = fs::read_dir(root)
+        .map_err(|source| PlatformError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| PlatformError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if CATALOG_DIRS.contains(&fname) {
+                continue;
+            }
+            let yml = path.join("board.yml");
+            if yml.is_file() {
+                let file = load_yaml(&yml)?;
+                out.push(BoardEntry { dir: path, file });
+                continue;
+            }
+            let dts = path.join(format!("{fname}.dts"));
+            if dts.is_file() {
+                out.push(synthetic_dts_board(fname.to_string(), path));
+            }
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("dts")
+        {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                // Skip if a `board.yml` at `<root>` already owns `<stem>.dts`.
+                if !out
+                    .iter()
+                    .any(|b| b.dir == root && b.file.board.name == stem)
+                {
+                    out.push(synthetic_dts_board(
+                        stem.to_string(),
+                        root.to_path_buf(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 fn socs_in(root: &Path) -> Result<Vec<SocEntry>, PlatformError> {
@@ -383,6 +477,18 @@ fn socs_in(root: &Path) -> Result<Vec<SocEntry>, PlatformError> {
 fn snippets_in(root: &Path) -> Result<Vec<SnippetEntry>, PlatformError> {
     load_all(root, "snippets", "snippet.yml", 1, |dir, file| {
         SnippetEntry { dir, file }
+    })
+}
+
+fn load_yaml<T: DeserializeOwned>(path: &Path) -> Result<T, PlatformError> {
+    let text =
+        fs::read_to_string(path).map_err(|source| PlatformError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    serde_yaml_ng::from_str(&text).map_err(|source| PlatformError::Parse {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
@@ -412,17 +518,7 @@ where
         if !path.is_file() {
             continue;
         }
-        let text =
-            fs::read_to_string(&path).map_err(|source| PlatformError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        let value = serde_yaml_ng::from_str(&text).map_err(|source| {
-            PlatformError::Parse {
-                path: path.clone(),
-                source,
-            }
-        })?;
+        let value = load_yaml(&path)?;
         out.push(make(dir, value));
     }
     Ok(out)
