@@ -58,6 +58,15 @@ impl BootProtocol for RiscvFwDynamicBoot {
                 reference: options.boot_cpu.path.clone(),
             });
         }
+        if tree.get_bool(options.boot_cpu.node, "machina,start-powered-off") {
+            return Err(PlatformError::BootInvalidOptions {
+                protocol: self.id().name(),
+                reason: format!(
+                    "boot CPU {} has machina,start-powered-off set",
+                    options.boot_cpu.path
+                ),
+            });
+        }
         let (ram_base, ram_size) = first_memory_range(tree)?;
         let (mrom_base, rom_in_dt) = resolve_boot_rom(tree, DEFAULT_MROM_BASE)?;
         let hart_id = cpu_hart_id(tree, &options.boot_cpu)?;

@@ -5,23 +5,23 @@
 #include <hetero/machina/hetero-demo.dtsi>
 
 / {
-	model = "Machina Heterogeneous Demo (RISC-V + LoongArch)";
-	compatible = "machina,hetero-demo";
+    model = "Machina Heterogeneous Demo (RISC-V + LoongArch)";
+    compatible = "machina,hetero-demo";
 
-	aliases {
-		serial0 = &uart0;
-		serial1 = &uart1;
-	};
+    aliases {
+        serial0 = &uart0;
+        serial1 = &uart1;
+    };
 
-	chosen {
-		stdout-path = &uart0;
-		machina,boot-protocol = "elf";
-		machina,boot-cpu = <&cpu0>;
-	};
+    chosen {
+        stdout-path = &uart0;
+        machina,boot-protocol = "elf";
+        machina,boot-cpu = <&cpu0>;
+    };
 
-	memory@10000000 {
-		device_type = "memory";
-		reg = <0x0 0x10000000 0x0 0x04000000>;
-		machina,resizable;
-	};
+    memory@10000000 {
+        device_type = "memory";
+        reg = <0x0 0x10000000 0x0 0x04000000>;
+        machina,resizable;
+    };
 };

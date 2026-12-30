@@ -1479,10 +1479,22 @@ fn riscv64_ref_smp4_ipi_atomic_sync_and_wfi_wakeup() {
 
     // --- Secondary harts (1..3) ---
     // mie = 1 << 3 (MSIE); mstatus.MIE remains 0 so WFI wakes cleanly inline.
+    // Signal readiness in *(sync + 0x24) right before entering WFI so hart 0
+    // waits until every secondary hart is ready before raising MSIP.
     emit(&mut insns, rv_addi(13, 0, 8));
     emit(&mut insns, rv_csrw(0x304, 13));
+    emit(&mut insns, rv_addi(19, 0, 1));
+    emit(&mut insns, rv_addi(24, 11, 0x24));
+    emit(&mut insns, rv_amoadd_w_aqrl(0, 19, 24));
     emit(&mut insns, 0x1050_0073); // wfi
-                                   // Clear own MSIP: *(clint + mhartid * 4) = 0
+                                   // Verify mip.MSIP (bit 3) is pending upon waking from WFI.
+    emit(&mut insns, rv_csrr(23, 0x344)); // csrr x23, mip
+    emit(
+        &mut insns,
+        (8u32 << 20) | (23 << 15) | (7 << 12) | (23 << 7) | 0x13,
+    ); // andi x23, x23, 8
+    let sec_mip_fail = emit(&mut insns, 0);
+    // Clear own MSIP: *(clint + mhartid * 4) = 0
     emit(&mut insns, rv_slli(14, 10, 2));
     emit(&mut insns, rv_add(15, 12, 14));
     emit(&mut insns, rv_sw(0, 15, 0));
@@ -1492,7 +1504,6 @@ fn riscv64_ref_smp4_ipi_atomic_sync_and_wfi_wakeup() {
     emit(&mut insns, rv_sw(17, 16, 0));
     // Atomic increment *(sync + 0x20) += 1
     emit(&mut insns, rv_addi(18, 11, 0x20));
-    emit(&mut insns, rv_addi(19, 0, 1));
     emit(&mut insns, rv_amoadd_w_aqrl(0, 19, 18));
     // Park in WFI until shutdown
     emit(&mut insns, rv_csrw(0x304, 0));
@@ -1510,16 +1521,29 @@ fn riscv64_ref_smp4_ipi_atomic_sync_and_wfi_wakeup() {
     emit(&mut insns, rv_addi(18, 11, 0x20));
     emit(&mut insns, rv_addi(19, 0, 1));
     emit(&mut insns, rv_amoadd_w_aqrl(0, 19, 18));
+    // Wait until all 3 secondary harts signal ready in *(sync + 0x24) == 3,
+    // then delay briefly so secondary harts block inside WFI before MSIP.
+    emit(&mut insns, rv_addi(24, 11, 0x24));
+    emit(&mut insns, rv_addi(25, 0, 3));
+    let ready_poll = emit(&mut insns, rv_lw(21, 24, 0));
+    let ready_back = -(((insns.len() - ready_poll) * 4) as i32);
+    emit(&mut insns, rv_bne(21, 25, ready_back));
+    emit(&mut insns, 0x0230_000f); // fence r, rw
+    emit(&mut insns, rv_addi(26, 0, 200));
+    let delay_idx = emit(&mut insns, rv_addi(26, 26, -1));
+    let delay_back = -(((insns.len() - delay_idx) * 4) as i32);
+    emit(&mut insns, rv_bne(26, 0, delay_back));
     // Wake harts 1, 2, 3 via ACLINT MSIP[1..3]
     emit(&mut insns, rv_sw(19, 12, 4));
     emit(&mut insns, rv_sw(19, 12, 8));
     emit(&mut insns, rv_sw(19, 12, 12));
-    // Poll *(sync + 0x20) until == 4
+    // Poll *(sync + 0x20) until == 4, then acquire-order slot reads
     emit(&mut insns, rv_addi(20, 0, 4));
     let poll_idx = emit(&mut insns, rv_lw(21, 18, 0));
     let poll_back = -(((insns.len() - poll_idx) * 4) as i32);
     emit(&mut insns, rv_bne(21, 20, poll_back));
-    // Verify all 4 slots contain 0x100 + i; if any fails, write FAIL (0x3333).
+    emit(&mut insns, 0x0230_000f); // fence r, rw
+                                   // Verify all 4 slots contain 0x100 + i; if any fails, write FAIL (0x3333).
     let mut fail_branches = Vec::new();
     for i in 0..4i32 {
         emit(&mut insns, rv_lw(21, 11, i * 4));
@@ -1541,6 +1565,7 @@ fn riscv64_ref_smp4_ipi_atomic_sync_and_wfi_wakeup() {
 
     // Failure exit path (0x3333)
     let fail_idx = insns.len();
+    insns[sec_mip_fail] = rv_beq(23, 0, ((fail_idx - sec_mip_fail) * 4) as i32);
     for idx in fail_branches {
         insns[idx] = rv_bne(21, 22, ((fail_idx - idx) * 4) as i32);
     }
@@ -1705,23 +1730,146 @@ fn hetero_demo_builtin_board_runs_via_api_and_cli() {
     );
     assert_eq!(fs::read_to_string(&uart0_cli).unwrap(), "HETERO-RV\n");
     assert_eq!(fs::read_to_string(&uart1_cli).unwrap(), "HETERO-LA\n");
+
+    // 3. Default `-smp 1` disables cpu1 (LoongArch) and still runs cpu0 cleanly
+    //    even if cpu0 pokes reset_ctrl targeting the disabled cpu1.
+    let mut rv_smp1 = Vec::new();
+    rv_smp1.push(rv_lui(8, 0x20020));
+    rv_smp1.push(rv_sw(0, 8, 0)); // CPU_SEL = 0 (unwired when cpu1 disabled)
+    rv_smp1.push(rv_lui(9, 0x10100));
+    rv_smp1.push(rv_sw(9, 8, 4));
+    rv_smp1.push(rv_addi(10, 0, 1));
+    rv_smp1.push(rv_sw(10, 8, 12)); // CTRL = 1 (ignored safely)
+    rv_smp1.push(rv_lui(1, 0x20000));
+    for &b in b"SMP1\n" {
+        rv_smp1.push(rv_addi(2, 0, i32::from(b)));
+        rv_smp1.push(rv_sb(2, 1, 0));
+    }
+    rv_smp1.push(rv_lui(3, 0x20010));
+    rv_smp1.push(rv_lui(4, 0x5));
+    rv_smp1.push(rv_addi(4, 4, 0x555));
+    rv_smp1.push(rv_sw(4, 3, 0));
+    rv_smp1.push(rv_jal(0, 0));
+    let rv_smp1_elf = make_elf64(243, 0x1000_0000, &insns_to_bytes(&rv_smp1));
+    let rv_smp1_path = write_file(dir.path(), "rv_smp1.elf", &rv_smp1_elf);
+    let uart0_smp1 = dir.path().join("smp1_uart0.log");
+    let mut opts_smp1 = MachineOptions::default();
+    opts_smp1.serials = vec![SerialSpec::File(uart0_smp1.clone())];
+    opts_smp1.loaders = vec![LoaderSpec {
+        file: rv_smp1_path.clone(),
+        addr: None,
+        cpu_num: Some(0),
+        force_raw: false,
+    }];
+    let mut m_smp1 =
+        machina_platform::build_machine(&root, &target, &opts_smp1, &backends)
+            .expect("build hetero-demo default -smp 1");
+    assert_eq!(m_smp1.cpus().len(), 1);
+    let res_smp1 = run_with_timeout(&mut m_smp1, Duration::from_secs(10));
+    assert_eq!(res_smp1.power, Some(PowerRequest::Shutdown));
+    drop(m_smp1);
+    assert_eq!(fs::read_to_string(&uart0_smp1).unwrap(), "SMP1\n");
+
+    // 4. Boundary checks: `-smp 3` rejected; `-m 256M` fits before UART0
+    //    (0x2000_0000), while `-m 257M` overlaps UART0 and fails.
+    let mut opts_smp3 = MachineOptions::default();
+    opts_smp3.fixups.smp = Some(3);
+    assert!(matches!(
+        machina_platform::build_machine(&root, &target, &opts_smp3, &backends),
+        Err(PlatformError::SmpTooLarge { .. })
+    ));
+
+    let mut opts_m256 = MachineOptions::default();
+    opts_m256.fixups.memory_size = Some(256 * 1024 * 1024);
+    opts_m256.loaders = vec![LoaderSpec {
+        file: rv_smp1_path.clone(),
+        addr: None,
+        cpu_num: Some(0),
+        force_raw: false,
+    }];
+    machina_platform::build_machine(&root, &target, &opts_m256, &backends)
+        .expect("hetero-demo -m 256M should succeed");
+
+    let mut opts_m257 = MachineOptions::default();
+    opts_m257.fixups.memory_size = Some(257 * 1024 * 1024);
+    opts_m257.loaders = vec![LoaderSpec {
+        file: rv_smp1_path,
+        addr: None,
+        cpu_num: Some(0),
+        force_raw: false,
+    }];
+    assert!(matches!(
+        machina_platform::build_machine(&root, &target, &opts_m257, &backends),
+        Err(PlatformError::MemoryOverlap { .. })
+    ));
 }
 
 #[test]
 fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let code = rv_uart_and_pass(0x9140_0000, 0x9110_6000, b"K");
-    let elf = make_elf64(243, 0x0000_0000, &code);
-    let kernel = write_file(dir.path(), "k230.elf", &elf);
 
+    // Little core (cpu0, S-mode via builtin SBI at 0x0000_0000):
+    // 1. Calls SBI HSM HART_START(hart=1, start=0x0010_0000, opaque=0).
+    // 2. Polls DDR 0x0020_0000 for 0x4242_0000 written by big core (cpu1).
+    // 3. Calls SBI SRST system_reset(SHUTDOWN=0, reason=0).
+    let mut c0 = Vec::new();
+    c0.push(rv_lui(17, 0x485)); // a7 = 0x48534D (EID_HSM)
+    c0.push(rv_addi(17, 17, 0x34D));
+    c0.push(rv_addi(16, 0, 0)); // a6 = 0 (HART_START)
+    c0.push(rv_addi(10, 0, 1)); // a0 = hart 1
+    c0.push(rv_lui(11, 0x100)); // a1 = 0x0010_0000
+    c0.push(rv_addi(12, 0, 0)); // a2 = opaque 0
+    c0.push(0x0000_0073); // ecall
+                          // Poll 0x0020_0000 for 0x4242_0000
+    c0.push(rv_lui(5, 0x200));
+    c0.push(rv_lui(6, 0x42420));
+    c0.push(rv_lw(7, 5, 0));
+    c0.push(rv_bne(7, 6, -4));
+    c0.push(0x0230_000f); // fence r, rw
+                          // SBI SRST shutdown: a7 = 0x5352_5354, a6 = 0, a0 = 0, a1 = 0
+    c0.push(rv_lui(17, 0x53525));
+    c0.push(rv_addi(17, 17, 0x354));
+    c0.push(rv_addi(16, 0, 0));
+    c0.push(rv_addi(10, 0, 0));
+    c0.push(rv_addi(11, 0, 0));
+    c0.push(0x0000_0073); // ecall
+    c0.push(rv_jal(0, 0));
+    let c0_elf = make_elf64(243, 0x0000_0000, &insns_to_bytes(&c0));
+    let kernel = write_file(dir.path(), "k230_cpu0.elf", &c0_elf);
+
+    // Big core (cpu1, loaded at 0x0010_0000, starts powered OFF until HSM):
+    // prints "K230-BIG\n" via SBI legacy console putchar, then writes
+    // 0x4242_0000 to DDR 0x0020_0000.
+    let mut c1 = Vec::new();
+    c1.push(rv_addi(17, 0, 1)); // a7 = 1 (LEGACY_CONSOLE_PUTCHAR)
+    for &b in b"K230-BIG\n" {
+        c1.push(rv_addi(10, 0, i32::from(b)));
+        c1.push(0x0000_0073); // ecall
+    }
+    c1.push(0x0310_000f); // fence rw, w
+    c1.push(rv_lui(5, 0x200));
+    c1.push(rv_lui(6, 0x42420));
+    c1.push(rv_sw(6, 5, 0));
+    c1.push(rv_jal(0, 0));
+    let c1_elf = make_elf64(243, 0x0010_0000, &insns_to_bytes(&c1));
+    let c1_path = write_file(dir.path(), "k230_cpu1.elf", &c1_elf);
+
+    let uart_log = dir.path().join("k230_uart0.log");
     let root = HwRoot::embedded();
     let target = root.resolve_target("k230").expect("k230");
     let mut opts = MachineOptions::default();
     opts.fixups.smp = Some(2);
     opts.bios = BiosMode::Builtin;
-    opts.kernel = Some(kernel);
+    opts.kernel = Some(kernel.clone());
+    opts.serials = vec![SerialSpec::File(uart_log.clone())];
+    opts.loaders = vec![LoaderSpec {
+        file: c1_path,
+        addr: None,
+        cpu_num: Some(1),
+        force_raw: false,
+    }];
     let backends = RuntimeBackends::new();
-    let machine =
+    let mut machine =
         machina_platform::build_machine(&root, &target, &opts, &backends)
             .expect("build k230 -smp 2");
     assert_eq!(machine.cpus().len(), 2);
@@ -1730,7 +1878,30 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
         machine.boot().cpus[1].power,
         machina_platform::CpuPower::Off
     );
+    assert_eq!(machine.boot().cpus[1].entry, 0x0010_0000);
     assert!(machine
         .tree()
         .get_bool(machine.cpus()[1].node, "machina,start-powered-off"));
+
+    let res = run_with_timeout(&mut machine, Duration::from_secs(15));
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    drop(machine);
+    assert_eq!(fs::read_to_string(&uart_log).unwrap(), "K230-BIG\n");
+
+    // Selecting cpu1 (which carries machina,start-powered-off) as boot CPU
+    // must be rejected cleanly instead of starting all harts powered off.
+    let bad_overlay = write_file(
+        dir.path(),
+        "boot_cpu1.overlay",
+        b"/ {\n    chosen {\n        machina,boot-cpu = <&cpu1>;\n    };\n};\n",
+    );
+    let mut bad_opts = MachineOptions::default();
+    bad_opts.fixups.smp = Some(2);
+    bad_opts.bios = BiosMode::Builtin;
+    bad_opts.kernel = Some(kernel);
+    bad_opts.overlays.push(bad_overlay);
+    assert!(matches!(
+        machina_platform::build_machine(&root, &target, &bad_opts, &backends),
+        Err(PlatformError::BootInvalidOptions { .. })
+    ));
 }

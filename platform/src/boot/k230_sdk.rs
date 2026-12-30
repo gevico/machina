@@ -81,6 +81,15 @@ impl BootProtocol for K230SdkBoot {
                 reference: options.boot_cpu.path.clone(),
             });
         }
+        if tree.get_bool(options.boot_cpu.node, "machina,start-powered-off") {
+            return Err(PlatformError::BootInvalidOptions {
+                protocol: self.id().name(),
+                reason: format!(
+                    "boot CPU {} has machina,start-powered-off set",
+                    options.boot_cpu.path
+                ),
+            });
+        }
         let (ddr_base, ddr_size) = first_memory_range(tree)?;
         let (bootrom_base, rom_in_dt) =
             resolve_boot_rom(tree, DEFAULT_K230_BOOTROM_BASE)?;

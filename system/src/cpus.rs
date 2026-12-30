@@ -1102,6 +1102,17 @@ impl GuestCpu for FullSystemCpu {
             }
         };
 
+        if matches!(
+            csr_addr,
+            machina_guest_riscv::riscv::csr::CSR_MIP
+                | machina_guest_riscv::riscv::csr::CSR_SIP
+        ) {
+            let hw_mask: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
+            let shared = self.shared_mip.load(Ordering::SeqCst);
+            self.cpu.csr.mip =
+                (self.cpu.csr.mip & !hw_mask) | (shared & hw_mask);
+        }
+
         let old = match csr_addr {
             machina_guest_riscv::riscv::csr::CSR_TIME
             | machina_guest_riscv::riscv::csr::CSR_CYCLE => {

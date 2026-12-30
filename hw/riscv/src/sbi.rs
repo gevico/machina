@@ -18,10 +18,12 @@
 //   EID 0x53525354  SRST (system_reset)
 //   EID 0x4442434E  DBCN (debug console write_byte)
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_hw_char::uart::Uart16550;
+use machina_hw_core::dt::CpuResetSlot;
 use machina_hw_intc::aclint::Aclint;
 
 // EID and FID constants from sbi-spec; cast to u64 for match
@@ -35,11 +37,15 @@ const EID_BASE: u64 = sbi_spec::base::EID_BASE as u64;
 const EID_TIME: u64 = sbi_spec::time::EID_TIME as u64;
 const EID_IPI: u64 = sbi_spec::spi::EID_SPI as u64;
 const EID_RFENCE: u64 = sbi_spec::rfnc::EID_RFNC as u64;
+const EID_HSM: u64 = sbi_spec::hsm::EID_HSM as u64;
 const EID_SRST: u64 = sbi_spec::srst::EID_SRST as u64;
 const EID_DBCN: u64 = sbi_spec::dbcn::EID_DBCN as u64;
 
 const FID_SET_TIMER: u64 = sbi_spec::time::SET_TIMER as u64;
 const FID_SEND_IPI: u64 = sbi_spec::spi::SEND_IPI as u64;
+const FID_HART_START: u64 = sbi_spec::hsm::HART_START as u64;
+const FID_HART_STOP: u64 = sbi_spec::hsm::HART_STOP as u64;
+const FID_HART_GET_STATUS: u64 = sbi_spec::hsm::HART_GET_STATUS as u64;
 const FID_SYSTEM_RESET: u64 = sbi_spec::srst::SYSTEM_RESET as u64;
 const FID_WRITE_BYTE: u64 = sbi_spec::dbcn::CONSOLE_WRITE_BYTE as u64;
 const FID_GET_SPEC_VERSION: u64 = sbi_spec::base::GET_SBI_SPEC_VERSION as u64;
@@ -56,6 +62,11 @@ const SBI_ERR_NOT_SUPPORTED: i64 =
     sbi_spec::binary::RET_ERR_NOT_SUPPORTED as i64;
 const SBI_ERR_INVALID_PARAM: i64 =
     sbi_spec::binary::RET_ERR_INVALID_PARAM as i64;
+const SBI_ERR_ALREADY_AVAILABLE: i64 =
+    sbi_spec::binary::RET_ERR_ALREADY_AVAILABLE as i64;
+
+const HSM_STATE_STARTED: i64 = 0;
+const HSM_STATE_STOPPED: i64 = 1;
 
 // S-mode software and timer interrupt pending bits.
 const SSIP: u64 = 1 << 1;
@@ -73,6 +84,7 @@ fn is_supported_eid(eid: u64) -> bool {
             | EID_TIME
             | EID_IPI
             | EID_RFENCE
+            | EID_HSM
             | EID_SRST
             | EID_DBCN
     )
@@ -86,6 +98,8 @@ pub struct SbiBackend {
     /// Argument is the SBI reset type
     /// (0 = shutdown, 1 = cold reboot, 2 = warm reboot).
     shutdown_cb: Arc<dyn Fn(u32) + Send + Sync>,
+    /// Optional per-hart power/reset slots for SBI HSM (`EID_HSM`).
+    hart_slots: HashMap<u32, Arc<CpuResetSlot>>,
 }
 
 impl SbiBackend {
@@ -98,7 +112,19 @@ impl SbiBackend {
             uart,
             aclint,
             shutdown_cb,
+            hart_slots: HashMap::new(),
         }
+    }
+
+    /// Attaches per-hart reset slots so SBI HSM (`HART_START`/`HART_STOP`/
+    /// `HART_GET_STATUS`) can power secondary harts on or off.
+    #[must_use]
+    pub fn with_hart_slots(
+        mut self,
+        hart_slots: HashMap<u32, Arc<CpuResetSlot>>,
+    ) -> Self {
+        self.hart_slots = hart_slots;
+        self
     }
 
     /// Intercept an S-mode ecall and service it as an SBI
@@ -174,6 +200,7 @@ impl SbiBackend {
                 }
             }
             EID_RFENCE => (SBI_SUCCESS, 0),
+            EID_HSM => self.dispatch_hsm(cpu.csr.hart_id, fid, args),
             EID_SRST => {
                 if fid == FID_SYSTEM_RESET {
                     (self.shutdown_cb)(args[0] as u32);
@@ -183,6 +210,53 @@ impl SbiBackend {
                 }
             }
             EID_DBCN => self.dispatch_dbcn(fid, args),
+            _ => (SBI_ERR_NOT_SUPPORTED, 0),
+        }
+    }
+
+    fn dispatch_hsm(
+        &self,
+        caller_hart: u64,
+        fid: u64,
+        args: [u64; 6],
+    ) -> (i64, i64) {
+        match fid {
+            FID_HART_START => {
+                let Ok(target) = u32::try_from(args[0]) else {
+                    return (SBI_ERR_INVALID_PARAM, 0);
+                };
+                let Some(slot) = self.hart_slots.get(&target) else {
+                    return (SBI_ERR_INVALID_PARAM, 0);
+                };
+                if slot.is_powered_on() {
+                    return (SBI_ERR_ALREADY_AVAILABLE, 0);
+                }
+                slot.power_on(args[1]);
+                (SBI_SUCCESS, 0)
+            }
+            FID_HART_STOP => {
+                if let Ok(hid) = u32::try_from(caller_hart) {
+                    if let Some(slot) = self.hart_slots.get(&hid) {
+                        slot.power_off();
+                        return (SBI_SUCCESS, 0);
+                    }
+                }
+                (SBI_ERR_NOT_SUPPORTED, 0)
+            }
+            FID_HART_GET_STATUS => {
+                let Ok(target) = u32::try_from(args[0]) else {
+                    return (SBI_ERR_INVALID_PARAM, 0);
+                };
+                let Some(slot) = self.hart_slots.get(&target) else {
+                    return (SBI_ERR_INVALID_PARAM, 0);
+                };
+                let state = if slot.is_powered_on() {
+                    HSM_STATE_STARTED
+                } else {
+                    HSM_STATE_STOPPED
+                };
+                (SBI_SUCCESS, state)
+            }
             _ => (SBI_ERR_NOT_SUPPORTED, 0),
         }
     }

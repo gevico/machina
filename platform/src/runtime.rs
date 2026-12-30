@@ -403,6 +403,27 @@ fn prepare_riscv_cluster(
         cpu.csr.hart_id = u64::from(hart.hart_id());
         cpu.time_mmio_addr = mtime_addr;
         apply_riscv_boot_state(&mut cpu, boot_cpu)?;
+        if builtin_sbi
+            && boot_cpu.power == CpuPower::Off
+            && boot_cpu.privilege == BootPrivilege::Reset
+            && boot_cpu.csrs.is_empty()
+        {
+            // Secondary harts started via SBI HSM enter S-mode with open PMP
+            // and delegated S-mode traps matching the boot hart.
+            let hsm_csrs = [
+                (0x3A0u16, 0x1Fu64),   // pmpcfg0
+                (0x3B0u16, u64::MAX),  // pmpaddr0
+                (0x302u16, 0xB1FFu64), // medeleg
+                (0x303u16, 0x0222u64), // mideleg
+                (0x304u16, 1u64 << 7), // mie (MTIE)
+            ];
+            for (addr, val) in hsm_csrs {
+                let _ = cpu.try_csr_write(addr, val);
+            }
+            cpu.pmp.sync_from_csr(&cpu.csr.pmpcfg, &cpu.csr.pmpaddr);
+            cpu.gpr[10] = u64::from(hart.hart_id());
+            cpu.set_priv(PrivLevel::Supervisor);
+        }
 
         // SAFETY: `ram`, `boot_rom`, and `as_ptr` live inside `machine`
         // for the full duration of `Machine::run`.
@@ -462,11 +483,24 @@ fn prepare_riscv_cluster(
                 *power_slot.lock().expect("power_request lock") = Some(req);
                 sbi_stop.stop();
             });
-        let sbi = Arc::new(SbiBackend::new(
-            Arc::clone(uart.device()),
-            Arc::clone(clint.device()),
-            shutdown_cb,
-        ));
+        let hart_slots: HashMap<u32, Arc<CpuResetSlot>> = machine
+            .instances()
+            .iter()
+            .filter_map(|inst| {
+                let dev = Arc::clone(&inst.device);
+                let any: Arc<dyn Any + Send + Sync> = dev;
+                any.downcast::<RiscvHartDt>().ok()
+            })
+            .map(|h| (h.hart_id(), Arc::clone(h.reset_slot())))
+            .collect();
+        let sbi = Arc::new(
+            SbiBackend::new(
+                Arc::clone(uart.device()),
+                Arc::clone(clint.device()),
+                shutdown_cb,
+            )
+            .with_hart_slots(hart_slots),
+        );
         let fw_fn: FirmwareCallFn = Arc::new(move |cpu| sbi.handle_call(cpu));
         mgr.set_firmware_handler(fw_fn);
     }
