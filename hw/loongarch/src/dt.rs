@@ -7,8 +7,9 @@ use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, LoongArchCpuInterruptState,
 };
 use machina_hw_core::dt::{
-    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
-    DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain, PowerRequest,
+    CpuResetSlot, DtBinding, DtDevice, DtDriver, DtError, DtInstance,
+    DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
+    PowerRequest,
 };
 use machina_hw_core::irq::{empty_sink, InterruptSource, IrqLine, IrqSink};
 use machina_hw_intc::eiointc::Eiointc;
@@ -41,6 +42,12 @@ static CPU_BINDING: DtBinding = DtBinding {
             required: false,
             description: "Operational status of the core",
         },
+        DtPropSpec {
+            name: "machina,start-powered-off",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Keep this core powered off until released",
+        },
     ],
     phandle_deps: &[],
     on_bus: None,
@@ -55,6 +62,7 @@ pub struct LoongArchCpuDt {
     cpu_id: u32,
     cpu: Arc<Mutex<LoongArchCpu>>,
     interrupts: Arc<LoongArchCpuInterruptState>,
+    reset_slot: Arc<CpuResetSlot>,
 }
 
 impl LoongArchCpuDt {
@@ -75,9 +83,19 @@ impl LoongArchCpuDt {
     pub fn interrupt_state(&self) -> &Arc<LoongArchCpuInterruptState> {
         &self.interrupts
     }
+
+    /// Returns the cross-cluster CPU reset/power control slot for this core.
+    #[must_use]
+    pub fn reset_slot(&self) -> &Arc<CpuResetSlot> {
+        &self.reset_slot
+    }
 }
 
-impl DtDevice for LoongArchCpuDt {}
+impl DtDevice for LoongArchCpuDt {
+    fn cpu_reset_slot(&self) -> Option<Arc<CpuResetSlot>> {
+        Some(Arc::clone(&self.reset_slot))
+    }
+}
 
 impl DtDriver for LoongArchCpuDriver {
     fn binding(&self) -> &'static DtBinding {
@@ -103,6 +121,7 @@ impl DtDriver for LoongArchCpuDriver {
                 cpu_id,
                 cpu: Arc::new(Mutex::new(cpu)),
                 interrupts: Arc::new(LoongArchCpuInterruptState::default()),
+                reset_slot: Arc::new(CpuResetSlot::new()),
             }),
         })
     }

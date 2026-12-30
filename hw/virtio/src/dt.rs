@@ -185,12 +185,12 @@ impl DtDevice for VirtioMmioDt {
 
     fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         let path = ctx.path();
-        let (sysbus, space) = ctx.bus_and_space();
-        let (ptr, base, size) = space.largest_ram().ok_or_else(|| {
+        let (ptr, base, size) = ctx.dma_view().ok_or_else(|| {
             device_error(path.clone(), "the machine has no RAM to share")
         })?;
+        let (sysbus, space) = ctx.bus_and_space();
         let mut mmio = self.mmio.lock().unwrap();
-        mmio.set_ram(ptr, base.0, size);
+        mmio.set_ram(ptr, base, size);
         mmio.realize_onto(sysbus, space)
             .map_err(|e| bus_error(path, e))
     }

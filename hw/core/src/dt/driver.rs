@@ -9,7 +9,7 @@ use machina_memory::address_space::AddressSpace;
 
 use machina_core::machine::NetdevOpts;
 
-use super::{DtBackends, DtBinding, DtError, PowerHandle};
+use super::{CpuResetSlot, DtBackends, DtBinding, DtError, PowerHandle};
 use crate::block::BlockBackend;
 use crate::bus::SysBus;
 use crate::chardev::CharFrontend;
@@ -732,6 +732,16 @@ impl<'a> DtPostBuildCtx<'a> {
     pub fn bus_and_space(&mut self) -> (&mut SysBus, &mut AddressSpace) {
         (self.sysbus, self.address_space)
     }
+
+    /// Returns the primary DMA-capable RAM window `(host_ptr, base_gpa, size)`
+    /// from the finalized system address space, or `None` when no RAM is
+    /// mapped.
+    #[must_use]
+    pub fn dma_view(&self) -> Option<(*mut u8, u64, u64)> {
+        self.address_space
+            .largest_ram()
+            .map(|(ptr, base, size)| (ptr, base.0, size))
+    }
 }
 
 /// A device type that can be instantiated from a device tree node.
@@ -760,6 +770,12 @@ pub trait DtDevice: Send + Sync + std::any::Any {
 
     /// MObject metadata for introspection, if the device has one.
     fn object_info(&self) -> Option<MObjectInfo> {
+        None
+    }
+
+    /// Returns this device's CPU reset/power control slot when it represents
+    /// a CPU that can be powered on or off by `machina,cpu-reset-ctrl`.
+    fn cpu_reset_slot(&self) -> Option<Arc<CpuResetSlot>> {
         None
     }
 }

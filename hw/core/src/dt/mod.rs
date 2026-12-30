@@ -13,6 +13,7 @@ mod driver;
 mod error;
 mod plan;
 mod registry;
+mod reset;
 
 pub use backends::{DtBackends, NoBackends, PowerHandle, PowerRequest};
 pub use binding::{DtBinding, DtPropKind, DtPropSpec};
@@ -24,3 +25,4 @@ pub use driver::{
 pub use error::DtError;
 pub use plan::{plan_build, BuildPlan};
 pub use registry::{validate, DriverRegistry};
+pub use reset::{CpuResetSlot, CpuResetTarget};

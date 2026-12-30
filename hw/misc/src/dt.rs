@@ -7,13 +7,17 @@ use machina_accel::timer::{ClockType, VirtualClock};
 use machina_core::address::GPA;
 use machina_core::mobject::MObjectInfo;
 use machina_hw_core::dt::{
-    DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
-    DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, PowerRequest,
+    CpuResetSlot, DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError,
+    DtInstance, DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec,
+    PowerRequest,
 };
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 use machina_memory::RamBlock;
 
+use crate::cpu_reset_ctrl::{
+    CpuResetCtrl, CpuResetCtrlMmio, CPU_RESET_CTRL_SIZE,
+};
 use crate::pl050::{Pl050, Pl050Mmio};
 use crate::pvpanic::{
     event as pvpanic_event, Pvpanic, PvpanicMmio, PVPANIC_MMIO_SIZE,
@@ -890,6 +894,114 @@ impl DtDevice for VirtCtrlDt {
     }
 }
 
+static CPU_RESET_CTRL_BINDING: DtBinding = DtBinding {
+    compatible: &["machina,cpu-reset-ctrl"],
+    description: "Machina cross-cluster CPU reset/power controller",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "MMIO window of the CPU reset controller registers",
+        },
+        DtPropSpec {
+            name: "cpus",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "Phandles of the target CPUs controlled by CPU_SEL",
+        },
+    ],
+    phandle_deps: &["cpus"],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct CpuResetCtrlDriver;
+
+/// A `machina,cpu-reset-ctrl` instantiated from a devicetree node.
+pub struct CpuResetCtrlDt {
+    ctrl: Arc<CpuResetCtrl>,
+}
+
+impl CpuResetCtrlDt {
+    /// Returns the underlying CPU reset controller device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<CpuResetCtrl> {
+        &self.ctrl
+    }
+}
+
+impl DtDriver for CpuResetCtrlDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &CPU_RESET_CTRL_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, CPU_RESET_CTRL_SIZE)?;
+        let cpu_nodes = ctx.phandle_nodes("cpus")?;
+        if cpu_nodes.is_empty() {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: String::from("cpus"),
+                reason: String::from("must list at least one CPU phandle"),
+            });
+        }
+        let mut slots: Vec<Option<Arc<CpuResetSlot>>> =
+            Vec::with_capacity(cpu_nodes.len());
+        for cpu_node in cpu_nodes {
+            if !ctx.tree.is_enabled(cpu_node) {
+                slots.push(None);
+                continue;
+            }
+            let dev = ctx.device(cpu_node)?;
+            let Some(slot) = dev.cpu_reset_slot() else {
+                let target_path = ctx.tree.path(cpu_node).unwrap_or("?");
+                return Err(DtError::InvalidProperty {
+                    node: path,
+                    prop: String::from("cpus"),
+                    reason: format!(
+                        "{target_path} is not a CPU with reset control"
+                    ),
+                });
+            };
+            slots.push(Some(slot));
+        }
+
+        let ctrl = CpuResetCtrl::new_named(&name, slots);
+        ctrl.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(CpuResetCtrlMmio(Arc::clone(&ctrl))),
+        );
+        ctrl.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(CpuResetCtrlDt { ctrl }),
+        })
+    }
+}
+
+impl DtDevice for CpuResetCtrlDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.ctrl
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.ctrl.reset_runtime();
+    }
+}
+
 static SRAM_DRIVER: MemoryDriver = MemoryDriver {
     binding: &SRAM_BINDING,
     access: Access::ReadWrite,
@@ -910,7 +1022,8 @@ static SIFIVE_U_OTP_DRIVER: SifiveUOtpDriver = SifiveUOtpDriver;
 static PVPANIC_DRIVER: PvpanicDriver = PvpanicDriver;
 static PL050_DRIVER: Pl050Driver = Pl050Driver;
 static VIRT_CTRL_DRIVER: VirtCtrlDriver = VirtCtrlDriver;
-static DRIVERS: [&dyn DtDriver; 11] = [
+static CPU_RESET_CTRL_DRIVER: CpuResetCtrlDriver = CpuResetCtrlDriver;
+static DRIVERS: [&dyn DtDriver; 12] = [
     &SRAM_DRIVER,
     &ROM_DRIVER,
     &MEMORY_DRIVER,
@@ -922,6 +1035,7 @@ static DRIVERS: [&dyn DtDriver; 11] = [
     &PVPANIC_DRIVER,
     &PL050_DRIVER,
     &VIRT_CTRL_DRIVER,
+    &CPU_RESET_CTRL_DRIVER,
 ];
 
 /// Returns the devicetree drivers provided by this crate.

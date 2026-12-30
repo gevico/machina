@@ -8,8 +8,9 @@ use machina_core::mobject::MObjectInfo;
 use machina_core::wfi::WfiWaker;
 use machina_guest_riscv::riscv::cpu_model::RiscvCpuModel;
 use machina_hw_core::dt::{
-    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
-    DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain, PowerRequest,
+    CpuResetSlot, DtBinding, DtDevice, DtDriver, DtError, DtInstance,
+    DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
+    PowerRequest,
 };
 use machina_hw_core::irq::{IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
@@ -53,6 +54,12 @@ static BINDING: DtBinding = DtBinding {
             required: false,
             description: "Operational status of the hart",
         },
+        DtPropSpec {
+            name: "machina,start-powered-off",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Keep this hart powered off until released",
+        },
     ],
     phandle_deps: &[],
     on_bus: None,
@@ -71,6 +78,7 @@ pub struct RiscvHartDt {
     mip: Arc<AtomicU64>,
     wfi_waker: Arc<WfiWaker>,
     irq_sink: Arc<RiscvCpuIrqSink>,
+    reset_slot: Arc<CpuResetSlot>,
 }
 
 impl RiscvHartDt {
@@ -109,6 +117,12 @@ impl RiscvHartDt {
     pub fn set_exit_request(&self, exit_request: Option<CpuExitRequest>) {
         self.irq_sink.set_exit_request(exit_request);
     }
+
+    /// Returns the cross-cluster CPU reset/power control slot for this hart.
+    #[must_use]
+    pub fn reset_slot(&self) -> &Arc<CpuResetSlot> {
+        &self.reset_slot
+    }
 }
 
 impl DtDevice for RiscvHartDt {
@@ -119,6 +133,10 @@ impl DtDevice for RiscvHartDt {
             parent_path: None,
             child_paths: Vec::new(),
         })
+    }
+
+    fn cpu_reset_slot(&self) -> Option<Arc<CpuResetSlot>> {
+        Some(Arc::clone(&self.reset_slot))
     }
 }
 
@@ -217,6 +235,7 @@ impl DtDriver for RiscvHartDriver {
                 mip,
                 wfi_waker,
                 irq_sink,
+                reset_slot: Arc::new(CpuResetSlot::new()),
             }),
         })
     }
