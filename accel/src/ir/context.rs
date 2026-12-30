@@ -62,6 +62,8 @@ pub struct Context {
     pub self_loop: bool,
     pub uses_native_fp: bool,
     pub instret_discarded: u16,
+    pub tb_icount: u32,
+    pub tb_size: u32,
 }
 
 impl Context {
@@ -84,6 +86,8 @@ impl Context {
             self_loop: false,
             uses_native_fp: false,
             instret_discarded: 0,
+            tb_icount: 0,
+            tb_size: 0,
         }
     }
 
@@ -118,6 +122,8 @@ impl Context {
         self.self_loop = false;
         self.uses_native_fp = false;
         self.instret_discarded = 0;
+        self.tb_icount = 0;
+        self.tb_size = 0;
     }
 
     // -- Temp allocation --
@@ -319,6 +325,8 @@ impl Context {
             self_loop: false,
             uses_native_fp: false,
             instret_discarded: 0,
+            tb_icount: 0,
+            tb_size: 0,
         }
     }
 

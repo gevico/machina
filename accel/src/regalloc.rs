@@ -600,6 +600,7 @@ struct SelfLoopPlan {
     pin_map: Vec<Option<u8>>,
     read_tlb_cache: Option<(u8, u8)>,
     write_tlb_cache: Option<(u8, u8)>,
+    iter_reg: Option<u8>,
 }
 
 /// Analyze whether a `ctx.self_loop` TB qualifies for register-pinned in-TB
@@ -710,6 +711,15 @@ fn plan_self_loop(
         }
     }
 
+    let iter_reg = if backend.has_instret_accounting()
+        && ctx.tb_icount > 0
+        && avail_regs.len() >= 7
+    {
+        Some(avail_regs.remove(0))
+    } else {
+        None
+    };
+
     let mut read_tlb_cache = None;
     let mut write_tlb_cache = None;
     if backend.supports_loop_tlb_cache() {
@@ -732,6 +742,7 @@ fn plan_self_loop(
         pin_map,
         read_tlb_cache,
         write_tlb_cache,
+        iter_reg,
     })
 }
 
@@ -919,6 +930,12 @@ fn regalloc_op(
                 let old_reg = i_regs[ai];
                 let src_tidx = op.args[nb_oargs + ai];
                 let src_temp = ctx.temp(src_tidx);
+                let src_is_pinned = in_pinned_loop
+                    && pin_map
+                        .get(src_tidx.0 as usize)
+                        .copied()
+                        .flatten()
+                        .is_some();
                 if src_temp.is_fixed() {
                     let home = src_temp.reg.unwrap();
                     let ty = src_temp.ty;
@@ -943,6 +960,49 @@ fn regalloc_op(
                         i_regs[ai] = copy_reg;
                         i_allocated = i_allocated.set(copy_reg);
                         copy_reg
+                    }
+                } else if src_is_pinned {
+                    // Pinned loop globals must never be clobbered or rebound
+                    // away from their pinned home register by an aliased output.
+                    let ty = src_temp.ty;
+                    if dst_tidx == src_tidx {
+                        let shared_with_other = (0..nb_iargs).any(|j| {
+                            j != ai && !i_const[j] && i_regs[j] == old_reg
+                        });
+                        if shared_with_other {
+                            let copy_reg = reg_alloc(
+                                ctx,
+                                state,
+                                backend,
+                                buf,
+                                state.allocatable,
+                                i_allocated.union(o_allocated),
+                                RegSet::EMPTY,
+                            );
+                            backend.tcg_out_mov(buf, ty, copy_reg, old_reg);
+                            i_allocated = i_allocated.set(copy_reg);
+                            for j in 0..nb_iargs {
+                                if j != ai && op.args[nb_oargs + j] == src_tidx
+                                {
+                                    i_regs[j] = copy_reg;
+                                }
+                            }
+                        }
+                        old_reg
+                    } else {
+                        let dst_reg = reg_alloc(
+                            ctx,
+                            state,
+                            backend,
+                            buf,
+                            arg_ct.regs,
+                            i_allocated.union(o_allocated),
+                            RegSet::EMPTY,
+                        );
+                        backend.tcg_out_mov(buf, ty, dst_reg, old_reg);
+                        i_regs[ai] = dst_reg;
+                        i_allocated = i_allocated.set(dst_reg);
+                        dst_reg
                     }
                 } else {
                     let ty = src_temp.ty;
@@ -1135,6 +1195,7 @@ pub fn regalloc_and_codegen(
     let mut pin_map: Vec<Option<u8>> = Vec::new();
     let mut written_pinned: Vec<(TempIdx, u8)> = Vec::new();
     let mut self_loop_br_idx = usize::MAX;
+    let mut loop_iter_reg: Option<u8> = None;
 
     if ctx.uses_native_fp {
         backend.emit_fp_begin(buf);
@@ -1157,6 +1218,16 @@ pub fn regalloc_and_codegen(
             t.val_type = TempVal::Reg;
             t.reg = Some(pin_reg);
             t.mem_coherent = true;
+        }
+        if let Some(ireg) = plan.iter_reg {
+            backend.tcg_out_movi(buf, Type::I64, ireg, 0);
+            state.allocatable = state.allocatable.clear(ireg);
+            backend.set_loop_iter_state(Some((
+                ireg,
+                ctx.tb_icount,
+                ctx.tb_size,
+            )));
+            loop_iter_reg = Some(ireg);
         }
         if let Some((vpn_reg, add_reg)) = plan.read_tlb_cache {
             backend.tcg_out_movi(buf, Type::I64, vpn_reg, u64::MAX);
@@ -1424,6 +1495,14 @@ pub fn regalloc_and_codegen(
 
                     backend.emit_self_loop_back_edge(buf, loop_top);
 
+                    if let Some(ireg) = loop_iter_reg {
+                        backend.emit_loop_iter_flush(
+                            buf,
+                            ireg,
+                            ctx.tb_icount,
+                            ctx.tb_size,
+                        );
+                    }
                     for &(tidx, pin_reg) in &written_pinned {
                         let temp = ctx.temp(tidx);
                         let base_reg =
@@ -1447,6 +1526,14 @@ pub fn regalloc_and_codegen(
                     for u in uses {
                         backend.patch_label_use(buf, u, exit_off);
                     }
+                    if let Some(ireg) = loop_iter_reg {
+                        backend.emit_loop_iter_flush(
+                            buf,
+                            ireg,
+                            ctx.tb_icount,
+                            ctx.tb_size,
+                        );
+                    }
                     for &(tidx, pin_reg) in &written_pinned {
                         let temp = ctx.temp(tidx);
                         let base_reg =
@@ -1461,9 +1548,11 @@ pub fn regalloc_and_codegen(
                     }
                     state.allocatable = orig_allocatable;
                     backend.clear_loop_tlb_cache();
+                    backend.set_loop_iter_state(None);
                     backend.on_bb_boundary();
                     bb_boundary(ctx, &mut state);
                     in_pinned_loop = false;
+                    loop_iter_reg = None;
                     pin_map.clear();
                     written_pinned.clear();
                     continue;

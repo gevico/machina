@@ -143,6 +143,29 @@ impl RiscvDisasContext {
         }
     }
 
+    /// Rebind global temp IDs matching the registration layout of
+    /// `RiscvTranslator::init_globals` (plus optional `fault_pc` global used
+    /// by full-system translation).
+    pub fn bind_existing_globals(&mut self, has_fault_pc: bool) {
+        self.env = TempIdx(0);
+        for i in 0..NUM_GPRS {
+            self.gpr[i] = TempIdx(1 + i as u32);
+        }
+        let base_misc = 1 + NUM_GPRS as u32;
+        self.pc = TempIdx(base_misc);
+        self.load_res = TempIdx(base_misc + 1);
+        self.load_val = TempIdx(base_misc + 2);
+        let fpr_base = if has_fault_pc {
+            self.fault_pc = TempIdx(base_misc + 3);
+            base_misc + 4
+        } else {
+            base_misc + 3
+        };
+        for i in 0..NUM_GPRS {
+            self.fpr[i] = TempIdx(fpr_base + i as u32);
+        }
+    }
+
     /// Fetch a 16-bit half-word at the current PC.
     ///
     /// # Safety
@@ -263,6 +286,8 @@ impl TranslatorOps for RiscvTranslator {
     }
 
     fn tb_stop(ctx: &mut RiscvDisasContext, ir: &mut Context) {
+        ir.tb_icount = ctx.base.num_insns;
+        ir.tb_size = ctx.base.pc_next.wrapping_sub(ctx.base.pc_first) as u32;
         match ctx.base.is_jmp {
             DisasJumpType::NoReturn => {
                 // TB already terminated by the instruction.

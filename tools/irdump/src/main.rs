@@ -13,10 +13,8 @@ use std::process;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::dump::dump_ops_with;
 use machina_accel::ir::serialize;
-use machina_accel::ir::TempIdx;
 use machina_accel::new_host_backend;
 use machina_accel::HostCodeGen;
-use machina_guest_riscv::riscv::cpu::NUM_GPRS;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
 use machina_guest_riscv::{translator_loop, DisasJumpType, TranslatorOps};
@@ -231,13 +229,7 @@ fn translate_tb_riscv64(
         ir.reset();
         let mut d = RiscvDisasContext::new(pc, guest_base, cfg);
         d.base.max_insns = max_insns;
-        d.env = TempIdx(0);
-        for i in 0..NUM_GPRS {
-            d.gpr[i] = TempIdx(1 + i as u32);
-        }
-        d.pc = TempIdx(1 + NUM_GPRS as u32);
-        d.load_res = TempIdx(1 + NUM_GPRS as u32 + 1);
-        d.load_val = TempIdx(1 + NUM_GPRS as u32 + 2);
+        d.bind_existing_globals(false);
         RiscvTranslator::tb_start(&mut d, ir);
         loop {
             RiscvTranslator::insn_start(&mut d, ir);

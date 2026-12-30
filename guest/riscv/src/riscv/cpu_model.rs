@@ -123,4 +123,32 @@ impl RiscvCpuModel {
             Self::MaxRv64 => RiscvCpuProfile::max_rv64(),
         }
     }
+
+    /// Canonical `riscv,isa` devicetree string matching this CPU profile.
+    pub const fn dt_isa_string(self) -> &'static str {
+        match self {
+            Self::GenericRv64 => "rv64imafdc_zicntr_zicsr_zifencei_zihpm_sstc",
+            Self::TheadC908 => {
+                "rv64imafdc_zicntr_zicsr_zifencei_zihpm_zba_zbb_zbc_zbs_svpbmt_sstc"
+            }
+            Self::Rva22 => {
+                "rv64imafdc_zicbom_zicbop_zicboz_zicntr_zicsr_zifencei_zihintpause_zihpm_zfhmin_zba_zbb_zbs_zkt_svinval_svnapot_svpbmt_sstc"
+            }
+            Self::Rva23 => {
+                "rv64imafdcv_zicbom_zicbop_zicboz_zicond_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfhmin_zfa_zba_zbb_zbs_zkt_zvfhmin_zvbb_zawrs_zcb_zcmop_zacas_svinval_svnapot_svpbmt_sstc_svadu"
+            }
+            Self::MaxRv64 => {
+                "rv64imafdcv_zicbom_zicbop_zicboz_zicond_zicntr_zicsr_zifencei_zihintntl_zihintpause_zihpm_zfh_zfhmin_zfa_zba_zbb_zbc_zbs_zbkb_zbkc_zbkx_zknd_zkne_zknh_zksed_zksh_zkr_zkt_zvfhmin_zvbb_zawrs_zcb_zcmop_zacas_svinval_svnapot_svpbmt_sstc_svadu"
+            }
+        }
+    }
+
+    /// Canonical `mmu-type` devicetree property matching `max_satp_mode`.
+    pub const fn dt_mmu_type(self) -> &'static str {
+        match self {
+            Self::GenericRv64 => "riscv,sv39",
+            Self::TheadC908 | Self::Rva22 | Self::Rva23 => "riscv,sv48",
+            Self::MaxRv64 => "riscv,sv57",
+        }
+    }
 }

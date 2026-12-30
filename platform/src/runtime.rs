@@ -429,6 +429,10 @@ fn prepare_riscv_cluster(
     backend.set_fflags_offset(
         machina_guest_riscv::riscv::cpu::FFLAGS_OFFSET as usize,
     );
+    backend.set_instret_offsets(
+        machina_guest_riscv::riscv::cpu::JIT_EXTRA_INSNS_OFFSET as usize,
+        machina_guest_riscv::riscv::cpu::JIT_EXTRA_BYTES_OFFSET as usize,
+    );
     backend.mmio = Some(riscv_soft_mmu_config());
     backend.neg_align_off = neg_align_offset();
     let env = ExecEnv::new_with_consistency(backend, consistency);
@@ -496,7 +500,7 @@ fn prepare_riscv_cluster(
             .attach(Arc::new(PowerStateResetTarget(Arc::clone(&power_state))));
         cleanup.reset_slots.push(Arc::clone(hart.reset_slot()));
         fs_cpu.set_power_state(power_state);
-        fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+        fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
         fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
         if let Some(tohost_gpa) = hooks.htif_tohost {
             fs_cpu.set_htif_tohost(tohost_gpa);
@@ -868,6 +872,13 @@ impl Machine {
         };
 
         let mut backend = new_host_backend();
+        backend.set_fflags_offset(
+            machina_guest_riscv::riscv::cpu::FFLAGS_OFFSET as usize,
+        );
+        backend.set_instret_offsets(
+            machina_guest_riscv::riscv::cpu::JIT_EXTRA_INSNS_OFFSET as usize,
+            machina_guest_riscv::riscv::cpu::JIT_EXTRA_BYTES_OFFSET as usize,
+        );
         backend.mmio = Some(riscv_soft_mmu_config());
         backend.neg_align_off = neg_align_offset();
         let env = ExecEnv::new(backend);
@@ -899,7 +910,7 @@ impl Machine {
         if let Some((rom_base, rom_block)) = boot_rom {
             fs_cpu.set_mrom(rom_block.as_ptr(), rom_base, rom_block.size());
         }
-        fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+        fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
         fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
         Ok(DifftestRiscvCpu {
             cpu: fs_cpu,

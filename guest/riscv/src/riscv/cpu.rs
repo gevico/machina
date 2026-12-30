@@ -160,6 +160,16 @@ pub struct RiscvCpu {
 
     /// Per-vCPU direct-mapped inline JIT indirect-branch cache.
     pub jmp_cache: [JmpCacheEntry; JMP_CACHE_SIZE],
+
+    /// Raw pointer to shared `CodePageRegistry` for physical pages >= 4 GiB.
+    pub code_pages_registry_ptr: u64,
+
+    /// Extra guest instructions retired inside pinned self-loops / inline JALR
+    /// hops before returning to `cpu_exec_loop`.
+    pub jit_extra_insns: u64,
+    /// Extra guest byte/cycle count retired inside pinned self-loops / inline
+    /// JALR hops before returning to `cpu_exec_loop`.
+    pub jit_extra_bytes: u64,
 }
 
 // Field offsets (bytes) from the start of RiscvCpu.
@@ -231,6 +241,14 @@ pub const JMP_CACHE_OFFSET: i64 = offset_of!(RiscvCpu, jmp_cache) as i64;
 
 /// Byte offset of `vec` (`VectorState`, 16-byte aligned).
 pub const VEC_OFFSET: i64 = offset_of!(RiscvCpu, vec) as i64;
+
+/// Byte offset of `jit_extra_insns`.
+pub const JIT_EXTRA_INSNS_OFFSET: i64 =
+    offset_of!(RiscvCpu, jit_extra_insns) as i64;
+
+/// Byte offset of `jit_extra_bytes`.
+pub const JIT_EXTRA_BYTES_OFFSET: i64 =
+    offset_of!(RiscvCpu, jit_extra_bytes) as i64;
 
 /// USTATUS FS bits mask.
 pub const USTATUS_FS_MASK: u64 = 0x0000_6000;
@@ -310,6 +328,9 @@ impl RiscvCpu {
                 guest_pc: u64::MAX,
                 host_ptr: 0,
             }; JMP_CACHE_SIZE],
+            code_pages_registry_ptr: 0,
+            jit_extra_insns: 0,
+            jit_extra_bytes: 0,
         }
     }
 

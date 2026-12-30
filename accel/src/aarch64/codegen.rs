@@ -234,6 +234,12 @@ const STACK_ADDEND: usize = {
     (raw + 15) & !15
 };
 
+/// Stack slot within the reserved frame top for saving/restoring host `FPCR`
+/// across native scalar FP regions (disjoint from `STATIC_CALL_ARGS_SIZE` and
+/// the spill area `[frame_start, frame_end)`).
+const FPCR_SAVE_OFF: i64 =
+    (STATIC_CALL_ARGS_SIZE + (CPU_TEMP_BUF_NLONGS - 2) * 8) as i64;
+
 /// STP `r1, r2, [sp, #-16]!`: push one callee-saved pair.
 fn push_pair(buf: &mut CodeBuffer, r1: u8, r2: u8) {
     let fits = emitter::stp(
@@ -865,6 +871,18 @@ struct SoftMmuSlowPath {
     /// load/store slow path (`QemuLd128` / `QemuSt128`) falling back to
     /// `helper(env, insn)`.
     vec128: Option<(u32, u32, u64)>,
+    /// Active self-loop iteration counter `(iter_reg, icount, tb_size)` to
+    /// flush on a faulting slow-path exit.
+    loop_iter: Option<(u8, u32, u32)>,
+}
+
+/// Deferred out-of-line stub for IEEE-754-2008 after-rounding underflow
+/// boundary handling (`exp <= 1`) on native AArch64 scalar FP ops.
+struct FpUnderflowPath {
+    branch_off: usize,
+    resume_off: usize,
+    dst: u8,
+    is_f64: bool,
 }
 
 /// Tracked constant shift result currently held in a host GPR inside one BB:
@@ -892,6 +910,10 @@ pub struct Aarch64CodeGen {
     /// Byte offset of RISC-V `fflags` from env (X19). Non-zero enables
     /// `FPSR` -> `fflags` accrual for native scalar FP fast-path ops.
     pub fflags_offset: i32,
+    /// Byte offset of guest `jit_extra_insns` accumulator from env (X19).
+    pub instret_insns_offset: i32,
+    /// Byte offset of guest `jit_extra_bytes` accumulator from env (X19).
+    pub instret_bytes_offset: i32,
     /// Per-TB `goto_tb` patch/reset offsets recorded during
     /// translation for slots 0 and 1.
     goto_tb_info: Mutex<[Option<(usize, usize)>; 2]>,
@@ -903,8 +925,12 @@ pub struct Aarch64CodeGen {
     lazy_sync: Mutex<Vec<(Type, u8, i64)>>,
     /// Deferred out-of-line SoftMMU slow-path jobs for the current TB.
     slow_paths: Mutex<Vec<SoftMmuSlowPath>>,
+    /// Deferred out-of-line FP underflow boundary stubs for the current TB.
+    fp_underflow_paths: Mutex<Vec<FpUnderflowPath>>,
     /// Loop-scoped SoftMMU register TLB cache `(read_pair, write_pair)`.
     loop_tlb_cache: Mutex<LoopTlbCache>,
+    /// Active pinned self-loop iteration state `(iter_reg, icount, tb_size)`.
+    loop_iter_state: Mutex<Option<(u8, u32, u32)>>,
     /// Intra-BB shift tracking for AArch64 shifted-register ALU fusion.
     recent_shifts: Mutex<[ShiftTrack; 32]>,
 }
@@ -920,11 +946,15 @@ impl Aarch64CodeGen {
             guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
             fflags_offset: 544,
+            instret_insns_offset: 0,
+            instret_bytes_offset: 0,
             goto_tb_info: Mutex::new([None, None]),
             cur_insn_pc: AtomicU64::new(0),
             lazy_sync: Mutex::new(Vec::new()),
             slow_paths: Mutex::new(Vec::new()),
+            fp_underflow_paths: Mutex::new(Vec::new()),
             loop_tlb_cache: Mutex::new((None, None)),
+            loop_iter_state: Mutex::new(None),
             recent_shifts: Mutex::new([None; 32]),
         }
     }
@@ -932,6 +962,13 @@ impl Aarch64CodeGen {
     pub fn set_fflags_offset(&mut self, offset: usize) {
         self.fflags_offset =
             i32::try_from(offset).expect("fflags offset fits in i32");
+    }
+
+    pub fn set_instret_offsets(&mut self, insns_off: usize, bytes_off: usize) {
+        self.instret_insns_offset =
+            i32::try_from(insns_off).expect("instret insns offset fits in i32");
+        self.instret_bytes_offset =
+            i32::try_from(bytes_off).expect("instret bytes offset fits in i32");
     }
 
     fn clear_shift_track(&self) {
@@ -1055,8 +1092,14 @@ impl Aarch64CodeGen {
     }
 
     /// Emit a post-helper fault check: if `mem_fault_cause != 0`,
-    /// exit the TB immediately with `TB_EXIT_NOCHAIN`.
-    fn emit_fault_check(&self, buf: &mut CodeBuffer, cfg: &SoftMmuConfig) {
+    /// flush any active loop iteration counter and exit the TB immediately
+    /// with `TB_EXIT_NOCHAIN`.
+    fn emit_fault_check(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+        loop_iter: Option<(u8, u32, u32)>,
+    ) {
         emit_load_offset(
             buf,
             emitter::MemSize::X,
@@ -1066,6 +1109,9 @@ impl Aarch64CodeGen {
         );
         let skip_off = buf.offset();
         emitter::cbz(buf, true, regs::TMP0, 0);
+        if let Some((ireg, icount, tb_size)) = loop_iter {
+            self.emit_loop_iter_flush(buf, ireg, icount, tb_size);
+        }
         self.emit_exit_tb(buf, crate::ir::tb::TB_EXIT_NOCHAIN);
         let after = buf.offset();
         emitter::patch_branch(buf, skip_off, BranchKind::Imm19, after);
@@ -1138,6 +1184,7 @@ impl Aarch64CodeGen {
 
         let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
         let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        let loop_iter = *self.loop_iter_state.lock().unwrap();
         self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
             is_store: false,
             slow_branches,
@@ -1152,6 +1199,7 @@ impl Aarch64CodeGen {
             cache_pair,
             sync_fp,
             vec128: None,
+            loop_iter,
         });
     }
 
@@ -1265,6 +1313,7 @@ impl Aarch64CodeGen {
 
         let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
         let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        let loop_iter = *self.loop_iter_state.lock().unwrap();
         self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
             is_store: true,
             slow_branches,
@@ -1279,6 +1328,7 @@ impl Aarch64CodeGen {
             cache_pair,
             sync_fp,
             vec128: None,
+            loop_iter,
         });
     }
 
@@ -1346,6 +1396,7 @@ impl Aarch64CodeGen {
 
         let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
         let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        let loop_iter = *self.loop_iter_state.lock().unwrap();
         self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
             is_store,
             slow_branches,
@@ -1360,6 +1411,7 @@ impl Aarch64CodeGen {
             cache_pair,
             sync_fp,
             vec128: Some((vreg_byte_off, insn, helper)),
+            loop_iter,
         });
     }
 
@@ -1437,6 +1489,9 @@ impl Aarch64CodeGen {
             }
             let ok_br = buf.offset();
             emitter::cbz(buf, true, regs::TMP0, 0);
+            if let Some((ireg, icount, tb_size)) = sp.loop_iter {
+                self.emit_loop_iter_flush(buf, ireg, icount, tb_size);
+            }
             emitter::cmp_imm(buf, true, regs::TMP0, 2, false);
             let undef_br = buf.offset();
             emitter::b_cond(buf, emitter::Cond::Eq, 0);
@@ -1593,7 +1648,7 @@ impl Aarch64CodeGen {
             if let Some((vpn_reg, _)) = sp.cache_pair {
                 emitter::mov_imm(buf, true, vpn_reg, u64::MAX);
             }
-            self.emit_fault_check(buf, cfg);
+            self.emit_fault_check(buf, cfg, sp.loop_iter);
             if sp.sync_fp {
                 self.emit_fp_begin(buf);
             }
@@ -1645,7 +1700,7 @@ impl Aarch64CodeGen {
             if let Some((vpn_reg, _)) = sp.cache_pair {
                 emitter::mov_imm(buf, true, vpn_reg, u64::MAX);
             }
-            self.emit_fault_check(buf, cfg);
+            self.emit_fault_check(buf, cfg, sp.loop_iter);
             if sp.sync_fp {
                 self.emit_fp_begin(buf);
             }
@@ -1670,9 +1725,58 @@ impl Aarch64CodeGen {
         emitter::fmov_w_to_s(buf, vreg, regs::TMP0);
     }
 
+    /// Flush `FPSR[4:0]` into guest `fflags` (optionally clearing `UF` bit 3
+    /// for IEEE-754-2008 after-rounding underflow boundary correction).
+    fn emit_fpsr_flush_to_fflags(&self, buf: &mut CodeBuffer, clear_uf: bool) {
+        if self.fflags_offset == 0 {
+            return;
+        }
+        // AArch64 FPSR[4:0] = (NX<<4)|(UF<<3)|(OF<<2)|(DZ<<1)|NV.
+        // Masking low 5 bits, RBIT + LSR #27 reverses [4:0] directly into
+        // RISC-V fflags bit order (NV<<4)|(DZ<<3)|(OF<<2)|(UF<<1)|NX.
+        emitter::mrs_fpsr(buf, regs::TMP0);
+        let ok = emitter::and_imm(buf, false, regs::TMP0, regs::TMP0, 0x1f);
+        debug_assert!(ok);
+        if clear_uf {
+            let ok = emitter::and_imm(
+                buf,
+                false,
+                regs::TMP0,
+                regs::TMP0,
+                u64::from(!8u32),
+            );
+            debug_assert!(ok);
+        }
+        emitter::rbit(buf, false, regs::TMP0, regs::TMP0);
+        emitter::lsr_imm(buf, false, regs::TMP0, regs::TMP0, 27);
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.fflags_offset),
+        );
+        emitter::orr_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
+        emit_store_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.fflags_offset),
+        );
+    }
+
     /// Finalize scalar FP result in `vreg`: canonicalize NaN (branchless
-    /// `FCMP` + `CSEL VC`) and NaN-box f32 outputs into 64-bit GPR `dst`.
-    fn emit_finalize_fp(buf: &mut CodeBuffer, is_f64: bool, dst: u8, vreg: u8) {
+    /// `FCMP` + `CSEL VC`), NaN-box f32 outputs into 64-bit GPR `dst`, and
+    /// branch to an out-of-line stub when `exp <= 1` so after-rounding
+    /// underflow matches RISC-V IEEE-754-2008 exactly.
+    fn emit_finalize_fp(
+        &self,
+        buf: &mut CodeBuffer,
+        is_f64: bool,
+        dst: u8,
+        vreg: u8,
+    ) {
         emitter::fcmp(buf, is_f64, vreg, vreg);
         if is_f64 {
             emitter::fmov_d_to_x(buf, regs::TMP0, vreg);
@@ -1705,6 +1809,75 @@ impl Aarch64CodeGen {
             );
             debug_assert!(ok);
         }
+        if self.fflags_offset != 0 {
+            if is_f64 {
+                emitter::ubfx(buf, true, regs::TMP0, dst, 52, 11);
+            } else {
+                emitter::ubfx(buf, false, regs::TMP0, dst, 23, 8);
+            }
+            emitter::cmp_imm(buf, false, regs::TMP0, 1, false);
+            let branch_off = buf.offset();
+            emitter::b_cond(buf, emitter::Cond::Ls, 0);
+            let resume_off = buf.offset();
+            self.fp_underflow_paths
+                .lock()
+                .unwrap()
+                .push(FpUnderflowPath {
+                    branch_off,
+                    resume_off,
+                    dst,
+                    is_f64,
+                });
+        }
+    }
+
+    fn emit_one_fp_underflow_path(
+        &self,
+        buf: &mut CodeBuffer,
+        fp: FpUnderflowPath,
+    ) {
+        let stub_off = buf.offset();
+        emitter::patch_branch(buf, fp.branch_off, BranchKind::Imm19, stub_off);
+        // Underflow tininess differs between AArch64 (before rounding) and
+        // RISC-V (after rounding) iff |rounded| == min_normal (exp == 1,
+        // mantissa == 0). Flushing all exp <= 1 results guarantees any prior
+        // op's genuine UF was already committed to guest `fflags` and cleared
+        // from FPSR, so clearing FPSR.UF here affects only this op.
+        if fp.is_f64 {
+            let ok = emitter::and_imm(
+                buf,
+                true,
+                regs::TMP0,
+                fp.dst,
+                0x7fff_ffff_ffff_ffff,
+            );
+            debug_assert!(ok);
+            emitter::movz(buf, true, regs::TMP1, 0x0010, 48);
+            emitter::cmp_reg(buf, true, regs::TMP0, regs::TMP1);
+        } else {
+            let ok =
+                emitter::and_imm(buf, false, regs::TMP0, fp.dst, 0x7fff_ffff);
+            debug_assert!(ok);
+            emitter::movz(buf, false, regs::TMP1, 0x0080, 16);
+            emitter::cmp_reg(buf, false, regs::TMP0, regs::TMP1);
+        }
+        let flush_all_br = buf.offset();
+        emitter::b_cond(buf, emitter::Cond::Ne, 0);
+        // |rounded| == min_normal: mask out AArch64 before-rounding UF bit.
+        self.emit_fpsr_flush_to_fflags(buf, true);
+        emitter::msr_fpsr_xzr(buf);
+        self.emit_br(buf, fp.resume_off);
+
+        let flush_all_off = buf.offset();
+        emitter::patch_branch(
+            buf,
+            flush_all_br,
+            BranchKind::Imm19,
+            flush_all_off,
+        );
+        self.emit_fpsr_flush_to_fflags(buf, false);
+        emitter::msr_fpsr_xzr(buf);
+        self.emit_br(buf, fp.resume_off);
     }
 }
 
@@ -1785,7 +1958,7 @@ impl HostCodeGen for Aarch64CodeGen {
         ctx.set_frame(
             regs::SP,
             STATIC_CALL_ARGS_SIZE as i64,
-            (CPU_TEMP_BUF_NLONGS * 8) as i64,
+            ((CPU_TEMP_BUF_NLONGS - 2) * 8) as i64,
         );
     }
 
@@ -1846,6 +2019,7 @@ impl HostCodeGen for Aarch64CodeGen {
         loop_top: usize,
     ) -> bool {
         self.clear_shift_track();
+        let iter_reg = self.loop_iter_state.lock().unwrap().map(|(r, _, _)| r);
         if self.neg_align_off != 0 {
             emit_load_offset(
                 buf,
@@ -1854,24 +2028,103 @@ impl HostCodeGen for Aarch64CodeGen {
                 regs::ENV,
                 i64::from(self.neg_align_off),
             );
-            let cur = buf.offset();
-            let rel = (loop_top as i64 - cur as i64) / 4;
-            if (-8192..8192).contains(&rel) {
-                emitter::tbz(buf, regs::TMP0, 31, rel as i32);
-            } else {
-                emitter::tbnz(buf, regs::TMP0, 31, 2);
+            if let Some(ireg) = iter_reg {
+                let exit_br = buf.offset();
+                emitter::tbnz(buf, regs::TMP0, 31, 0);
+                self.emit_loop_iter_inc(buf, ireg);
                 self.emit_br(buf, loop_top);
+                let after = buf.offset();
+                emitter::patch_branch(buf, exit_br, BranchKind::Imm14, after);
+            } else {
+                let cur = buf.offset();
+                let rel = (loop_top as i64 - cur as i64) / 4;
+                if (-8192..8192).contains(&rel) {
+                    emitter::tbz(buf, regs::TMP0, 31, rel as i32);
+                } else {
+                    emitter::tbnz(buf, regs::TMP0, 31, 2);
+                    self.emit_br(buf, loop_top);
+                }
             }
         } else {
+            if let Some(ireg) = iter_reg {
+                self.emit_loop_iter_inc(buf, ireg);
+            }
             self.emit_br(buf, loop_top);
         }
         true
     }
 
+    fn has_instret_accounting(&self) -> bool {
+        self.instret_insns_offset != 0 && self.instret_bytes_offset != 0
+    }
+
+    fn set_loop_iter_state(&self, state: Option<(u8, u32, u32)>) {
+        *self.loop_iter_state.lock().unwrap() = state;
+    }
+
+    fn emit_loop_iter_inc(&self, buf: &mut CodeBuffer, iter_reg: u8) {
+        emitter::add_imm(buf, true, iter_reg, iter_reg, 1, false);
+    }
+
+    fn emit_loop_iter_flush(
+        &self,
+        buf: &mut CodeBuffer,
+        iter_reg: u8,
+        icount: u32,
+        tb_size: u32,
+    ) {
+        if !self.has_instret_accounting() {
+            return;
+        }
+        let skip_br = buf.offset();
+        emitter::cbz(buf, true, iter_reg, 0);
+
+        emitter::mov_imm(buf, true, regs::TMP0, u64::from(icount));
+        emitter::mul(buf, true, regs::TMP0, iter_reg, regs::TMP0);
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.instret_insns_offset),
+        );
+        emitter::add_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
+        emit_store_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.instret_insns_offset),
+        );
+
+        emitter::mov_imm(buf, true, regs::TMP0, u64::from(tb_size.max(1)));
+        emitter::mul(buf, true, regs::TMP0, iter_reg, regs::TMP0);
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.instret_bytes_offset),
+        );
+        emitter::add_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
+        emit_store_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.instret_bytes_offset),
+        );
+
+        let after = buf.offset();
+        emitter::patch_branch(buf, skip_br, BranchKind::Imm19, after);
+    }
+
     fn clear_slow_paths(&self) {
         self.slow_paths.lock().unwrap().clear();
+        self.fp_underflow_paths.lock().unwrap().clear();
         self.lazy_sync.lock().unwrap().clear();
         *self.loop_tlb_cache.lock().unwrap() = (None, None);
+        *self.loop_iter_state.lock().unwrap() = None;
         self.clear_shift_track();
     }
 
@@ -1896,44 +2149,42 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn emit_fp_begin(&self, buf: &mut CodeBuffer) {
+        emitter::mrs_fpcr(buf, regs::TMP0);
+        emit_store_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP0,
+            regs::SP,
+            FPCR_SAVE_OFF,
+        );
+        emitter::msr_fpcr_xzr(buf);
         if self.fflags_offset != 0 {
             emitter::msr_fpsr_xzr(buf);
         }
     }
 
     fn emit_fp_sync(&self, buf: &mut CodeBuffer) {
-        if self.fflags_offset == 0 {
-            return;
-        }
-        // AArch64 FPSR[4:0] = (NX<<4)|(UF<<3)|(OF<<2)|(DZ<<1)|NV.
-        // Masking low 5 bits, RBIT + LSR #27 reverses [4:0] directly into
-        // RISC-V fflags bit order (NV<<4)|(DZ<<3)|(OF<<2)|(UF<<1)|NX.
-        emitter::mrs_fpsr(buf, regs::TMP0);
-        let ok = emitter::and_imm(buf, false, regs::TMP0, regs::TMP0, 0x1f);
-        debug_assert!(ok);
-        emitter::rbit(buf, false, regs::TMP0, regs::TMP0);
-        emitter::lsr_imm(buf, false, regs::TMP0, regs::TMP0, 27);
+        self.emit_fpsr_flush_to_fflags(buf, false);
         emit_load_offset(
             buf,
             emitter::MemSize::X,
-            regs::TMP1,
-            regs::ENV,
-            i64::from(self.fflags_offset),
+            regs::TMP0,
+            regs::SP,
+            FPCR_SAVE_OFF,
         );
-        emitter::orr_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
-        emit_store_offset(
-            buf,
-            emitter::MemSize::X,
-            regs::TMP1,
-            regs::ENV,
-            i64::from(self.fflags_offset),
-        );
+        emitter::msr_fpcr(buf, regs::TMP0);
     }
 
     fn emit_slow_paths(
         &self,
         buf: &mut CodeBuffer,
     ) -> Result<(), crate::code_buffer::BufferFull> {
+        let fp_jobs =
+            std::mem::take(&mut *self.fp_underflow_paths.lock().unwrap());
+        for fp in fp_jobs {
+            buf.check_highwater()?;
+            self.emit_one_fp_underflow_path(buf, fp);
+        }
         let jobs = std::mem::take(&mut *self.slow_paths.lock().unwrap());
         if jobs.is_empty() {
             return Ok(());
@@ -2754,7 +3005,7 @@ impl HostCodeGen for Aarch64CodeGen {
                     }
                     _ => unreachable!("unknown FpBinOp subop {subop}"),
                 }
-                Self::emit_finalize_fp(buf, is_f64, oregs[0], V0);
+                self.emit_finalize_fp(buf, is_f64, oregs[0], V0);
             }
             Opcode::FpFma => {
                 use crate::ir::opcode::fp_op;
@@ -2793,11 +3044,13 @@ impl HostCodeGen for Aarch64CodeGen {
                     }
                     _ => unreachable!("unknown FpFma subop {subop}"),
                 }
-                Self::emit_finalize_fp(buf, is_f64, oregs[0], V0);
+                self.emit_finalize_fp(buf, is_f64, oregs[0], V0);
             }
             Opcode::FpSync => {
-                self.emit_fp_sync(buf);
-                self.emit_fp_begin(buf);
+                if ctx.uses_native_fp {
+                    self.emit_fp_sync(buf);
+                    self.emit_fp_begin(buf);
+                }
             }
             Opcode::VecAlu128 => {
                 use crate::ir::opcode::vec128_op;

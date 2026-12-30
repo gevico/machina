@@ -1226,6 +1226,13 @@ impl X86_64CodeGen {
 
     pub fn set_fflags_offset(&mut self, _offset: usize) {}
 
+    pub fn set_instret_offsets(
+        &mut self,
+        _insns_off: usize,
+        _bytes_off: usize,
+    ) {
+    }
+
     /// Emit `exit_tb(val)`: load return value into rax and jump to epilogue.
     pub fn emit_exit_tb(&self, buf: &mut CodeBuffer, val: u64) {
         if val == 0 {

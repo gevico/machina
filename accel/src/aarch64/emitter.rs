@@ -2049,6 +2049,21 @@ pub fn fcmp(buf: &mut CodeBuffer, is_f64: bool, vn: u8, vm: u8) {
     );
 }
 
+/// MRS `rd, FPCR`: read floating-point control register.
+pub fn mrs_fpcr(buf: &mut CodeBuffer, rd: u8) {
+    buf.emit_u32(0xd53b_4400 | u32::from(rd));
+}
+
+/// MSR `FPCR, rt`: write floating-point control register.
+pub fn msr_fpcr(buf: &mut CodeBuffer, rt: u8) {
+    buf.emit_u32(0xd51b_4400 | u32::from(rt));
+}
+
+/// MSR `FPCR, XZR`: set RN rounding, FZ=0, DN=0, and untrapped exceptions.
+pub fn msr_fpcr_xzr(buf: &mut CodeBuffer) {
+    buf.emit_u32(0xd51b_441f);
+}
+
 /// MRS `rd, FPSR`: read floating-point status register.
 pub fn mrs_fpsr(buf: &mut CodeBuffer, rd: u8) {
     buf.emit_u32(0xd53b_4420 | u32::from(rd));

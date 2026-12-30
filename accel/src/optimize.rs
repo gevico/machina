@@ -94,7 +94,7 @@ pub fn optimize(ctx: &mut Context) {
         let args = ctx.op(op_idx).args;
         let def = opc.def();
 
-        // --- BB boundary: reset all temp info ---
+        // --- BB boundary: reset all non-const temp info ---
         if matches!(
             opc,
             Opcode::SetLabel
@@ -105,7 +105,7 @@ pub fn optimize(ctx: &mut Context) {
                 | Opcode::Call
         ) {
             invalidate_outputs(&mut info, def, &args, ctx);
-            reset_copies(&mut info);
+            reset_temp_info(&mut info, ctx);
             continue;
         }
 
@@ -324,10 +324,14 @@ fn resolve_copy(info: &[TempInfo], tidx: TempIdx) -> Option<TempIdx> {
     }
 }
 
-/// Reset all copy relationships (at BB boundaries).
-fn reset_copies(info: &mut [TempInfo]) {
-    for ti in info.iter_mut() {
+/// Reset copy relationships and mutable constant facts at BB boundaries and
+/// helper calls while keeping `TempKind::Const` entries intact.
+fn reset_temp_info(info: &mut [TempInfo], ctx: &Context) {
+    for (idx, ti) in info.iter_mut().enumerate() {
         ti.copy_of = None;
+        if !ctx.temp(TempIdx(idx as u32)).is_const() {
+            ti.is_const = false;
+        }
     }
 }
 

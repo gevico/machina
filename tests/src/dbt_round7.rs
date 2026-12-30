@@ -18,7 +18,9 @@ use machina_accel::{new_host_backend, HostBackend};
 use machina_core::address::GPA;
 use machina_core::machine::NetdevOpts;
 use machina_core::wfi::WfiWaker;
-use machina_guest_riscv::riscv::cpu::{RiscvCpu, FFLAGS_OFFSET};
+use machina_guest_riscv::riscv::cpu::{
+    RiscvCpu, FFLAGS_OFFSET, JIT_EXTRA_BYTES_OFFSET, JIT_EXTRA_INSNS_OFFSET,
+};
 use machina_guest_riscv::riscv::cpu_model::RiscvCpuModel;
 use machina_guest_riscv::riscv::mmu::{tlb_offsets, TLB_SIZE};
 use machina_hw_core::block::BlockBackend;
@@ -182,6 +184,10 @@ fn setup_fullsys(
 
     let mut backend = new_host_backend();
     backend.set_fflags_offset(FFLAGS_OFFSET as usize);
+    backend.set_instret_offsets(
+        JIT_EXTRA_INSNS_OFFSET as usize,
+        JIT_EXTRA_BYTES_OFFSET as usize,
+    );
     backend.mmio = Some(SoftMmuConfig {
         tlb_ptr_offset: tlb_ptr_offset(),
         entry_size: tlb_offsets::ENTRY_SIZE,
@@ -218,10 +224,7 @@ fn setup_fullsys(
             stop,
         )
     };
-    cpu.set_code_pages(
-        env.shared.code_pages_ptr(),
-        env.shared.code_pages_len(),
-    );
+    cpu.set_code_pages_registry(Arc::clone(&env.shared.code_pages));
     cpu.set_atomic_lock(Arc::clone(&env.shared.atomic_lock));
     (env, cpu, space)
 }
@@ -714,4 +717,313 @@ fn test_round7_optimizer_copy_invalidation_on_mov_overwrite() {
     assert_eq!(cpu.cpu.gpr[12], 0);
     assert_eq!(cpu.cpu.gpr[14], 0xdead_beef_cafe_1234);
     assert_eq!(cpu.cpu.gpr[15], 0x1122_3344_5566_7788);
+}
+
+#[test]
+fn test_round7_frm_fcsr_csr_write_preserves_old_value_in_rd() {
+    // Regression (P1 #1): csrrw/csrrs/csrrc/csrrwi on frm/fcsr must write the
+    // old CSR value to rd before exiting the TB, and subsequent FP ops must
+    // observe the updated rounding mode.
+    let csrrwi = |rd: u32, csr: u32, zimm: u32| -> u32 {
+        (csr << 20) | ((zimm & 0x1f) << 15) | (5 << 12) | (rd << 7) | 0x73
+    };
+    let csrrc = |rd: u32, csr: u32, rs1: u32| -> u32 {
+        (csr << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x73
+    };
+    let fadd_d = |rd: u32, rs1: u32, rs2: u32, rm: u32| -> u32 {
+        rv_r(0x01, rs2, rs1, rm, rd, 0x53)
+    };
+
+    let code = [
+        // Initial frm=2 (RDN), fflags=0x5 -> fcsr = (2 << 5) | 5 = 0x45.
+        csrrw(10, 0x002, 11), // a0 = old frm (2); frm = a1 (3 = RUP)
+        csrrs(12, 0x002, 13), // a2 = old frm (3); frm |= a3 (0)
+        csrrwi(14, 0x002, 1), // a4 = old frm (3); frm = 1 (RTZ)
+        csrrc(15, 0x003, 16), // a5 = old fcsr (0x25); clear bit 5 -> frm=0
+        fadd_d(3, 1, 2, 7),
+        ecall(),
+    ];
+
+    let (env, mut cpu, _space) =
+        setup_fullsys(RiscvCpuModel::GenericRv64, &code);
+    cpu.cpu.csr.mstatus |= 0x6000;
+    cpu.cpu.frm = 2;
+    cpu.cpu.fflags = 0x5;
+    cpu.cpu.gpr[11] = 3;
+    cpu.cpu.gpr[13] = 0;
+    cpu.cpu.gpr[16] = 0x20;
+    cpu.cpu.fpr[1] = 1.0f64.to_bits();
+    cpu.cpu.fpr[2] = 2.0f64.to_bits();
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    assert_eq!(cpu.cpu.gpr[10], 2, "csrrw frm old value");
+    assert_eq!(cpu.cpu.gpr[12], 3, "csrrs frm old value");
+    assert_eq!(cpu.cpu.gpr[14], 3, "csrrwi frm old value");
+    assert_eq!(cpu.cpu.gpr[15], 0x25, "csrrc fcsr old value");
+    assert_eq!(cpu.cpu.frm, 0, "final frm cleared to RNE");
+    assert_eq!(f64::from_bits(cpu.cpu.fpr[3]), 3.0);
+}
+
+#[test]
+fn test_round7_self_loop_pinned_reg_not_clobbered_by_oalias_and_instret_exact()
+{
+    // Regression (P1 #2 + P1 #12): self-loop using `remu` (which lowers
+    // through `MovCond` oalias) must never clobber the loop-carried pinned
+    // input register, and `minstret` must reflect every loop iteration.
+    let remu = |rd: u32, rs1: u32, rs2: u32| -> u32 {
+        rv_r(0x01, rs2, rs1, 7, rd, 0x33)
+    };
+
+    let code = [
+        // 4 insns per iteration, runs 50 iterations = 200 insns:
+        addi(10, 10, 1),
+        remu(12, 10, 11),
+        add(13, 13, 12),
+        bne(10, 14, -12),
+        csrrs(15, 0xB02, 0), // csrr a5, minstret
+        ecall(),
+    ];
+
+    let (env, mut cpu, _space) =
+        setup_fullsys(RiscvCpuModel::GenericRv64, &code);
+    cpu.cpu.gpr[10] = 0;
+    cpu.cpu.gpr[11] = 3;
+    cpu.cpu.gpr[13] = 0;
+    cpu.cpu.gpr[14] = 50;
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    let expected_sum: u64 = (1..=50).map(|i| i % 3).sum();
+    assert_eq!(cpu.cpu.gpr[10], 50, "pinned x10 preserved across remu");
+    assert_eq!(cpu.cpu.gpr[13], expected_sum, "remu sum exact");
+    assert_eq!(
+        cpu.cpu.gpr[15], 200,
+        "minstret must count all 50 * 4 = 200 loop instructions"
+    );
+}
+
+#[test]
+fn test_round7_vle32ff_shortens_vl_before_subsequent_vse32() {
+    // Regression (P1 #3): vle32ff.v faulting at element 2 shortens vl to 2;
+    // immediately following vse32.v must write only 8 bytes, not 16.
+    let vsetvli = |rd: u32, rs1: u32, zimm: u32| -> u32 {
+        ((zimm & 0x7ff) << 20) | (rs1 << 15) | (7 << 12) | (rd << 7) | 0x57
+    };
+    let vle32ff = |vd: u32, rs1: u32| -> u32 {
+        (1u32 << 25) | (0x10 << 20) | (rs1 << 15) | (6 << 12) | (vd << 7) | 0x07
+    };
+    let vse32 = |vs3: u32, rs1: u32| -> u32 {
+        (1u32 << 25) | (rs1 << 15) | (6 << 12) | (vs3 << 7) | 0x27
+    };
+    let code = [
+        vsetvli(5, 0, 0x010), // e32, m1 -> vl = 4
+        vle32ff(1, 10),
+        vse32(1, 11), // must store only 2 elements (8 bytes)
+        ecall(),
+    ];
+
+    let (env, mut cpu, space) = setup_fullsys(RiscvCpuModel::Rva23, &code);
+    cpu.cpu.csr.mstatus |= 0x0600; // VS = Dirty
+    let src_addr = RAM_BASE + 0x2000 - 8;
+    let dst_addr = RAM_BASE + 0x1000;
+    space.write(GPA::new(src_addr), 4, 0x1111_2222);
+    space.write(GPA::new(src_addr + 4), 4, 0x3333_4444);
+    space.write(GPA::new(dst_addr), 8, 0xaaaa_aaaa_aaaa_aaaa);
+    space.write(GPA::new(dst_addr + 8), 8, 0xbbbb_bbbb_bbbb_bbbb);
+    let _ = cpu.cpu.try_csr_write(0x3B0, RAM_BASE >> 2);
+    let _ = cpu.cpu.try_csr_write(0x3B1, (RAM_BASE + 0x2000) >> 2);
+    let _ = cpu.cpu.try_csr_write(0x3A0, 0x0f << 8);
+    cpu.cpu
+        .pmp
+        .sync_from_csr(&cpu.cpu.csr.pmpcfg, &cpu.cpu.csr.pmpaddr);
+    cpu.cpu
+        .set_priv(machina_guest_riscv::riscv::csr::PrivLevel::Supervisor);
+    cpu.cpu.gpr[10] = src_addr;
+    cpu.cpu.gpr[11] = dst_addr;
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    assert_eq!(cpu.cpu.csr.vl, 2, "vle32ff must shorten vl to 2");
+    assert_eq!(space.read(GPA::new(dst_addr), 4), 0x1111_2222);
+    assert_eq!(space.read(GPA::new(dst_addr + 4), 4), 0x3333_4444);
+    assert_eq!(
+        space.read(GPA::new(dst_addr + 8), 8),
+        0xbbbb_bbbb_bbbb_bbbb,
+        "vse32 must not overwrite bytes past shortened vl"
+    );
+}
+
+#[test]
+fn test_round7_optimizer_invalidates_global_const_across_call() {
+    // Regression (P1 #4): `fmv.d.x f1, x0; vfmv.f.s f1, v2; fmv.x.d a0, f1`
+    // must not fold `f1` to constant 0 after the `vfmv.f.s` helper call.
+    let vsetvli = |rd: u32, rs1: u32, zimm: u32| -> u32 {
+        ((zimm & 0x7ff) << 20) | (rs1 << 15) | (7 << 12) | (rd << 7) | 0x57
+    };
+    let fmv_d_x_f1_x0 = (0x79u32 << 25) | (1 << 7) | 0x53;
+    let vfmv_f_s_f1_v2 =
+        (0x10u32 << 26) | (1 << 25) | (2 << 20) | (1 << 12) | (1 << 7) | 0x57;
+    let fmv_x_d_a0_f1 = (0x71u32 << 25) | (1 << 15) | (10 << 7) | 0x53;
+
+    let code = [
+        vsetvli(5, 0, 0x018), // e64, m1
+        fmv_d_x_f1_x0,
+        vfmv_f_s_f1_v2,
+        fmv_x_d_a0_f1,
+        addi(10, 10, 1),
+        ecall(),
+    ];
+
+    let (env, mut cpu, _space) = setup_fullsys(RiscvCpuModel::Rva23, &code);
+    cpu.cpu.csr.mstatus |= 0x6600;
+    cpu.cpu.vec.vreg[2][0] = 0x1234_5678_9abc_def0;
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    assert_eq!(cpu.cpu.gpr[10], 0x1234_5678_9abc_def1);
+}
+
+#[test]
+fn test_round7_self_loop_fflags_sync_and_after_rounding_underflow() {
+    // Regression (P1 #5 + P2 #13):
+    // 1. Self-loop reading `fflags` BEFORE `fdiv.d` sees `DZ` on iteration 2.
+    // 2. `fmaf(-2^-149, 0.125, 2^-126)` yields `2^-126` with `fflags = NX`
+    //    (0x01, NO `UF` per IEEE-754-2008 after-rounding tininess).
+    // 3. Genuine subnormal underflow followed by `fmaf(-2^-149, 0.125, 2^-126)`
+    //    in the same TB preserves `UF | NX` (0x03).
+    let fdiv_d = |rd: u32, rs1: u32, rs2: u32, rm: u32| -> u32 {
+        rv_r(0x0d, rs2, rs1, rm, rd, 0x53)
+    };
+    let fmul_s = |rd: u32, rs1: u32, rs2: u32, rm: u32| -> u32 {
+        rv_r(0x08, rs2, rs1, rm, rd, 0x53)
+    };
+    let fmadd_s = |rd: u32, rs1: u32, rs2: u32, rs3: u32, rm: u32| -> u32 {
+        rv_r4(rs3, 0, rs2, rs1, rm, rd, 0x43)
+    };
+
+    let code = [
+        // Part A: self-loop reading fflags before fdiv.d by zero.
+        csrrs(10, 0x001, 0),
+        fdiv_d(3, 1, 2, 0),
+        addi(11, 11, -1),
+        bne(11, 0, -12),
+        // Part B: clear fflags, then fmaf(-2^-149, 0.125, 2^-126).
+        csrrw(0, 0x001, 0),
+        fmadd_s(7, 4, 5, 6, 0),
+        csrrs(12, 0x001, 0), // must be NX (0x01), NOT UF|NX (0x03)
+        // Part C: genuine underflow followed in the same TB by boundary op.
+        csrrw(0, 0x001, 0),
+        fmul_s(10, 8, 9, 0),
+        fmadd_s(11, 4, 5, 6, 0),
+        csrrs(13, 0x001, 0), // must preserve UF|NX (0x03)
+        ecall(),
+    ];
+
+    let nan_box =
+        |f: f32| -> u64 { 0xffff_ffff_0000_0000u64 | u64::from(f.to_bits()) };
+    let (env, mut cpu, _space) =
+        setup_fullsys(RiscvCpuModel::GenericRv64, &code);
+    cpu.cpu.csr.mstatus |= 0x6000;
+    cpu.cpu.gpr[11] = 2;
+    cpu.cpu.fpr[1] = 1.0f64.to_bits();
+    cpu.cpu.fpr[2] = 0.0f64.to_bits();
+    cpu.cpu.fpr[4] = nan_box(f32::from_bits(0x8000_0001)); // -2^-149
+    cpu.cpu.fpr[5] = nan_box(0.125f32);
+    cpu.cpu.fpr[6] = nan_box(f32::from_bits(0x0080_0000)); // 2^-126
+    cpu.cpu.fpr[8] = nan_box(f32::from_bits(0x0080_0001));
+    cpu.cpu.fpr[9] = nan_box(0.5f32);
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    assert_eq!(cpu.cpu.gpr[10] & 0x08, 0x08, "loop iter 2 must see DZ");
+    assert_eq!(cpu.cpu.fpr[7], nan_box(f32::from_bits(0x0080_0000)));
+    assert_eq!(
+        cpu.cpu.gpr[12], 0x01,
+        "after-rounding underflow boundary must set only NX (0x01)"
+    );
+    assert_eq!(
+        cpu.cpu.gpr[13], 0x03,
+        "prior genuine UF must not be erased by subsequent boundary op"
+    );
+}
+
+#[test]
+fn test_round7_smc_without_fence_i_and_high_page_registry() {
+    // Regression (P2 #16 + P1 #8): warm writable TLB tag on target page
+    // BEFORE translating code on it, then overwrite the code page WITHOUT
+    // `fence.i` and verify the patched instruction executes.
+    let target_off = 0x4000usize;
+    let target_addr = RAM_BASE + target_off as u64;
+    let mut code = vec![0x0000_0013u32; target_off / 4 + 16];
+    code[0] = sd(12, 10, 0x20); // warm write TLB on target_addr's page
+    code[1] = jalr(1, 10, 0); // first call -> returns 11
+    code[2] = add(15, 17, 0);
+    code[3] = sw(11, 10, 0); // overwrite target_addr WITHOUT fence.i
+    code[4] = jalr(1, 10, 0); // second call -> must return 77
+    code[5] = ecall();
+
+    let t = target_off / 4;
+    code[t] = addi(17, 0, 11);
+    code[t + 1] = jalr(0, 1, 0);
+
+    let (env, mut cpu, _space) =
+        setup_fullsys(RiscvCpuModel::GenericRv64, &code);
+    cpu.cpu.gpr[10] = target_addr;
+    cpu.cpu.gpr[11] = addi(17, 0, 77) as u64;
+    cpu.cpu.gpr[12] = 0x55aa;
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    assert_eq!(cpu.cpu.gpr[15], 11, "first call returned original code");
+    assert_eq!(
+        cpu.cpu.gpr[17], 77,
+        "store without fence.i must trap via notdirty and invalidate TB"
+    );
+
+    let high_page = 0x1_0000_0000u64 >> 12;
+    env.shared.code_pages.mark_code_page(high_page);
+    assert!(env.shared.code_pages.is_code_page(high_page));
+    env.shared.code_pages.unmark_code_page(high_page);
+    assert!(!env.shared.code_pages.is_code_page(high_page));
+}
+
+#[test]
+fn test_round7_cpu_model_updates_guest_dt_isa_and_mmu() {
+    // Regression (P2 #14): `-cpu rva23` must update `riscv,isa` and `mmu-type`
+    // in the board devicetree handed to the guest.
+    let root = HwRoot::embedded();
+    let target = root
+        .resolve_target("riscv64-ref")
+        .expect("resolve riscv64-ref");
+    let opts = MachineOptions {
+        fixups: CliFixups {
+            cpu_model: Some("rva23".to_string()),
+            ..CliFixups::default()
+        },
+        ..MachineOptions::default()
+    };
+    let machine = build_machine(&root, &target, &opts, &PowerBackends)
+        .expect("build machine");
+    let cpu0 = machine
+        .tree()
+        .node_by_path("/cpus/cpu@0")
+        .expect("cpu@0 node");
+    let isa = machine
+        .tree()
+        .get_str(cpu0, "riscv,isa")
+        .expect("riscv,isa");
+    let mmu = machine.tree().get_str(cpu0, "mmu-type").expect("mmu-type");
+    assert!(
+        isa.contains("rv64imafdcv"),
+        "rva23 isa must advertise V: {isa}"
+    );
+    assert!(isa.contains("zvbb"), "rva23 isa must advertise zvbb: {isa}");
+    assert_eq!(mmu, "riscv,sv48");
 }

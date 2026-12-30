@@ -92,16 +92,18 @@ where
 
         let pc = cpu.get_pc();
         let flags = cpu.get_flags();
-        let cur_epoch = shared.invalidate_epoch.load(Ordering::Acquire)
-            ^ (shared.tb_store.global_gen() as u64);
+        let cur_epoch = shared.invalidate_epoch.load(Ordering::Acquire);
+        let cur_gen = shared.tb_store.global_gen();
         if stepping
             || cpu.gdb_enabled()
             || flags != per_cpu.last_inline_flags
             || cur_epoch != per_cpu.last_inline_epoch
+            || cur_gen != per_cpu.last_inline_gen
         {
             cpu.invalidate_inline_jmp_cache();
             per_cpu.last_inline_flags = flags;
             per_cpu.last_inline_epoch = cur_epoch;
+            per_cpu.last_inline_gen = cur_gen;
         }
 
         let tb_idx = if stepping {

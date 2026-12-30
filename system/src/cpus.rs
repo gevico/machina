@@ -15,7 +15,6 @@ use crate::power::CpuPowerState;
 use machina_accel::exec::{AtomicTbLock, AtomicTbLockGuard, SharedAtomicLock};
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_RISCV_EBREAK, EXCP_RISCV_ECALL, EXCP_UNDEF};
-use machina_accel::ir::TempIdx;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_gdbstub::handler::{GdbTarget, StopReason};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
@@ -176,6 +175,8 @@ pub struct FullSystemCpu {
     pub builtin_mode: bool,
     instret_write_suppression: bool,
     atomic_lock: Option<SharedAtomicLock>,
+    code_pages_registry:
+        Option<Arc<machina_accel::exec::consistency::CodePageRegistry>>,
     last_res_epoch: u64,
     registered_cpu_addr: u64,
     peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -238,6 +239,7 @@ impl FullSystemCpu {
             builtin_mode: false,
             instret_write_suppression: false,
             atomic_lock: None,
+            code_pages_registry: None,
             last_res_epoch: 0,
             registered_cpu_addr: 0,
             peer_waker_handle: None,
@@ -273,6 +275,18 @@ impl FullSystemCpu {
     ) {
         self.cpu.code_pages_ptr = ptr as u64;
         self.cpu.code_pages_len = len as u64;
+    }
+
+    /// Attach the shared platform [`CodePageRegistry`] for both lock-free
+    /// below-4 GiB bitmap checks and above-4 GiB high-page SMC tracking.
+    pub fn set_code_pages_registry(
+        &mut self,
+        registry: Arc<machina_accel::exec::consistency::CodePageRegistry>,
+    ) {
+        self.cpu.code_pages_ptr = registry.bitmap_ptr() as u64;
+        self.cpu.code_pages_len = registry.bitmap_len() as u64;
+        self.cpu.code_pages_registry_ptr = Arc::as_ptr(&registry) as u64;
+        self.code_pages_registry = Some(registry);
     }
 
     /// Attach the platform-wide shared atomic lock so direct helper
@@ -573,6 +587,12 @@ impl FullSystemCpu {
                         TLB_MMIO_ADDEND
                     };
                     self.cpu.mmu.fill_addend(vpc, addend);
+                    // SAFETY: `self.cpu` is exclusively borrowed and any
+                    // configured atomic-lock/code-page pointers remain live
+                    // for the lifetime of `FullSystemCpu`.
+                    unsafe {
+                        protect_tlb_write_tag(&mut self.cpu, vpc, pa);
+                    }
                     pa
                 }
                 Err(e) => {
@@ -944,18 +964,7 @@ impl GuestCpu for FullSystemCpu {
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
-            d.env = TempIdx(0);
-            for i in 0..NUM_GPRS {
-                d.gpr[i] = TempIdx(1 + i as u32);
-            }
-            let base_misc = 1 + NUM_GPRS as u32;
-            d.pc = TempIdx(base_misc);
-            d.load_res = TempIdx(base_misc + 1);
-            d.load_val = TempIdx(base_misc + 2);
-            d.fault_pc = TempIdx(base_misc + 3);
-            for i in 0..NUM_GPRS {
-                d.fpr[i] = TempIdx(base_misc + 4 + i as u32);
-            }
+            d.bind_existing_globals(true);
             RiscvTranslator::tb_start(&mut d, ir);
             loop {
                 RiscvTranslator::insn_start(&mut d, ir);
@@ -1101,14 +1110,17 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn set_exit_request(&mut self) {
+        self.sync_reservation_tlb();
         self.cpu.neg_align.store(-1, Ordering::SeqCst);
     }
 
     fn reset_exit_request(&mut self) {
         self.sync_reservation_tlb();
         self.cpu.neg_align.store(0, Ordering::SeqCst);
-        // Re-check after clearing neg_align (Dekker's protocol) so a
-        // concurrent stop, run_gate pause, or power_off cannot be lost.
+        // Dekker re-check after clearing neg_align so a concurrent LR
+        // reservation, newly translated code page, stop, run_gate pause, or
+        // power_off cannot be missed.
+        self.sync_reservation_tlb();
         if self.should_exit_control() {
             self.cpu.neg_align.store(-1, Ordering::SeqCst);
         }
@@ -1221,8 +1233,12 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn on_tb_executed(&mut self, guest_size: u32, guest_insns: u16) {
-        let cycles = u64::from(guest_size).max(1);
-        let insns = u64::from(guest_insns);
+        let extra_insns = self.cpu.jit_extra_insns;
+        let extra_bytes = self.cpu.jit_extra_bytes;
+        self.cpu.jit_extra_insns = 0;
+        self.cpu.jit_extra_bytes = 0;
+        let cycles = u64::from(guest_size).max(1).wrapping_add(extra_bytes);
+        let insns = u64::from(guest_insns).wrapping_add(extra_insns);
         self.cpu.csr.cycle = self.cpu.csr.cycle.wrapping_add(cycles);
         self.cpu.csr.instret = self.cpu.csr.instret.wrapping_add(insns);
         self.cpu.csr.advance_hpm_counters(
@@ -1336,6 +1352,21 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn handle_priv_csr(&mut self) -> bool {
+        if self.cpu.jit_extra_insns != 0 || self.cpu.jit_extra_bytes != 0 {
+            let extra_insns = self.cpu.jit_extra_insns;
+            let extra_bytes = self.cpu.jit_extra_bytes;
+            self.cpu.jit_extra_insns = 0;
+            self.cpu.jit_extra_bytes = 0;
+            self.cpu.csr.cycle = self.cpu.csr.cycle.wrapping_add(extra_bytes);
+            self.cpu.csr.instret =
+                self.cpu.csr.instret.wrapping_add(extra_insns);
+            self.cpu.csr.advance_hpm_counters(
+                extra_bytes,
+                extra_insns,
+                self.cpu.priv_level,
+                self.cpu.profile.cfg.ext_sscofpmf,
+            );
+        }
         let pc = self.cpu.pc;
         self.instret_write_suppression = false;
         self.cpu.fault_pc = 0;
@@ -1573,21 +1604,11 @@ unsafe fn translate_for_helper(
         } else {
             TLB_MMIO_ADDEND
         };
-        let page_reserved = cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
-            .is_some_and(|lock| lock.is_page_reserved(gva >> 12));
         if let Some((pr, pw, px)) =
             cpu.pmp.check_page_perms(gva & PAGE_MASK, eff_priv)
         {
-            cpu.mmu.fill_identity_with_perms(
-                gva,
-                addend,
-                pr,
-                pw && !page_reserved,
-                px,
-            );
-            if is_code_page_bitmap(cpu, gva >> 12) {
-                cpu.mmu.mark_notdirty(gva);
-            }
+            cpu.mmu.fill_identity_with_perms(gva, addend, pr, pw, px);
+            protect_tlb_write_tag(cpu, gva, gva);
         } else {
             cpu.mmu
                 .fill_identity_with_perms(gva, addend, false, false, false);
@@ -1631,13 +1652,7 @@ unsafe fn translate_for_helper(
                     TLB_MMIO_ADDEND
                 };
                 cpu.mmu.fill_addend(gva, addend);
-                if cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
-                    .is_some_and(|lock| lock.is_page_reserved(pa >> 12))
-                {
-                    cpu.mmu.clear_write_tag(gva);
-                } else if is_code_page_bitmap(cpu, pa >> 12) {
-                    cpu.mmu.mark_notdirty(gva);
-                }
+                protect_tlb_write_tag(cpu, gva, pa);
                 Some(pa)
             }
             Err(e) => {
@@ -1687,49 +1702,57 @@ unsafe fn read_phys_sized(cpu: *const RiscvCpu, pa: u64, size: u32) -> u64 {
     }
 }
 
-/// Lock-free check whether `page` holds translated code in any engine.
-unsafe fn is_code_page_bitmap(cpu: *const RiscvCpu, page: u64) -> bool {
+/// Check whether `page` holds translated code in any engine, using the
+/// lock-free bitmap below 4 GiB and the shared `CodePageRegistry` above 4 GiB.
+unsafe fn is_code_page_tracked(cpu: *const RiscvCpu, page: u64) -> bool {
     let cpu_ref = &*cpu;
     let cp = cpu_ref.code_pages_ptr;
-    if cp == 0 {
-        return false;
-    }
     let idx = page as usize;
     let len = cpu_ref.code_pages_len as usize;
-    if idx < len {
+    if cp != 0 && idx < len {
         use std::sync::atomic::AtomicU8;
         let bp = cp as *const AtomicU8;
         // SAFETY: `cp` points to the platform code-page bitmap of length
         // `len`, and `idx < len`.
-        (*bp.add(idx)).load(Ordering::Acquire) != 0
-    } else {
-        false
+        return (*bp.add(idx)).load(Ordering::Acquire) != 0;
+    }
+    let reg_ptr = cpu_ref.code_pages_registry_ptr;
+    if reg_ptr != 0 {
+        use machina_accel::exec::consistency::CodePageRegistry;
+        // SAFETY: `reg_ptr` points to the `Arc<CodePageRegistry>` owned by
+        // `FullSystemCpu` for the entire lifetime of guest execution.
+        let reg = &*(reg_ptr as *const CodePageRegistry);
+        return reg.is_code_page(page);
+    }
+    false
+}
+
+/// Apply unified LR-reservation and code-page write protection to the TLB
+/// entry just populated for `(gva -> pa)`.
+unsafe fn protect_tlb_write_tag(cpu: &mut RiscvCpu, gva: u64, pa: u64) {
+    let phys_page = pa >> 12;
+    if cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
+        .is_some_and(|lock| lock.is_page_reserved(phys_page))
+    {
+        cpu.mmu.clear_write_tag(gva);
+    } else if is_code_page_tracked(cpu as *const RiscvCpu, phys_page) {
+        cpu.mmu.mark_notdirty(gva);
     }
 }
 
 /// Track dirty page when writing to any tracked code page (across all
-/// engines in the shared `CodePageRegistry`).
+/// engines in the shared `CodePageRegistry`, including >= 4 GiB pages).
 unsafe fn record_code_page_write(cpu: *mut RiscvCpu, pa: u64) {
-    let cpu_ref = &*cpu;
-    let cp = cpu_ref.code_pages_ptr;
-    if cp == 0 {
-        return;
-    }
     let page = pa >> 12;
-    let idx = page as usize;
-    let len = cpu_ref.code_pages_len as usize;
-    if idx < len {
-        use std::sync::atomic::AtomicU8;
-        let bp = cp as *const AtomicU8;
-        // SAFETY: `cp` points to the platform code-page bitmap of
-        // length `len`, and `idx < len`.
-        let v = (*bp.add(idx)).load(Ordering::Acquire);
-        if v != 0 {
-            let cpu_mut = &mut *cpu;
-            if !cpu_mut.dirty_pages.contains(&page) {
-                cpu_mut.dirty_pages.push(page);
-            }
+    if is_code_page_tracked(cpu as *const RiscvCpu, page) {
+        let cpu_mut = &mut *cpu;
+        if !cpu_mut.dirty_pages.contains(&page) {
+            cpu_mut.dirty_pages.push(page);
         }
+        // Break any goto_tb / inline JALR / self-loop back-edge at the end of
+        // this TB so `cpu_exec_loop` drains `dirty_pages` and invalidates
+        // modified code before it can be re-executed.
+        cpu_mut.neg_align.store(-1, Ordering::Release);
     }
 }
 

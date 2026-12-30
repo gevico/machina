@@ -176,6 +176,7 @@ impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
                 &self.backend,
             );
             self.bump_invalidate_epoch();
+            self.atomic_lock.notify_tlb_write_flush();
         }
     }
 }
@@ -186,6 +187,7 @@ pub struct PerCpuState {
     pub stats: ExecStats,
     pub last_inline_flags: u32,
     pub last_inline_epoch: u64,
+    pub last_inline_gen: usize,
 }
 
 impl PerCpuState {
@@ -195,6 +197,7 @@ impl PerCpuState {
             stats: ExecStats::default(),
             last_inline_flags: u32::MAX,
             last_inline_epoch: u64::MAX,
+            last_inline_gen: usize::MAX,
         }
     }
 }

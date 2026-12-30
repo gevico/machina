@@ -140,6 +140,32 @@ pub trait HostCodeGen {
         false
     }
 
+    /// Whether the backend tracks retired instructions/cycles for extra
+    /// iterations of pinned self-loops.
+    fn has_instret_accounting(&self) -> bool {
+        false
+    }
+
+    /// Register the active pinned self-loop iteration counter register and
+    /// per-iteration guest `(icount, bytes)` counts so slow-path fault exits
+    /// also flush accumulated iterations.
+    fn set_loop_iter_state(&self, _state: Option<(u8, u32, u32)>) {}
+
+    /// Emit a single-instruction increment of `iter_reg` on a taken self-loop
+    /// back-edge.
+    fn emit_loop_iter_inc(&self, _buf: &mut CodeBuffer, _iter_reg: u8) {}
+
+    /// Flush `iter_reg * (icount, tb_size)` into guest `jit_extra_insns` and
+    /// `jit_extra_bytes` when exiting a pinned self-loop.
+    fn emit_loop_iter_flush(
+        &self,
+        _buf: &mut CodeBuffer,
+        _iter_reg: u8,
+        _icount: u32,
+        _tb_size: u32,
+    ) {
+    }
+
     /// Clear any deferred out-of-line slow-path jobs before translating a TB.
     fn clear_slow_paths(&self) {}
 

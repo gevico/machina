@@ -90,6 +90,8 @@ fn apply_cpu_model(
     tree: &mut DeviceTree,
     model: &str,
 ) -> Result<(), PlatformError> {
+    let parsed_rv =
+        machina_guest_riscv::riscv::cpu_model::RiscvCpuModel::from_name(model);
     let cpus = tree.node_by_path("/cpus").ok_or(PlatformError::NoCpus)?;
     let children = tree
         .children(cpus)
@@ -109,6 +111,22 @@ fn apply_cpu_model(
                 PropValue::Str(model.to_string()),
             )
             .map_err(|e| dt_err(tree, child, e))?;
+            if let Some(rv_model) = parsed_rv {
+                if tree.get_str(child, "riscv,isa").is_ok() {
+                    tree.set_prop(
+                        child,
+                        "riscv,isa",
+                        PropValue::Str(rv_model.dt_isa_string().to_string()),
+                    )
+                    .map_err(|e| dt_err(tree, child, e))?;
+                    tree.set_prop(
+                        child,
+                        "mmu-type",
+                        PropValue::Str(rv_model.dt_mmu_type().to_string()),
+                    )
+                    .map_err(|e| dt_err(tree, child, e))?;
+                }
+            }
         }
     }
     Ok(())

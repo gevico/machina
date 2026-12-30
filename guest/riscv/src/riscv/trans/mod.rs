@@ -36,7 +36,10 @@ use self::gen_rva::{
     AMO_ADD, AMO_AND, AMO_OR, AMO_XOR, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
     CBO_ZERO,
 };
-use super::cpu::{JMP_CACHE_MASK, NEG_ALIGN_OFFSET, PRIV_LEVEL_OFFSET};
+use super::cpu::{
+    JIT_EXTRA_BYTES_OFFSET, JIT_EXTRA_INSNS_OFFSET, JMP_CACHE_MASK,
+    NEG_ALIGN_OFFSET, PRIV_LEVEL_OFFSET,
+};
 use super::crypto;
 use super::ext::MisaExt;
 use super::fpu;
@@ -206,7 +209,7 @@ impl Decode<Context> for RiscvDisasContext {
         let c = ir.new_const(Type::I64, link);
         self.gen_set_gpr(ir, a.rd, c);
         ir.gen_mov(Type::I64, self.pc, tmp);
-        if self.jmp_cache_offset != 0 {
+        if self.jmp_cache_offset != 0 && !ir.contains_atomic {
             let miss_lbl = ir.new_label();
             let zero = ir.new_const(Type::I64, 0);
             let na = ir.new_temp(Type::I64);
@@ -235,6 +238,24 @@ impl Decode<Context> for RiscvDisasContext {
                 self.jmp_cache_offset + 8,
             );
             ir.gen_brcond(Type::I64, host_ptr, zero, Cond::Eq, miss_lbl);
+
+            // Account retired instructions/cycles for this TB before jumping
+            // directly to the cached host target without returning to the loop.
+            let n_insns = ir.new_const(Type::I64, self.base.num_insns as u64);
+            let acc_i = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, acc_i, self.env, JIT_EXTRA_INSNS_OFFSET);
+            ir.gen_add(Type::I64, acc_i, acc_i, n_insns);
+            ir.gen_st(Type::I64, acc_i, self.env, JIT_EXTRA_INSNS_OFFSET);
+
+            let n_bytes = (self.base.pc_next + self.cur_insn_len as u64)
+                .wrapping_sub(self.base.pc_first)
+                .max(1);
+            let n_bytes_c = ir.new_const(Type::I64, n_bytes);
+            let acc_b = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, acc_b, self.env, JIT_EXTRA_BYTES_OFFSET);
+            ir.gen_add(Type::I64, acc_b, acc_b, n_bytes_c);
+            ir.gen_st(Type::I64, acc_b, self.env, JIT_EXTRA_BYTES_OFFSET);
+
             ir.gen_goto_ptr(host_ptr);
             ir.gen_set_label(miss_lbl);
         }
@@ -616,6 +637,9 @@ impl Decode<Context> for RiscvDisasContext {
         }
         self.suppress_instret_write_increment(ir, a.csr, 1, a.rs1);
         self.gen_set_gpr(ir, a.rd, old);
+        if Self::csr_write_ends_tb(a.csr) {
+            self.finish_csr_tb_exit(ir);
+        }
         true
     }
 
@@ -650,6 +674,9 @@ impl Decode<Context> for RiscvDisasContext {
         }
         self.suppress_instret_write_increment(ir, a.csr, 2, a.rs1);
         self.gen_set_gpr(ir, a.rd, old);
+        if a.rs1 != 0 && Self::csr_write_ends_tb(a.csr) {
+            self.finish_csr_tb_exit(ir);
+        }
         true
     }
 
@@ -686,6 +713,9 @@ impl Decode<Context> for RiscvDisasContext {
         }
         self.suppress_instret_write_increment(ir, a.csr, 3, a.rs1);
         self.gen_set_gpr(ir, a.rd, old);
+        if a.rs1 != 0 && Self::csr_write_ends_tb(a.csr) {
+            self.finish_csr_tb_exit(ir);
+        }
         true
     }
 
@@ -716,6 +746,9 @@ impl Decode<Context> for RiscvDisasContext {
         }
         self.suppress_instret_write_increment(ir, a.csr, 5, a.rs1);
         self.gen_set_gpr(ir, a.rd, old);
+        if Self::csr_write_ends_tb(a.csr) {
+            self.finish_csr_tb_exit(ir);
+        }
         true
     }
 
@@ -750,6 +783,9 @@ impl Decode<Context> for RiscvDisasContext {
         }
         self.suppress_instret_write_increment(ir, a.csr, 6, a.rs1);
         self.gen_set_gpr(ir, a.rd, old);
+        if a.rs1 != 0 && Self::csr_write_ends_tb(a.csr) {
+            self.finish_csr_tb_exit(ir);
+        }
         true
     }
 
@@ -786,6 +822,9 @@ impl Decode<Context> for RiscvDisasContext {
         }
         self.suppress_instret_write_increment(ir, a.csr, 7, a.rs1);
         self.gen_set_gpr(ir, a.rd, old);
+        if a.rs1 != 0 && Self::csr_write_ends_tb(a.csr) {
+            self.finish_csr_tb_exit(ir);
+        }
         true
     }
 

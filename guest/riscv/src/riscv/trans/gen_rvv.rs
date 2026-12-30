@@ -222,6 +222,18 @@ fn emit_vec_mem(
     ir.gen_set_label(illegal_lbl);
     ir.gen_exit_tb(EXCP_UNDEF);
     ir.gen_set_label(ok_lbl);
+    if mem.mode == VecMemMode::FaultOnlyFirst {
+        // Fault-only-first loads can dynamically shorten `vl`, invalidating
+        // `tb_rvv_fast_sew` for any following vector instructions.
+        ctx.tb_rvv_fast_sew = 0;
+        if ctx.vmem_helper != 0 {
+            let next_pc = ctx.base.pc_next + ctx.cur_insn_len as u64;
+            let c = ir.new_const(Type::I64, next_pc);
+            ir.gen_mov(Type::I64, ctx.pc, c);
+            ir.gen_exit_tb(TB_EXIT_NOCHAIN);
+            ctx.base.is_jmp = DisasJumpType::NoReturn;
+        }
+    }
 }
 
 fn emit_illegal_check(ir: &mut Context, status: machina_accel::ir::TempIdx) {

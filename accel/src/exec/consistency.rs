@@ -83,7 +83,7 @@ impl AtomicTbLock {
     /// Return current reservation epoch for fast TLB staleness checks.
     #[inline]
     pub fn reservation_epoch(&self) -> u64 {
-        self.reservation_epoch.load(Ordering::Acquire)
+        self.reservation_epoch.load(Ordering::SeqCst)
     }
 
     /// Return true if any hart currently holds a live LR/SC reservation.
@@ -106,7 +106,7 @@ impl AtomicTbLock {
     /// cached writable TLB entries for newly translated code pages are
     /// invalidated and refilled with `TLB_NOTDIRTY_BIT`.
     pub fn notify_tlb_write_flush(&self) {
-        self.reservation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.reservation_epoch.fetch_add(1, Ordering::SeqCst);
         let targets: Vec<Arc<dyn Fn() + Send + Sync>> = {
             let mut peers = self.peer_wakers.lock().unwrap();
             let mut live = Vec::new();
@@ -138,7 +138,7 @@ impl AtomicTbLock {
                     .store(table.len() as u64, Ordering::Release);
             }
         }
-        self.reservation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.reservation_epoch.fetch_add(1, Ordering::SeqCst);
         // Wake sibling harts so they flush writable TLB tags on this page.
         let targets: Vec<Arc<dyn Fn() + Send + Sync>> = {
             let mut peers = self.peer_wakers.lock().unwrap();
