@@ -388,17 +388,23 @@ fn test_concurrent_chain_and_invalidate() {
             turn.clone(),
         );
         invalidators.push(thread::spawn(move || {
-            let mut rounds = 0;
-            while !stop.load(Ordering::Acquire) && rounds < MAX_ROUNDS {
+            while !stop.load(Ordering::Acquire)
+                && (n.load(Ordering::Relaxed) as usize) < MAX_ROUNDS
+            {
+                let mut hit = false;
                 for pc in [0u64, 12] {
                     let _turn = turn.lock().unwrap();
                     if let Some(idx) = s.tb_store.lookup(pc, 0) {
                         s.tb_store.invalidate(idx, s.code_buf(), &s.backend);
                         n.fetch_add(1, Ordering::Relaxed);
+                        hit = true;
                     }
                 }
-                rounds += 1;
-                thread::yield_now();
+                if !hit {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_micros(20));
+                }
             }
         }));
     }
