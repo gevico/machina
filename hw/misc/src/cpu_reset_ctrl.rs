@@ -77,7 +77,10 @@ impl CpuResetCtrl {
 pub struct CpuResetCtrlMmio(pub Arc<CpuResetCtrl>);
 
 impl MmioOps for CpuResetCtrlMmio {
-    fn read(&self, offset: u64, _size: u32) -> u64 {
+    fn read(&self, offset: u64, size: u32) -> u64 {
+        if size != 4 || !offset.is_multiple_of(4) {
+            return 0;
+        }
         let inner = self.0.inner.lock().unwrap();
         let idx = inner.cpu_sel as usize;
         match offset {
@@ -97,7 +100,10 @@ impl MmioOps for CpuResetCtrlMmio {
         }
     }
 
-    fn write(&self, offset: u64, _size: u32, val: u64) {
+    fn write(&self, offset: u64, size: u32, val: u64) {
+        if size != 4 || !offset.is_multiple_of(4) {
+            return;
+        }
         let mut inner = self.0.inner.lock().unwrap();
         let idx = inner.cpu_sel as usize;
         match offset {

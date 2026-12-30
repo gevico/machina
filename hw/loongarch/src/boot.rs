@@ -870,9 +870,12 @@ fn build_boot_memmap(ram_size: u64, cpu_count: u32) -> Vec<u8> {
 
     let map_size = descriptors.len() * EFI_MEMORY_DESC_SIZE;
     let mut memmap = vec![0u8; EFI_BOOT_MEMMAP_SIZE + map_size];
-    push_le_u64(&mut memmap, 0, EFI_MEMORY_DESC_SIZE as u64);
-    push_le_u64(&mut memmap, 8, map_size as u64);
+    // Linux `struct efi_boot_memmap` (LP64): map_size at 0, desc_size at 8,
+    // desc_ver at 16, map_key at 24, buff_size at 32.
+    push_le_u64(&mut memmap, 0, map_size as u64);
+    push_le_u64(&mut memmap, 8, EFI_MEMORY_DESC_SIZE as u64);
     push_le_u32(&mut memmap, 16, EFI_MEMORY_DESC_VERSION);
+    push_le_u64(&mut memmap, 32, map_size as u64);
 
     for (index, (base, size, ty)) in descriptors.into_iter().enumerate() {
         let desc = EFI_BOOT_MEMMAP_SIZE + index * EFI_MEMORY_DESC_SIZE;
