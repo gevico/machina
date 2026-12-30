@@ -96,6 +96,92 @@ pub trait HostCodeGen {
     /// Return the register constraint for an opcode.
     fn op_constraint(&self, opc: ir::Opcode) -> &'static OpConstraint;
 
+    /// Whether the backend can encode input argument `iarg_idx` of `opc`
+    /// directly as an immediate constant without loading it into a register.
+    fn can_use_const_arg(
+        &self,
+        _opc: ir::Opcode,
+        _ty: ir::Type,
+        _iarg_idx: usize,
+        _val: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the backend supports lazy slow-path syncing of dirty globals
+    /// for `QemuLd`/`QemuSt` (only emitting stores on the TLB-miss/MMIO path).
+    fn supports_lazy_sync(&self) -> bool {
+        false
+    }
+
+    /// Provide the list of currently-dirty `(ty, host_reg, env_offset)`
+    /// globals to flush on the slow path of the immediately following
+    /// `QemuLd`/`QemuSt`. Returns `true` if handled lazily.
+    fn set_lazy_sync_globals(&self, _globals: &[(ir::Type, u8, i64)]) -> bool {
+        false
+    }
+
+    /// Whether the backend supports pinned in-TB self-loops.
+    fn supports_self_loop(&self) -> bool {
+        false
+    }
+
+    /// Align the code buffer before a hot loop header.
+    fn emit_align_loop(&self, _buf: &mut CodeBuffer) {}
+
+    /// Emit the back-edge of a pinned in-TB self-loop: check `neg_align`
+    /// (when configured) and branch back to `loop_top` if no exit is
+    /// requested, falling through otherwise.
+    fn emit_self_loop_back_edge(
+        &self,
+        _buf: &mut CodeBuffer,
+        _loop_top: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Clear any deferred out-of-line slow-path jobs before translating a TB.
+    fn clear_slow_paths(&self) {}
+
+    /// Emit all deferred out-of-line slow paths (e.g. SoftMMU miss/MMIO
+    /// handlers) into the cold tail of the current TB.
+    fn emit_slow_paths(
+        &self,
+        _buf: &mut CodeBuffer,
+    ) -> Result<(), code_buffer::BufferFull> {
+        Ok(())
+    }
+
+    /// Whether the backend supports register-cached SoftMMU TLB pairs inside
+    /// pinned self-loops.
+    fn supports_loop_tlb_cache(&self) -> bool {
+        false
+    }
+
+    /// Install dedicated `(vpn_reg, addend_reg)` pairs for reads and/or writes
+    /// inside a pinned self-loop.
+    fn set_loop_tlb_cache(
+        &self,
+        _read: Option<(u8, u8)>,
+        _write: Option<(u8, u8)>,
+    ) {
+    }
+
+    /// Clear loop-scoped TLB cache register assignments.
+    fn clear_loop_tlb_cache(&self) {}
+
+    /// Notify backend of a basic-block boundary (label, branch, or call) so
+    /// intra-BB peephole state (e.g. shift tracking) is reset.
+    fn on_bb_boundary(&self) {}
+
+    /// Clear host FP sticky exception flags before executing native FP ops
+    /// inside a TB.
+    fn emit_fp_begin(&self, _buf: &mut CodeBuffer) {}
+
+    /// Accrue host FP sticky exception flags into guest `fflags` before
+    /// exiting a TB or calling a helper.
+    fn emit_fp_sync(&self, _buf: &mut CodeBuffer) {}
+
     // -- Register allocator primitives --
 
     /// Emit host mov between two registers.

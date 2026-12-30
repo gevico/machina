@@ -120,10 +120,7 @@ fn ecall() -> u32 {
 }
 
 fn new_per_cpu() -> PerCpuState {
-    PerCpuState {
-        jump_cache: machina_accel::ir::tb::JumpCache::new(),
-        stats: machina_accel::exec::ExecStats::default(),
-    }
+    PerCpuState::new()
 }
 
 /// Two vCPU threads each run an independent sum loop on

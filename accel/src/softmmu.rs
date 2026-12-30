@@ -37,4 +37,9 @@ pub struct SoftMmuConfig {
     pub dirty_offset: usize,
     /// Epilogue offset for exiting TB on helper fault.
     pub tb_ret_addr: u64,
+    /// When true, MMIO and code-page not-dirty bits are encoded in the low
+    /// bits of `addr_read`/`addr_write` tags so the JIT fast path folds
+    /// alignment/cross-page, VPN, MMIO, and not-dirty checks into one compare
+    /// and skips per-store `dirty` flag writes.
+    pub fast_tag_mode: bool,
 }

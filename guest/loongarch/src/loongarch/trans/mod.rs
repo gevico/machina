@@ -2672,6 +2672,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Eq, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2700,6 +2701,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Ne, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2728,6 +2730,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Lt, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2756,6 +2759,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Ge, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2784,6 +2788,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Ltu, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2812,6 +2817,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Geu, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2840,6 +2846,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let zero = ir.new_const(Type::I64, 0);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, zero, Cond::Eq, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2868,6 +2875,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let zero = ir.new_const(Type::I64, 0);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, zero, Cond::Ne, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -7045,6 +7053,32 @@ fn gen_iocsr_wr(
         &[env_tmp, addr, val, w],
     );
     true
+}
+
+fn maybe_mark_la_self_loop(
+    ctx: &LoongArchDisasContext,
+    ir: &mut Context,
+    target: u64,
+) {
+    if target == ctx.base.pc_first
+        && ctx.base.num_insns >= 2
+        && ctx.base.max_insns > 1
+        && !ir.contains_atomic
+        && ir.ops().iter().all(|o| {
+            !matches!(
+                o.opc,
+                machina_accel::ir::Opcode::SetLabel
+                    | machina_accel::ir::Opcode::Br
+                    | machina_accel::ir::Opcode::BrCond
+                    | machina_accel::ir::Opcode::Call
+                    | machina_accel::ir::Opcode::GotoTb
+                    | machina_accel::ir::Opcode::GotoPtr
+                    | machina_accel::ir::Opcode::ExitTb
+            )
+        })
+    {
+        ir.self_loop = true;
+    }
 }
 
 fn decode_insn(

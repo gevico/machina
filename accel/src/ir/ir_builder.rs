@@ -1040,6 +1040,129 @@ impl Context {
         self.emit_op(op);
     }
 
+    // -- Native scalar IEEE-754 FP fast-path ops --
+
+    pub fn gen_fp_binop(
+        &mut self,
+        dst: TempIdx,
+        a: TempIdx,
+        b: TempIdx,
+        subop: u32,
+    ) -> TempIdx {
+        self.uses_native_fp = true;
+        let idx = self.next_op_idx();
+        let op = Op::with_args(
+            idx,
+            Opcode::FpBinOp,
+            Type::I64,
+            &[dst, a, b, carg(subop)],
+        );
+        self.emit_op(op);
+        dst
+    }
+
+    pub fn gen_fp_fma(
+        &mut self,
+        dst: TempIdx,
+        a: TempIdx,
+        b: TempIdx,
+        c: TempIdx,
+        subop: u32,
+    ) -> TempIdx {
+        self.uses_native_fp = true;
+        let idx = self.next_op_idx();
+        let op = Op::with_args(
+            idx,
+            Opcode::FpFma,
+            Type::I64,
+            &[dst, a, b, c, carg(subop)],
+        );
+        self.emit_op(op);
+        dst
+    }
+
+    pub fn gen_fp_sync(&mut self) {
+        let idx = self.next_op_idx();
+        let op = Op::with_args(idx, Opcode::FpSync, Type::I64, &[]);
+        self.emit_op(op);
+    }
+
+    // -- Native 128-bit vector fast-path ops --
+
+    pub fn gen_vec_alu128(
+        &mut self,
+        subop: u32,
+        vd: u32,
+        vs2: u32,
+        vs1: u32,
+        vreg_offset: u32,
+    ) {
+        let idx = self.next_op_idx();
+        let op = Op::with_args(
+            idx,
+            Opcode::VecAlu128,
+            Type::I64,
+            &[
+                carg(subop),
+                carg(vd),
+                carg(vs2),
+                carg(vs1),
+                carg(vreg_offset),
+            ],
+        );
+        self.emit_op(op);
+    }
+
+    pub fn gen_qemu_ld128(
+        &mut self,
+        addr: TempIdx,
+        vd: u32,
+        insn: u32,
+        helper: u64,
+        vreg_offset: u32,
+    ) {
+        let idx = self.next_op_idx();
+        let op = Op::with_args(
+            idx,
+            Opcode::QemuLd128,
+            Type::I64,
+            &[
+                addr,
+                carg(vd),
+                carg(insn),
+                carg(helper as u32),
+                carg((helper >> 32) as u32),
+                carg(vreg_offset),
+            ],
+        );
+        self.emit_op(op);
+    }
+
+    pub fn gen_qemu_st128(
+        &mut self,
+        addr: TempIdx,
+        vs3: u32,
+        insn: u32,
+        helper: u64,
+        vreg_offset: u32,
+    ) {
+        let idx = self.next_op_idx();
+        let op = Op::with_args(
+            idx,
+            Opcode::QemuSt128,
+            Type::I64,
+            &[
+                addr,
+                carg(vs3),
+                carg(insn),
+                carg(helper as u32),
+                carg((helper >> 32) as u32),
+                carg(vreg_offset),
+            ],
+        );
+        self.emit_op(op);
+    }
+
     // -- Vector ops --
 
     fn emit_vec_binary(

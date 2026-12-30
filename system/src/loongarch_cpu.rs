@@ -46,6 +46,7 @@ pub fn loongarch_soft_mmu_config() -> SoftMmuConfig {
         fault_pc_offset: FAULT_PC_OFFSET,
         dirty_offset: mmu::fast_tlb_offsets::DIRTY,
         tb_ret_addr: 0,
+        fast_tag_mode: false,
     }
 }
 

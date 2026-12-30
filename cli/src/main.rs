@@ -51,6 +51,7 @@ fn usage() {
     eprintln!("  --list-compatibles  List registered DT device drivers");
     eprintln!("  -m size       RAM size in MiB (default: 128)");
     eprintln!("  -smp cpus     Number of virtual CPUs (default: 1)");
+    eprintln!("  -cpu model    CPU model override (rv64|c908|rva22|rva23|max)");
     eprintln!("  -bios path    BIOS/firmware binary");
     eprintln!(
         "  -bios builtin Boot directly in S-mode \
@@ -107,6 +108,7 @@ struct CliArgs {
     ram_mib_explicit: bool,
     cpu_count: u32,
     cpu_count_explicit: bool,
+    cpu_model: Option<String>,
     bios: Option<PathBuf>,
     bios_builtin: bool,
     kernel: Option<PathBuf>,
@@ -147,6 +149,7 @@ impl Default for CliArgs {
             ram_mib_explicit: false,
             cpu_count: 1,
             cpu_count_explicit: false,
+            cpu_model: None,
             bios: None,
             bios_builtin: false,
             kernel: None,
@@ -217,6 +220,11 @@ fn parse_args() -> Result<CliArgs, String> {
                     );
                 }
                 cli.cpu_count_explicit = true;
+            }
+            "-cpu" => {
+                i += 1;
+                let s = args.get(i).ok_or("-cpu requires argument")?;
+                cli.cpu_model = Some(s.clone());
             }
             "--board-root" => {
                 i += 1;
@@ -507,6 +515,7 @@ fn install_crash_handler() {
         sa.sa_sigaction = crash_handler as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
         libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
     }
 }
 
@@ -744,6 +753,7 @@ fn build_platform_options(
     let fixups = CliFixups {
         smp: cli.cpu_count_explicit.then_some(cli.cpu_count),
         memory_size: cli.ram_mib_explicit.then_some(cli.ram_mib * 1024 * 1024),
+        cpu_model: cli.cpu_model.clone(),
         drives,
         netdevs,
     };

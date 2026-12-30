@@ -101,6 +101,19 @@ impl RiscvCpuProfile {
 }
 
 impl RiscvCpuModel {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "rv64" | "generic" | "generic-rv64" | "rv64gc" => {
+                Some(Self::GenericRv64)
+            }
+            "c908" | "thead-c908" | "thead,c908" => Some(Self::TheadC908),
+            "rva22" | "rva22s64" | "rva22u64" => Some(Self::Rva22),
+            "rva23" | "rva23s64" | "rva23u64" => Some(Self::Rva23),
+            "max" | "max-rv64" => Some(Self::MaxRv64),
+            _ => None,
+        }
+    }
+
     pub const fn profile(self) -> RiscvCpuProfile {
         match self {
             Self::GenericRv64 => RiscvCpuProfile::generic_rv64(),

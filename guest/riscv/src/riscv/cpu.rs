@@ -13,6 +13,19 @@ pub const NUM_FPRS: usize = 32;
 /// Default RISC-V virt/ref ACLINT mtime MMIO address.
 pub const DEFAULT_TIME_MMIO_ADDR: u64 = 0x0200_BFF8;
 
+/// Number of entries in the per-vCPU inline JIT indirect-branch cache.
+pub const JMP_CACHE_SIZE: usize = 64;
+/// Index bitmask for the per-vCPU inline JIT indirect-branch cache.
+pub const JMP_CACHE_MASK: u64 = (JMP_CACHE_SIZE as u64) - 1;
+
+/// Single entry in the inline JIT indirect-branch cache (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct JmpCacheEntry {
+    pub guest_pc: u64,
+    pub host_ptr: u64,
+}
+
 /// RISC-V CPU architectural state (RV64).
 ///
 /// Layout must be `#[repr(C)]` so that TCG global temps can
@@ -144,6 +157,9 @@ pub struct RiscvCpu {
 
     /// RVV 1.0 vector register file (`v0`..`v31`).
     pub vec: super::vector::VectorState,
+
+    /// Per-vCPU direct-mapped inline JIT indirect-branch cache.
+    pub jmp_cache: [JmpCacheEntry; JMP_CACHE_SIZE],
 }
 
 // Field offsets (bytes) from the start of RiscvCpu.
@@ -209,6 +225,12 @@ pub const MSTATUS_OFFSET: i64 =
 
 /// Byte offset of `priv_level` (`u8`).
 pub const PRIV_LEVEL_OFFSET: i64 = offset_of!(RiscvCpu, priv_level) as i64;
+
+/// Byte offset of `jmp_cache` (`[JmpCacheEntry; 64]`).
+pub const JMP_CACHE_OFFSET: i64 = offset_of!(RiscvCpu, jmp_cache) as i64;
+
+/// Byte offset of `vec` (`VectorState`, 16-byte aligned).
+pub const VEC_OFFSET: i64 = offset_of!(RiscvCpu, vec) as i64;
 
 /// USTATUS FS bits mask.
 pub const USTATUS_FS_MASK: u64 = 0x0000_6000;
@@ -284,6 +306,10 @@ impl RiscvCpu {
             neg_align: AtomicI32::new(0),
             dirty_pages: Vec::new(),
             vec: super::vector::VectorState::new(),
+            jmp_cache: [JmpCacheEntry {
+                guest_pc: u64::MAX,
+                host_ptr: 0,
+            }; JMP_CACHE_SIZE],
         }
     }
 

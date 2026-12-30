@@ -269,6 +269,33 @@ pub fn op_constraint(opc: Opcode) -> &'static OpConstraint {
             static C: OpConstraint = o0_i2(R, R);
             &C
         }
+        // -- 128-bit vector guest load/store: addr input --
+        Opcode::QemuLd128 | Opcode::QemuSt128 => {
+            static C: OpConstraint = o0_i1(R);
+            &C
+        }
+        // -- Scalar IEEE-754 FP fast-path ops --
+        Opcode::FpBinOp => {
+            static C: OpConstraint = o1_i2(R, R, R);
+            &C
+        }
+        Opcode::FpFma => {
+            const C: OpConstraint = OpConstraint {
+                args: [
+                    r(R),
+                    r(R),
+                    r(R),
+                    r(R),
+                    ArgConstraint::UNUSED,
+                    ArgConstraint::UNUSED,
+                    ArgConstraint::UNUSED,
+                    ArgConstraint::UNUSED,
+                    ArgConstraint::UNUSED,
+                    ArgConstraint::UNUSED,
+                ],
+            };
+            &C
+        }
         // -- Call: output + 6 inputs, AAPCS64 X0 result and
         // X0-X5 arguments (the Call op always has 6 iargs) --
         Opcode::Call => {

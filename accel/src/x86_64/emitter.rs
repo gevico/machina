@@ -1,5 +1,6 @@
 #![allow(non_upper_case_globals)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::code_buffer::CodeBuffer;
@@ -1198,6 +1199,9 @@ pub struct X86_64CodeGen {
     /// (rbp). When non-zero, emit_goto_tb checks
     /// [rbp + neg_align_off] before the direct jump.
     pub neg_align_off: i32,
+    /// Current guest PC from the latest `Opcode::InsnStart`, emitted lazily
+    /// on slow paths and helper calls.
+    pub(crate) cur_insn_pc: AtomicU64,
 }
 
 impl X86_64CodeGen {
@@ -1211,6 +1215,7 @@ impl X86_64CodeGen {
             mmio: None,
             guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
+            cur_insn_pc: AtomicU64::new(0),
         }
     }
 
@@ -1218,6 +1223,8 @@ impl X86_64CodeGen {
         self.guest_base_offset =
             i32::try_from(offset).expect("guest_base offset fits in i32");
     }
+
+    pub fn set_fflags_offset(&mut self, _offset: usize) {}
 
     /// Emit `exit_tb(val)`: load return value into rax and jump to epilogue.
     pub fn emit_exit_tb(&self, buf: &mut CodeBuffer, val: u64) {
@@ -1410,7 +1417,11 @@ impl X86_64CodeGen {
         emit_store(buf, true, Reg::R10, Reg::Rsp, Self::TLB_SAVE_R10);
         emit_store(buf, true, Reg::R11, Reg::Rsp, Self::TLB_SAVE_R11);
 
-        let cross_page_off = Self::emit_cross_page_slow_check(buf, size_bytes);
+        let cross_page_off = if cfg.fast_tag_mode {
+            None
+        } else {
+            Self::emit_cross_page_slow_check(buf, size_bytes)
+        };
 
         // -- TLB inline check --
         // r11 = TLB index = ((vpn ^ (vpn >> 8)) & mask)
@@ -1434,8 +1445,13 @@ impl X86_64CodeGen {
         emit_load(buf, true, Reg::R11, Reg::R10, cfg.addr_read_off as i32);
         // Reload addr from stack, compute tag
         emit_load(buf, true, Reg::Rax, Reg::Rsp, Self::MMIO_SCRATCH);
-        emit_shift_ri(buf, ShiftOp::Shr, true, Reg::Rax, 12);
-        emit_shift_ri(buf, ShiftOp::Shl, true, Reg::Rax, 12);
+        if cfg.fast_tag_mode {
+            let tag_mask = (-4096i32) | ((size_bytes - 1) as i32);
+            emit_arith_ri(buf, ArithOp::And, true, Reg::Rax, tag_mask);
+        } else {
+            emit_shift_ri(buf, ShiftOp::Shr, true, Reg::Rax, 12);
+            emit_shift_ri(buf, ShiftOp::Shl, true, Reg::Rax, 12);
+        }
         // Tag compare
         emit_arith_rr(buf, ArithOp::Cmp, true, Reg::R11, Reg::Rax);
         emit_opc(buf, OPC_JCC_long + (X86Cond::Jne as u32), 0, 0);
@@ -1444,11 +1460,16 @@ impl X86_64CodeGen {
 
         // r11 = entry.addend
         emit_load(buf, true, Reg::R11, Reg::R10, cfg.addend_off as i32);
-        // MMIO sentinel check
-        emit_arith_ri(buf, ArithOp::Cmp, true, Reg::R11, -1i32);
-        emit_opc(buf, OPC_JCC_long + (X86Cond::Je as u32), 0, 0);
-        let je_off = buf.offset();
-        buf.emit_u32(0);
+        let je_off = if cfg.fast_tag_mode {
+            None
+        } else {
+            // MMIO sentinel check
+            emit_arith_ri(buf, ArithOp::Cmp, true, Reg::R11, -1i32);
+            emit_opc(buf, OPC_JCC_long + (X86Cond::Je as u32), 0, 0);
+            let off = buf.offset();
+            buf.emit_u32(0);
+            Some(off)
+        };
 
         // -- Fast path: host_addr = addr + addend --
         emit_load(buf, true, Reg::Rax, Reg::Rsp, Self::MMIO_SCRATCH);
@@ -1506,12 +1527,17 @@ impl X86_64CodeGen {
         // -- Slow path --
         let slow = buf.offset();
         Self::patch_disp(buf, jne_off, slow);
-        Self::patch_disp(buf, je_off, slow);
+        if let Some(off) = je_off {
+            Self::patch_disp(buf, off, slow);
+        }
         if let Some(off) = cross_page_off {
             Self::patch_disp(buf, off, slow);
         }
 
         Self::emit_save_caller_regs(buf);
+        let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        emit_mov_ri(buf, true, Reg::R11, cur_pc);
+        emit_store(buf, true, Reg::R11, Reg::Rbp, cfg.fault_pc_offset as i32);
         emit_mov_rr(buf, true, CALL_ARG_REGS[0], Reg::Rbp);
         emit_load(buf, true, CALL_ARG_REGS[1], Reg::Rsp, Self::MMIO_SCRATCH);
         emit_mov_ri(buf, false, CALL_ARG_REGS[2], size_bytes as u64);
@@ -1591,7 +1617,11 @@ impl X86_64CodeGen {
         emit_store(buf, true, Reg::R10, Reg::Rsp, Self::TLB_SAVE_R10);
         emit_store(buf, true, Reg::R11, Reg::Rsp, Self::TLB_SAVE_R11);
 
-        let cross_page_off = Self::emit_cross_page_slow_check(buf, size_bytes);
+        let cross_page_off = if cfg.fast_tag_mode {
+            None
+        } else {
+            Self::emit_cross_page_slow_check(buf, size_bytes)
+        };
 
         // -- TLB inline check --
         // index = ((vpn ^ (vpn >> 8)) & mask)
@@ -1609,8 +1639,13 @@ impl X86_64CodeGen {
         emit_load(buf, true, Reg::R11, Reg::R10, cfg.addr_write_off as i32);
         // Reload addr, compute tag
         emit_load(buf, true, Reg::Rax, Reg::Rsp, Self::MMIO_SCRATCH);
-        emit_shift_ri(buf, ShiftOp::Shr, true, Reg::Rax, 12);
-        emit_shift_ri(buf, ShiftOp::Shl, true, Reg::Rax, 12);
+        if cfg.fast_tag_mode {
+            let tag_mask = (-4096i32) | ((size_bytes - 1) as i32);
+            emit_arith_ri(buf, ArithOp::And, true, Reg::Rax, tag_mask);
+        } else {
+            emit_shift_ri(buf, ShiftOp::Shr, true, Reg::Rax, 12);
+            emit_shift_ri(buf, ShiftOp::Shl, true, Reg::Rax, 12);
+        }
         emit_arith_rr(buf, ArithOp::Cmp, true, Reg::R11, Reg::Rax);
         emit_opc(buf, OPC_JCC_long + (X86Cond::Jne as u32), 0, 0);
         let jne_off = buf.offset();
@@ -1618,10 +1653,15 @@ impl X86_64CodeGen {
 
         // r11 = entry.addend
         emit_load(buf, true, Reg::R11, Reg::R10, cfg.addend_off as i32);
-        emit_arith_ri(buf, ArithOp::Cmp, true, Reg::R11, -1i32);
-        emit_opc(buf, OPC_JCC_long + (X86Cond::Je as u32), 0, 0);
-        let je_off = buf.offset();
-        buf.emit_u32(0);
+        let je_off = if cfg.fast_tag_mode {
+            None
+        } else {
+            emit_arith_ri(buf, ArithOp::Cmp, true, Reg::R11, -1i32);
+            emit_opc(buf, OPC_JCC_long + (X86Cond::Je as u32), 0, 0);
+            let off = buf.offset();
+            buf.emit_u32(0);
+            Some(off)
+        };
 
         // -- Fast path: host_addr = addr + addend --
         emit_load(buf, true, Reg::Rax, Reg::Rsp, Self::MMIO_SCRATCH);
@@ -1636,10 +1676,12 @@ impl X86_64CodeGen {
             3 => emit_store(buf, true, Reg::R11, Reg::Rax, 0),
             _ => unreachable!(),
         }
-        // Mark TLB entry dirty for fence.i tracking.
-        // R10 still holds the entry pointer.
-        emit_mov_ri(buf, false, Reg::R11, 1);
-        emit_store_byte(buf, Reg::R11, Reg::R10, cfg.dirty_offset as i32);
+        if !cfg.fast_tag_mode {
+            // Mark TLB entry dirty for fence.i tracking.
+            // R10 still holds the entry pointer.
+            emit_mov_ri(buf, false, Reg::R11, 1);
+            emit_store_byte(buf, Reg::R11, Reg::R10, cfg.dirty_offset as i32);
+        }
         // Restore scratch regs after fast-path store.
         emit_load(buf, true, Reg::R10, Reg::Rsp, Self::TLB_SAVE_R10);
         emit_load(buf, true, Reg::R11, Reg::Rsp, Self::TLB_SAVE_R11);
@@ -1652,12 +1694,17 @@ impl X86_64CodeGen {
         // -- Slow path --
         let slow = buf.offset();
         Self::patch_disp(buf, jne_off, slow);
-        Self::patch_disp(buf, je_off, slow);
+        if let Some(off) = je_off {
+            Self::patch_disp(buf, off, slow);
+        }
         if let Some(off) = cross_page_off {
             Self::patch_disp(buf, off, slow);
         }
 
         Self::emit_save_caller_regs(buf);
+        let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        emit_mov_ri(buf, true, Reg::R11, cur_pc);
+        emit_store(buf, true, Reg::R11, Reg::Rbp, cfg.fault_pc_offset as i32);
         emit_mov_rr(buf, true, CALL_ARG_REGS[0], Reg::Rbp);
         emit_load(buf, true, CALL_ARG_REGS[1], Reg::Rsp, Self::MMIO_SCRATCH);
         emit_load(

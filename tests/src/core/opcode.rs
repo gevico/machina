@@ -167,6 +167,7 @@ fn opcode_def_full_coverage() {
     let bx_be_np = bx.union(be).union(np);
     let bx_be = bx.union(be);
     let cc_np = cc.union(np);
+    let cc_se = cc.union(se);
     let cc_se_int = cc.union(se).union(int);
     let vc_np = vc.union(np);
 
@@ -399,6 +400,18 @@ fn opcode_def_full_coverage() {
     assert_group(&mut seen, &[Opcode::CmpVec], 1, 2, 1, vc);
     assert_group(&mut seen, &[Opcode::BitselVec], 1, 3, 0, vc);
     assert_group(&mut seen, &[Opcode::CmpselVec], 1, 4, 1, vc);
+    assert_group(&mut seen, &[Opcode::FpBinOp], 1, 2, 1, se);
+    assert_group(&mut seen, &[Opcode::FpFma], 1, 3, 1, se);
+    assert_group(&mut seen, &[Opcode::FpSync], 0, 0, 0, se);
+    assert_group(&mut seen, &[Opcode::VecAlu128], 0, 0, 5, se);
+    assert_group(
+        &mut seen,
+        &[Opcode::QemuLd128, Opcode::QemuSt128],
+        0,
+        1,
+        5,
+        cc_se,
+    );
 
     let missing: Vec<&'static str> = seen
         .iter()

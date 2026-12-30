@@ -184,8 +184,70 @@ pub enum Opcode {
     BitselVec, // bitwise select
     CmpselVec, // compare and select
 
+    // -- Scalar IEEE-754 floating-point (RNE native fast-path) --
+    FpBinOp,
+    FpFma,
+    FpSync,
+
+    // -- 128-bit SIMD vector fast-path (VLEN=128, LMUL=1, unmasked) --
+    VecAlu128,
+    QemuLd128,
+    QemuSt128,
+
     // Sentinel — must be last
     Count,
+}
+
+/// Sub-opcodes for [`Opcode::VecAlu128`].
+/// Low 2 bits encode element width (`0=8b, 1=16b, 2=32b, 3=64b`);
+/// bits `[7:2]` encode operation kind.
+pub mod vec128_op {
+    pub const KIND_ADD: u32 = 0;
+    pub const KIND_SUB: u32 = 1;
+    pub const KIND_MUL: u32 = 2;
+    pub const KIND_MACC: u32 = 3;
+    pub const KIND_NMSAC: u32 = 4;
+    pub const KIND_AND: u32 = 5;
+    pub const KIND_OR: u32 = 6;
+    pub const KIND_XOR: u32 = 7;
+
+    #[inline]
+    pub const fn encode(kind: u32, size_code: u32) -> u32 {
+        (kind << 2) | (size_code & 3)
+    }
+
+    #[inline]
+    pub const fn kind(subop: u32) -> u32 {
+        subop >> 2
+    }
+
+    #[inline]
+    pub const fn size_code(subop: u32) -> u32 {
+        subop & 3
+    }
+}
+
+/// Sub-opcodes for [`Opcode::FpBinOp`] (round-to-nearest-even, canonical NaN).
+pub mod fp_op {
+    pub const ADD_D: u32 = 0;
+    pub const SUB_D: u32 = 1;
+    pub const MUL_D: u32 = 2;
+    pub const DIV_D: u32 = 3;
+    pub const SQRT_D: u32 = 4;
+    pub const ADD_S: u32 = 5;
+    pub const SUB_S: u32 = 6;
+    pub const MUL_S: u32 = 7;
+    pub const DIV_S: u32 = 8;
+    pub const SQRT_S: u32 = 9;
+
+    pub const MADD_D: u32 = 0;
+    pub const MSUB_D: u32 = 1;
+    pub const NMSUB_D: u32 = 2;
+    pub const NMADD_D: u32 = 3;
+    pub const MADD_S: u32 = 4;
+    pub const MSUB_S: u32 = 5;
+    pub const NMSUB_S: u32 = 6;
+    pub const NMADD_S: u32 = 7;
 }
 
 /// Flags describing properties of an opcode.
@@ -1291,6 +1353,54 @@ pub static OPCODE_DEFS: [OpDef; Opcode::Count as usize] = [
         nb_iargs: 4,
         nb_cargs: 1,
         flags: VC,
+    },
+    // FpBinOp (o1: dst, i2: a, b, c1: fp_op sub-opcode)
+    OpDef {
+        name: "fp_binop",
+        nb_oargs: 1,
+        nb_iargs: 2,
+        nb_cargs: 1,
+        flags: SE,
+    },
+    // FpFma (o1: dst, i3: a, b, c, c1: fp_op sub-opcode)
+    OpDef {
+        name: "fp_fma",
+        nb_oargs: 1,
+        nb_iargs: 3,
+        nb_cargs: 1,
+        flags: SE,
+    },
+    // FpSync (flush host FPSR into guest fflags and clear FPSR)
+    OpDef {
+        name: "fp_sync",
+        nb_oargs: 0,
+        nb_iargs: 0,
+        nb_cargs: 0,
+        flags: SE,
+    },
+    // VecAlu128 (c5: subop, vd, vs2, vs1, vreg_offset)
+    OpDef {
+        name: "vec_alu128",
+        nb_oargs: 0,
+        nb_iargs: 0,
+        nb_cargs: 5,
+        flags: SE,
+    },
+    // QemuLd128 (i1: addr, c5: vd, insn, helper_lo, helper_hi, vreg_offset)
+    OpDef {
+        name: "qemu_ld128",
+        nb_oargs: 0,
+        nb_iargs: 1,
+        nb_cargs: 5,
+        flags: OpFlags::CALL_CLOBBER.union(OpFlags::SIDE_EFFECTS),
+    },
+    // QemuSt128 (i1: addr, c5: vs3, insn, helper_lo, helper_hi, vreg_offset)
+    OpDef {
+        name: "qemu_st128",
+        nb_oargs: 0,
+        nb_iargs: 1,
+        nb_cargs: 5,
+        flags: OpFlags::CALL_CLOBBER.union(OpFlags::SIDE_EFFECTS),
     },
 ];
 

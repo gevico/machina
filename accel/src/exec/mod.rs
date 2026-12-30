@@ -23,7 +23,7 @@ pub use tb_store::{ChainOutcome, TbStore};
 
 use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::code_buffer::CodeBuffer;
@@ -117,6 +117,9 @@ pub struct SharedState<B: HostCodeGen> {
     pub atomic_lock: SharedAtomicLock,
     /// Platform-wide code-page registry shared across engines/clusters.
     pub code_pages: Arc<CodePageRegistry>,
+    /// Monotonically incremented whenever any TB is invalidated so vCPUs
+    /// drop stale inline indirect-branch cache entries.
+    pub invalidate_epoch: AtomicU64,
 }
 
 // SAFETY: code_buf emit is serialized by translate_lock;
@@ -152,6 +155,11 @@ impl<B: HostCodeGen> SharedState<B> {
         self.code_pages.bitmap_len()
     }
 
+    /// Bump the TB invalidation epoch so all vCPUs flush inline jump caches.
+    pub fn bump_invalidate_epoch(&self) {
+        self.invalidate_epoch.fetch_add(1, Ordering::Release);
+    }
+
     /// Broadcast a guest write to `phys_page` to all engines registered
     /// in the shared [`CodePageRegistry`].
     pub fn notify_code_page_write(&self, phys_page: u64) {
@@ -167,6 +175,7 @@ impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
                 self.code_buf(),
                 &self.backend,
             );
+            self.bump_invalidate_epoch();
         }
     }
 }
@@ -175,6 +184,8 @@ impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
 pub struct PerCpuState {
     pub jump_cache: JumpCache,
     pub stats: ExecStats,
+    pub last_inline_flags: u32,
+    pub last_inline_epoch: u64,
 }
 
 impl PerCpuState {
@@ -182,6 +193,8 @@ impl PerCpuState {
         Self {
             jump_cache: JumpCache::new(),
             stats: ExecStats::default(),
+            last_inline_flags: u32::MAX,
+            last_inline_epoch: u64::MAX,
         }
     }
 }
@@ -250,6 +263,7 @@ impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
             translate_lock: Mutex::new(TranslateGuard { ir_ctx }),
             atomic_lock: consistency.atomic_lock,
             code_pages: consistency.code_pages,
+            invalidate_epoch: AtomicU64::new(0),
         });
         shared
             .code_pages
@@ -257,10 +271,7 @@ impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
 
         Self {
             shared,
-            per_cpu: PerCpuState {
-                jump_cache: JumpCache::new(),
-                stats: ExecStats::default(),
-            },
+            per_cpu: PerCpuState::new(),
         }
     }
 }

@@ -1171,6 +1171,7 @@ mod softmmu_tests {
             fault_pc_offset: offset_of!(TestSoftMmuEnv, fault_pc),
             dirty_offset: offset_of!(TestTlbEntry, dirty),
             tb_ret_addr: 0,
+            fast_tag_mode: false,
         });
         let mut buf = CodeBuffer::new(1 << 16).unwrap();
         backend.emit_prologue(&mut buf);

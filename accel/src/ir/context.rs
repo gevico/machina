@@ -59,6 +59,8 @@ pub struct Context {
     /// chaining.
     pub tb_idx: u32,
     pub contains_atomic: bool,
+    pub self_loop: bool,
+    pub uses_native_fp: bool,
     pub instret_discarded: u16,
 }
 
@@ -79,6 +81,8 @@ impl Context {
             gen_insn_end_off: Vec::with_capacity(MAX_INSNS),
             tb_idx: 0,
             contains_atomic: false,
+            self_loop: false,
+            uses_native_fp: false,
             instret_discarded: 0,
         }
     }
@@ -111,6 +115,8 @@ impl Context {
         self.gen_insn_end_off.clear();
         self.frame_alloc_end = self.frame_start;
         self.contains_atomic = false;
+        self.self_loop = false;
+        self.uses_native_fp = false;
         self.instret_discarded = 0;
     }
 
@@ -310,6 +316,8 @@ impl Context {
             gen_insn_end_off: Vec::new(),
             tb_idx: 0,
             contains_atomic: false,
+            self_loop: false,
+            uses_native_fp: false,
             instret_discarded: 0,
         }
     }

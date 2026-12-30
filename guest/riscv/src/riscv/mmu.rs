@@ -68,6 +68,10 @@ const TLB_INVALID_TAG: u64 = u64::MAX;
 /// invalid.
 pub const TLB_MMIO_ADDEND: usize = usize::MAX;
 
+/// Low-bit tag flag forcing JIT store slow-path for pages containing
+/// translated code (enables zero-store fast-path writes on data pages).
+pub const TLB_NOTDIRTY_BIT: u64 = 1 << 5;
+
 // ── Types ─────────────────────────────────────────────
 
 /// Memory access type for permission checks.
@@ -351,7 +355,9 @@ impl Mmu {
         let idx = tlb_index(gva);
         let entry = &self.tlb[idx];
         let tag = gva & PAGE_MASK;
-        if entry.addr_write == tag && entry.addend != TLB_MMIO_ADDEND {
+        if (entry.addr_write & !TLB_NOTDIRTY_BIT) == tag
+            && entry.addend != TLB_MMIO_ADDEND
+        {
             Some(entry.addend)
         } else {
             None
@@ -683,7 +689,33 @@ impl Mmu {
     /// For MMIO: addend = TLB_MMIO_ADDEND (sentinel).
     pub fn fill_addend(&mut self, gva: u64, addend: usize) {
         let idx = tlb_index(gva);
-        self.tlb[idx].addend = addend;
+        let entry = &mut self.tlb[idx];
+        entry.addend = addend;
+        if addend == TLB_MMIO_ADDEND {
+            entry.addr_read = TLB_INVALID_TAG;
+            entry.addr_write = TLB_INVALID_TAG;
+        }
+    }
+
+    /// Mark `addr_write` on `gva`'s TLB entry as not-dirty so stores to
+    /// translated code pages trap to the store helper for SMC tracking.
+    pub fn mark_notdirty(&mut self, gva: u64) {
+        let idx = tlb_index(gva);
+        let entry = &mut self.tlb[idx];
+        if entry.addr_write != TLB_INVALID_TAG {
+            entry.addr_write |= TLB_NOTDIRTY_BIT;
+        }
+    }
+
+    /// Mark every TLB entry backing `phys_page` as not-dirty.
+    pub fn mark_phys_page_notdirty(&mut self, phys_page: u64) {
+        for entry in self.tlb.iter_mut() {
+            if entry.phys_page == phys_page
+                && entry.addr_write != TLB_INVALID_TAG
+            {
+                entry.addr_write |= TLB_NOTDIRTY_BIT;
+            }
+        }
     }
 
     /// Clear `addr_write` on the TLB entry for `gva` so writes route through
@@ -899,7 +931,7 @@ impl Mmu {
         let tag = gva & PAGE_MASK;
         // Check if any tag matches this page.
         if entry.addr_read == tag
-            || entry.addr_write == tag
+            || (entry.addr_write & !TLB_NOTDIRTY_BIT) == tag
             || entry.addr_code == tag
         {
             entry.addr_read = TLB_INVALID_TAG;

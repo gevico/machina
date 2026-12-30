@@ -15,7 +15,10 @@ pub mod vector;
 pub mod vendor;
 
 use crate::{DisasContextBase, DisasJumpType, TranslatorOps};
-use cpu::{gpr_offset, LOAD_RES_OFFSET, LOAD_VAL_OFFSET, NUM_GPRS, PC_OFFSET};
+use cpu::{
+    fpr_offset, gpr_offset, LOAD_RES_OFFSET, LOAD_VAL_OFFSET, NUM_GPRS,
+    PC_OFFSET,
+};
 use ext::RiscvCfg;
 use machina_accel::ir::tb::{EXCP_UNDEF, TB_EXIT_IDX0};
 use machina_accel::ir::{Context, TempIdx, Type};
@@ -35,6 +38,8 @@ pub struct RiscvDisasContext {
     pub env: TempIdx,
     /// IR temps for guest GPRs x0-x31 (globals).
     pub gpr: [TempIdx; NUM_GPRS],
+    /// IR temps for guest FPRs f0-f31 (globals).
+    pub fpr: [TempIdx; NUM_GPRS],
     /// IR temp for the guest PC (global).
     pub pc: TempIdx,
     /// IR temp for LR reservation address (global).
@@ -77,6 +82,21 @@ pub struct RiscvDisasContext {
     pub cbo_helper: u64,
     /// Address of the full-system RVV memory helper function.
     pub vmem_helper: u64,
+    /// Byte offset of `RiscvCpu::jmp_cache` from `env` (0 = disabled).
+    pub jmp_cache_offset: i64,
+    /// Known `mstatus.FS` (0..=3) from `tb_flags` (`None` = runtime check).
+    pub tb_fs: Option<u8>,
+    /// Known `mstatus.VS` (0..=3) from `tb_flags` (`None` = runtime check).
+    pub tb_vs: Option<u8>,
+    /// Known `frm` (0..=7) from `tb_flags` (`None` = unknown at translate time).
+    pub tb_frm: Option<u8>,
+    /// Encoded RVV 128-bit LMUL=1 full-VL fast SEW (`1=8b, 2=16b, 3=32b,
+    /// 4=64b`, `0` = generic helper path).
+    pub tb_rvv_fast_sew: u8,
+    /// Whether the host backend supports native RNE IEEE-754 scalar FP ops.
+    pub use_native_fp: bool,
+    /// Whether the host backend supports native 128-bit NEON RVV ops.
+    pub use_native_rvv: bool,
 }
 
 impl RiscvDisasContext {
@@ -95,6 +115,7 @@ impl RiscvDisasContext {
             cfg,
             env: TempIdx(0),
             gpr: [TempIdx(0); NUM_GPRS],
+            fpr: [TempIdx(0); NUM_GPRS],
             pc: TempIdx(0),
             load_res: TempIdx(0),
             load_val: TempIdx(0),
@@ -112,6 +133,13 @@ impl RiscvDisasContext {
             amocas_helper: 0,
             cbo_helper: 0,
             vmem_helper: 0,
+            jmp_cache_offset: 0,
+            tb_fs: None,
+            tb_vs: None,
+            tb_frm: None,
+            tb_rvv_fast_sew: 0,
+            use_native_fp: false,
+            use_native_rvv: false,
         }
     }
 
@@ -169,6 +197,13 @@ impl TranslatorOps for RiscvTranslator {
             ir.new_global(Type::I64, ctx.env, LOAD_RES_OFFSET, "load_res");
         ctx.load_val =
             ir.new_global(Type::I64, ctx.env, LOAD_VAL_OFFSET, "load_val");
+
+        // Register guest FPRs after legacy globals so existing callers that
+        // reuse `(env, gpr[0..32], pc, load_res, load_val)` keep stable IDs.
+        for i in 0..NUM_GPRS {
+            ctx.fpr[i] =
+                ir.new_global(Type::I64, ctx.env, fpr_offset(i), "fpr");
+        }
     }
 
     fn tb_start(_ctx: &mut RiscvDisasContext, _ir: &mut Context) {

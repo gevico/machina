@@ -460,7 +460,8 @@ impl TbStore {
 
     /// Record a TB on `phys_page` and mark the page in the local bitmap
     /// and shared registry when transitioning from 0 to 1 active TBs.
-    pub fn mark_code_page(&self, phys_page: u64, tb_idx: usize) {
+    /// Returns `true` when `phys_page` newly transitioned from 0 to 1.
+    pub fn mark_code_page(&self, phys_page: u64, tb_idx: usize) -> bool {
         let mut pages = self.pages.lock().unwrap();
         let entry = pages.entry(phys_page).or_insert(PageEntry {
             head: None,
@@ -485,6 +486,7 @@ impl TbStore {
                 reg.mark_code_page(phys_page);
             }
         }
+        was_empty
     }
 
     /// Clear every active page tracked by this store and unmark each in

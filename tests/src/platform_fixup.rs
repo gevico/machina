@@ -457,6 +457,7 @@ fn applying_the_fixups_twice_is_idempotent() {
     let fixups = CliFixups {
         smp: Some(2),
         memory_size: Some(0x4000_0000),
+        cpu_model: None,
         drives: BTreeSet::from([0]),
         netdevs: BTreeSet::new(),
     };

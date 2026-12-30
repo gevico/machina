@@ -3,6 +3,7 @@
 //! Provides the register sets, frame and env-register setup,
 //! and `HostCodeGen` implementation for AArch64 hosts.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::aarch64::constraints::{
@@ -142,6 +143,64 @@ fn emit_cmp(
         emitter::tst_reg(buf, sf, a, b);
     } else {
         emitter::cmp_reg(buf, sf, a, b);
+    }
+    aarch64_cond(cond)
+}
+
+/// Encode an AArch64 add/sub immediate (`imm12`, optional `lsl #12`, and
+/// whether the negated value is used).
+fn encode_add_sub_imm(sf: bool, val: u64) -> Option<(u32, bool, bool)> {
+    let v = if sf { val } else { val & 0xffff_ffff };
+    if v <= 0xfff {
+        return Some((v as u32, false, false));
+    }
+    if (v & !0xfff_000u64) == 0 {
+        return Some(((v >> 12) as u32, true, false));
+    }
+    let neg = if sf {
+        v.wrapping_neg()
+    } else {
+        (v as u32).wrapping_neg() as u64
+    };
+    if neg <= 0xfff {
+        return Some((neg as u32, false, true));
+    }
+    if (neg & !0xfff_000u64) == 0 {
+        return Some(((neg >> 12) as u32, true, true));
+    }
+    None
+}
+
+fn emit_add_sub_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    is_sub: bool,
+    rd: u8,
+    rn: u8,
+    val: u64,
+) {
+    let (imm12, lsl12, neg) =
+        encode_add_sub_imm(sf, val).expect("immediate already validated");
+    if is_sub ^ neg {
+        emitter::sub_imm(buf, sf, rd, rn, imm12, lsl12);
+    } else {
+        emitter::add_imm(buf, sf, rd, rn, imm12, lsl12);
+    }
+}
+
+fn emit_cmp_imm(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rn: u8,
+    val: u64,
+    cond: IrCond,
+) -> emitter::Cond {
+    let (imm12, lsl12, neg) =
+        encode_add_sub_imm(sf, val).expect("immediate already validated");
+    if neg {
+        emitter::cmn_imm(buf, sf, rn, imm12, lsl12);
+    } else {
+        emitter::cmp_imm(buf, sf, rn, imm12, lsl12);
     }
     aarch64_cond(cond)
 }
@@ -421,12 +480,12 @@ fn emit_restore_caller_regs(buf: &mut CodeBuffer) {
     }
 }
 
-/// Emit the inline SoftMMU TLB check using only `TMP0` and `TMP1`.
+/// Streamlined inline SoftMMU TLB lookup using `TMP0` (X16), `TMP1` (X17),
+/// and `GUEST_BASE` (X28, unused as guest_base in SoftMMU mode).
 ///
-/// Returns the code-buffer offsets of the Imm19 slow-path branches
-/// to patch once the slow path is placed. On fall-through (fast
-/// path), `TMP0` holds the TLB entry pointer and `TMP1` holds
-/// `entry.addend` (guaranteed `!= -1`).
+/// On fall-through (fast path):
+/// - `TMP1` holds `entry.addend` (guaranteed non-MMIO).
+/// - When `!cfg.fast_tag_mode`, `TMP0` holds the TLB entry pointer.
 fn emit_tlb_lookup(
     buf: &mut CodeBuffer,
     cfg: &SoftMmuConfig,
@@ -435,7 +494,82 @@ fn emit_tlb_lookup(
     size_bytes: u32,
     tag_off: usize,
 ) -> Vec<usize> {
-    let mut slow_branches = Vec::with_capacity(4);
+    const TMP2: u8 = regs::GUEST_BASE;
+
+    if cfg.fast_tag_mode {
+        // Fast-tag mode folds alignment/cross-page, VPN match, MMIO, and
+        // code-page not-dirty checks into a single compare and one branch.
+        // 1. Folded TLB index: ((vpn ^ (vpn >> 8)) & index_mask).
+        emitter::lsr_imm(buf, !addr_is_32, regs::TMP0, addr, 12);
+        emitter::eor_reg_lsr(buf, true, regs::TMP0, regs::TMP0, regs::TMP0, 8);
+        if !emitter::and_imm(buf, true, regs::TMP0, regs::TMP0, cfg.index_mask)
+        {
+            emitter::mov_imm(buf, true, regs::TMP1, cfg.index_mask);
+            emitter::and_reg(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+        }
+
+        // 2. entry_ptr = *(ENV + tlb_ptr_offset) + index * entry_size.
+        emit_load_offset_with_tmp(
+            buf,
+            emitter::MemSize::X,
+            TMP2,
+            regs::ENV,
+            cfg.tlb_ptr_offset as i64,
+            regs::TMP1,
+        );
+        if cfg.entry_size.is_power_of_two() {
+            let shift = cfg.entry_size.trailing_zeros();
+            emitter::add_reg_lsl(
+                buf,
+                true,
+                regs::TMP0,
+                TMP2,
+                regs::TMP0,
+                shift,
+            );
+        } else {
+            emitter::mov_imm(buf, true, regs::TMP1, cfg.entry_size as u64);
+            emitter::mul(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+            emitter::add_reg(buf, true, regs::TMP0, TMP2, regs::TMP0);
+        }
+
+        // 3. Load tag and addend in parallel from the same cache line.
+        emit_load_offset_with_tmp(
+            buf,
+            emitter::MemSize::X,
+            TMP2,
+            regs::TMP0,
+            tag_off as i64,
+            regs::TMP1,
+        );
+        emit_load_offset_with_tmp(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::TMP0,
+            cfg.addend_off as i64,
+            regs::TMP1,
+        );
+
+        // 4. Combined alignment + page + permission + MMIO/not-dirty check:
+        //    mask = !0xfff | (size_bytes - 1).
+        let tag_mask = !0xfffu64 | u64::from(size_bytes - 1);
+        if addr_is_32 {
+            emitter::mov_reg(buf, false, regs::TMP0, addr);
+            let ok =
+                emitter::and_imm(buf, true, regs::TMP0, regs::TMP0, tag_mask);
+            debug_assert!(ok);
+        } else {
+            let ok = emitter::and_imm(buf, true, regs::TMP0, addr, tag_mask);
+            debug_assert!(ok);
+        }
+        emitter::cmp_reg(buf, true, TMP2, regs::TMP0);
+        let br = buf.offset();
+        emitter::b_cond(buf, emitter::Cond::Ne, 0);
+        return vec![br];
+    }
+
+    let mut slow_branches = Vec::with_capacity(3);
 
     // 1. Cross-page check: (addr & 0xfff) > (0x1000 - size_bytes).
     if size_bytes > 1 {
@@ -449,37 +583,32 @@ fn emit_tlb_lookup(
     // 2. TLB index: ((vpn ^ (vpn >> 8)) & index_mask), matching
     // guest/*/mmu.rs.
     emitter::lsr_imm(buf, !addr_is_32, regs::TMP0, addr, 12);
-    emitter::lsr_imm(buf, true, regs::TMP1, regs::TMP0, 8);
-    emitter::eor_reg(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+    emitter::eor_reg_lsr(buf, true, regs::TMP0, regs::TMP0, regs::TMP0, 8);
     if !emitter::and_imm(buf, true, regs::TMP0, regs::TMP0, cfg.index_mask) {
         emitter::mov_imm(buf, true, regs::TMP1, cfg.index_mask);
         emitter::and_reg(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
     }
 
     // 3. entry_ptr = *(ENV + tlb_ptr_offset) + index * entry_size.
-    if cfg.entry_size.is_power_of_two() {
-        let shift = cfg.entry_size.trailing_zeros();
-        if shift > 0 {
-            emitter::lsl_imm(buf, true, regs::TMP0, regs::TMP0, shift);
-        }
-    } else {
-        emitter::mov_imm(buf, true, regs::TMP1, cfg.entry_size as u64);
-        emitter::mul(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
-    }
     emit_load_offset_with_tmp(
         buf,
         emitter::MemSize::X,
-        regs::TMP1,
+        TMP2,
         regs::ENV,
         cfg.tlb_ptr_offset as i64,
         regs::TMP1,
     );
-    emitter::add_reg(buf, true, regs::TMP0, regs::TMP1, regs::TMP0);
+    if cfg.entry_size.is_power_of_two() {
+        let shift = cfg.entry_size.trailing_zeros();
+        emitter::add_reg_lsl(buf, true, regs::TMP0, TMP2, regs::TMP0, shift);
+    } else {
+        emitter::mov_imm(buf, true, regs::TMP1, cfg.entry_size as u64);
+        emitter::mul(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+        emitter::add_reg(buf, true, regs::TMP0, TMP2, regs::TMP0);
+    }
 
-    // 4. Tag check: entry.tag == (gva & !0xfff). First check the
-    // non-VPN bits of entry.tag (catching TLB_INVALID_TAG ==
-    // u64::MAX), then compare the VPN bits against addr while
-    // keeping entry_ptr intact in TMP0.
+    // 4. Single tag compare: entry.tag == (gva & !0xfff).
+    // Rejects TLB_INVALID_TAG (u64::MAX) and VPN mismatch in one branch.
     emit_load_offset_with_tmp(
         buf,
         emitter::MemSize::X,
@@ -489,24 +618,16 @@ fn emit_tlb_lookup(
         regs::TMP1,
     );
     if addr_is_32 {
-        let ok = emitter::tst_imm(buf, true, regs::TMP1, 0xffff_ffff_0000_0fff);
+        emitter::mov_reg(buf, false, TMP2, addr);
+        let ok = emitter::and_imm(buf, true, TMP2, TMP2, !0xfffu64);
         debug_assert!(ok);
-        slow_branches.push(buf.offset());
-        emitter::b_cond(buf, emitter::Cond::Ne, 0);
-        emitter::eor_reg(buf, false, regs::TMP1, regs::TMP1, addr);
-        emitter::lsr_imm(buf, false, regs::TMP1, regs::TMP1, 12);
-        slow_branches.push(buf.offset());
-        emitter::cbnz(buf, false, regs::TMP1, 0);
     } else {
-        let ok = emitter::tst_imm(buf, true, regs::TMP1, 0xfff);
+        let ok = emitter::and_imm(buf, true, TMP2, addr, !0xfffu64);
         debug_assert!(ok);
-        slow_branches.push(buf.offset());
-        emitter::b_cond(buf, emitter::Cond::Ne, 0);
-        emitter::eor_reg(buf, true, regs::TMP1, regs::TMP1, addr);
-        emitter::lsr_imm(buf, true, regs::TMP1, regs::TMP1, 12);
-        slow_branches.push(buf.offset());
-        emitter::cbnz(buf, true, regs::TMP1, 0);
     }
+    emitter::cmp_reg(buf, true, regs::TMP1, TMP2);
+    slow_branches.push(buf.offset());
+    emitter::b_cond(buf, emitter::Cond::Ne, 0);
 
     // 5. Load entry.addend and check MMIO sentinel (-1).
     emit_load_offset_with_tmp(
@@ -721,6 +842,38 @@ fn emit_div2_i64(
     emitter::patch_branch(buf, to_done, BranchKind::Imm26, done_off);
 }
 
+/// Deferred out-of-line SoftMMU slow-path job emitted at the cold tail of a TB
+/// so the hot fast path stays straight-line with zero `b done` jumps.
+struct SoftMmuSlowPath {
+    is_store: bool,
+    slow_branches: Vec<usize>,
+    resume_off: usize,
+    cur_pc: u64,
+    lazy_sync: Vec<(Type, u8, i64)>,
+    sf: bool,
+    val_or_dst: u8,
+    addr: u8,
+    addr_is_32: bool,
+    memop: MemOp,
+    /// Optional loop-scoped register TLB cache `(vpn_reg, addend_reg)` to
+    /// refill on inline TLB hit (or invalidate on helper fallback).
+    cache_pair: Option<(u8, u8)>,
+    /// Whether this TB uses native FP ops and must sync/reset `FPSR` around
+    /// the slow-path helper call.
+    sync_fp: bool,
+    /// When `Some((vreg_byte_off, insn, helper))`, this is a 128-bit vector
+    /// load/store slow path (`QemuLd128` / `QemuSt128`) falling back to
+    /// `helper(env, insn)`.
+    vec128: Option<(u32, u32, u64)>,
+}
+
+/// Tracked constant shift result currently held in a host GPR inside one BB:
+/// `(src_reg, sf, shift_kind, amount)`.
+type ShiftTrack = Option<(u8, bool, emitter::ShiftKind, u32)>;
+
+/// Loop-scoped SoftMMU register TLB cache `(read_pair, write_pair)`.
+type LoopTlbCache = (Option<(u8, u8)>, Option<(u8, u8)>);
+
 /// AArch64 backend code generator.
 pub struct Aarch64CodeGen {
     pub prologue_offset: usize,
@@ -736,9 +889,24 @@ pub struct Aarch64CodeGen {
     /// When non-zero, emit_goto_tb checks `[X19 + neg_align_off]`
     /// before the direct jump.
     pub neg_align_off: i32,
+    /// Byte offset of RISC-V `fflags` from env (X19). Non-zero enables
+    /// `FPSR` -> `fflags` accrual for native scalar FP fast-path ops.
+    pub fflags_offset: i32,
     /// Per-TB `goto_tb` patch/reset offsets recorded during
     /// translation for slots 0 and 1.
     goto_tb_info: Mutex<[Option<(usize, usize)>; 2]>,
+    /// Current guest PC from the latest `Opcode::InsnStart` during
+    /// translation, emitted lazily into `fault_pc` on slow paths only.
+    cur_insn_pc: AtomicU64,
+    /// Dirty globals `(ty, host_reg, env_offset)` to flush lazily on the
+    /// slow path of the next `QemuLd`/`QemuSt`.
+    lazy_sync: Mutex<Vec<(Type, u8, i64)>>,
+    /// Deferred out-of-line SoftMMU slow-path jobs for the current TB.
+    slow_paths: Mutex<Vec<SoftMmuSlowPath>>,
+    /// Loop-scoped SoftMMU register TLB cache `(read_pair, write_pair)`.
+    loop_tlb_cache: Mutex<LoopTlbCache>,
+    /// Intra-BB shift tracking for AArch64 shifted-register ALU fusion.
+    recent_shifts: Mutex<[ShiftTrack; 32]>,
 }
 
 impl Aarch64CodeGen {
@@ -751,8 +919,93 @@ impl Aarch64CodeGen {
             mmio: None,
             guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
+            fflags_offset: 544,
             goto_tb_info: Mutex::new([None, None]),
+            cur_insn_pc: AtomicU64::new(0),
+            lazy_sync: Mutex::new(Vec::new()),
+            slow_paths: Mutex::new(Vec::new()),
+            loop_tlb_cache: Mutex::new((None, None)),
+            recent_shifts: Mutex::new([None; 32]),
         }
+    }
+
+    pub fn set_fflags_offset(&mut self, offset: usize) {
+        self.fflags_offset =
+            i32::try_from(offset).expect("fflags offset fits in i32");
+    }
+
+    fn clear_shift_track(&self) {
+        *self.recent_shifts.lock().unwrap() = [None; 32];
+    }
+
+    fn invalidate_shift_reg(&self, reg: u8) {
+        let mut tbl = self.recent_shifts.lock().unwrap();
+        if (reg as usize) < tbl.len() {
+            tbl[reg as usize] = None;
+        }
+        for slot in tbl.iter_mut() {
+            if let Some((src, _, _, _)) = *slot {
+                if src == reg {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn record_shift(
+        &self,
+        dst: u8,
+        src: u8,
+        sf: bool,
+        kind: emitter::ShiftKind,
+        amount: u32,
+    ) {
+        self.invalidate_shift_reg(dst);
+        if dst != src && (dst as usize) < 32 {
+            self.recent_shifts.lock().unwrap()[dst as usize] =
+                Some((src, sf, kind, amount));
+        }
+    }
+
+    fn lookup_shift(
+        &self,
+        reg: u8,
+        sf: bool,
+    ) -> Option<(u8, emitter::ShiftKind, u32)> {
+        if (reg as usize) >= 32 {
+            return None;
+        }
+        let entry = self.recent_shifts.lock().unwrap()[reg as usize]?;
+        if entry.1 == sf {
+            Some((entry.0, entry.2, entry.3))
+        } else {
+            None
+        }
+    }
+
+    fn emit_store_fault_pc_val(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+        pc: u64,
+    ) {
+        emitter::mov_imm(buf, true, regs::TMP1, pc);
+        emit_store_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            cfg.fault_pc_offset as i64,
+        );
+    }
+
+    fn emit_store_cur_fault_pc(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+    ) {
+        let pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        self.emit_store_fault_pc_val(buf, cfg, pc);
     }
 
     pub fn set_guest_base_offset(&mut self, offset: usize) {
@@ -818,8 +1071,8 @@ impl Aarch64CodeGen {
         emitter::patch_branch(buf, skip_off, BranchKind::Imm19, after);
     }
 
-    /// Emit `QemuLd` with inline SoftMMU TLB lookup and slow-path
-    /// helper fallback.
+    /// Emit `QemuLd` with inline SoftMMU TLB lookup (or 4-instruction
+    /// loop-cached TLB probe) and deferred out-of-line slow-path fallback.
     #[allow(clippy::too_many_arguments)]
     fn emit_qemu_ld_mmio(
         &self,
@@ -830,82 +1083,81 @@ impl Aarch64CodeGen {
         addr: u8,
         addr_is_32: bool,
         memop: MemOp,
+        sync_fp: bool,
     ) {
-        let size = memop.size();
-        let sign = memop.is_signed();
-        let bswap = memop.is_bswap();
         let size_bytes = memop.size_bytes();
+        let cache_pair = if cfg.fast_tag_mode {
+            self.loop_tlb_cache.lock().unwrap().0
+        } else {
+            None
+        };
 
-        let slow_branches = emit_tlb_lookup(
-            buf,
-            cfg,
-            addr,
-            addr_is_32,
-            size_bytes,
-            cfg.addr_read_off,
-        );
+        let (slow_branches, base_reg) =
+            if let Some((vpn_reg, add_reg)) = cache_pair {
+                let tag_mask = !0xfffu64 | u64::from(size_bytes - 1);
+                if addr_is_32 {
+                    emitter::mov_reg(buf, false, regs::TMP0, addr);
+                    let ok = emitter::and_imm(
+                        buf,
+                        true,
+                        regs::TMP0,
+                        regs::TMP0,
+                        tag_mask,
+                    );
+                    debug_assert!(ok);
+                } else {
+                    let ok =
+                        emitter::and_imm(buf, true, regs::TMP0, addr, tag_mask);
+                    debug_assert!(ok);
+                }
+                emitter::cmp_reg(buf, true, regs::TMP0, vpn_reg);
+                let br = buf.offset();
+                emitter::b_cond(buf, emitter::Cond::Ne, 0);
+                (vec![br], add_reg)
+            } else {
+                let brs = emit_tlb_lookup(
+                    buf,
+                    cfg,
+                    addr,
+                    addr_is_32,
+                    size_bytes,
+                    cfg.addr_read_off,
+                );
+                (brs, regs::TMP1)
+            };
 
-        // -- Fast path: load from [addend + gva] --
+        // -- Fast path: load from [addend + gva], fall straight through --
         let idx = if addr_is_32 {
             emitter::mov_reg(buf, false, regs::TMP0, addr);
             regs::TMP0
         } else {
             addr
         };
-        emit_qemu_load_indexed(buf, sf, dst, regs::TMP1, idx, memop);
-        let jmp_done = buf.offset();
-        emitter::b(buf, 0);
+        emit_qemu_load_indexed(buf, sf, dst, base_reg, idx, memop);
+        let resume_off = buf.offset();
 
-        // -- Slow path: call load_helper(env, gva, size) --
-        let slow_off = buf.offset();
-        for br in slow_branches {
-            emitter::patch_branch(buf, br, BranchKind::Imm19, slow_off);
-        }
-
-        emit_save_caller_regs(buf);
-        // Set X1 (gva) before X0 (env) and X2 (size) so an addr in
-        // X0 or X2 is read intact.
-        if addr != regs::X1 || addr_is_32 {
-            emitter::mov_reg(buf, !addr_is_32, regs::X1, addr);
-        }
-        emitter::mov_reg(buf, true, regs::X0, regs::ENV);
-        emitter::mov_imm(buf, false, regs::X2, u64::from(size_bytes));
-        emitter::mov_imm(buf, true, regs::TMP0, cfg.load_helper);
-        emitter::blr(buf, regs::TMP0);
-
-        emitter::mov_reg(buf, true, regs::TMP0, regs::X0);
-        emit_restore_caller_regs(buf);
-        emitter::mov_reg(buf, true, dst, regs::TMP0);
-
-        if bswap && size > 0 {
-            emit_bswap_value(buf, dst, dst, size);
-        }
-        if sign {
-            match size {
-                0 => emitter::sxtb(buf, sf, dst, dst),
-                1 => emitter::sxth(buf, sf, dst, dst),
-                2 => emitter::sxtw(buf, dst, dst),
-                3 => {}
-                _ => unreachable!(),
-            }
-        } else {
-            match size {
-                0 => emitter::uxtb(buf, dst, dst),
-                1 => emitter::uxth(buf, dst, dst),
-                2 if !bswap => emitter::mov_reg(buf, false, dst, dst),
-                2 | 3 => {}
-                _ => unreachable!(),
-            }
-        }
-
-        self.emit_fault_check(buf, cfg);
-
-        let done_off = buf.offset();
-        emitter::patch_branch(buf, jmp_done, BranchKind::Imm26, done_off);
+        let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
+        let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
+            is_store: false,
+            slow_branches,
+            resume_off,
+            cur_pc,
+            lazy_sync,
+            sf,
+            val_or_dst: dst,
+            addr,
+            addr_is_32,
+            memop,
+            cache_pair,
+            sync_fp,
+            vec128: None,
+        });
     }
 
-    /// Emit `QemuSt` with inline SoftMMU TLB lookup, dirty-bit
-    /// tracking, and slow-path helper fallback.
+    /// Emit `QemuSt` with inline SoftMMU TLB lookup (or 4-instruction
+    /// loop-cached TLB probe), optional dirty-bit tracking, and deferred
+    /// out-of-line slow-path fallback.
     #[allow(clippy::too_many_arguments)]
     fn emit_qemu_st_mmio(
         &self,
@@ -915,24 +1167,70 @@ impl Aarch64CodeGen {
         addr: u8,
         addr_is_32: bool,
         memop: MemOp,
+        sync_fp: bool,
     ) {
         let size = memop.size();
         let bswap = memop.is_bswap();
         let size_bytes = memop.size_bytes();
+        let cache_pair = if cfg.fast_tag_mode {
+            self.loop_tlb_cache.lock().unwrap().1
+        } else {
+            None
+        };
 
-        let slow_branches = emit_tlb_lookup(
-            buf,
-            cfg,
-            addr,
-            addr_is_32,
-            size_bytes,
-            cfg.addr_write_off,
-        );
+        let (slow_branches, base_reg) =
+            if let Some((vpn_reg, add_reg)) = cache_pair {
+                let tag_mask = !0xfffu64 | u64::from(size_bytes - 1);
+                if addr_is_32 {
+                    emitter::mov_reg(buf, false, regs::TMP0, addr);
+                    let ok = emitter::and_imm(
+                        buf,
+                        true,
+                        regs::TMP0,
+                        regs::TMP0,
+                        tag_mask,
+                    );
+                    debug_assert!(ok);
+                } else {
+                    let ok =
+                        emitter::and_imm(buf, true, regs::TMP0, addr, tag_mask);
+                    debug_assert!(ok);
+                }
+                emitter::cmp_reg(buf, true, regs::TMP0, vpn_reg);
+                let br = buf.offset();
+                emitter::b_cond(buf, emitter::Cond::Ne, 0);
+                (vec![br], add_reg)
+            } else {
+                let brs = emit_tlb_lookup(
+                    buf,
+                    cfg,
+                    addr,
+                    addr_is_32,
+                    size_bytes,
+                    cfg.addr_write_off,
+                );
+                (brs, regs::TMP1)
+            };
 
-        // -- Fast path: store to [addend + gva], mark dirty --
+        // -- Fast path: store to [addend + gva], fall straight through --
         let msize = mem_size_from_code(size);
         if !addr_is_32 && (!bswap || size == 0) {
-            emitter::str_reg(buf, msize, val, regs::TMP1, addr, false);
+            emitter::str_reg(buf, msize, val, base_reg, addr, false);
+        } else if cfg.fast_tag_mode {
+            if addr_is_32 {
+                emitter::mov_reg(buf, false, regs::TMP0, addr);
+                emitter::add_reg(buf, true, regs::TMP1, base_reg, regs::TMP0);
+            } else {
+                emitter::add_reg(buf, true, regs::TMP1, base_reg, addr);
+            }
+            let src = if bswap && size > 0 {
+                emit_bswap_value(buf, regs::TMP0, val, size);
+                regs::TMP0
+            } else {
+                val
+            };
+            let fits = emitter::str_(buf, msize, src, regs::TMP1, 0);
+            debug_assert!(fits);
         } else {
             let fits = emitter::str_(
                 buf,
@@ -944,9 +1242,9 @@ impl Aarch64CodeGen {
             debug_assert!(fits);
             if addr_is_32 {
                 emitter::mov_reg(buf, false, regs::TMP0, addr);
-                emitter::add_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
+                emitter::add_reg(buf, true, regs::TMP1, base_reg, regs::TMP0);
             } else {
-                emitter::add_reg(buf, true, regs::TMP1, regs::TMP1, addr);
+                emitter::add_reg(buf, true, regs::TMP1, base_reg, addr);
             }
             let src = if bswap && size > 0 {
                 emit_bswap_value(buf, regs::TMP0, val, size);
@@ -960,65 +1258,453 @@ impl Aarch64CodeGen {
                 emitter::ldr(buf, emitter::MemSize::X, regs::TMP0, regs::SP, 0);
             debug_assert!(fits);
         }
-        emit_mark_tlb_dirty(buf, cfg);
-        let jmp_done = buf.offset();
-        emitter::b(buf, 0);
+        if !cfg.fast_tag_mode {
+            emit_mark_tlb_dirty(buf, cfg);
+        }
+        let resume_off = buf.offset();
 
-        // -- Slow path: call store_helper(env, gva, val, size) --
+        let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
+        let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
+            is_store: true,
+            slow_branches,
+            resume_off,
+            cur_pc,
+            lazy_sync,
+            sf: true,
+            val_or_dst: val,
+            addr,
+            addr_is_32,
+            memop,
+            cache_pair,
+            sync_fp,
+            vec128: None,
+        });
+    }
+
+    /// Emit a 128-bit unit-stride vector load or store (`QemuLd128` /
+    /// `QemuSt128`) using `fast_tag_mode` (and loop-cached TLB pairs when
+    /// active) with 16-byte alignment check, falling back out-of-line to
+    /// `helper(env, insn)`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_qemu_vec128_mmio(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+        is_store: bool,
+        addr: u8,
+        vreg_byte_off: u32,
+        insn: u32,
+        helper: u64,
+        sync_fp: bool,
+    ) {
+        let cache_pair = if cfg.fast_tag_mode {
+            let guard = self.loop_tlb_cache.lock().unwrap();
+            if is_store {
+                guard.1
+            } else {
+                guard.0
+            }
+        } else {
+            None
+        };
+        let tag_off = if is_store {
+            cfg.addr_write_off
+        } else {
+            cfg.addr_read_off
+        };
+
+        let (slow_branches, base_reg) = if let Some((vpn_reg, add_reg)) =
+            cache_pair
+        {
+            // Check 16-byte aligned in-page RAM match: mask = !0xfff | 0xf.
+            let ok =
+                emitter::and_imm(buf, true, regs::TMP0, addr, !0xfffu64 | 0xf);
+            debug_assert!(ok);
+            emitter::cmp_reg(buf, true, regs::TMP0, vpn_reg);
+            let br = buf.offset();
+            emitter::b_cond(buf, emitter::Cond::Ne, 0);
+            (vec![br], add_reg)
+        } else {
+            let brs = emit_tlb_lookup(buf, cfg, addr, false, 16, tag_off);
+            (brs, regs::TMP1)
+        };
+
+        emitter::add_reg(buf, true, regs::TMP0, base_reg, addr);
+        if is_store {
+            let ok = emitter::ldr_q(buf, regs::VTMP0, regs::ENV, vreg_byte_off);
+            debug_assert!(ok);
+            let ok = emitter::str_q(buf, regs::VTMP0, regs::TMP0, 0);
+            debug_assert!(ok);
+        } else {
+            let ok = emitter::ldr_q(buf, regs::VTMP0, regs::TMP0, 0);
+            debug_assert!(ok);
+            let ok = emitter::str_q(buf, regs::VTMP0, regs::ENV, vreg_byte_off);
+            debug_assert!(ok);
+        }
+        let resume_off = buf.offset();
+
+        let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
+        let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
+        self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
+            is_store,
+            slow_branches,
+            resume_off,
+            cur_pc,
+            lazy_sync,
+            sf: true,
+            val_or_dst: 0,
+            addr,
+            addr_is_32: false,
+            memop: MemOp::uq(),
+            cache_pair,
+            sync_fp,
+            vec128: Some((vreg_byte_off, insn, helper)),
+        });
+    }
+
+    fn emit_one_slow_path(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+        sp: SoftMmuSlowPath,
+    ) {
+        if let Some((vreg_byte_off, insn, helper)) = sp.vec128 {
+            let slow_off = buf.offset();
+            for br in sp.slow_branches {
+                emitter::patch_branch(buf, br, BranchKind::Imm19, slow_off);
+            }
+            if let Some((vpn_reg, add_reg)) = sp.cache_pair {
+                let tag_off = if sp.is_store {
+                    cfg.addr_write_off
+                } else {
+                    cfg.addr_read_off
+                };
+                let miss_brs =
+                    emit_tlb_lookup(buf, cfg, sp.addr, false, 16, tag_off);
+                emitter::mov_reg(buf, true, vpn_reg, regs::GUEST_BASE);
+                emitter::mov_reg(buf, true, add_reg, regs::TMP1);
+                emitter::add_reg(buf, true, regs::TMP0, add_reg, sp.addr);
+                if sp.is_store {
+                    let ok = emitter::ldr_q(
+                        buf,
+                        regs::VTMP0,
+                        regs::ENV,
+                        vreg_byte_off,
+                    );
+                    debug_assert!(ok);
+                    let ok = emitter::str_q(buf, regs::VTMP0, regs::TMP0, 0);
+                    debug_assert!(ok);
+                } else {
+                    let ok = emitter::ldr_q(buf, regs::VTMP0, regs::TMP0, 0);
+                    debug_assert!(ok);
+                    let ok = emitter::str_q(
+                        buf,
+                        regs::VTMP0,
+                        regs::ENV,
+                        vreg_byte_off,
+                    );
+                    debug_assert!(ok);
+                }
+                self.emit_br(buf, sp.resume_off);
+
+                let real_slow = buf.offset();
+                for br in miss_brs {
+                    emitter::patch_branch(
+                        buf,
+                        br,
+                        BranchKind::Imm19,
+                        real_slow,
+                    );
+                }
+            }
+            self.emit_store_fault_pc_val(buf, cfg, sp.cur_pc);
+            for (ty, reg, off) in sp.lazy_sync {
+                self.tcg_out_st(buf, ty, reg, regs::ENV, off);
+            }
+            if sp.sync_fp {
+                self.emit_fp_sync(buf);
+            }
+            emit_save_caller_regs(buf);
+            emitter::mov_reg(buf, true, regs::X0, regs::ENV);
+            emitter::mov_imm(buf, true, regs::X1, u64::from(insn));
+            emitter::mov_imm(buf, true, regs::TMP0, helper);
+            emitter::blr(buf, regs::TMP0);
+            emitter::mov_reg(buf, true, regs::TMP0, regs::X0);
+            emit_restore_caller_regs(buf);
+            if let Some((vpn_reg, _)) = sp.cache_pair {
+                emitter::mov_imm(buf, true, vpn_reg, u64::MAX);
+            }
+            let ok_br = buf.offset();
+            emitter::cbz(buf, true, regs::TMP0, 0);
+            emitter::cmp_imm(buf, true, regs::TMP0, 2, false);
+            let undef_br = buf.offset();
+            emitter::b_cond(buf, emitter::Cond::Eq, 0);
+            self.emit_exit_tb(buf, crate::ir::tb::TB_EXIT_NOCHAIN);
+            let undef_off = buf.offset();
+            emitter::patch_branch(buf, undef_br, BranchKind::Imm19, undef_off);
+            self.emit_exit_tb(buf, crate::ir::tb::EXCP_UNDEF);
+            let ok_off = buf.offset();
+            emitter::patch_branch(buf, ok_br, BranchKind::Imm19, ok_off);
+            if sp.sync_fp {
+                self.emit_fp_begin(buf);
+            }
+            self.emit_br(buf, sp.resume_off);
+            return;
+        }
+
         let slow_off = buf.offset();
-        for br in slow_branches {
+        for br in sp.slow_branches {
             emitter::patch_branch(buf, br, BranchKind::Imm19, slow_off);
         }
 
-        emit_save_caller_regs(buf);
-        // Load gva (X1) and val (X2) from saved slots when they live
-        // in X0-X15 so aliasing (e.g. addr==X2, val==X1) never
-        // clobbers a source before it is read.
-        if addr <= regs::X15 {
-            let load_sz = if addr_is_32 {
-                emitter::MemSize::W
+        let size = sp.memop.size();
+        let sign = sp.memop.is_signed();
+        let bswap = sp.memop.is_bswap();
+        let size_bytes = sp.memop.size_bytes();
+
+        // Tier-1 refill for loop-cached SoftMMU: check the CPU's 256-entry
+        // TLB inline and refresh `(vpn_reg, add_reg)` without calling Rust
+        // when crossing into another resident RAM page.
+        if let Some((vpn_reg, add_reg)) = sp.cache_pair {
+            let tag_off = if sp.is_store {
+                cfg.addr_write_off
             } else {
-                emitter::MemSize::X
+                cfg.addr_read_off
             };
-            let fits = emitter::ldr(
+            let miss_brs = emit_tlb_lookup(
                 buf,
-                load_sz,
-                regs::X1,
-                regs::SP,
-                u32::from(addr) * 8,
+                cfg,
+                sp.addr,
+                sp.addr_is_32,
+                size_bytes,
+                tag_off,
             );
-            debug_assert!(fits);
-        } else {
-            emitter::mov_reg(buf, !addr_is_32, regs::X1, addr);
-        }
-        if val <= regs::X15 {
-            let fits = emitter::ldr(
-                buf,
-                emitter::MemSize::X,
-                regs::X2,
-                regs::SP,
-                u32::from(val) * 8,
-            );
-            debug_assert!(fits);
-        } else {
-            emitter::mov_reg(buf, true, regs::X2, val);
-        }
-        if bswap && size > 0 {
-            emit_bswap_value(buf, regs::X2, regs::X2, size);
-            if size == 1 {
-                emitter::uxth(buf, regs::X2, regs::X2);
+            // TLB hit: TMP2 = validated entry.tag, TMP1 = entry.addend.
+            emitter::mov_reg(buf, true, vpn_reg, regs::GUEST_BASE);
+            emitter::mov_reg(buf, true, add_reg, regs::TMP1);
+            if !sp.is_store {
+                let idx = if sp.addr_is_32 {
+                    emitter::mov_reg(buf, false, regs::TMP0, sp.addr);
+                    regs::TMP0
+                } else {
+                    sp.addr
+                };
+                emit_qemu_load_indexed(
+                    buf,
+                    sp.sf,
+                    sp.val_or_dst,
+                    add_reg,
+                    idx,
+                    sp.memop,
+                );
+            } else {
+                let msize = mem_size_from_code(size);
+                if !sp.addr_is_32 && (!bswap || size == 0) {
+                    emitter::str_reg(
+                        buf,
+                        msize,
+                        sp.val_or_dst,
+                        add_reg,
+                        sp.addr,
+                        false,
+                    );
+                } else {
+                    if sp.addr_is_32 {
+                        emitter::mov_reg(buf, false, regs::TMP0, sp.addr);
+                        emitter::add_reg(
+                            buf,
+                            true,
+                            regs::TMP1,
+                            add_reg,
+                            regs::TMP0,
+                        );
+                    } else {
+                        emitter::add_reg(
+                            buf,
+                            true,
+                            regs::TMP1,
+                            add_reg,
+                            sp.addr,
+                        );
+                    }
+                    let src = if bswap && size > 0 {
+                        emit_bswap_value(buf, regs::TMP0, sp.val_or_dst, size);
+                        regs::TMP0
+                    } else {
+                        sp.val_or_dst
+                    };
+                    let fits = emitter::str_(buf, msize, src, regs::TMP1, 0);
+                    debug_assert!(fits);
+                }
+            }
+            self.emit_br(buf, sp.resume_off);
+
+            let real_slow = buf.offset();
+            for br in miss_brs {
+                emitter::patch_branch(buf, br, BranchKind::Imm19, real_slow);
             }
         }
-        emitter::mov_reg(buf, true, regs::X0, regs::ENV);
-        emitter::mov_imm(buf, false, regs::X3, u64::from(size_bytes));
-        emitter::mov_imm(buf, true, regs::TMP0, cfg.store_helper);
-        emitter::blr(buf, regs::TMP0);
 
-        emit_restore_caller_regs(buf);
-        self.emit_fault_check(buf, cfg);
+        self.emit_store_fault_pc_val(buf, cfg, sp.cur_pc);
+        for (ty, reg, off) in sp.lazy_sync {
+            self.tcg_out_st(buf, ty, reg, regs::ENV, off);
+        }
+        if sp.sync_fp {
+            self.emit_fp_sync(buf);
+        }
 
-        let done_off = buf.offset();
-        emitter::patch_branch(buf, jmp_done, BranchKind::Imm26, done_off);
+        if !sp.is_store {
+            let dst = sp.val_or_dst;
+            emit_save_caller_regs(buf);
+            if sp.addr != regs::X1 || sp.addr_is_32 {
+                emitter::mov_reg(buf, !sp.addr_is_32, regs::X1, sp.addr);
+            }
+            emitter::mov_reg(buf, true, regs::X0, regs::ENV);
+            emitter::mov_imm(buf, false, regs::X2, u64::from(size_bytes));
+            emitter::mov_imm(buf, true, regs::TMP0, cfg.load_helper);
+            emitter::blr(buf, regs::TMP0);
+
+            emitter::mov_reg(buf, true, regs::TMP0, regs::X0);
+            emit_restore_caller_regs(buf);
+            emitter::mov_reg(buf, true, dst, regs::TMP0);
+
+            if bswap && size > 0 {
+                emit_bswap_value(buf, dst, dst, size);
+            }
+            if sign {
+                match size {
+                    0 => emitter::sxtb(buf, sp.sf, dst, dst),
+                    1 => emitter::sxth(buf, sp.sf, dst, dst),
+                    2 => emitter::sxtw(buf, dst, dst),
+                    3 => {}
+                    _ => unreachable!(),
+                }
+            } else {
+                match size {
+                    0 => emitter::uxtb(buf, dst, dst),
+                    1 => emitter::uxth(buf, dst, dst),
+                    2 if !bswap => emitter::mov_reg(buf, false, dst, dst),
+                    2 | 3 => {}
+                    _ => unreachable!(),
+                }
+            }
+
+            if let Some((vpn_reg, _)) = sp.cache_pair {
+                emitter::mov_imm(buf, true, vpn_reg, u64::MAX);
+            }
+            self.emit_fault_check(buf, cfg);
+            if sp.sync_fp {
+                self.emit_fp_begin(buf);
+            }
+            self.emit_br(buf, sp.resume_off);
+        } else {
+            let val = sp.val_or_dst;
+            emit_save_caller_regs(buf);
+            if sp.addr <= regs::X15 {
+                let load_sz = if sp.addr_is_32 {
+                    emitter::MemSize::W
+                } else {
+                    emitter::MemSize::X
+                };
+                let fits = emitter::ldr(
+                    buf,
+                    load_sz,
+                    regs::X1,
+                    regs::SP,
+                    u32::from(sp.addr) * 8,
+                );
+                debug_assert!(fits);
+            } else {
+                emitter::mov_reg(buf, !sp.addr_is_32, regs::X1, sp.addr);
+            }
+            if val <= regs::X15 {
+                let fits = emitter::ldr(
+                    buf,
+                    emitter::MemSize::X,
+                    regs::X2,
+                    regs::SP,
+                    u32::from(val) * 8,
+                );
+                debug_assert!(fits);
+            } else {
+                emitter::mov_reg(buf, true, regs::X2, val);
+            }
+            if bswap && size > 0 {
+                emit_bswap_value(buf, regs::X2, regs::X2, size);
+                if size == 1 {
+                    emitter::uxth(buf, regs::X2, regs::X2);
+                }
+            }
+            emitter::mov_reg(buf, true, regs::X0, regs::ENV);
+            emitter::mov_imm(buf, false, regs::X3, u64::from(size_bytes));
+            emitter::mov_imm(buf, true, regs::TMP0, cfg.store_helper);
+            emitter::blr(buf, regs::TMP0);
+
+            emit_restore_caller_regs(buf);
+            if let Some((vpn_reg, _)) = sp.cache_pair {
+                emitter::mov_imm(buf, true, vpn_reg, u64::MAX);
+            }
+            self.emit_fault_check(buf, cfg);
+            if sp.sync_fp {
+                self.emit_fp_begin(buf);
+            }
+            self.emit_br(buf, sp.resume_off);
+        }
+    }
+
+    /// Unbox an RV64 NaN-boxed f32 in GPR `src` into scalar `Sd` (`vreg`).
+    /// If upper 32 bits != `0xffff_ffff`, substitutes canonical f32 NaN.
+    fn emit_unbox_f32_to_s(buf: &mut CodeBuffer, vreg: u8, src: u8) {
+        emitter::asr_imm(buf, true, regs::TMP0, src, 32);
+        emitter::cmn_imm(buf, true, regs::TMP0, 1, false);
+        emitter::mov_imm(buf, false, regs::TMP0, 0x7fc0_0000);
+        emitter::csel(
+            buf,
+            false,
+            regs::TMP0,
+            src,
+            regs::TMP0,
+            emitter::Cond::Eq,
+        );
+        emitter::fmov_w_to_s(buf, vreg, regs::TMP0);
+    }
+
+    /// Finalize scalar FP result in `vreg`: canonicalize NaN (branchless
+    /// `FCMP` + `CSEL VC`) and NaN-box f32 outputs into 64-bit GPR `dst`.
+    fn emit_finalize_fp(buf: &mut CodeBuffer, is_f64: bool, dst: u8, vreg: u8) {
+        emitter::fcmp(buf, is_f64, vreg, vreg);
+        if is_f64 {
+            emitter::fmov_d_to_x(buf, regs::TMP0, vreg);
+            emitter::movz(buf, true, regs::TMP1, 0x7ff8, 48);
+            emitter::csel(
+                buf,
+                true,
+                dst,
+                regs::TMP0,
+                regs::TMP1,
+                emitter::Cond::Vc,
+            );
+        } else {
+            emitter::fmov_s_to_w(buf, regs::TMP0, vreg);
+            emitter::movz(buf, false, regs::TMP1, 0x7fc0, 16);
+            emitter::csel(
+                buf,
+                false,
+                regs::TMP0,
+                regs::TMP0,
+                regs::TMP1,
+                emitter::Cond::Vc,
+            );
+            let ok = emitter::orr_imm(
+                buf,
+                true,
+                dst,
+                regs::TMP0,
+                0xffff_ffff_0000_0000,
+            );
+            debug_assert!(ok);
+        }
     }
 }
 
@@ -1107,14 +1793,171 @@ impl HostCodeGen for Aarch64CodeGen {
         constraints::op_constraint(opc)
     }
 
+    fn can_use_const_arg(
+        &self,
+        opc: Opcode,
+        ty: Type,
+        iarg_idx: usize,
+        val: u64,
+    ) -> bool {
+        if iarg_idx != 1 {
+            return false;
+        }
+        let sf = ty == Type::I64;
+        match opc {
+            Opcode::Add | Opcode::Sub => encode_add_sub_imm(sf, val).is_some(),
+            Opcode::And | Opcode::Or | Opcode::Xor => {
+                emitter::encode_logical_imm(val, sf).is_some()
+            }
+            Opcode::Shl | Opcode::Shr | Opcode::Sar | Opcode::RotR => true,
+            Opcode::BrCond => encode_add_sub_imm(sf, val).is_some(),
+            _ => false,
+        }
+    }
+
+    fn supports_lazy_sync(&self) -> bool {
+        self.mmio.is_some()
+    }
+
+    fn set_lazy_sync_globals(&self, globals: &[(Type, u8, i64)]) -> bool {
+        if self.mmio.is_none() {
+            return false;
+        }
+        let mut slot = self.lazy_sync.lock().unwrap();
+        slot.clear();
+        slot.extend_from_slice(globals);
+        true
+    }
+
+    fn supports_self_loop(&self) -> bool {
+        true
+    }
+
+    fn emit_align_loop(&self, buf: &mut CodeBuffer) {
+        self.clear_shift_track();
+        while !buf.offset().is_multiple_of(16) {
+            emitter::nop(buf);
+        }
+    }
+
+    fn emit_self_loop_back_edge(
+        &self,
+        buf: &mut CodeBuffer,
+        loop_top: usize,
+    ) -> bool {
+        self.clear_shift_track();
+        if self.neg_align_off != 0 {
+            emit_load_offset(
+                buf,
+                emitter::MemSize::W,
+                regs::TMP0,
+                regs::ENV,
+                i64::from(self.neg_align_off),
+            );
+            let cur = buf.offset();
+            let rel = (loop_top as i64 - cur as i64) / 4;
+            if (-8192..8192).contains(&rel) {
+                emitter::tbz(buf, regs::TMP0, 31, rel as i32);
+            } else {
+                emitter::tbnz(buf, regs::TMP0, 31, 2);
+                self.emit_br(buf, loop_top);
+            }
+        } else {
+            self.emit_br(buf, loop_top);
+        }
+        true
+    }
+
+    fn clear_slow_paths(&self) {
+        self.slow_paths.lock().unwrap().clear();
+        self.lazy_sync.lock().unwrap().clear();
+        *self.loop_tlb_cache.lock().unwrap() = (None, None);
+        self.clear_shift_track();
+    }
+
+    fn supports_loop_tlb_cache(&self) -> bool {
+        self.mmio.as_ref().is_some_and(|c| c.fast_tag_mode)
+    }
+
+    fn set_loop_tlb_cache(
+        &self,
+        read: Option<(u8, u8)>,
+        write: Option<(u8, u8)>,
+    ) {
+        *self.loop_tlb_cache.lock().unwrap() = (read, write);
+    }
+
+    fn clear_loop_tlb_cache(&self) {
+        *self.loop_tlb_cache.lock().unwrap() = (None, None);
+    }
+
+    fn on_bb_boundary(&self) {
+        self.clear_shift_track();
+    }
+
+    fn emit_fp_begin(&self, buf: &mut CodeBuffer) {
+        if self.fflags_offset != 0 {
+            emitter::msr_fpsr_xzr(buf);
+        }
+    }
+
+    fn emit_fp_sync(&self, buf: &mut CodeBuffer) {
+        if self.fflags_offset == 0 {
+            return;
+        }
+        // AArch64 FPSR[4:0] = (NX<<4)|(UF<<3)|(OF<<2)|(DZ<<1)|NV.
+        // Masking low 5 bits, RBIT + LSR #27 reverses [4:0] directly into
+        // RISC-V fflags bit order (NV<<4)|(DZ<<3)|(OF<<2)|(UF<<1)|NX.
+        emitter::mrs_fpsr(buf, regs::TMP0);
+        let ok = emitter::and_imm(buf, false, regs::TMP0, regs::TMP0, 0x1f);
+        debug_assert!(ok);
+        emitter::rbit(buf, false, regs::TMP0, regs::TMP0);
+        emitter::lsr_imm(buf, false, regs::TMP0, regs::TMP0, 27);
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.fflags_offset),
+        );
+        emitter::orr_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
+        emit_store_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP1,
+            regs::ENV,
+            i64::from(self.fflags_offset),
+        );
+    }
+
+    fn emit_slow_paths(
+        &self,
+        buf: &mut CodeBuffer,
+    ) -> Result<(), crate::code_buffer::BufferFull> {
+        let jobs = std::mem::take(&mut *self.slow_paths.lock().unwrap());
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let Some(ref cfg) = self.mmio else {
+            return Ok(());
+        };
+        for sp in jobs {
+            buf.check_highwater()?;
+            self.emit_one_slow_path(buf, cfg, sp);
+        }
+        Ok(())
+    }
+
     fn tcg_out_mov(&self, buf: &mut CodeBuffer, ty: Type, dst: u8, src: u8) {
         if dst == src {
             return;
         }
+        self.invalidate_shift_reg(dst);
         emitter::mov_reg(buf, ty == Type::I64, dst, src);
     }
 
     fn tcg_out_movi(&self, buf: &mut CodeBuffer, ty: Type, dst: u8, val: u64) {
+        self.invalidate_shift_reg(dst);
         emitter::mov_imm(buf, ty == Type::I64, dst, val);
     }
 
@@ -1126,6 +1969,7 @@ impl HostCodeGen for Aarch64CodeGen {
         base: u8,
         offset: i64,
     ) {
+        self.invalidate_shift_reg(dst);
         let size = ld_st_size(ty);
         emit_load_offset(buf, size, dst, base, offset);
     }
@@ -1152,45 +1996,182 @@ impl HostCodeGen for Aarch64CodeGen {
         cargs: &[u32],
     ) -> Option<LabelUse> {
         let sf = op.op_type == Type::I64;
+        let const_iarg = |idx: usize| -> Option<u64> {
+            if iregs[idx] == u8::MAX {
+                let nb_oargs = op.opc.def().nb_oargs as usize;
+                Some(ctx.temp(op.args[nb_oargs + idx]).val)
+            } else {
+                None
+            }
+        };
         match op.opc {
             // -- Arithmetic & logical --
             Opcode::Add => {
-                emitter::add_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    emit_add_sub_imm(buf, sf, false, oregs[0], iregs[0], val);
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[1], sf)
+                {
+                    emitter::add_reg_shift(
+                        buf, sf, oregs[0], iregs[0], src, kind, sh,
+                    );
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[0], sf)
+                {
+                    emitter::add_reg_shift(
+                        buf, sf, oregs[0], iregs[1], src, kind, sh,
+                    );
+                } else {
+                    emitter::add_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                }
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::Sub => {
-                emitter::sub_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    emit_add_sub_imm(buf, sf, true, oregs[0], iregs[0], val);
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[1], sf)
+                {
+                    emitter::sub_reg_shift(
+                        buf, sf, oregs[0], iregs[0], src, kind, sh,
+                    );
+                } else {
+                    emitter::sub_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                }
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::Neg => {
                 emitter::neg(buf, sf, oregs[0], iregs[0]);
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::And => {
-                emitter::and_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let ok = emitter::and_imm(buf, sf, oregs[0], iregs[0], val);
+                    debug_assert!(ok);
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[1], sf)
+                {
+                    emitter::and_reg_shift(
+                        buf, sf, oregs[0], iregs[0], src, kind, sh,
+                    );
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[0], sf)
+                {
+                    emitter::and_reg_shift(
+                        buf, sf, oregs[0], iregs[1], src, kind, sh,
+                    );
+                } else {
+                    emitter::and_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                }
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::Or => {
-                emitter::orr_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let ok = emitter::orr_imm(buf, sf, oregs[0], iregs[0], val);
+                    debug_assert!(ok);
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[1], sf)
+                {
+                    emitter::orr_reg_shift(
+                        buf, sf, oregs[0], iregs[0], src, kind, sh,
+                    );
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[0], sf)
+                {
+                    emitter::orr_reg_shift(
+                        buf, sf, oregs[0], iregs[1], src, kind, sh,
+                    );
+                } else {
+                    emitter::orr_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                }
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::Xor => {
-                emitter::eor_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let ok = emitter::eor_imm(buf, sf, oregs[0], iregs[0], val);
+                    debug_assert!(ok);
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[1], sf)
+                {
+                    emitter::eor_reg_shift(
+                        buf, sf, oregs[0], iregs[0], src, kind, sh,
+                    );
+                } else if let Some((src, kind, sh)) =
+                    self.lookup_shift(iregs[0], sf)
+                {
+                    emitter::eor_reg_shift(
+                        buf, sf, oregs[0], iregs[1], src, kind, sh,
+                    );
+                } else {
+                    emitter::eor_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                }
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::AndC => {
                 emitter::bic_reg(buf, sf, oregs[0], iregs[0], iregs[1]);
+                self.invalidate_shift_reg(oregs[0]);
             }
             Opcode::Not => {
                 emitter::mvn(buf, sf, oregs[0], iregs[0]);
+                self.invalidate_shift_reg(oregs[0]);
             }
 
             // -- Shifts & rotates --
             Opcode::Shl => {
-                emitter::lslv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let sh = (val as u32) & if sf { 63 } else { 31 };
+                    emitter::lsl_imm(buf, sf, oregs[0], iregs[0], sh);
+                    self.record_shift(
+                        oregs[0],
+                        iregs[0],
+                        sf,
+                        emitter::ShiftKind::Lsl,
+                        sh,
+                    );
+                } else {
+                    emitter::lslv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                    self.invalidate_shift_reg(oregs[0]);
+                }
             }
             Opcode::Shr => {
-                emitter::lsrv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let sh = (val as u32) & if sf { 63 } else { 31 };
+                    emitter::lsr_imm(buf, sf, oregs[0], iregs[0], sh);
+                    self.record_shift(
+                        oregs[0],
+                        iregs[0],
+                        sf,
+                        emitter::ShiftKind::Lsr,
+                        sh,
+                    );
+                } else {
+                    emitter::lsrv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                    self.invalidate_shift_reg(oregs[0]);
+                }
             }
             Opcode::Sar => {
-                emitter::asrv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let sh = (val as u32) & if sf { 63 } else { 31 };
+                    emitter::asr_imm(buf, sf, oregs[0], iregs[0], sh);
+                    self.record_shift(
+                        oregs[0],
+                        iregs[0],
+                        sf,
+                        emitter::ShiftKind::Asr,
+                        sh,
+                    );
+                } else {
+                    emitter::asrv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                    self.invalidate_shift_reg(oregs[0]);
+                }
             }
             Opcode::RotR => {
-                emitter::rorv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                if let Some(val) = const_iarg(1) {
+                    let sh = (val as u32) & if sf { 63 } else { 31 };
+                    emitter::ror_imm(buf, sf, oregs[0], iregs[0], sh);
+                } else {
+                    emitter::rorv(buf, sf, oregs[0], iregs[0], iregs[1]);
+                }
             }
             Opcode::RotL => {
                 emitter::neg(buf, sf, regs::TMP0, iregs[1]);
@@ -1255,19 +2236,11 @@ impl HostCodeGen for Aarch64CodeGen {
 
             // -- Block boundary / exit --
             Opcode::InsnStart => {
-                if let Some(ref cfg) = self.mmio {
-                    let pc = (u64::from(cargs[1]) << 32) | u64::from(cargs[0]);
-                    emitter::mov_imm(buf, true, regs::TMP1, pc);
-                    emit_store_offset(
-                        buf,
-                        emitter::MemSize::X,
-                        regs::TMP1,
-                        regs::ENV,
-                        cfg.fault_pc_offset as i64,
-                    );
-                }
+                let pc = (u64::from(cargs[1]) << 32) | u64::from(cargs[0]);
+                self.cur_insn_pc.store(pc, Ordering::Relaxed);
             }
             Opcode::ExitTb => {
+                self.clear_shift_track();
                 let val = u64::from(cargs[0]);
                 let encoded = crate::ir::tb::encode_tb_exit(ctx.tb_idx, val);
                 self.emit_exit_tb(buf, encoded);
@@ -1322,6 +2295,7 @@ impl HostCodeGen for Aarch64CodeGen {
                 }
             }
             Opcode::BrCond => {
+                self.clear_shift_track();
                 let cond = cond_from_u32(cargs[0]);
                 let label_id = cargs[1];
                 match cond {
@@ -1335,23 +2309,96 @@ impl HostCodeGen for Aarch64CodeGen {
                         }
                     }
                     _ => {
-                        let cc = emit_cmp(buf, sf, iregs[0], iregs[1], cond);
-                        let label = ctx.label(label_id);
-                        if label.has_value {
-                            let at = buf.offset();
-                            let disp = label.value as i64 - at as i64;
-                            assert!(
-                                disp % 4 == 0,
-                                "branch target not insn-aligned"
-                            );
-                            emitter::b_cond(buf, cc, (disp / 4) as i32);
+                        if let Some(val) = const_iarg(1) {
+                            let label = ctx.label(label_id);
+                            // Single CBZ/CBNZ when comparing against zero.
+                            let val_masked =
+                                if sf { val } else { val & 0xffff_ffff };
+                            if val_masked == 0
+                                && matches!(cond, IrCond::Eq | IrCond::Ne)
+                            {
+                                let is_nz = cond == IrCond::Ne;
+                                if label.has_value {
+                                    let at = buf.offset();
+                                    let disp = label.value as i64 - at as i64;
+                                    assert!(
+                                        disp % 4 == 0,
+                                        "branch target not insn-aligned"
+                                    );
+                                    if is_nz {
+                                        emitter::cbnz(
+                                            buf,
+                                            sf,
+                                            iregs[0],
+                                            (disp / 4) as i32,
+                                        );
+                                    } else {
+                                        emitter::cbz(
+                                            buf,
+                                            sf,
+                                            iregs[0],
+                                            (disp / 4) as i32,
+                                        );
+                                    }
+                                    return None;
+                                } else {
+                                    let offset = buf.offset();
+                                    if is_nz {
+                                        emitter::cbnz(buf, sf, iregs[0], 0);
+                                    } else {
+                                        emitter::cbz(buf, sf, iregs[0], 0);
+                                    }
+                                    return Some(LabelUse {
+                                        offset,
+                                        kind: LABEL_KIND_IMM19,
+                                    });
+                                }
+                            }
+                            let cc = if matches!(
+                                cond,
+                                IrCond::TstEq | IrCond::TstNe
+                            ) {
+                                emitter::mov_imm(buf, sf, regs::TMP0, val);
+                                emit_cmp(buf, sf, iregs[0], regs::TMP0, cond)
+                            } else {
+                                emit_cmp_imm(buf, sf, iregs[0], val, cond)
+                            };
+                            if label.has_value {
+                                let at = buf.offset();
+                                let disp = label.value as i64 - at as i64;
+                                assert!(
+                                    disp % 4 == 0,
+                                    "branch target not insn-aligned"
+                                );
+                                emitter::b_cond(buf, cc, (disp / 4) as i32);
+                            } else {
+                                let offset = buf.offset();
+                                emitter::b_cond(buf, cc, 0);
+                                return Some(LabelUse {
+                                    offset,
+                                    kind: LABEL_KIND_IMM19,
+                                });
+                            }
                         } else {
-                            let offset = buf.offset();
-                            emitter::b_cond(buf, cc, 0);
-                            return Some(LabelUse {
-                                offset,
-                                kind: LABEL_KIND_IMM19,
-                            });
+                            let cc =
+                                emit_cmp(buf, sf, iregs[0], iregs[1], cond);
+                            let label = ctx.label(label_id);
+                            if label.has_value {
+                                let at = buf.offset();
+                                let disp = label.value as i64 - at as i64;
+                                assert!(
+                                    disp % 4 == 0,
+                                    "branch target not insn-aligned"
+                                );
+                                emitter::b_cond(buf, cc, (disp / 4) as i32);
+                            } else {
+                                let offset = buf.offset();
+                                emitter::b_cond(buf, cc, 0);
+                                return Some(LabelUse {
+                                    offset,
+                                    kind: LABEL_KIND_IMM19,
+                                });
+                            }
                         }
                     }
                 }
@@ -1604,7 +2651,14 @@ impl HostCodeGen for Aarch64CodeGen {
                 let addr_is_32 = qemu_addr_is_i32(ctx, op);
                 if let Some(ref cfg) = self.mmio {
                     self.emit_qemu_ld_mmio(
-                        buf, cfg, sf, dst, addr, addr_is_32, memop,
+                        buf,
+                        cfg,
+                        sf,
+                        dst,
+                        addr,
+                        addr_is_32,
+                        memop,
+                        ctx.uses_native_fp,
                     );
                 } else {
                     let idx = if addr_is_32 {
@@ -1630,7 +2684,13 @@ impl HostCodeGen for Aarch64CodeGen {
                 let addr_is_32 = qemu_addr_is_i32(ctx, op);
                 if let Some(ref cfg) = self.mmio {
                     self.emit_qemu_st_mmio(
-                        buf, cfg, val, addr, addr_is_32, memop,
+                        buf,
+                        cfg,
+                        val,
+                        addr,
+                        addr_is_32,
+                        memop,
+                        ctx.uses_native_fp,
                     );
                 } else {
                     let size = memop.size();
@@ -1658,7 +2718,174 @@ impl HostCodeGen for Aarch64CodeGen {
                 }
             }
 
+            Opcode::FpBinOp => {
+                use crate::ir::opcode::fp_op;
+                const V0: u8 = regs::VTMP0; // V31
+                const V1: u8 = 30;
+                let subop = cargs[0];
+                let is_f64 = subop <= fp_op::SQRT_D;
+                let is_sqrt = matches!(subop, fp_op::SQRT_D | fp_op::SQRT_S);
+                if is_f64 {
+                    emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                    if !is_sqrt {
+                        emitter::fmov_x_to_d(buf, V1, iregs[1]);
+                    }
+                } else {
+                    Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                    if !is_sqrt {
+                        Self::emit_unbox_f32_to_s(buf, V1, iregs[1]);
+                    }
+                }
+                match subop {
+                    fp_op::ADD_D | fp_op::ADD_S => {
+                        emitter::fadd(buf, is_f64, V0, V0, V1);
+                    }
+                    fp_op::SUB_D | fp_op::SUB_S => {
+                        emitter::fsub(buf, is_f64, V0, V0, V1);
+                    }
+                    fp_op::MUL_D | fp_op::MUL_S => {
+                        emitter::fmul(buf, is_f64, V0, V0, V1);
+                    }
+                    fp_op::DIV_D | fp_op::DIV_S => {
+                        emitter::fdiv(buf, is_f64, V0, V0, V1);
+                    }
+                    fp_op::SQRT_D | fp_op::SQRT_S => {
+                        emitter::fsqrt(buf, is_f64, V0, V0);
+                    }
+                    _ => unreachable!("unknown FpBinOp subop {subop}"),
+                }
+                Self::emit_finalize_fp(buf, is_f64, oregs[0], V0);
+            }
+            Opcode::FpFma => {
+                use crate::ir::opcode::fp_op;
+                const V0: u8 = regs::VTMP0; // V31
+                const V1: u8 = 30;
+                const V2: u8 = 29;
+                let subop = cargs[0];
+                let is_f64 = subop <= fp_op::NMADD_D;
+                if is_f64 {
+                    emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                    emitter::fmov_x_to_d(buf, V1, iregs[1]);
+                    emitter::fmov_x_to_d(buf, V2, iregs[2]);
+                } else {
+                    Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                    Self::emit_unbox_f32_to_s(buf, V1, iregs[1]);
+                    Self::emit_unbox_f32_to_s(buf, V2, iregs[2]);
+                }
+                match subop {
+                    // +(a * b) + c
+                    fp_op::MADD_D | fp_op::MADD_S => {
+                        emitter::fmadd(buf, is_f64, V0, V0, V1, V2);
+                    }
+                    // +(a * b) - c = +(a * b) + (-c)
+                    fp_op::MSUB_D | fp_op::MSUB_S => {
+                        emitter::fneg(buf, is_f64, V2, V2);
+                        emitter::fmadd(buf, is_f64, V0, V0, V1, V2);
+                    }
+                    // -(a * b) + c
+                    fp_op::NMSUB_D | fp_op::NMSUB_S => {
+                        emitter::fmsub(buf, is_f64, V0, V0, V1, V2);
+                    }
+                    // -(a * b) - c = -(a * b) + (-c)
+                    fp_op::NMADD_D | fp_op::NMADD_S => {
+                        emitter::fneg(buf, is_f64, V2, V2);
+                        emitter::fmsub(buf, is_f64, V0, V0, V1, V2);
+                    }
+                    _ => unreachable!("unknown FpFma subop {subop}"),
+                }
+                Self::emit_finalize_fp(buf, is_f64, oregs[0], V0);
+            }
+            Opcode::FpSync => {
+                self.emit_fp_sync(buf);
+                self.emit_fp_begin(buf);
+            }
+            Opcode::VecAlu128 => {
+                use crate::ir::opcode::vec128_op;
+                const V0: u8 = regs::VTMP0; // V31
+                const V1: u8 = 30;
+                const V2: u8 = 29;
+                let subop = cargs[0];
+                let kind = vec128_op::kind(subop);
+                let sz = vec128_op::size_code(subop);
+                let vbase = cargs[4];
+                let vd_off = vbase + cargs[1] * 32;
+                let vs2_off = vbase + cargs[2] * 32;
+                let vs1_off = vbase + cargs[3] * 32;
+                let ok1 = emitter::ldr_q(buf, V0, regs::ENV, vs2_off);
+                let ok2 = emitter::ldr_q(buf, V1, regs::ENV, vs1_off);
+                debug_assert!(ok1 && ok2);
+                match kind {
+                    vec128_op::KIND_ADD => {
+                        emitter::add_v128(buf, sz, V0, V0, V1);
+                        let ok = emitter::str_q(buf, V0, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_SUB => {
+                        emitter::sub_v128(buf, sz, V0, V0, V1);
+                        let ok = emitter::str_q(buf, V0, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_MUL => {
+                        emitter::mul_v128(buf, sz, V0, V0, V1);
+                        let ok = emitter::str_q(buf, V0, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_MACC => {
+                        let ok = emitter::ldr_q(buf, V2, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                        emitter::mla_v128(buf, sz, V2, V0, V1);
+                        let ok = emitter::str_q(buf, V2, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_NMSAC => {
+                        let ok = emitter::ldr_q(buf, V2, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                        emitter::mls_v128(buf, sz, V2, V0, V1);
+                        let ok = emitter::str_q(buf, V2, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_AND => {
+                        emitter::and_v128(buf, V0, V0, V1);
+                        let ok = emitter::str_q(buf, V0, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_OR => {
+                        emitter::orr_v128(buf, V0, V0, V1);
+                        let ok = emitter::str_q(buf, V0, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    vec128_op::KIND_XOR => {
+                        emitter::eor_v128(buf, V0, V0, V1);
+                        let ok = emitter::str_q(buf, V0, regs::ENV, vd_off);
+                        debug_assert!(ok);
+                    }
+                    _ => unreachable!("unknown VecAlu128 kind {kind}"),
+                }
+            }
+            Opcode::QemuLd128 | Opcode::QemuSt128 => {
+                let is_store = op.opc == Opcode::QemuSt128;
+                let addr = iregs[0];
+                let vreg_byte_off = cargs[4] + cargs[0] * 32;
+                let insn = cargs[1];
+                let helper = (u64::from(cargs[3]) << 32) | u64::from(cargs[2]);
+                let cfg = self
+                    .mmio
+                    .as_ref()
+                    .expect("QemuLd128/St128 requires SoftMmuConfig");
+                self.emit_qemu_vec128_mmio(
+                    buf,
+                    cfg,
+                    is_store,
+                    addr,
+                    vreg_byte_off,
+                    insn,
+                    helper,
+                    ctx.uses_native_fp,
+                );
+            }
+
             Opcode::GotoTb => {
+                self.clear_shift_track();
                 let slot = usize::try_from(cargs[0])
                     .expect("goto_tb slot must fit usize");
                 assert!(slot < 2, "goto_tb slot {slot} out of range");
@@ -1668,9 +2895,14 @@ impl HostCodeGen for Aarch64CodeGen {
                 info[slot] = Some((jmp, reset));
             }
             Opcode::GotoPtr => {
+                self.clear_shift_track();
                 emitter::br(buf, iregs[0]);
             }
             Opcode::Call => {
+                self.clear_shift_track();
+                if let Some(ref cfg) = self.mmio {
+                    self.emit_store_cur_fault_pc(buf, cfg);
+                }
                 let func = (cargs[1] as u64) << 32 | (cargs[0] as u64);
                 emitter::mov_imm(buf, true, regs::TMP0, func);
                 emitter::blr(buf, regs::TMP0);
@@ -1681,6 +2913,22 @@ impl HostCodeGen for Aarch64CodeGen {
                     "aarch64 tcg_out_op: {:?} not implemented yet",
                     op.opc
                 );
+            }
+        }
+        if matches!(
+            op.opc,
+            Opcode::BrCond
+                | Opcode::ExitTb
+                | Opcode::GotoTb
+                | Opcode::GotoPtr
+                | Opcode::Call
+        ) {
+            self.clear_shift_track();
+        } else if !matches!(op.opc, Opcode::Shl | Opcode::Shr | Opcode::Sar)
+            || const_iarg(1).is_none()
+        {
+            for &r in oregs {
+                self.invalidate_shift_reg(r);
             }
         }
         None
@@ -1703,6 +2951,7 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn emit_br(&self, buf: &mut CodeBuffer, target: usize) {
+        self.clear_shift_track();
         let at = buf.offset();
         let disp = target as i64 - at as i64;
         assert!(disp % 4 == 0, "branch target not insn-aligned");
@@ -1710,6 +2959,7 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn emit_br_fwd(&self, buf: &mut CodeBuffer) -> LabelUse {
+        self.clear_shift_track();
         let offset = buf.offset();
         // Placeholder; patched by `patch_label_use` once the
         // branch target is known.

@@ -752,14 +752,15 @@ impl HostCodeGen for X86_64CodeGen {
             // [rbp + fault_pc_offset] for precise
             // fault delivery.
             Opcode::InsnStart => {
+                let pc = (cargs[1] as u64) << 32 | (cargs[0] as u64);
+                self.cur_insn_pc
+                    .store(pc, std::sync::atomic::Ordering::Relaxed);
+            }
+            Opcode::Call => {
                 if let Some(ref cfg) = self.mmio {
-                    let pc = (cargs[1] as u64) << 32 | (cargs[0] as u64);
-                    // Save R11 to stack scratch, write
-                    // fault_pc, then restore R11.
-                    // Scratch offset 112 matches
-                    // emitter::TLB_SAVE_R11.
-                    const SCRATCH_R11: i32 = 112;
-                    emit_store(buf, true, Reg::R11, Reg::Rsp, SCRATCH_R11);
+                    let pc = self
+                        .cur_insn_pc
+                        .load(std::sync::atomic::Ordering::Relaxed);
                     emit_mov_ri(buf, true, Reg::R11, pc);
                     emit_store(
                         buf,
@@ -768,10 +769,7 @@ impl HostCodeGen for X86_64CodeGen {
                         Reg::Rbp,
                         cfg.fault_pc_offset as i32,
                     );
-                    emit_load(buf, true, Reg::R11, Reg::Rsp, SCRATCH_R11);
                 }
-            }
-            Opcode::Call => {
                 let func = (cargs[1] as u64) << 32 | (cargs[0] as u64);
                 emit_mov_ri(buf, true, Reg::R11, func);
                 emit_call_reg(buf, Reg::R11);

@@ -90,6 +90,9 @@ impl RiscvDisasContext {
     ) -> Option<TempIdx> {
         match csr {
             CSR_FFLAGS => {
+                if ir.uses_native_fp {
+                    ir.gen_fp_sync();
+                }
                 let v = ir.new_temp(Type::I64);
                 ir.gen_ld(Type::I64, v, self.env, FFLAGS_OFFSET);
                 let mask = ir.new_const(Type::I64, fpu::FFLAGS_MASK);
@@ -106,6 +109,9 @@ impl RiscvDisasContext {
                 Some(out)
             }
             CSR_FCSR => {
+                if ir.uses_native_fp {
+                    ir.gen_fp_sync();
+                }
                 let fflags = ir.new_temp(Type::I64);
                 ir.gen_ld(Type::I64, fflags, self.env, FFLAGS_OFFSET);
                 let fmask = ir.new_const(Type::I64, fpu::FFLAGS_MASK);
@@ -167,13 +173,16 @@ impl RiscvDisasContext {
     }
 
     pub(super) fn gen_csr_write(
-        &self,
+        &mut self,
         ir: &mut Context,
         csr: i64,
         val: TempIdx,
     ) -> bool {
         match csr {
             CSR_FFLAGS => {
+                if ir.uses_native_fp {
+                    ir.gen_fp_sync();
+                }
                 let mask = ir.new_const(Type::I64, fpu::FFLAGS_MASK);
                 let v = ir.new_temp(Type::I64);
                 ir.gen_and(Type::I64, v, val, mask);
@@ -187,9 +196,18 @@ impl RiscvDisasContext {
                 ir.gen_and(Type::I64, v, val, mask);
                 ir.gen_st(Type::I64, v, self.env, FRM_OFFSET);
                 self.gen_set_fs_dirty(ir);
+                self.tb_frm = None;
+                let next_pc = self.base.pc_next + self.cur_insn_len as u64;
+                let c = ir.new_const(Type::I64, next_pc);
+                ir.gen_mov(Type::I64, self.pc, c);
+                ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
+                self.base.is_jmp = crate::DisasJumpType::NoReturn;
                 true
             }
             CSR_FCSR => {
+                if ir.uses_native_fp {
+                    ir.gen_fp_sync();
+                }
                 let fmask = ir.new_const(Type::I64, fpu::FFLAGS_MASK);
                 let fflags = ir.new_temp(Type::I64);
                 ir.gen_and(Type::I64, fflags, val, fmask);
@@ -201,6 +219,12 @@ impl RiscvDisasContext {
                 ir.gen_and(Type::I64, frm, frm, rmask);
                 ir.gen_st(Type::I64, frm, self.env, FRM_OFFSET);
                 self.gen_set_fs_dirty(ir);
+                self.tb_frm = None;
+                let next_pc = self.base.pc_next + self.cur_insn_len as u64;
+                let c = ir.new_const(Type::I64, next_pc);
+                ir.gen_mov(Type::I64, self.pc, c);
+                ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
+                self.base.is_jmp = crate::DisasJumpType::NoReturn;
                 true
             }
             CSR_USTATUS => {

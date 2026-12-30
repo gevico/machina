@@ -2300,6 +2300,7 @@ fn test_softmmu_config() -> SoftMmuConfig {
         fault_pc_offset: offset_of!(MmuEnv, fault_pc),
         dirty_offset: offset_of!(TestTlbEntry, dirty),
         tb_ret_addr: 0,
+        fast_tag_mode: false,
     }
 }
 

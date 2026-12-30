@@ -284,6 +284,7 @@ fn riscv_soft_mmu_config() -> SoftMmuConfig {
         fault_pc_offset: fault_pc_offset(),
         dirty_offset: tlb_offsets::DIRTY,
         tb_ret_addr: 0,
+        fast_tag_mode: true,
     }
 }
 
@@ -425,6 +426,9 @@ fn prepare_riscv_cluster(
     cleanup: &mut ClusterCleanup,
 ) -> Result<PreparedCluster, PlatformError> {
     let mut backend = new_host_backend();
+    backend.set_fflags_offset(
+        machina_guest_riscv::riscv::cpu::FFLAGS_OFFSET as usize,
+    );
     backend.mmio = Some(riscv_soft_mmu_config());
     backend.neg_align_off = neg_align_offset();
     let env = ExecEnv::new_with_consistency(backend, consistency);
@@ -610,6 +614,7 @@ fn prepare_loongarch_cluster(
 ) -> PreparedCluster {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
+    backend.set_fflags_offset(0);
     backend.mmio = Some(loongarch_soft_mmu_config());
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET)
         .expect("LoongArch neg_align offset fits in i32");

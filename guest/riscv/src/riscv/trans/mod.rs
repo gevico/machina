@@ -36,7 +36,7 @@ use self::gen_rva::{
     AMO_ADD, AMO_AND, AMO_OR, AMO_XOR, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
     CBO_ZERO,
 };
-use super::cpu::PRIV_LEVEL_OFFSET;
+use super::cpu::{JMP_CACHE_MASK, NEG_ALIGN_OFFSET, PRIV_LEVEL_OFFSET};
 use super::crypto;
 use super::ext::MisaExt;
 use super::fpu;
@@ -206,6 +206,38 @@ impl Decode<Context> for RiscvDisasContext {
         let c = ir.new_const(Type::I64, link);
         self.gen_set_gpr(ir, a.rd, c);
         ir.gen_mov(Type::I64, self.pc, tmp);
+        if self.jmp_cache_offset != 0 {
+            let miss_lbl = ir.new_label();
+            let zero = ir.new_const(Type::I64, 0);
+            let na = ir.new_temp(Type::I64);
+            ir.gen_ld32s(Type::I64, na, self.env, NEG_ALIGN_OFFSET);
+            ir.gen_brcond(Type::I64, na, zero, Cond::Lt, miss_lbl);
+
+            let one = ir.new_const(Type::I64, 1);
+            let idx = ir.new_temp(Type::I64);
+            ir.gen_shr(Type::I64, idx, tmp, one);
+            let jmask = ir.new_const(Type::I64, JMP_CACHE_MASK);
+            ir.gen_and(Type::I64, idx, idx, jmask);
+            let four = ir.new_const(Type::I64, 4);
+            ir.gen_shl(Type::I64, idx, idx, four);
+            let entry_ptr = ir.new_temp(Type::I64);
+            ir.gen_add(Type::I64, entry_ptr, self.env, idx);
+
+            let cached_pc = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, cached_pc, entry_ptr, self.jmp_cache_offset);
+            ir.gen_brcond(Type::I64, cached_pc, tmp, Cond::Ne, miss_lbl);
+
+            let host_ptr = ir.new_temp(Type::I64);
+            ir.gen_ld(
+                Type::I64,
+                host_ptr,
+                entry_ptr,
+                self.jmp_cache_offset + 8,
+            );
+            ir.gen_brcond(Type::I64, host_ptr, zero, Cond::Eq, miss_lbl);
+            ir.gen_goto_ptr(host_ptr);
+            ir.gen_set_label(miss_lbl);
+        }
         ir.gen_exit_tb(TB_EXIT_NOCHAIN);
         self.base.is_jmp = DisasJumpType::NoReturn;
         true
@@ -2000,140 +2032,252 @@ impl Decode<Context> for RiscvDisasContext {
 
     fn trans_fmadd_s(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fmadd_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::MADD_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fmadd_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fmsub_s(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fmsub_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::MSUB_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fmsub_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fnmsub_s(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fnmsub_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::NMSUB_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fnmsub_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fnmadd_s(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fnmadd_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::NMADD_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fnmadd_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
 
     fn trans_fadd_s(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fadd_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::ADD_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fadd_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fsub_s(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fsub_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::SUB_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fsub_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fmul_s(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fmul_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::MUL_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fmul_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fdiv_s(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fdiv_s as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::DIV_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fdiv_s as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fsqrt_s(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
         require_ext!(self, MisaExt::F);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fsqrt_s as *const ()) as usize,
-            &[self.env, rs1, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs1,
+                machina_accel::ir::opcode::fp_op::SQRT_S,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fsqrt_s as *const ()) as usize,
+                &[self.env, rs1, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
@@ -2411,140 +2555,252 @@ impl Decode<Context> for RiscvDisasContext {
 
     fn trans_fmadd_d(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fmadd_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::MADD_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fmadd_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fmsub_d(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fmsub_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::MSUB_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fmsub_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fnmsub_d(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fnmsub_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::NMSUB_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fnmsub_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fnmadd_d(&mut self, ir: &mut Context, a: &ArgsR4Rm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
         let rs3 = self.fpr_load(ir, a.rs3);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fnmadd_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rs3, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_fma(
+                d,
+                rs1,
+                rs2,
+                rs3,
+                machina_accel::ir::opcode::fp_op::NMADD_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fnmadd_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rs3, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
 
     fn trans_fadd_d(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fadd_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::ADD_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fadd_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fsub_d(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fsub_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::SUB_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fsub_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fmul_d(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fmul_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::MUL_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fmul_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fdiv_d(&mut self, ir: &mut Context, a: &ArgsRRm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
         let rs2 = self.fpr_load(ir, a.rs2);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fdiv_d as *const ()) as usize,
-            &[self.env, rs1, rs2, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs2,
+                machina_accel::ir::opcode::fp_op::DIV_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fdiv_d as *const ()) as usize,
+                &[self.env, rs1, rs2, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }
     fn trans_fsqrt_d(&mut self, ir: &mut Context, a: &ArgsR2Rm) -> bool {
         require_ext!(self, MisaExt::D);
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let rs1 = self.fpr_load(ir, a.rs1);
-        let rm = ir.new_const(Type::I64, a.rm as u64);
-        let res = self.gen_helper_call(
-            ir,
-            (fpu::helper_fsqrt_d as *const ()) as usize,
-            &[self.env, rs1, rm],
-        );
+        let res = if self.can_use_native_fp_rm(a.rm) {
+            let d = ir.new_temp(Type::I64);
+            ir.gen_fp_binop(
+                d,
+                rs1,
+                rs1,
+                machina_accel::ir::opcode::fp_op::SQRT_D,
+            )
+        } else {
+            let rm = ir.new_const(Type::I64, a.rm as u64);
+            self.gen_helper_call(
+                ir,
+                (fpu::helper_fsqrt_d as *const ()) as usize,
+                &[self.env, rs1, rm],
+            )
+        };
         self.fpr_store(ir, a.rd, res);
         true
     }

@@ -1,11 +1,11 @@
 //! Common IR generation utilities shared across extensions.
 
 use super::super::cpu::{
-    fpr_offset, HELPER_RESULT_OFFSET, MSTATUS_OFFSET, USTATUS_FS_DIRTY,
-    USTATUS_FS_MASK,
+    HELPER_RESULT_OFFSET, MSTATUS_OFFSET, USTATUS_FS_DIRTY, USTATUS_FS_MASK,
 };
 use super::super::insn_decode::*;
 use super::super::RiscvDisasContext;
+use crate::DisasJumpType;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::types::{MemOp, Type};
 use machina_accel::ir::TempIdx;
@@ -73,19 +73,37 @@ impl RiscvDisasContext {
 
     // -- FPR access ----------------------------------------
 
-    pub(super) fn fpr_load(&self, ir: &mut Context, idx: i64) -> TempIdx {
-        let t = ir.new_temp(Type::I64);
-        ir.gen_ld(Type::I64, t, self.env, fpr_offset(idx as usize));
-        t
+    pub(super) fn fpr_load(&self, _ir: &mut Context, idx: i64) -> TempIdx {
+        self.fpr[idx as usize]
     }
 
     pub(super) fn fpr_store(&self, ir: &mut Context, idx: i64, val: TempIdx) {
-        ir.gen_st(Type::I64, val, self.env, fpr_offset(idx as usize));
+        ir.gen_mov(Type::I64, self.fpr[idx as usize], val);
+    }
+
+    /// True if this instruction uses RNE rounding (`rm == 0` or dynamic
+    /// `rm == 7` with known `tb_frm == Some(0)`) and the backend enables
+    /// native IEEE-754 scalar FP lowering.
+    pub(super) fn can_use_native_fp_rm(&self, rm: i64) -> bool {
+        if !self.use_native_fp {
+            return false;
+        }
+        rm == 0 || (rm == 7 && self.tb_frm == Some(0))
     }
 
     // -- FP state helpers -----------------------------------
 
-    pub(super) fn gen_fp_check(&self, ir: &mut Context) {
+    pub(super) fn gen_fp_check(&mut self, ir: &mut Context) -> bool {
+        if let Some(fs) = self.tb_fs {
+            if fs == 0 {
+                let pc = ir.new_const(Type::I64, self.base.pc_next);
+                ir.gen_mov(Type::I64, self.pc, pc);
+                ir.gen_exit_tb(machina_accel::ir::tb::EXCP_UNDEF);
+                self.base.is_jmp = DisasJumpType::NoReturn;
+                return false;
+            }
+            return true;
+        }
         let status = ir.new_temp(Type::I64);
         ir.gen_ld(Type::I64, status, self.env, MSTATUS_OFFSET);
         let mask = ir.new_const(Type::I64, USTATUS_FS_MASK);
@@ -104,9 +122,13 @@ impl RiscvDisasContext {
         ir.gen_mov(Type::I64, self.pc, pc);
         ir.gen_exit_tb(machina_accel::ir::tb::EXCP_UNDEF);
         ir.gen_set_label(ok);
+        true
     }
 
-    pub(super) fn gen_set_fs_dirty(&self, ir: &mut Context) {
+    pub(super) fn gen_set_fs_dirty(&mut self, ir: &mut Context) {
+        if self.tb_fs == Some(3) {
+            return;
+        }
         let status = ir.new_temp(Type::I64);
         ir.gen_ld(Type::I64, status, self.env, MSTATUS_OFFSET);
         let clear = ir.new_const(Type::I64, !USTATUS_FS_MASK);
@@ -116,6 +138,9 @@ impl RiscvDisasContext {
         let new_status = ir.new_temp(Type::I64);
         ir.gen_or(Type::I64, new_status, cleared, dirty);
         ir.gen_st(Type::I64, new_status, self.env, MSTATUS_OFFSET);
+        if self.tb_fs.is_some() {
+            self.tb_fs = Some(3);
+        }
     }
 
     pub(super) fn gen_helper_call(
@@ -166,13 +191,15 @@ impl RiscvDisasContext {
     pub(super) fn sync_pc(&self, _ir: &mut Context) {}
 
     pub(super) fn gen_fp_load(
-        &self,
+        &mut self,
         ir: &mut Context,
         a: &ArgsI,
         memop: MemOp,
         is_single: bool,
     ) -> bool {
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let base = self.gpr_or_zero(ir, a.rs1);
         let addr = self.addr_with_imm(ir, base, a.imm);
@@ -191,8 +218,14 @@ impl RiscvDisasContext {
     }
 
     /// Half-precision FP load with f16 NaN boxing.
-    pub(super) fn gen_fp_load_h(&self, ir: &mut Context, a: &ArgsI) -> bool {
-        self.gen_fp_check(ir);
+    pub(super) fn gen_fp_load_h(
+        &mut self,
+        ir: &mut Context,
+        a: &ArgsI,
+    ) -> bool {
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         self.gen_set_fs_dirty(ir);
         let base = self.gpr_or_zero(ir, a.rs1);
         let addr = if a.imm != 0 {
@@ -214,8 +247,14 @@ impl RiscvDisasContext {
     }
 
     /// Half-precision FP store (low 16 bits of FPR).
-    pub(super) fn gen_fp_store_h(&self, ir: &mut Context, a: &ArgsS) -> bool {
-        self.gen_fp_check(ir);
+    pub(super) fn gen_fp_store_h(
+        &mut self,
+        ir: &mut Context,
+        a: &ArgsS,
+    ) -> bool {
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         let base = self.gpr_or_zero(ir, a.rs1);
         let addr = if a.imm != 0 {
             let imm = ir.new_const(Type::I64, a.imm as u64);
@@ -234,13 +273,15 @@ impl RiscvDisasContext {
     }
 
     pub(super) fn gen_fp_store(
-        &self,
+        &mut self,
         ir: &mut Context,
         a: &ArgsS,
         memop: MemOp,
         is_single: bool,
     ) -> bool {
-        self.gen_fp_check(ir);
+        if !self.gen_fp_check(ir) {
+            return true;
+        }
         let base = self.gpr_or_zero(ir, a.rs1);
         let addr = self.addr_with_imm(ir, base, a.imm);
         let val = self.fpr_load(ir, a.rs2);

@@ -192,7 +192,7 @@ fn decode_xthead_mem(
 }
 
 fn decode_xthead_fmemidx(
-    ctx: &RiscvDisasContext,
+    ctx: &mut RiscvDisasContext,
     ir: &mut Context,
     insn: u32,
     rd: i64,
@@ -611,7 +611,7 @@ impl RiscvDisasContext {
     }
 
     fn gen_xthead_fload_idx(
-        &self,
+        &mut self,
         ir: &mut Context,
         rd: i64,
         rs1: i64,
@@ -639,7 +639,7 @@ impl RiscvDisasContext {
     }
 
     fn gen_xthead_fstore_idx(
-        &self,
+        &mut self,
         ir: &mut Context,
         rd: i64,
         rs1: i64,

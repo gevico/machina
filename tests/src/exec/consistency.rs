@@ -118,6 +118,7 @@ fn make_riscv_env(
         fault_pc_offset: fault_pc_offset(),
         dirty_offset: tlb_offsets::DIRTY,
         tb_ret_addr: 0,
+        fast_tag_mode: true,
     });
     backend.neg_align_off = neg_align_offset();
     ExecEnv::with_consistency(backend, 1024 * 1024, consistency)

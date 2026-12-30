@@ -23,7 +23,7 @@ pub const MAX_VLENB: usize = MAX_VLEN / 8;
 pub const MAX_VREG_U64S: usize = MAX_VLEN / 64;
 
 /// Vector register file stored on [`RiscvCpu`].
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Debug)]
 pub struct VectorState {
     pub vreg: [[u64; MAX_VREG_U64S]; NUM_VREGS],

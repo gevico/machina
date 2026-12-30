@@ -651,6 +651,37 @@ impl FullSystemCpu {
             std::ptr::read_unaligned(ptr as *const u32)
         }
     }
+
+    /// Return encoded RVV fast-path SEW (`1=8b, 2=16b, 3=32b, 4=64b`) when
+    /// `VS != Off`, `VLEN == 128`, `LMUL == 1`, `vstart == 0`, `!vill`, and
+    /// `vl == VLMAX`; otherwise `0`.
+    fn rvv_fast_sew_code(&self) -> u32 {
+        let cfg = &self.cpu.profile.cfg;
+        if !cfg.has_vector() || cfg.effective_vlen() != 128 {
+            return 0;
+        }
+        let vs = (self.cpu.csr.mstatus >> 9) & 3;
+        if vs == 0 || self.cpu.csr.vstart != 0 {
+            return 0;
+        }
+        let vtype = self.cpu.csr.vtype;
+        if (vtype >> 63) != 0 || (vtype & !0xff) != 0 || (vtype & 0x7) != 0 {
+            return 0;
+        }
+        let vsew = ((vtype >> 3) & 0x7) as u32;
+        if vsew > 3 {
+            return 0;
+        }
+        let sew_bits = 8usize << vsew;
+        if sew_bits > cfg.effective_elen() {
+            return 0;
+        }
+        let vlmax = (128 / sew_bits) as u64;
+        if self.cpu.csr.vl != vlmax {
+            return 0;
+        }
+        vsew + 1
+    }
 }
 
 impl GuestCpu for FullSystemCpu {
@@ -662,11 +693,17 @@ impl GuestCpu for FullSystemCpu {
 
     fn get_flags(&self) -> u32 {
         let priv_bits = self.cpu.priv_level as u32;
+        let fs = ((self.cpu.csr.mstatus >> 13) & 3) as u32;
+        let vs = ((self.cpu.csr.mstatus >> 9) & 3) as u32;
+        let frm = (self.cpu.frm & 7) as u32;
+        let rvv_fast = self.rvv_fast_sew_code();
+        let state_bits =
+            (fs << 22) | (vs << 24) | (frm << 26) | (rvv_fast << 29);
         let satp = self.cpu.mmu.get_satp();
         let satp_mode = (satp >> 60) as u32 & 0xF;
         if satp_mode == 0 {
             // BARE mode: no address space tagging.
-            return priv_bits;
+            return priv_bits | state_bits;
         }
         // Sv39+: include page-table root PPN hash to
         // distinguish TBs from different address spaces.
@@ -674,7 +711,7 @@ impl GuestCpu for FullSystemCpu {
         // writes / sfence.vma (matches QEMU behavior).
         let ppn = satp as u32;
         let ppn_hash = (ppn ^ (ppn >> 16)) & 0xFFFF;
-        priv_bits | (satp_mode << 2) | (ppn_hash << 6)
+        priv_bits | (satp_mode << 2) | (ppn_hash << 6) | state_bits
     }
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
@@ -781,6 +818,12 @@ impl GuestCpu for FullSystemCpu {
             return 0;
         }
 
+        // Ensure writes to the translated physical code page(s) route through
+        // the store helper for self-modifying code tracking in fast-tag mode.
+        self.cpu
+            .mmu
+            .mark_phys_page_notdirty(self.cpu.last_phys_pc >> 12);
+
         let cfg = self.cpu.profile().cfg;
 
         // The virtual PC of the boundary instruction
@@ -791,6 +834,13 @@ impl GuestCpu for FullSystemCpu {
             0
         };
 
+        let tb_fs = Some(((self.cpu.csr.mstatus >> 13) & 3) as u8);
+        let tb_vs = Some(((self.cpu.csr.mstatus >> 9) & 3) as u8);
+        let tb_frm = Some((self.cpu.frm & 7) as u8);
+        let tb_rvv_fast_sew = self.rvv_fast_sew_code() as u8;
+        let use_native_fp = cfg!(target_arch = "aarch64");
+        let use_native_rvv = cfg!(target_arch = "aarch64");
+
         if ir.nb_globals() == 0 {
             let mut d = RiscvDisasContext::new(pc, base, cfg);
             d.lr_helper = machina_lr_op as *const () as u64;
@@ -799,6 +849,17 @@ impl GuestCpu for FullSystemCpu {
             d.amocas_helper = machina_amocas_op as *const () as u64;
             d.cbo_helper = machina_cbo_op as *const () as u64;
             d.vmem_helper = machina_rvv_mem as *const () as u64;
+            d.jmp_cache_offset = if max_insns > 1 && self.gdb_state.is_none() {
+                machina_guest_riscv::riscv::cpu::JMP_CACHE_OFFSET
+            } else {
+                0
+            };
+            d.tb_fs = tb_fs;
+            d.tb_vs = tb_vs;
+            d.tb_frm = tb_frm;
+            d.tb_rvv_fast_sew = tb_rvv_fast_sew;
+            d.use_native_fp = use_native_fp;
+            d.use_native_rvv = use_native_rvv;
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
@@ -839,6 +900,14 @@ impl GuestCpu for FullSystemCpu {
                 fault_pc_offset() as i64,
                 "fault_pc",
             );
+            for i in 0..NUM_GPRS {
+                d.fpr[i] = ir.new_global(
+                    machina_accel::ir::types::Type::I64,
+                    d.env,
+                    machina_guest_riscv::riscv::cpu::fpr_offset(i),
+                    "fpr",
+                );
+            }
             RiscvTranslator::tb_start(&mut d, ir);
             loop {
                 RiscvTranslator::insn_start(&mut d, ir);
@@ -861,6 +930,17 @@ impl GuestCpu for FullSystemCpu {
             d.amocas_helper = machina_amocas_op as *const () as u64;
             d.cbo_helper = machina_cbo_op as *const () as u64;
             d.vmem_helper = machina_rvv_mem as *const () as u64;
+            d.jmp_cache_offset = if max_insns > 1 && self.gdb_state.is_none() {
+                machina_guest_riscv::riscv::cpu::JMP_CACHE_OFFSET
+            } else {
+                0
+            };
+            d.tb_fs = tb_fs;
+            d.tb_vs = tb_vs;
+            d.tb_frm = tb_frm;
+            d.tb_rvv_fast_sew = tb_rvv_fast_sew;
+            d.use_native_fp = use_native_fp;
+            d.use_native_rvv = use_native_rvv;
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
@@ -868,10 +948,14 @@ impl GuestCpu for FullSystemCpu {
             for i in 0..NUM_GPRS {
                 d.gpr[i] = TempIdx(1 + i as u32);
             }
-            d.pc = TempIdx(1 + NUM_GPRS as u32);
-            d.load_res = TempIdx(1 + NUM_GPRS as u32 + 1);
-            d.load_val = TempIdx(1 + NUM_GPRS as u32 + 2);
-            d.fault_pc = TempIdx(1 + NUM_GPRS as u32 + 3);
+            let base_misc = 1 + NUM_GPRS as u32;
+            d.pc = TempIdx(base_misc);
+            d.load_res = TempIdx(base_misc + 1);
+            d.load_val = TempIdx(base_misc + 2);
+            d.fault_pc = TempIdx(base_misc + 3);
+            for i in 0..NUM_GPRS {
+                d.fpr[i] = TempIdx(base_misc + 4 + i as u32);
+            }
             RiscvTranslator::tb_start(&mut d, ir);
             loop {
                 RiscvTranslator::insn_start(&mut d, ir);
@@ -1180,16 +1264,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn take_dirty_pages(&mut self) -> Vec<u64> {
-        // Combine helper-tracked dirty pages with
-        // TLB-tracked dirty pages (JIT fast-path).
-        let mut pages = std::mem::take(&mut self.cpu.dirty_pages);
-        let tlb_pages = self.cpu.mmu.take_dirty_tlb_pages();
-        for p in tlb_pages {
-            if !pages.contains(&p) {
-                pages.push(p);
-            }
-        }
-        pages
+        std::mem::take(&mut self.cpu.dirty_pages)
     }
 
     fn wait_for_interrupt(&self) -> bool {
@@ -1240,6 +1315,24 @@ impl GuestCpu for FullSystemCpu {
             }
         }
         false
+    }
+
+    fn gdb_enabled(&self) -> bool {
+        self.gdb_state.is_some()
+    }
+
+    fn set_inline_jmp_cache(&mut self, pc: u64, host_ptr: usize) {
+        use machina_guest_riscv::riscv::cpu::JMP_CACHE_MASK;
+        let idx = ((pc >> 1) & JMP_CACHE_MASK) as usize;
+        self.cpu.jmp_cache[idx].guest_pc = pc;
+        self.cpu.jmp_cache[idx].host_ptr = host_ptr as u64;
+    }
+
+    fn invalidate_inline_jmp_cache(&mut self) {
+        for entry in &mut self.cpu.jmp_cache {
+            entry.host_ptr = 0;
+            entry.guest_pc = u64::MAX;
+        }
     }
 
     fn handle_priv_csr(&mut self) -> bool {
@@ -1492,6 +1585,9 @@ unsafe fn translate_for_helper(
                 pw && !page_reserved,
                 px,
             );
+            if is_code_page_bitmap(cpu, gva >> 12) {
+                cpu.mmu.mark_notdirty(gva);
+            }
         } else {
             cpu.mmu
                 .fill_identity_with_perms(gva, addend, false, false, false);
@@ -1539,6 +1635,8 @@ unsafe fn translate_for_helper(
                     .is_some_and(|lock| lock.is_page_reserved(pa >> 12))
                 {
                     cpu.mmu.clear_write_tag(gva);
+                } else if is_code_page_bitmap(cpu, pa >> 12) {
+                    cpu.mmu.mark_notdirty(gva);
                 }
                 Some(pa)
             }
@@ -1586,6 +1684,26 @@ unsafe fn read_phys_sized(cpu: *const RiscvCpu, pa: u64, size: u32) -> u64 {
         } else {
             0
         }
+    }
+}
+
+/// Lock-free check whether `page` holds translated code in any engine.
+unsafe fn is_code_page_bitmap(cpu: *const RiscvCpu, page: u64) -> bool {
+    let cpu_ref = &*cpu;
+    let cp = cpu_ref.code_pages_ptr;
+    if cp == 0 {
+        return false;
+    }
+    let idx = page as usize;
+    let len = cpu_ref.code_pages_len as usize;
+    if idx < len {
+        use std::sync::atomic::AtomicU8;
+        let bp = cp as *const AtomicU8;
+        // SAFETY: `cp` points to the platform code-page bitmap of length
+        // `len`, and `idx < len`.
+        (*bp.add(idx)).load(Ordering::Acquire) != 0
+    } else {
+        false
     }
 }
 
@@ -2498,9 +2616,22 @@ pub unsafe fn machina_rvv_mem(env: *mut u8, insn: u64) -> u64 {
     );
 
     match res {
-        Ok(()) => 0,
-        Err(VecMemErr::IllegalInsn) => 2,
+        Ok(()) => {
+            cpu.fault_pc = 0;
+            0
+        }
+        Err(VecMemErr::IllegalInsn) => {
+            if cpu.fault_pc != 0 {
+                cpu.pc = cpu.fault_pc;
+                cpu.fault_pc = 0;
+            }
+            2
+        }
         Err(VecMemErr::Fault(excp, tval)) => {
+            if cpu.fault_pc != 0 {
+                cpu.pc = cpu.fault_pc;
+                cpu.fault_pc = 0;
+            }
             cpu.raise_exception(excp, tval);
             1
         }

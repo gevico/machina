@@ -111,6 +111,61 @@ pub fn add_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
     buf.emit_u32(word);
 }
 
+/// Shift type for shifted-register ALU/logical encodings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ShiftKind {
+    Lsl = 0,
+    Lsr = 1,
+    Asr = 2,
+}
+
+/// ADD (shifted register) `rd, rn, rm, <shift> #amount`.
+pub fn add_reg_shift(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    kind: ShiftKind,
+    amount: u32,
+) {
+    let word = add_sub_reg_word(sf, false, false, rd, rn, rm)
+        | ((kind as u32) << 22)
+        | ((amount & 0x3f) << 10);
+    buf.emit_u32(word);
+}
+
+/// SUB (shifted register) `rd, rn, rm, <shift> #amount`.
+pub fn sub_reg_shift(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    kind: ShiftKind,
+    amount: u32,
+) {
+    let word = add_sub_reg_word(sf, true, false, rd, rn, rm)
+        | ((kind as u32) << 22)
+        | ((amount & 0x3f) << 10);
+    buf.emit_u32(word);
+}
+
+/// ADD (shifted register) `rd, rn, rm, lsl #shift`.
+pub fn add_reg_lsl(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    shift: u32,
+) {
+    let word =
+        add_sub_reg_word(sf, false, false, rd, rn, rm) | ((shift & 0x3f) << 10);
+    buf.emit_u32(word);
+}
+
 /// SUB (shifted register) `rd, rn, rm`.
 pub fn sub_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
     let word = add_sub_reg_word(sf, true, false, rd, rn, rm);
@@ -234,6 +289,69 @@ pub fn orr_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
 /// EOR (shifted register) `rd, rn, rm`.
 pub fn eor_reg(buf: &mut CodeBuffer, sf: bool, rd: u8, rn: u8, rm: u8) {
     let word = logical_reg_word(0x4a00_0000, sf, rd, rn, rm);
+    buf.emit_u32(word);
+}
+
+/// AND (shifted register) `rd, rn, rm, <shift> #amount`.
+pub fn and_reg_shift(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    kind: ShiftKind,
+    amount: u32,
+) {
+    let word = logical_reg_word(0x0a00_0000, sf, rd, rn, rm)
+        | ((kind as u32) << 22)
+        | ((amount & 0x3f) << 10);
+    buf.emit_u32(word);
+}
+
+/// ORR (shifted register) `rd, rn, rm, <shift> #amount`.
+pub fn orr_reg_shift(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    kind: ShiftKind,
+    amount: u32,
+) {
+    let word = logical_reg_word(0x2a00_0000, sf, rd, rn, rm)
+        | ((kind as u32) << 22)
+        | ((amount & 0x3f) << 10);
+    buf.emit_u32(word);
+}
+
+/// EOR (shifted register) `rd, rn, rm, <shift> #amount`.
+pub fn eor_reg_shift(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    kind: ShiftKind,
+    amount: u32,
+) {
+    let word = logical_reg_word(0x4a00_0000, sf, rd, rn, rm)
+        | ((kind as u32) << 22)
+        | ((amount & 0x3f) << 10);
+    buf.emit_u32(word);
+}
+
+/// EOR (shifted register) `rd, rn, rm, lsr #shift`.
+pub fn eor_reg_lsr(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    shift: u32,
+) {
+    let word = logical_reg_word(0x4a00_0000, sf, rd, rn, rm)
+        | (0b01 << 22)
+        | ((shift & 0x3f) << 10);
     buf.emit_u32(word);
 }
 
@@ -1804,4 +1922,257 @@ pub fn ldr_d(buf: &mut CodeBuffer, vt: u8, rn: u8, offset_bytes: u32) -> bool {
 /// `false` case.
 pub fn str_d(buf: &mut CodeBuffer, vt: u8, rn: u8, offset_bytes: u32) -> bool {
     emit_ldst_uimm_d(buf, 0, vt, rn, offset_bytes)
+}
+
+/// Scalar IEEE-754 floating-point instructions (S for `!is_f64`, D for `is_f64`).
+fn fp_ftype(is_f64: bool) -> u32 {
+    if is_f64 {
+        1 << 22
+    } else {
+        0
+    }
+}
+
+/// FMOV `sd, wn` (32-bit): move low 32 bits of GPR `rn` into scalar `Sd`.
+pub fn fmov_w_to_s(buf: &mut CodeBuffer, vd: u8, rn: u8) {
+    buf.emit_u32(0x1e27_0000 | (u32::from(rn) << 5) | u32::from(vd));
+}
+
+/// FMOV `wd, sn` (32-bit): move scalar `Sn` into low 32 bits of GPR `rd`.
+pub fn fmov_s_to_w(buf: &mut CodeBuffer, rd: u8, vn: u8) {
+    buf.emit_u32(0x1e26_0000 | (u32::from(vn) << 5) | u32::from(rd));
+}
+
+/// FADD `vd, vn, vm` (scalar f32/f64).
+pub fn fadd(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_2800
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FSUB `vd, vn, vm` (scalar f32/f64).
+pub fn fsub(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_3800
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FMUL `vd, vn, vm` (scalar f32/f64).
+pub fn fmul(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_0800
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FDIV `vd, vn, vm` (scalar f32/f64).
+pub fn fdiv(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_1800
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FSQRT `vd, vn` (scalar f32/f64).
+pub fn fsqrt(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8) {
+    buf.emit_u32(
+        0x1e21_c000 | fp_ftype(is_f64) | (u32::from(vn) << 5) | u32::from(vd),
+    );
+}
+
+/// FNEG `vd, vn` (scalar f32/f64, bitwise sign flip, never raises exceptions).
+pub fn fneg(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8) {
+    buf.emit_u32(
+        0x1e21_4000 | fp_ftype(is_f64) | (u32::from(vn) << 5) | u32::from(vd),
+    );
+}
+
+/// FMADD `vd, vn, vm, va`: `va + (vn * vm)` (scalar f32/f64).
+pub fn fmadd(
+    buf: &mut CodeBuffer,
+    is_f64: bool,
+    vd: u8,
+    vn: u8,
+    vm: u8,
+    va: u8,
+) {
+    buf.emit_u32(
+        0x1f00_0000
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(va) << 10)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FMSUB `vd, vn, vm, va`: `va - (vn * vm)` (scalar f32/f64).
+pub fn fmsub(
+    buf: &mut CodeBuffer,
+    is_f64: bool,
+    vd: u8,
+    vn: u8,
+    vm: u8,
+    va: u8,
+) {
+    buf.emit_u32(
+        0x1f00_8000
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(va) << 10)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FCMP `vn, vm` (scalar f32/f64, quiet compare; sets NZCV, V=1 iff NaN).
+pub fn fcmp(buf: &mut CodeBuffer, is_f64: bool, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_2000
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5),
+    );
+}
+
+/// MRS `rd, FPSR`: read floating-point status register.
+pub fn mrs_fpsr(buf: &mut CodeBuffer, rd: u8) {
+    buf.emit_u32(0xd53b_4420 | u32::from(rd));
+}
+
+/// MSR `FPSR, XZR`: clear sticky floating-point exception flags.
+pub fn msr_fpsr_xzr(buf: &mut CodeBuffer) {
+    buf.emit_u32(0xd51b_443f);
+}
+
+/// LDR `Qt, [rn, #offset_bytes]` (128-bit Q register, 16-byte aligned).
+pub fn ldr_q(buf: &mut CodeBuffer, vt: u8, rn: u8, offset_bytes: u32) -> bool {
+    if !offset_bytes.is_multiple_of(16) {
+        return false;
+    }
+    let imm12 = offset_bytes / 16;
+    if imm12 > 0xfff {
+        return false;
+    }
+    buf.emit_u32(
+        0x3dc0_0000 | (imm12 << 10) | (u32::from(rn) << 5) | u32::from(vt),
+    );
+    true
+}
+
+/// STR `Qt, [rn, #offset_bytes]` (128-bit Q register, 16-byte aligned).
+pub fn str_q(buf: &mut CodeBuffer, vt: u8, rn: u8, offset_bytes: u32) -> bool {
+    if !offset_bytes.is_multiple_of(16) {
+        return false;
+    }
+    let imm12 = offset_bytes / 16;
+    if imm12 > 0xfff {
+        return false;
+    }
+    buf.emit_u32(
+        0x3d80_0000 | (imm12 << 10) | (u32::from(rn) << 5) | u32::from(vt),
+    );
+    true
+}
+
+/// ADD `Vd.<T>, Vn.<T>, Vm.<T>` (128-bit, `size`: 0=16B, 1=8H, 2=4S, 3=2D).
+pub fn add_v128(buf: &mut CodeBuffer, size: u32, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4e20_8400
+            | ((size & 3) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// SUB `Vd.<T>, Vn.<T>, Vm.<T>` (128-bit, `size`: 0=16B, 1=8H, 2=4S, 3=2D).
+pub fn sub_v128(buf: &mut CodeBuffer, size: u32, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x6e20_8400
+            | ((size & 3) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// MUL `Vd.<T>, Vn.<T>, Vm.<T>` (128-bit, `size`: 0=16B, 1=8H, 2=4S).
+pub fn mul_v128(buf: &mut CodeBuffer, size: u32, vd: u8, vn: u8, vm: u8) {
+    debug_assert!(size <= 2);
+    buf.emit_u32(
+        0x4e20_9c00
+            | ((size & 3) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// MLA `Vd.<T>, Vn.<T>, Vm.<T>`: `Vd += Vn * Vm` (128-bit, `size`: 0..=2).
+pub fn mla_v128(buf: &mut CodeBuffer, size: u32, vd: u8, vn: u8, vm: u8) {
+    debug_assert!(size <= 2);
+    buf.emit_u32(
+        0x4e20_9400
+            | ((size & 3) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// MLS `Vd.<T>, Vn.<T>, Vm.<T>`: `Vd -= Vn * Vm` (128-bit, `size`: 0..=2).
+pub fn mls_v128(buf: &mut CodeBuffer, size: u32, vd: u8, vn: u8, vm: u8) {
+    debug_assert!(size <= 2);
+    buf.emit_u32(
+        0x6e20_9400
+            | ((size & 3) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// AND `Vd.16B, Vn.16B, Vm.16B`.
+pub fn and_v128(buf: &mut CodeBuffer, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4e20_1c00
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// ORR `Vd.16B, Vn.16B, Vm.16B`.
+pub fn orr_v128(buf: &mut CodeBuffer, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4ea0_1c00
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// EOR `Vd.16B, Vn.16B, Vm.16B`.
+pub fn eor_v128(buf: &mut CodeBuffer, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x6e20_1c00
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
 }

@@ -92,6 +92,17 @@ where
 
         let pc = cpu.get_pc();
         let flags = cpu.get_flags();
+        let cur_epoch = shared.invalidate_epoch.load(Ordering::Acquire)
+            ^ (shared.tb_store.global_gen() as u64);
+        if stepping
+            || cpu.gdb_enabled()
+            || flags != per_cpu.last_inline_flags
+            || cur_epoch != per_cpu.last_inline_epoch
+        {
+            cpu.invalidate_inline_jmp_cache();
+            per_cpu.last_inline_flags = flags;
+            per_cpu.last_inline_epoch = cur_epoch;
+        }
 
         let tb_idx = if stepping {
             // GDB single-step: translate a fresh 1-insn TB,
@@ -202,6 +213,7 @@ where
                     }
                 }
                 per_cpu.jump_cache.invalidate();
+                cpu.invalidate_inline_jmp_cache();
                 next_tb_hint = None;
             }
         }
@@ -288,6 +300,16 @@ where
                     if cpu.should_exit() {
                         return ExitReason::Halted;
                     }
+                    let dst_tb = shared.tb_store.get(cached);
+                    if !stepping
+                        && !cpu.gdb_enabled()
+                        && !dst_tb.contains_atomic
+                    {
+                        let host_ptr =
+                            shared.code_buf().ptr_at(dst_tb.host_offset)
+                                as usize;
+                        cpu.set_inline_jmp_cache(pc, host_ptr);
+                    }
                     next_tb_hint = Some(cached);
                     continue 'dispatch;
                 }
@@ -301,6 +323,12 @@ where
                         return ExitReason::BufferFull;
                     }
                 };
+                let dst_tb = shared.tb_store.get(dst);
+                if !stepping && !cpu.gdb_enabled() && !dst_tb.contains_atomic {
+                    let host_ptr =
+                        shared.code_buf().ptr_at(dst_tb.host_offset) as usize;
+                    cpu.set_inline_jmp_cache(pc, host_ptr);
+                }
                 let stb = shared.tb_store.get(src_tb);
                 stb.exit_target.store(dst, Ordering::Relaxed);
                 next_tb_hint = Some(dst);
@@ -610,7 +638,9 @@ where
     if ephemeral {
         per_cpu.stats.translate += 1;
     } else {
-        shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
+        if shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx) {
+            shared.atomic_lock.notify_tlb_write_flush();
+        }
         shared.tb_store.insert(tb_idx);
         per_cpu.jump_cache.insert(pc, tb_idx);
     }

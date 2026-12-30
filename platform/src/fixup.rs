@@ -32,6 +32,8 @@ pub struct CliFixups {
     pub smp: Option<u32>,
     /// `-m SIZE`: RAM size in bytes.
     pub memory_size: Option<u64>,
+    /// `-cpu MODEL`: optional CPU model override (`machina,cpu-model`).
+    pub cpu_model: Option<String>,
     /// Indices of `machina,drive` that have a backend.
     pub drives: BTreeSet<u32>,
     /// Indices of `machina,netdev` that have a backend.
@@ -78,7 +80,38 @@ pub fn apply(
     if let Some(size) = fixups.memory_size {
         apply_memory(tree, size)?;
     }
+    if let Some(ref model) = fixups.cpu_model {
+        apply_cpu_model(tree, model)?;
+    }
     apply_backends(tree, fixups)
+}
+
+fn apply_cpu_model(
+    tree: &mut DeviceTree,
+    model: &str,
+) -> Result<(), PlatformError> {
+    let cpus = tree.node_by_path("/cpus").ok_or(PlatformError::NoCpus)?;
+    let children = tree
+        .children(cpus)
+        .map_err(|e| dt_err(tree, cpus, e))?
+        .to_vec();
+    for child in children {
+        let name = tree.name(child).map_err(|e| dt_err(tree, child, e))?;
+        if !name.starts_with("cpu@") {
+            continue;
+        }
+        let disabled =
+            tree.get_str(child, "status").is_ok_and(|s| s == "disabled");
+        if !disabled {
+            tree.set_prop(
+                child,
+                "machina,cpu-model",
+                PropValue::Str(model.to_string()),
+            )
+            .map_err(|e| dt_err(tree, child, e))?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_smp(

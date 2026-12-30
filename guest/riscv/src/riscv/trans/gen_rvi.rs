@@ -51,6 +51,9 @@ impl RiscvDisasContext {
         a: &ArgsR,
         op: BinOp,
     ) -> bool {
+        if a.rd == 0 {
+            return true;
+        }
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let d = ir.new_temp(Type::I64);
@@ -66,6 +69,9 @@ impl RiscvDisasContext {
         a: &ArgsR,
         cond: Cond,
     ) -> bool {
+        if a.rd == 0 {
+            return true;
+        }
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let d = ir.new_temp(Type::I64);
@@ -83,6 +89,9 @@ impl RiscvDisasContext {
         a: &ArgsI,
         op: BinOp,
     ) -> bool {
+        if a.rd == 0 {
+            return true;
+        }
         let src = self.gpr_or_zero(ir, a.rs1);
         let imm = ir.new_const(Type::I64, a.imm as u64);
         let d = ir.new_temp(Type::I64);
@@ -98,6 +107,9 @@ impl RiscvDisasContext {
         a: &ArgsI,
         cond: Cond,
     ) -> bool {
+        if a.rd == 0 {
+            return true;
+        }
         let src = self.gpr_or_zero(ir, a.rs1);
         let imm = ir.new_const(Type::I64, a.imm as u64);
         let d = ir.new_temp(Type::I64);
@@ -115,6 +127,9 @@ impl RiscvDisasContext {
         a: &ArgsShift,
         op: BinOp,
     ) -> bool {
+        if a.rd == 0 {
+            return true;
+        }
         let src = self.gpr_or_zero(ir, a.rs1);
         let sh = ir.new_const(Type::I64, a.shamt as u64);
         let d = ir.new_temp(Type::I64);
@@ -202,6 +217,29 @@ impl RiscvDisasContext {
     ) {
         let src1 = self.gpr_or_zero(ir, a.rs1);
         let src2 = self.gpr_or_zero(ir, a.rs2);
+        let target = (self.base.pc_next as i64 + a.imm) as u64;
+
+        // Detect pure single-TB backward self-loops so the register allocator
+        // can pin loop-carried GPRs in host registers across iterations.
+        if target == self.base.pc_first
+            && self.base.num_insns >= 2
+            && self.base.max_insns > 1
+            && !ir.contains_atomic
+            && ir.ops().iter().all(|o| {
+                !matches!(
+                    o.opc,
+                    machina_accel::ir::Opcode::SetLabel
+                        | machina_accel::ir::Opcode::Br
+                        | machina_accel::ir::Opcode::BrCond
+                        | machina_accel::ir::Opcode::Call
+                        | machina_accel::ir::Opcode::GotoTb
+                        | machina_accel::ir::Opcode::GotoPtr
+                        | machina_accel::ir::Opcode::ExitTb
+                )
+            })
+        {
+            ir.self_loop = true;
+        }
 
         let taken = ir.new_label();
         ir.gen_brcond(Type::I64, src1, src2, cond, taken);
@@ -215,7 +253,6 @@ impl RiscvDisasContext {
 
         // Taken: PC = branch target, chain slot 1.
         ir.gen_set_label(taken);
-        let target = (self.base.pc_next as i64 + a.imm) as u64;
         let c = ir.new_const(Type::I64, target);
         ir.gen_mov(Type::I64, self.pc, c);
         ir.gen_goto_tb(1);

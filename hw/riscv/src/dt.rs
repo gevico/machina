@@ -191,13 +191,39 @@ impl DtDriver for RiscvHartDriver {
         }
         let hart_id = ctx.u32("reg")?;
         let name = ctx.tree.name(ctx.node)?.to_string();
-        let model = if ctx
+        let model = if let Ok(model_name) =
+            ctx.tree.get_str(ctx.node, "machina,cpu-model")
+        {
+            RiscvCpuModel::from_name(model_name).ok_or_else(|| {
+                DtError::InvalidProperty {
+                    node: path.clone(),
+                    prop: String::from("machina,cpu-model"),
+                    reason: format!(
+                        "unknown RISC-V CPU model \"{model_name}\""
+                    ),
+                }
+            })?
+        } else if ctx
             .tree
             .compatible(ctx.node)
             .iter()
             .any(|c| c == "thead,c908")
         {
             RiscvCpuModel::TheadC908
+        } else if ctx
+            .tree
+            .compatible(ctx.node)
+            .iter()
+            .any(|c| c == "riscv,rva23")
+        {
+            RiscvCpuModel::Rva23
+        } else if ctx
+            .tree
+            .compatible(ctx.node)
+            .iter()
+            .any(|c| c == "machina,max-rv64")
+        {
+            RiscvCpuModel::MaxRv64
         } else {
             RiscvCpuModel::GenericRv64
         };

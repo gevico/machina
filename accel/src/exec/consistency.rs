@@ -102,6 +102,28 @@ impl AtomicTbLock {
         table.iter().any(|&(_, line)| (line >> 12) == phys_page)
     }
 
+    /// Bump the shared reservation/TLB epoch and wake all sibling harts so
+    /// cached writable TLB entries for newly translated code pages are
+    /// invalidated and refilled with `TLB_NOTDIRTY_BIT`.
+    pub fn notify_tlb_write_flush(&self) {
+        self.reservation_epoch.fetch_add(1, Ordering::AcqRel);
+        let targets: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut peers = self.peer_wakers.lock().unwrap();
+            let mut live = Vec::new();
+            peers.retain(|(_, weak)| match weak.upgrade() {
+                Some(cb) => {
+                    live.push(cb);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for cb in targets {
+            cb();
+        }
+    }
+
     /// Record or replace the LR reservation for `owner_key` at `phys_addr`.
     pub fn reserve(&self, owner_key: u64, phys_addr: u64) {
         let line = phys_addr & RESERVATION_GRANULE_MASK;

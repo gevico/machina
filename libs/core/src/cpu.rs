@@ -189,4 +189,15 @@ pub trait GuestCpu {
     fn gdb_breakpoint_in_tb(&self, _tb_pc: u64, _tb_size: u64) -> bool {
         false
     }
+
+    /// Whether GDB debugging is attached (disables inline indirect-jump cache).
+    fn gdb_enabled(&self) -> bool {
+        false
+    }
+
+    /// Populate an entry in the per-CPU inline JIT indirect-branch cache.
+    fn set_inline_jmp_cache(&mut self, _pc: u64, _host_ptr: usize) {}
+
+    /// Clear all entries in the per-CPU inline JIT indirect-branch cache.
+    fn invalidate_inline_jmp_cache(&mut self) {}
 }

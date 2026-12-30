@@ -130,6 +130,17 @@ fn temp_load_to(
             if required.contains(cur) && !forbidden.contains(cur) {
                 return cur;
             }
+            // Fixed temps (e.g. ENV) must never leave their home register
+            // or have their home register freed. Materialize a scratch copy
+            // without rebinding `tidx`.
+            if temp.is_fixed() {
+                let ty = temp.ty;
+                let dst = reg_alloc(
+                    ctx, state, backend, buf, required, forbidden, preferred,
+                );
+                backend.tcg_out_mov(buf, ty, dst, cur);
+                return dst;
+            }
             // Current reg doesn't satisfy — move
             let ty = temp.ty;
             let dst = reg_alloc(
@@ -582,10 +593,152 @@ fn temp_dead_input(
     t.reg = None;
 }
 
+struct SelfLoopPlan {
+    br_idx: usize,
+    pinned_globals: Vec<(TempIdx, u8)>,
+    written_globals: Vec<(TempIdx, u8)>,
+    pin_map: Vec<Option<u8>>,
+    read_tlb_cache: Option<(u8, u8)>,
+    write_tlb_cache: Option<(u8, u8)>,
+}
+
+/// Analyze whether a `ctx.self_loop` TB qualifies for register-pinned in-TB
+/// looping and assign pinned registers to all loop-carried globals.
+fn plan_self_loop(
+    ctx: &Context,
+    backend: &impl HostCodeGen,
+    allocatable: RegSet,
+) -> Option<SelfLoopPlan> {
+    if !ctx.self_loop || !backend.supports_self_loop() {
+        return None;
+    }
+    let ops = ctx.ops();
+    let br_idx = ops.iter().position(|o| o.opc == Opcode::BrCond)?;
+    let br_op = &ops[br_idx];
+    let cond_u32 = br_op.cargs()[0].0;
+    if cond_u32 < 8 {
+        return None;
+    }
+
+    let nb_globals = ctx.nb_globals() as usize;
+    let mut touched = vec![false; nb_globals];
+    let mut written = vec![false; nb_globals];
+    let mut has_ld = false;
+    let mut has_st = false;
+
+    for op in &ops[..br_idx] {
+        if matches!(
+            op.opc,
+            Opcode::SetLabel
+                | Opcode::Br
+                | Opcode::BrCond
+                | Opcode::Call
+                | Opcode::GotoTb
+                | Opcode::GotoPtr
+                | Opcode::ExitTb
+        ) {
+            return None;
+        }
+        if matches!(op.opc, Opcode::QemuLd | Opcode::QemuLd128) {
+            has_ld = true;
+        } else if matches!(op.opc, Opcode::QemuSt | Opcode::QemuSt128) {
+            has_st = true;
+        }
+        let def = &OPCODE_DEFS[op.opc as usize];
+        if def.flags.contains(OpFlags::CALL_CLOBBER) {
+            if matches!(
+                op.opc,
+                Opcode::QemuLd
+                    | Opcode::QemuSt
+                    | Opcode::QemuLd128
+                    | Opcode::QemuSt128
+            ) {
+                if !backend.supports_lazy_sync() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        let nb_oargs = def.nb_oargs as usize;
+        let nb_iargs = def.nb_iargs as usize;
+        for &tidx in &op.args[..nb_oargs] {
+            let idx = tidx.0 as usize;
+            if idx < nb_globals && ctx.temp(tidx).kind == TempKind::Global {
+                touched[idx] = true;
+                written[idx] = true;
+            }
+        }
+        for &tidx in &op.args[nb_oargs..nb_oargs + nb_iargs] {
+            let idx = tidx.0 as usize;
+            if idx < nb_globals && ctx.temp(tidx).kind == TempKind::Global {
+                touched[idx] = true;
+            }
+        }
+    }
+    let br_def = &OPCODE_DEFS[br_op.opc as usize];
+    for &tidx in &br_op.args[..br_def.nb_iargs as usize] {
+        let idx = tidx.0 as usize;
+        if idx < nb_globals && ctx.temp(tidx).kind == TempKind::Global {
+            touched[idx] = true;
+        }
+    }
+
+    let touched_list: Vec<TempIdx> = (0..nb_globals)
+        .filter(|&i| touched[i])
+        .map(|i| TempIdx(i as u32))
+        .collect();
+    if touched_list.is_empty()
+        || touched_list.len() + 6 > allocatable.count() as usize
+    {
+        return None;
+    }
+
+    let mut avail_regs: Vec<u8> = (0..64u8)
+        .rev()
+        .filter(|&r| allocatable.contains(r))
+        .collect();
+    let mut pin_map = vec![None; nb_globals];
+    let mut pinned_globals = Vec::with_capacity(touched_list.len());
+    let mut written_globals = Vec::new();
+    for tidx in touched_list {
+        let reg = avail_regs.remove(0);
+        pin_map[tidx.0 as usize] = Some(reg);
+        pinned_globals.push((tidx, reg));
+        if written[tidx.0 as usize] {
+            written_globals.push((tidx, reg));
+        }
+    }
+
+    let mut read_tlb_cache = None;
+    let mut write_tlb_cache = None;
+    if backend.supports_loop_tlb_cache() {
+        if has_ld && avail_regs.len() >= 8 {
+            let vpn = avail_regs.remove(0);
+            let add = avail_regs.remove(0);
+            read_tlb_cache = Some((vpn, add));
+        }
+        if has_st && avail_regs.len() >= 8 {
+            let vpn = avail_regs.remove(0);
+            let add = avail_regs.remove(0);
+            write_tlb_cache = Some((vpn, add));
+        }
+    }
+
+    Some(SelfLoopPlan {
+        br_idx,
+        pinned_globals,
+        written_globals,
+        pin_map,
+        read_tlb_cache,
+        write_tlb_cache,
+    })
+}
+
 /// Generic constraint-driven register allocation for one op.
 ///
 /// Mirrors QEMU's `tcg_reg_alloc_op()`.
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn regalloc_op(
     ctx: &mut Context,
     state: &mut RegAllocState,
@@ -593,6 +746,8 @@ fn regalloc_op(
     buf: &mut CodeBuffer,
     op: &crate::ir::Op,
     ct: &OpConstraint,
+    pin_map: &[Option<u8>],
+    in_pinned_loop: bool,
 ) {
     let def = &OPCODE_DEFS[op.opc as usize];
     let nb_oargs = def.nb_oargs as usize;
@@ -601,6 +756,7 @@ fn regalloc_op(
     let life = op.life;
 
     let mut i_regs = [0u8; 10];
+    let mut i_const = [false; 10];
     let mut i_allocated = RegSet::EMPTY;
     // Track which aliased inputs can be reused for output
     let mut i_reusable = [false; 10];
@@ -617,6 +773,15 @@ fn regalloc_op(
         let temp = ctx.temp(tidx);
         let is_readonly = temp.is_global_or_fixed() || temp.is_const();
         let orig_fixed = if temp.is_fixed() { temp.reg } else { None };
+
+        if temp.val_type == TempVal::Const
+            && !arg_ct.ialias
+            && backend.can_use_const_arg(op.opc, op.op_type, i, temp.val)
+        {
+            i_regs[i] = u8::MAX;
+            i_const[i] = true;
+            continue;
+        }
 
         if arg_ct.ialias && is_dead && !is_readonly {
             // Can reuse this input's register for the
@@ -666,24 +831,84 @@ fn regalloc_op(
     // an earlier input (e.g. fixed RCX constraint).
     i_allocated = RegSet::EMPTY;
     for i in 0..nb_iargs {
+        if i_const[i] {
+            continue;
+        }
         let tidx = op.args[nb_oargs + i];
         let temp = ctx.temp(tidx);
-        if temp.val_type == TempVal::Reg {
+        if temp.is_fixed() {
+            i_allocated = i_allocated.set(i_regs[i]);
+        } else if temp.val_type == TempVal::Reg {
             let reg = temp.reg.unwrap();
             i_regs[i] = reg;
             i_allocated = i_allocated.set(reg);
         }
     }
 
+    // For lazy-sync SoftMMU ops, snapshot dirty globals AFTER input loads
+    // and evictions so evicted globals are never written back with stale regs.
+    let use_lazy_sync = matches!(
+        op.opc,
+        Opcode::QemuLd | Opcode::QemuSt | Opcode::QemuLd128 | Opcode::QemuSt128
+    ) && backend.supports_lazy_sync();
+    let pre_dirty: Vec<(TempIdx, crate::ir::Type, u8, i64)> = if use_lazy_sync {
+        // Sync a non-pinned dirty destination global before output allocation
+        // so its pre-op value survives a fault even if it moves registers.
+        if !in_pinned_loop {
+            for k in 0..nb_oargs {
+                let dst_tidx = op.args[k];
+                let t = ctx.temp(dst_tidx);
+                if t.kind == TempKind::Global
+                    && t.val_type == TempVal::Reg
+                    && !t.mem_coherent
+                {
+                    temp_sync(ctx, backend, buf, dst_tidx);
+                    ctx.temp_mut(dst_tidx).mem_coherent = true;
+                }
+            }
+        }
+        let nb_globals = ctx.nb_globals() as usize;
+        let mut out = Vec::new();
+        for i in 0..nb_globals {
+            let tidx = TempIdx(i as u32);
+            let temp = ctx.temp(tidx);
+            if temp.kind == TempKind::Global
+                && temp.val_type == TempVal::Reg
+                && !temp.mem_coherent
+            {
+                if let Some(reg) = temp.reg {
+                    out.push((tidx, temp.ty, reg, temp.mem_offset));
+                }
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
     // 2. Process outputs
     let mut o_regs = [0u8; 10];
     let mut o_allocated = RegSet::EMPTY;
     let mut stale_regs: Vec<(TempIdx, u8)> = Vec::new();
+    let mut pin_fixups: Vec<(TempIdx, u8, u8)> = Vec::new();
     for k in 0..nb_oargs {
         let arg_ct = &ct.args[k];
         let dst_tidx = op.args[k];
+        let pin_reg = if in_pinned_loop {
+            pin_map.get(dst_tidx.0 as usize).copied().flatten()
+        } else {
+            None
+        };
 
-        let reg = if arg_ct.oalias {
+        let direct_pin = pin_reg.filter(|&pr| {
+            !arg_ct.oalias
+                && arg_ct.regs.contains(pr)
+                && (!arg_ct.newreg || !i_allocated.contains(pr))
+        });
+
+        let reg = if let Some(pr) = direct_pin {
+            pr
+        } else if arg_ct.oalias {
             let ai = arg_ct.alias_index as usize;
             if i_reusable[ai] {
                 // Reuse the dead input's register
@@ -694,27 +919,54 @@ fn regalloc_op(
                 let old_reg = i_regs[ai];
                 let src_tidx = op.args[nb_oargs + ai];
                 let src_temp = ctx.temp(src_tidx);
-                let ty = src_temp.ty;
-                let copy_reg = reg_alloc(
-                    ctx,
-                    state,
-                    backend,
-                    buf,
-                    state.allocatable,
-                    i_allocated.union(o_allocated),
-                    RegSet::EMPTY,
-                );
-                backend.tcg_out_mov(buf, ty, copy_reg, old_reg);
-                state.assign(copy_reg, src_tidx);
-                let t = ctx.temp_mut(src_tidx);
-                t.reg = Some(copy_reg);
-                i_allocated = i_allocated.set(copy_reg);
-                for j in 0..nb_iargs {
-                    if j != ai && op.args[nb_oargs + j] == src_tidx {
-                        i_regs[j] = copy_reg;
+                if src_temp.is_fixed() {
+                    let home = src_temp.reg.unwrap();
+                    let ty = src_temp.ty;
+                    let shared_with_other = (0..nb_iargs).any(|j| {
+                        j != ai && !i_const[j] && i_regs[j] == old_reg
+                    });
+                    if old_reg != home && !shared_with_other {
+                        // `old_reg` is already a dedicated scratch copy of
+                        // the Fixed temp; reuse it directly as the output.
+                        old_reg
+                    } else {
+                        let copy_reg = reg_alloc(
+                            ctx,
+                            state,
+                            backend,
+                            buf,
+                            arg_ct.regs,
+                            i_allocated.union(o_allocated),
+                            RegSet::EMPTY,
+                        );
+                        backend.tcg_out_mov(buf, ty, copy_reg, home);
+                        i_regs[ai] = copy_reg;
+                        i_allocated = i_allocated.set(copy_reg);
+                        copy_reg
                     }
+                } else {
+                    let ty = src_temp.ty;
+                    let copy_reg = reg_alloc(
+                        ctx,
+                        state,
+                        backend,
+                        buf,
+                        state.allocatable,
+                        i_allocated.union(o_allocated),
+                        RegSet::EMPTY,
+                    );
+                    backend.tcg_out_mov(buf, ty, copy_reg, old_reg);
+                    state.assign(copy_reg, src_tidx);
+                    let t = ctx.temp_mut(src_tidx);
+                    t.reg = Some(copy_reg);
+                    i_allocated = i_allocated.set(copy_reg);
+                    for j in 0..nb_iargs {
+                        if j != ai && op.args[nb_oargs + j] == src_tidx {
+                            i_regs[j] = copy_reg;
+                        }
+                    }
+                    old_reg
                 }
-                old_reg
             }
         } else if arg_ct.newreg {
             reg_alloc(
@@ -738,6 +990,11 @@ fn regalloc_op(
             )
         };
 
+        if let Some(pr) = pin_reg {
+            if reg != pr {
+                pin_fixups.push((dst_tidx, reg, pr));
+            }
+        }
         if let Some(prev_reg) = ctx.temp(dst_tidx).reg {
             if prev_reg != reg {
                 stale_regs.push((dst_tidx, prev_reg));
@@ -752,7 +1009,17 @@ fn regalloc_op(
         o_allocated = o_allocated.set(reg);
     }
 
-    // 3. Collect constant args
+    // 3. Collect constant args and finalize lazy-sync list after output
+    // evictions.
+    if use_lazy_sync {
+        let live_dirty: Vec<(crate::ir::Type, u8, i64)> = pre_dirty
+            .into_iter()
+            .filter(|&(tidx, _, _, _)| ctx.temp(tidx).val_type == TempVal::Reg)
+            .map(|(_, ty, reg, off)| (ty, reg, off))
+            .collect();
+        let ok = backend.set_lazy_sync_globals(&live_dirty);
+        debug_assert!(ok);
+    }
     let cstart = nb_oargs + nb_iargs;
     let cargs: Vec<u32> =
         (0..nb_cargs).map(|i| op.args[cstart + i].0).collect();
@@ -766,6 +1033,18 @@ fn regalloc_op(
         &i_regs[..nb_iargs],
         &cargs,
     );
+
+    // Move pinned outputs back to their pinned register if constraint forced
+    // a different destination register.
+    for (tidx, tmp_reg, pin_reg) in pin_fixups {
+        let ty = ctx.temp(tidx).ty;
+        backend.tcg_out_mov(buf, ty, pin_reg, tmp_reg);
+        if state.reg_to_temp[tmp_reg as usize] == Some(tidx) {
+            state.free_reg(tmp_reg);
+        }
+        state.assign(pin_reg, tidx);
+        ctx.temp_mut(tidx).reg = Some(pin_reg);
+    }
 
     // Free old registers of outputs that moved to a new register.
     for (tidx, old_reg) in stale_regs {
@@ -814,13 +1093,16 @@ fn regalloc_op(
         }
     }
 
-    // 8. Sync globals if needed
-    for i in 0..nb_iargs {
-        let arg_pos = (nb_oargs + i) as u32;
-        if life.is_sync(arg_pos) {
-            let tidx = op.args[nb_oargs + i];
-            temp_sync(ctx, backend, buf, tidx);
-            ctx.temp_mut(tidx).mem_coherent = true;
+    // 8. Sync globals if needed (deferred to exits/slow-paths inside a
+    // pinned self-loop).
+    if !in_pinned_loop {
+        for i in 0..nb_iargs {
+            let arg_pos = (nb_oargs + i) as u32;
+            if life.is_sync(arg_pos) {
+                let tidx = op.args[nb_oargs + i];
+                temp_sync(ctx, backend, buf, tidx);
+                ctx.temp_mut(tidx).mem_coherent = true;
+            }
         }
     }
 }
@@ -831,8 +1113,9 @@ pub fn regalloc_and_codegen(
     backend: &impl HostCodeGen,
     buf: &mut CodeBuffer,
 ) -> Result<(), BufferFull> {
-    let allocatable = backend.allocatable_regs();
-    let mut state = RegAllocState::new(allocatable);
+    backend.clear_slow_paths();
+    let orig_allocatable = backend.allocatable_regs();
+    let mut state = RegAllocState::new(orig_allocatable);
 
     // Initialize fixed temps (always in their register)
     let nb_globals = ctx.nb_globals();
@@ -844,6 +1127,55 @@ pub fn regalloc_and_codegen(
                 state.assign(reg, tidx);
             }
         }
+    }
+
+    let self_loop_plan = plan_self_loop(ctx, backend, orig_allocatable);
+    let mut in_pinned_loop = false;
+    let mut loop_top = 0usize;
+    let mut pin_map: Vec<Option<u8>> = Vec::new();
+    let mut written_pinned: Vec<(TempIdx, u8)> = Vec::new();
+    let mut self_loop_br_idx = usize::MAX;
+
+    if ctx.uses_native_fp {
+        backend.emit_fp_begin(buf);
+    }
+
+    if let Some(plan) = self_loop_plan {
+        for &(tidx, pin_reg) in &plan.pinned_globals {
+            let temp = ctx.temp(tidx);
+            let base_reg = ctx.temp(temp.mem_base.unwrap()).reg.unwrap();
+            backend.tcg_out_ld(
+                buf,
+                temp.ty,
+                pin_reg,
+                base_reg,
+                temp.mem_offset,
+            );
+            state.allocatable = state.allocatable.clear(pin_reg);
+            state.assign(pin_reg, tidx);
+            let t = ctx.temp_mut(tidx);
+            t.val_type = TempVal::Reg;
+            t.reg = Some(pin_reg);
+            t.mem_coherent = true;
+        }
+        if let Some((vpn_reg, add_reg)) = plan.read_tlb_cache {
+            backend.tcg_out_movi(buf, Type::I64, vpn_reg, u64::MAX);
+            state.allocatable = state.allocatable.clear(vpn_reg).clear(add_reg);
+        }
+        if let Some((vpn_reg, add_reg)) = plan.write_tlb_cache {
+            backend.tcg_out_movi(buf, Type::I64, vpn_reg, u64::MAX);
+            state.allocatable = state.allocatable.clear(vpn_reg).clear(add_reg);
+        }
+        backend.set_loop_tlb_cache(plan.read_tlb_cache, plan.write_tlb_cache);
+        backend.emit_align_loop(buf);
+        loop_top = buf.offset();
+        for &(tidx, _) in &plan.written_globals {
+            ctx.temp_mut(tidx).mem_coherent = false;
+        }
+        in_pinned_loop = true;
+        pin_map = plan.pin_map;
+        written_pinned = plan.written_globals;
+        self_loop_br_idx = plan.br_idx;
     }
 
     let num_ops = ctx.num_ops();
@@ -870,38 +1202,79 @@ pub fn regalloc_and_codegen(
                 let dst_idx = op.args[0];
                 let src_idx = op.args[1];
                 let life = op.life;
-                let src_reg = temp_load_to(
-                    ctx,
-                    &mut state,
-                    backend,
-                    buf,
-                    src_idx,
-                    allocatable,
-                    RegSet::EMPTY,
-                    RegSet::EMPTY,
-                );
-                if life.is_dead(1) {
-                    temp_dead(ctx, &mut state, src_idx);
-                }
-                let dst_reg = reg_alloc(
-                    ctx,
-                    &mut state,
-                    backend,
-                    buf,
-                    allocatable,
-                    RegSet::EMPTY,
-                    RegSet::EMPTY,
-                );
-                state.assign(dst_reg, dst_idx);
-                let t = ctx.temp_mut(dst_idx);
-                t.val_type = TempVal::Reg;
-                t.reg = Some(dst_reg);
-                t.mem_coherent = false;
-                if dst_reg != src_reg {
-                    backend.tcg_out_mov(buf, op.op_type, dst_reg, src_reg);
-                }
-                if life.is_dead(0) {
-                    temp_dead(ctx, &mut state, dst_idx);
+                let dst_pin = if in_pinned_loop {
+                    pin_map.get(dst_idx.0 as usize).copied().flatten()
+                } else {
+                    None
+                };
+                let cur_alloc = state.allocatable;
+                if let Some(pin_reg) = dst_pin {
+                    let src_temp = ctx.temp(src_idx);
+                    if src_temp.val_type == TempVal::Const {
+                        backend.tcg_out_movi(
+                            buf,
+                            op.op_type,
+                            pin_reg,
+                            src_temp.val,
+                        );
+                    } else {
+                        let src_reg = temp_load_to(
+                            ctx,
+                            &mut state,
+                            backend,
+                            buf,
+                            src_idx,
+                            cur_alloc,
+                            RegSet::EMPTY,
+                            RegSet::EMPTY,
+                        );
+                        if life.is_dead(1) {
+                            temp_dead(ctx, &mut state, src_idx);
+                        }
+                        if pin_reg != src_reg {
+                            backend
+                                .tcg_out_mov(buf, op.op_type, pin_reg, src_reg);
+                        }
+                    }
+                    state.assign(pin_reg, dst_idx);
+                    let t = ctx.temp_mut(dst_idx);
+                    t.val_type = TempVal::Reg;
+                    t.reg = Some(pin_reg);
+                    t.mem_coherent = false;
+                } else {
+                    let src_reg = temp_load_to(
+                        ctx,
+                        &mut state,
+                        backend,
+                        buf,
+                        src_idx,
+                        cur_alloc,
+                        RegSet::EMPTY,
+                        RegSet::EMPTY,
+                    );
+                    if life.is_dead(1) {
+                        temp_dead(ctx, &mut state, src_idx);
+                    }
+                    let dst_reg = reg_alloc(
+                        ctx,
+                        &mut state,
+                        backend,
+                        buf,
+                        cur_alloc,
+                        RegSet::EMPTY,
+                        RegSet::EMPTY,
+                    );
+                    state.assign(dst_reg, dst_idx);
+                    let t = ctx.temp_mut(dst_idx);
+                    t.val_type = TempVal::Reg;
+                    t.reg = Some(dst_reg);
+                    t.mem_coherent = false;
+                    if dst_reg != src_reg {
+                        backend.tcg_out_mov(buf, op.op_type, dst_reg, src_reg);
+                    }
+                    if life.is_dead(0) {
+                        temp_dead(ctx, &mut state, dst_idx);
+                    }
                 }
             }
 
@@ -909,6 +1282,7 @@ pub fn regalloc_and_codegen(
                 let label_id = op.args[0].0;
                 sync_globals(ctx, backend, buf);
                 bb_boundary(ctx, &mut state);
+                backend.on_bb_boundary();
                 let offset = buf.offset();
                 let label = ctx.label_mut(label_id);
                 label.set_value(offset);
@@ -932,6 +1306,9 @@ pub fn regalloc_and_codegen(
 
             Opcode::ExitTb | Opcode::GotoTb => {
                 sync_globals(ctx, backend, buf);
+                if ctx.uses_native_fp {
+                    backend.emit_fp_sync(buf);
+                }
                 let nb_cargs = def.nb_cargs as usize;
                 let cstart = (def.nb_oargs + def.nb_iargs) as usize;
                 let cargs: Vec<u32> =
@@ -940,8 +1317,14 @@ pub fn regalloc_and_codegen(
             }
 
             Opcode::Call => {
+                if ctx.uses_native_fp {
+                    backend.emit_fp_sync(buf);
+                }
                 let ct = backend.op_constraint(op.opc);
                 regalloc_call(ctx, &mut state, backend, buf, &op, ct);
+                if ctx.uses_native_fp {
+                    backend.emit_fp_begin(buf);
+                }
             }
 
             Opcode::GotoPtr => {
@@ -965,6 +1348,9 @@ pub fn regalloc_and_codegen(
                     temp_dead(ctx, &mut state, tidx);
                 }
                 sync_globals(ctx, backend, buf);
+                if ctx.uses_native_fp {
+                    backend.emit_fp_sync(buf);
+                }
                 backend.tcg_out_op(buf, ctx, &op, &[], &[reg], &[]);
             }
 
@@ -986,6 +1372,14 @@ pub fn regalloc_and_codegen(
                 for i in 0..nb_iargs {
                     let tidx = op.args[nb_oargs + i];
                     let arg_ct = &ct.args[nb_oargs + i];
+                    let temp = ctx.temp(tidx);
+                    if temp.val_type == TempVal::Const
+                        && backend
+                            .can_use_const_arg(op.opc, op.op_type, i, temp.val)
+                    {
+                        iregs.push(u8::MAX);
+                        continue;
+                    }
                     let reg = temp_load_to(
                         ctx,
                         &mut state,
@@ -1012,6 +1406,69 @@ pub fn regalloc_and_codegen(
                     }
                 }
 
+                if in_pinned_loop && oi == self_loop_br_idx {
+                    let exit_not_taken = ctx.new_label();
+                    let mut inv_cargs = cargs.clone();
+                    inv_cargs[0] ^= 1;
+                    inv_cargs[1] = exit_not_taken;
+                    if let Some(u) = backend.tcg_out_op(
+                        buf,
+                        ctx,
+                        &op,
+                        &[],
+                        &iregs,
+                        &inv_cargs,
+                    ) {
+                        ctx.label_mut(exit_not_taken).add_use(u);
+                    }
+
+                    backend.emit_self_loop_back_edge(buf, loop_top);
+
+                    for &(tidx, pin_reg) in &written_pinned {
+                        let temp = ctx.temp(tidx);
+                        let base_reg =
+                            ctx.temp(temp.mem_base.unwrap()).reg.unwrap();
+                        backend.tcg_out_st(
+                            buf,
+                            temp.ty,
+                            pin_reg,
+                            base_reg,
+                            temp.mem_offset,
+                        );
+                    }
+                    let taken_lbl = cargs[1];
+                    let u_taken = backend.emit_br_fwd(buf);
+                    ctx.label_mut(taken_lbl).add_use(u_taken);
+
+                    let exit_off = buf.offset();
+                    let lbl = ctx.label_mut(exit_not_taken);
+                    lbl.set_value(exit_off);
+                    let uses = std::mem::take(&mut lbl.uses);
+                    for u in uses {
+                        backend.patch_label_use(buf, u, exit_off);
+                    }
+                    for &(tidx, pin_reg) in &written_pinned {
+                        let temp = ctx.temp(tidx);
+                        let base_reg =
+                            ctx.temp(temp.mem_base.unwrap()).reg.unwrap();
+                        backend.tcg_out_st(
+                            buf,
+                            temp.ty,
+                            pin_reg,
+                            base_reg,
+                            temp.mem_offset,
+                        );
+                    }
+                    state.allocatable = orig_allocatable;
+                    backend.clear_loop_tlb_cache();
+                    backend.on_bb_boundary();
+                    bb_boundary(ctx, &mut state);
+                    in_pinned_loop = false;
+                    pin_map.clear();
+                    written_pinned.clear();
+                    continue;
+                }
+
                 sync_globals(ctx, backend, buf);
 
                 let label_id = cargs[1];
@@ -1026,12 +1483,37 @@ pub fn regalloc_and_codegen(
             }
 
             _ => {
-                if flags.contains(OpFlags::CALL_CLOBBER) {
+                if flags.contains(OpFlags::CALL_CLOBBER)
+                    && !(matches!(
+                        op.opc,
+                        Opcode::QemuLd
+                            | Opcode::QemuSt
+                            | Opcode::QemuLd128
+                            | Opcode::QemuSt128
+                    ) && backend.supports_lazy_sync())
+                {
                     sync_globals(ctx, backend, buf);
                 }
                 let ct = backend.op_constraint(op.opc);
-                regalloc_op(ctx, &mut state, backend, buf, &op, ct);
-                if flags.contains(OpFlags::CALL_CLOBBER) {
+                regalloc_op(
+                    ctx,
+                    &mut state,
+                    backend,
+                    buf,
+                    &op,
+                    ct,
+                    &pin_map,
+                    in_pinned_loop,
+                );
+                if flags.contains(OpFlags::CALL_CLOBBER)
+                    && !matches!(
+                        op.opc,
+                        Opcode::QemuLd
+                            | Opcode::QemuSt
+                            | Opcode::QemuLd128
+                            | Opcode::QemuSt128
+                    )
+                {
                     let def = op.opc.def();
                     let out = if def.nb_oargs > 0 {
                         Some(op.args[0])
@@ -1046,5 +1528,6 @@ pub fn regalloc_and_codegen(
             }
         }
     }
+    backend.emit_slow_paths(buf)?;
     Ok(())
 }
