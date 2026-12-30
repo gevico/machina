@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use machina_core::wfi::WfiWaker;
 
+use crate::power::CpuPowerState;
+
 use machina_accel::exec::{AtomicTbLock, AtomicTbLockGuard, SharedAtomicLock};
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_RISCV_EBREAK, EXCP_RISCV_ECALL, EXCP_UNDEF};
@@ -143,6 +145,8 @@ pub struct FullSystemCpu {
     shared_mip: SharedMip,
     wfi_waker: Arc<WfiWaker>,
     stop_flag: Arc<AtomicBool>,
+    run_gate: Option<Arc<AtomicBool>>,
+    power_state: Arc<CpuPowerState>,
     monitor_state: Option<Arc<machina_core::monitor::MonitorState>>,
     gdb_state: Option<Arc<crate::gdb::GdbState>>,
     // HTIF tohost: offset within RAM to poll for exit.
@@ -194,6 +198,8 @@ impl FullSystemCpu {
             shared_mip,
             wfi_waker,
             stop_flag,
+            run_gate: None,
+            power_state: Arc::new(CpuPowerState::new_powered_on()),
             monitor_state: None,
             gdb_state: None,
             htif_tohost_off: None,
@@ -248,6 +254,44 @@ impl FullSystemCpu {
     /// Attach GDB state for debug control.
     pub fn set_gdb_state(&mut self, gs: Arc<crate::gdb::GdbState>) {
         self.gdb_state = Some(gs);
+    }
+
+    /// Install or clear the transient run gate used by `CpuManager` for
+    /// `BufferFull` TB flush barriers.
+    pub fn set_run_gate(&mut self, run_gate: Option<Arc<AtomicBool>>) {
+        self.run_gate = run_gate;
+    }
+
+    /// Replace the per-vCPU power state (for example, to start powered off).
+    pub fn set_power_state(&mut self, power_state: Arc<CpuPowerState>) {
+        self.power_state = power_state;
+    }
+
+    /// Return a shareable handle to this vCPU's power state.
+    pub fn power_state(&self) -> Arc<CpuPowerState> {
+        Arc::clone(&self.power_state)
+    }
+
+    /// Apply a fresh power-on entry PC before re-entering the exec loop.
+    pub(crate) fn apply_power_on_entry(&mut self, entry_pc: u64) {
+        self.cpu.pc = entry_pc;
+        self.cpu.halted.store(false, Ordering::Relaxed);
+        self.cpu.mem_fault_cause = 0;
+        self.cpu.mem_fault_tval = 0;
+        self.cpu.fault_pc = 0;
+        self.cpu.mmu.flush();
+    }
+
+    fn run_gate_open(&self) -> bool {
+        self.run_gate
+            .as_ref()
+            .is_none_or(|gate| gate.load(Ordering::Acquire))
+    }
+
+    fn should_exit_control(&self) -> bool {
+        !self.stop_flag.load(Ordering::Acquire)
+            || !self.run_gate_open()
+            || !self.power_state.should_run()
     }
 
     /// Read the board-configured time CSR source via MMIO.
@@ -379,9 +423,9 @@ impl FullSystemCpu {
         let ptr = self.neg_align_ptr();
         Arc::new(move || {
             // SAFETY: `ptr` points to this CPU's inline neg_align field.
-            // Board setup cancels ACLINT timers before CPU teardown.
+            // Callers unregister or cancel timers before CPU teardown.
             let neg_align = unsafe { &*(ptr as *const AtomicI32) };
-            neg_align.store(-1, Ordering::Release);
+            neg_align.store(-1, Ordering::SeqCst);
         })
     }
 
@@ -807,15 +851,20 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn set_exit_request(&mut self) {
-        self.cpu.neg_align.store(-1, Ordering::Relaxed);
+        self.cpu.neg_align.store(-1, Ordering::SeqCst);
     }
 
     fn reset_exit_request(&mut self) {
-        self.cpu.neg_align.store(0, Ordering::Relaxed);
+        self.cpu.neg_align.store(0, Ordering::SeqCst);
+        // Re-check after clearing neg_align (Dekker's protocol) so a
+        // concurrent stop, run_gate pause, or power_off cannot be lost.
+        if self.should_exit_control() {
+            self.cpu.neg_align.store(-1, Ordering::SeqCst);
+        }
     }
 
     fn should_exit(&self) -> bool {
-        if !self.stop_flag.load(Ordering::Relaxed) {
+        if self.should_exit_control() {
             return true;
         }
         // Poll HTIF tohost for riscv-tests exit.
@@ -964,7 +1013,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn wait_for_interrupt(&self) -> bool {
-        self.wfi_waker.wait()
+        self.wfi_waker.wait_until(|| self.should_exit_control())
     }
 
     fn gdb_single_step(&self) -> bool {

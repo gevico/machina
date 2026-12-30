@@ -279,6 +279,9 @@ where
                         }
                         continue 'dispatch;
                     }
+                    if cpu.should_exit() {
+                        return ExitReason::Halted;
+                    }
                     next_tb_hint = Some(cached);
                     continue 'dispatch;
                 }
