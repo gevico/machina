@@ -126,7 +126,8 @@ impl HwRoot {
     /// Builds the standard catalog search chain in strict precedence order:
     /// 1. `cli_roots` (`--board-root`, in argument order)
     /// 2. `MACHINA_BOARD_ROOT` (unless `isolated`)
-    /// 3. User catalog `dirs::data_dir()/machina` if present (unless `isolated`)
+    /// 3. User catalog `dirs::data_dir()/machina` if present and distinct
+    ///    from the installed system catalog (unless `isolated`)
     /// 4. System catalog (`$MACHINA_DATADIR` or `exe/../share/machina`) if
     ///    present and its `VERSION` matches this binary (unless `isolated`)
     /// 5. Embedded `machina-catalog` fallback (when system catalog is absent
@@ -154,9 +155,16 @@ impl HwRoot {
                     }
                 }
             }
+            let sys_candidate = system_datadir_candidate();
+            let sys_canon = sys_candidate.as_deref().map(|p| {
+                fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+            });
             if let Some(user_dir) = dirs::data_dir().map(|d| d.join("machina"))
             {
-                if user_dir.is_dir() {
+                let user_canon = fs::canonicalize(&user_dir)
+                    .unwrap_or_else(|_| user_dir.clone());
+                let is_sys = sys_canon.as_deref() == Some(user_canon.as_path());
+                if user_dir.is_dir() && !is_sys {
                     root.add_root_with_origin(user_dir, RootOrigin::User)?;
                 }
             }
@@ -384,8 +392,11 @@ impl HwRoot {
                 copy_dir_recursive(&soc.dir, &target_dir)?;
             }
         }
+        // Copy include headers from lowest priority to highest priority so
+        // higher-priority roots win on path collisions.
         let inc_dest = dest.join("include");
-        for dir in self.dirs()? {
+        let dirs = self.dirs()?;
+        for dir in dirs.into_iter().rev() {
             let inc_src = dir.join("include");
             if inc_src.is_dir() {
                 copy_dir_recursive(&inc_src, &inc_dest)?;
@@ -593,17 +604,23 @@ fn dir_source(
     Ok(Source::Dir { path: root, origin })
 }
 
-/// Locates an installed system catalog (`$MACHINA_DATADIR` or
-/// `canonicalize(current_exe())/../share/machina`) and returns it only when
-/// its `VERSION` file matches this binary's embedded catalog version stamp.
-fn matching_system_datadir() -> Option<PathBuf> {
-    let candidate = if let Some(dir) = env::var_os(DATADIR_ENV) {
-        PathBuf::from(dir)
+/// Returns the candidate system catalog directory (`$MACHINA_DATADIR` or
+/// `canonicalize(current_exe())/../share/machina`), regardless of whether its
+/// `VERSION` stamp matches.
+fn system_datadir_candidate() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os(DATADIR_ENV) {
+        Some(PathBuf::from(dir))
     } else {
         let exe = env::current_exe().ok()?;
         let canon = fs::canonicalize(&exe).unwrap_or(exe);
-        canon.parent()?.parent()?.join("share").join("machina")
-    };
+        Some(canon.parent()?.parent()?.join("share").join("machina"))
+    }
+}
+
+/// Locates an installed system catalog and returns it only when its `VERSION`
+/// file matches this binary's embedded catalog version stamp.
+fn matching_system_datadir() -> Option<PathBuf> {
+    let candidate = system_datadir_candidate()?;
     let version_file = candidate.join("VERSION");
     let text = fs::read_to_string(&version_file).ok()?;
     if text.trim() == crate::embedded::catalog_version_stamp() {
@@ -618,6 +635,40 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PlatformError> {
         path: dst.to_path_buf(),
         source,
     })?;
+    let src_canon =
+        fs::canonicalize(src).map_err(|source| PlatformError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+    let dst_canon =
+        fs::canonicalize(dst).map_err(|source| PlatformError::Io {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    if dst_canon == src_canon
+        || dst_canon.starts_with(&src_canon)
+        || src_canon.starts_with(&dst_canon)
+    {
+        return Err(PlatformError::Io {
+            path: dst.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "export destination '{}' overlaps source '{}'",
+                    dst.display(),
+                    src.display()
+                ),
+            ),
+        });
+    }
+    copy_dir_checked(&src_canon, &dst_canon)
+}
+
+fn copy_dir_checked(src: &Path, dst: &Path) -> Result<(), PlatformError> {
+    fs::create_dir_all(dst).map_err(|source| PlatformError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
     for entry in fs::read_dir(src).map_err(|source| PlatformError::Io {
         path: src.to_path_buf(),
         source,
@@ -626,10 +677,23 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PlatformError> {
             path: src.to_path_buf(),
             source,
         })?;
+        let ftype = entry.file_type().map_err(|source| PlatformError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if ftype.is_symlink() {
+            return Err(PlatformError::Io {
+                path: entry.path(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to copy symbolic link during board export",
+                ),
+            });
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+        if ftype.is_dir() {
+            copy_dir_checked(&from, &to)?;
         } else {
             fs::copy(&from, &to)
                 .map_err(|source| PlatformError::Io { path: to, source })?;

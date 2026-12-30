@@ -318,9 +318,10 @@ impl VirtioBlk {
         };
 
         if status_desc.flags & VRING_DESC_F_WRITE != 0
+            && status_desc.len >= 1
             && space.write_bytes(GPA::new(status_desc.addr), &[status])
         {
-            total_written += 1;
+            total_written = total_written.saturating_add(1);
         }
         total_written
     }
@@ -332,28 +333,45 @@ impl VirtioBlk {
         space: &AddressSpace,
         total_written: &mut u32,
     ) -> u8 {
+        const DMA_CHUNK: usize = 64 * 1024;
         let Some(mut disk_off) = sector.checked_mul(SECTOR_SIZE) else {
             return VIRTIO_BLK_S_IOERR;
         };
-        let disk_cap = self.capacity * SECTOR_SIZE;
-        let mut buf = Vec::new();
+        let disk_cap = self.capacity.saturating_mul(SECTOR_SIZE);
+        let mut buf = [0u8; DMA_CHUNK];
         for desc in data_descs {
             if desc.flags & VRING_DESC_F_WRITE == 0 {
                 continue;
             }
-            let len = u64::from(desc.len);
-            if disk_off.checked_add(len).is_none_or(|end| end > disk_cap) {
+            let total_len = u64::from(desc.len);
+            if disk_off
+                .checked_add(total_len)
+                .is_none_or(|end| end > disk_cap)
+            {
                 return VIRTIO_BLK_S_IOERR;
             }
-            buf.resize(desc.len as usize, 0);
-            if !self.storage.read_at(disk_off, &mut buf) {
+            if desc.addr.checked_add(total_len).is_none() {
                 return VIRTIO_BLK_S_IOERR;
             }
-            if !space.write_bytes(GPA::new(desc.addr), &buf) {
-                return VIRTIO_BLK_S_IOERR;
+            let mut copied = 0u64;
+            while copied < total_len {
+                let step =
+                    usize::try_from((total_len - copied).min(DMA_CHUNK as u64))
+                        .unwrap();
+                let chunk = &mut buf[..step];
+                if !self.storage.read_at(disk_off + copied, chunk) {
+                    return VIRTIO_BLK_S_IOERR;
+                }
+                if !space.write_bytes(GPA::new(desc.addr + copied), chunk) {
+                    return VIRTIO_BLK_S_IOERR;
+                }
+                copied += step as u64;
             }
-            disk_off += len;
-            *total_written += desc.len;
+            disk_off += total_len;
+            let Some(next_written) = total_written.checked_add(desc.len) else {
+                return VIRTIO_BLK_S_IOERR;
+            };
+            *total_written = next_written;
         }
         VIRTIO_BLK_S_OK
     }
@@ -364,27 +382,41 @@ impl VirtioBlk {
         data_descs: &[Desc],
         space: &AddressSpace,
     ) -> u8 {
+        const DMA_CHUNK: usize = 64 * 1024;
         let Some(mut disk_off) = sector.checked_mul(SECTOR_SIZE) else {
             return VIRTIO_BLK_S_IOERR;
         };
-        let disk_cap = self.capacity * SECTOR_SIZE;
-        let mut buf = Vec::new();
+        let disk_cap = self.capacity.saturating_mul(SECTOR_SIZE);
+        let mut buf = [0u8; DMA_CHUNK];
         for desc in data_descs {
             if desc.flags & VRING_DESC_F_WRITE != 0 {
                 continue;
             }
-            let len = u64::from(desc.len);
-            if disk_off.checked_add(len).is_none_or(|end| end > disk_cap) {
+            let total_len = u64::from(desc.len);
+            if disk_off
+                .checked_add(total_len)
+                .is_none_or(|end| end > disk_cap)
+            {
                 return VIRTIO_BLK_S_IOERR;
             }
-            buf.resize(desc.len as usize, 0);
-            if !space.read_bytes(GPA::new(desc.addr), &mut buf) {
+            if desc.addr.checked_add(total_len).is_none() {
                 return VIRTIO_BLK_S_IOERR;
             }
-            if !self.storage.write_at(disk_off, &buf) {
-                return VIRTIO_BLK_S_IOERR;
+            let mut copied = 0u64;
+            while copied < total_len {
+                let step =
+                    usize::try_from((total_len - copied).min(DMA_CHUNK as u64))
+                        .unwrap();
+                let chunk = &mut buf[..step];
+                if !space.read_bytes(GPA::new(desc.addr + copied), chunk) {
+                    return VIRTIO_BLK_S_IOERR;
+                }
+                if !self.storage.write_at(disk_off + copied, chunk) {
+                    return VIRTIO_BLK_S_IOERR;
+                }
+                copied += step as u64;
             }
-            disk_off += len;
+            disk_off += total_len;
         }
         VIRTIO_BLK_S_OK
     }
@@ -437,29 +469,40 @@ impl VirtioDevice for VirtioBlk {
         queue: &mut VirtQueue,
         space: &AddressSpace,
     ) -> u32 {
-        let avail_idx = queue.read_avail_idx_space(space);
+        let Some(avail_idx) = queue.read_avail_idx_space(space) else {
+            return 0;
+        };
         let mut processed = 0u32;
         let Some(mut used_idx) = queue.read_used_idx_space(space) else {
             return 0;
         };
 
         while queue.last_avail_idx != avail_idx {
-            let desc_head =
-                queue.read_avail_ring_space(queue.last_avail_idx, space);
-            let chain = queue.walk_chain_space(desc_head, space);
+            let Some(desc_head) =
+                queue.read_avail_ring_space(queue.last_avail_idx, space)
+            else {
+                break;
+            };
+            let Some(chain) = queue.walk_chain_space(desc_head, space) else {
+                break;
+            };
             let written = self.process_request_space(&chain, space);
-            queue.write_used_space(
+            if !queue.write_used_space(
                 used_idx,
                 u32::from(desc_head),
                 written,
                 space,
-            );
+            ) {
+                break;
+            }
             used_idx = used_idx.wrapping_add(1);
             queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
             processed += 1;
         }
 
-        queue.write_used_idx_space(used_idx, space);
+        if processed > 0 {
+            let _ = queue.write_used_idx_space(used_idx, space);
+        }
         processed
     }
 

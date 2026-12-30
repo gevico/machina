@@ -27,13 +27,13 @@ as the K230 SD1 drive.
 To run the SDK U-Boot flow by hand:
 
 ```sh
-mkdir -p /tmp/machina-k230
-gzip -cd pc-bios/k230-linux/sysimage-sdcard.img.gz \
-  > /tmp/machina-k230/sysimage-sdcard.img
+mkdir -p ./k230-run
+gzip -cd tests/images/k230-linux/sysimage-sdcard.img.gz \
+  > ./k230-run/sysimage-sdcard.img
 
 ./target/release/machina -M k230 -m 2048 \
-  -bios pc-bios/k230-linux/u-boot \
-  -drive file=/tmp/machina-k230/sysimage-sdcard.img \
+  -bios tests/images/k230-linux/u-boot \
+  -drive file=./k230-run/sysimage-sdcard.img \
   -nographic
 ```
 

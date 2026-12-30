@@ -386,6 +386,15 @@ fn riscv64_ref_memmap_and_boot_states_and_irq_paths_match_golden() {
         riscv_boot_state_text(&m.boot().cpus),
         read_golden("riscv64-ref_boot_mrom.txt")
     );
+    // Also cross-check the actual runtime-prepared boot CPU registers.
+    let prepared = m
+        .prepare_difftest_riscv_cpu(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ))
+        .expect("prepare riscv boot cpu");
+    let rv0 = &prepared.cpu().cpu;
+    assert_eq!(rv0.pc, m.boot().cpus[0].entry);
+    assert_eq!(rv0.csr.mstatus, 0x2000);
 
     let plic = m.device::<PlicDt>("/soc/plic@c000000").expect("plic");
     let clint = m.device::<ClintDt>("/soc/clint@2000000").expect("clint");
@@ -482,16 +491,20 @@ fn k230_dtb_fixup_boot_states_memmap_and_irq_paths_match_golden() {
     let m2 = build_board("k230", &smp2, &RuntimeBackends::new());
     let plic = m2.device::<PlicDt>("/soc/plic@f00000000").expect("plic");
     let clint = m2.device::<ClintDt>("/soc/clint@f04000000").expect("clint");
+    let k230_irq = |path: &str| -> u32 {
+        let node = m2.tree().node_by_path(path).expect(path);
+        m2.tree().get_u32(node, "interrupts").expect("interrupts")
+    };
     let devices = [
-        ("sd0", 142),
-        ("sd1", 144),
-        ("uart0", 16),
-        ("uart1", 17),
-        ("uart2", 18),
-        ("uart3", 19),
-        ("uart4", 20),
-        ("wdt0", 107),
-        ("wdt1", 108),
+        ("sd0", k230_irq("/soc/mmc@91580000")),
+        ("sd1", k230_irq("/soc/mmc@91581000")),
+        ("uart0", k230_irq("/soc/serial@91400000")),
+        ("uart1", k230_irq("/soc/serial@91401000")),
+        ("uart2", k230_irq("/soc/serial@91402000")),
+        ("uart3", k230_irq("/soc/serial@91403000")),
+        ("uart4", k230_irq("/soc/serial@91404000")),
+        ("wdt0", k230_irq("/soc/watchdog@91106000")),
+        ("wdt1", k230_irq("/soc/watchdog@91106800")),
     ];
     assert_eq!(
         irq_paths_text(

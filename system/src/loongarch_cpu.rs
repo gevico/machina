@@ -55,6 +55,13 @@ pub struct LoongArchFullSystemCpu {
     run_gate: Option<Arc<AtomicBool>>,
     power_state: Arc<CpuPowerState>,
     interrupts: Option<Arc<LoongArchCpuInterruptState>>,
+    exit_guard: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Drop for LoongArchFullSystemCpu {
+    fn drop(&mut self) {
+        *self.exit_guard.lock().expect("exit_guard lock") = 0;
+    }
 }
 
 unsafe impl Send for LoongArchFullSystemCpu {}
@@ -83,6 +90,7 @@ impl LoongArchFullSystemCpu {
             run_gate: None,
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: None,
+            exit_guard: Arc::new(std::sync::Mutex::new(0)),
         }
     }
 
@@ -110,6 +118,7 @@ impl LoongArchFullSystemCpu {
             run_gate: None,
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: Some(interrupts),
+            exit_guard: Arc::new(std::sync::Mutex::new(0)),
         }
     }
 
@@ -134,15 +143,25 @@ impl LoongArchFullSystemCpu {
         self.cpu.neg_align_ptr()
     }
 
-    /// Return a shareable callback that requests an exec-loop exit.
+    /// Return a shareable callback that safely requests an exec-loop exit.
+    ///
+    /// Guards the `neg_align` pointer behind a mutex cleared in `Drop` so
+    /// invoking the callback after CPU teardown is a safe no-op.
     #[must_use]
     pub fn exit_request_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let ptr = self.neg_align_ptr();
+        let ptr = self.neg_align_ptr() as usize;
+        *self.exit_guard.lock().expect("exit_guard lock") = ptr;
+        let guard = Arc::clone(&self.exit_guard);
         Arc::new(move || {
-            // SAFETY: `ptr` points to this CPU's inline AtomicI32 neg_align
-            // field; callers unregister before CPU teardown.
-            let neg_align = unsafe { &*(ptr as *const AtomicI32) };
-            neg_align.store(-1, Ordering::SeqCst);
+            let locked = guard.lock().expect("exit_guard lock");
+            let addr = *locked;
+            if addr != 0 {
+                // SAFETY: `addr` points to `LoongArchCpu::neg_align` and is
+                // zeroed under this same mutex in `LoongArchFullSystemCpu::drop`
+                // before the CPU storage is freed.
+                let neg_align = unsafe { &*(addr as *const AtomicI32) };
+                neg_align.store(-1, Ordering::SeqCst);
+            }
         })
     }
 

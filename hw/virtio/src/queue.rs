@@ -267,6 +267,9 @@ impl VirtQueue {
     // -- Multi-range AddressSpace helpers (safe, atomic) --
 
     fn read_desc_space(&self, idx: u16, space: &AddressSpace) -> Option<Desc> {
+        if u32::from(idx) >= self.num {
+            return None;
+        }
         let addr = self.desc_addr.checked_add(u64::from(idx) * 16)?;
         let mut raw = [0u8; 16];
         if !space.read_bytes(GPA::new(addr), &mut raw) {
@@ -280,16 +283,14 @@ impl VirtQueue {
         })
     }
 
-    /// Read `avail.idx` via `space`.
-    pub fn read_avail_idx_space(&self, space: &AddressSpace) -> u16 {
-        let Some(addr) = self.avail_addr.checked_add(2) else {
-            return self.last_avail_idx;
-        };
+    /// Read `avail.idx` via `space`. Returns `None` if `avail_addr` is invalid.
+    pub fn read_avail_idx_space(&self, space: &AddressSpace) -> Option<u16> {
+        let addr = self.avail_addr.checked_add(2)?;
         let mut raw = [0u8; 2];
         if !space.read_bytes(GPA::new(addr), &mut raw) {
-            return self.last_avail_idx;
+            return None;
         }
-        u16::from_le_bytes(raw)
+        Some(u16::from_le_bytes(raw))
     }
 
     /// Read `avail.ring[ring_idx % num]` via `space`.
@@ -297,23 +298,21 @@ impl VirtQueue {
         &self,
         ring_idx: u16,
         space: &AddressSpace,
-    ) -> u16 {
+    ) -> Option<u16> {
         if self.num == 0 {
-            return 0;
+            return None;
         }
         let i = u64::from(ring_idx) % u64::from(self.num);
-        let Some(addr) = i
+        let addr = i
             .checked_mul(2)
             .and_then(|e| e.checked_add(4))
-            .and_then(|o| self.avail_addr.checked_add(o))
-        else {
-            return 0;
-        };
+            .and_then(|o| self.avail_addr.checked_add(o))?;
         let mut raw = [0u8; 2];
         if !space.read_bytes(GPA::new(addr), &mut raw) {
-            return 0;
+            return None;
         }
-        u16::from_le_bytes(raw)
+        let desc_id = u16::from_le_bytes(raw);
+        (u32::from(desc_id) < self.num).then_some(desc_id)
     }
 
     /// Read `used.idx` via `space`.
@@ -327,15 +326,16 @@ impl VirtQueue {
     }
 
     /// Write an entry to the used ring via `space`.
+    #[must_use]
     pub fn write_used_space(
         &self,
         used_idx: u16,
         desc_id: u32,
         len: u32,
         space: &AddressSpace,
-    ) {
+    ) -> bool {
         if self.num == 0 {
-            return;
+            return false;
         }
         let i = u64::from(used_idx) % u64::from(self.num);
         let Some(addr) = i
@@ -343,41 +343,50 @@ impl VirtQueue {
             .and_then(|e| e.checked_add(4))
             .and_then(|o| self.used_addr.checked_add(o))
         else {
-            return;
+            return false;
         };
         let mut raw = [0u8; 8];
         raw[0..4].copy_from_slice(&desc_id.to_le_bytes());
         raw[4..8].copy_from_slice(&len.to_le_bytes());
-        let _ = space.write_bytes(GPA::new(addr), &raw);
+        space.write_bytes(GPA::new(addr), &raw)
     }
 
     /// Write `used.idx` via `space`.
-    pub fn write_used_idx_space(&self, idx: u16, space: &AddressSpace) {
+    #[must_use]
+    pub fn write_used_idx_space(&self, idx: u16, space: &AddressSpace) -> bool {
         let Some(addr) = self.used_addr.checked_add(2) else {
-            return;
+            return false;
         };
-        let _ = space.write_bytes(GPA::new(addr), &idx.to_le_bytes());
+        space.write_bytes(GPA::new(addr), &idx.to_le_bytes())
     }
 
     /// Walk a descriptor chain starting at `head` via `space`.
+    /// Returns `None` on out-of-range descriptor indices, unmapped reads,
+    /// or cyclic chains.
     pub fn walk_chain_space(
         &self,
         head: u16,
         space: &AddressSpace,
-    ) -> Vec<Desc> {
+    ) -> Option<Vec<Desc>> {
+        let limit = self.num as usize;
+        if limit == 0 || usize::from(head) >= limit {
+            return None;
+        }
+        let mut visited = vec![false; limit];
         let mut chain = Vec::new();
         let mut idx = head;
-        let limit = self.num as usize;
-        for _ in 0..limit {
-            let Some(desc) = self.read_desc_space(idx, space) else {
-                break;
-            };
+        loop {
+            let slot = usize::from(idx);
+            if slot >= limit || visited[slot] {
+                return None;
+            }
+            visited[slot] = true;
+            let desc = self.read_desc_space(idx, space)?;
             chain.push(desc);
             if desc.flags & VRING_DESC_F_NEXT == 0 {
-                break;
+                return Some(chain);
             }
             idx = desc.next;
         }
-        chain
     }
 }

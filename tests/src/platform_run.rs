@@ -1822,8 +1822,9 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
     c0.push(rv_lui(11, 0x100)); // a1 = 0x0010_0000
     c0.push(rv_lui(12, 0x12345)); // a2 = opaque 0x1234_5000
     c0.push(0x0000_0073); // ecall
-                          // Second HART_START while hart 1 is already started must return
-                          // SBI_ERR_ALREADY_AVAILABLE (-6); store return code at 0x0020_000c.
+
+    // Second HART_START while hart 1 is already started must return
+    // SBI_ERR_ALREADY_AVAILABLE (-6); store return code at 0x0020_000c.
     c0.push(rv_addi(10, 0, 1));
     c0.push(rv_lui(11, 0x100));
     c0.push(rv_lui(12, 0x99999));
@@ -1835,7 +1836,8 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
     c0.push(rv_lw(7, 5, 0));
     c0.push(rv_bne(7, 6, -4));
     c0.push(0x0230_000f); // fence r, rw
-                          // SBI SRST shutdown: a7 = 0x5352_5354, a6 = 0, a0 = 0, a1 = 0
+
+    // SBI SRST shutdown: a7 = 0x5352_5354, a6 = 0, a0 = 0, a1 = 0
     c0.push(rv_lui(17, 0x53525));
     c0.push(rv_addi(17, 17, 0x354));
     c0.push(rv_addi(16, 0, 0));
@@ -2031,6 +2033,7 @@ fn k230_drive_inserts_sd1_card_and_wires_dma_spaces() {
     use machina_hw_riscv::dt::K230PufsDt;
     use machina_hw_sd::dt::SdhciDt;
     use machina_hw_storage::FileBackend;
+    use sha2::Digest;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let kernel = write_file(dir.path(), "dummy.bin", &[0x6f, 0, 0, 0]);
@@ -2081,9 +2084,20 @@ fn k230_drive_inserts_sd1_card_and_wires_dma_spaces() {
     space.write(GPA::new(0x9121_0820), 4, 0);
     space.write(GPA::new(0x9121_0020), 4, 1);
     let d0 = space.read(GPA::new(0x9121_01c0), 4) as u32;
-    assert_ne!(
-        d0, 0,
-        "PUFS DMA must read guest RAM and produce non-zero SHA-256 digest"
+    // SHA-256("abc") starts with 0xba7816bf (little-endian word 0xbf1678ba
+    // or big-endian 0xba7816bf depending on PUFS endianness); verify full
+    // 32-byte digest against Sha256::digest(b"abc").
+    let mut digest = [0u8; 32];
+    for (i, chunk) in digest.chunks_exact_mut(4).enumerate() {
+        let word = space.read(GPA::new(0x9121_01c0 + (i as u64) * 4), 4) as u32;
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    assert_ne!(d0, 0);
+    let expected_sha = sha2::Sha256::digest(msg);
+    assert_eq!(
+        digest.as_slice(),
+        expected_sha.as_slice(),
+        "PUFS DMA must compute exact SHA-256(\"abc\") from guest RAM"
     );
 }
 
@@ -2168,4 +2182,256 @@ fn loongarch_virtio_blk_dma_works_in_low_ram_range() {
     let mut readback = [0u8; 8];
     assert!(space.read_bytes(GPA::new(data_pa), &mut readback));
     assert_eq!(&readback, b"LOONGDMA");
+}
+
+#[test]
+fn start_paused_freezes_before_first_tb_and_monitor_quit_exits_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Guest writes sentinel 0xdead_beef to RAM 0x8001_0000 on its very first
+    // instruction, then shuts down. When paused via `-S` (`request_start_paused`)
+    // and then quit without resuming, RAM 0x8001_0000 MUST remain 0!
+    let mut insns = Vec::new();
+    insns.push(rv_lui(1, 0x80010));
+    insns.push(rv_lui(2, 0xdeadc));
+    insns.push(rv_addi(2, 2, -273)); // 0xdead_beef
+    insns.push(rv_sw(2, 1, 0));
+    insns.push(rv_lui(3, 0x00100));
+    insns.push(rv_lui(4, 0x5));
+    insns.push(rv_addi(4, 4, 0x555));
+    insns.push(rv_sw(4, 3, 0));
+    insns.push(rv_jal(0, 0));
+    let elf = make_elf64(243, 0x8000_0000, &insns_to_bytes(&insns));
+    let kernel = write_file(dir.path(), "pause_first_tb.elf", &elf);
+
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut opts = MachineOptions::default();
+    opts.bios = BiosMode::None;
+    opts.kernel = Some(kernel);
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &RuntimeBackends::new(),
+    )
+    .expect("build machine");
+
+    let mon = Arc::new(machina_core::monitor::MonitorState::new());
+    mon.request_start_paused();
+    let mon_quit = Arc::clone(&mon);
+    let quit_thread = std::thread::spawn(move || {
+        // Wait until vCPU parks at the pause barrier, then quit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mon_quit.vm_state() != machina_core::monitor::VmState::Paused {
+            assert!(Instant::now() < deadline, "vCPU never paused under -S");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mon_quit.request_quit();
+    });
+
+    let hooks = machina_platform::RunHooks {
+        htif_tohost: None,
+        monitor_state: Some(Arc::clone(&mon)),
+        gdb_state: None,
+    };
+    let res = machine.run_with_hooks(&hooks).expect("run paused");
+    quit_thread.join().unwrap();
+    assert_eq!(res.power, None);
+    // Sentinel MUST NOT have been written before pause!
+    assert_eq!(
+        machine.address_space().read_u32(GPA::new(0x8001_0000)),
+        0,
+        "-S must freeze CPU before executing the first TB"
+    );
+}
+
+#[test]
+fn exported_builtin_board_runs_directly_via_cli() {
+    ensure_machina_built();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exported = dir.path().join("my-riscv64");
+    let out = Command::new(machina_bin())
+        .args(["--export-board", "riscv64-ref"])
+        .arg(&exported)
+        .output()
+        .expect("export-board");
+    assert!(
+        out.status.success(),
+        "export-board failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dump = Command::new(machina_bin())
+        .arg("-M")
+        .arg(&exported)
+        .arg("--dump-dts")
+        .output()
+        .expect("dump-dts on exported board");
+    assert!(
+        dump.status.success(),
+        "exported board failed -M <dir> --dump-dts: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let dts = String::from_utf8_lossy(&dump.stdout);
+    assert!(
+        dts.contains("riscv,clint0"),
+        "missing clint in exported DTS"
+    );
+}
+
+#[test]
+fn sbi_hsm_restart_clears_sv39_mmu_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Hart 0 starts hart 1 at 0x8010_0000 (entry 1):
+    //   Entry 1 sets up a minimal Sv39 gigapage identity map at 0x8020_0000
+    //   covering 0x8000_0000..0xc000_0000, writes satp = (8 << 60) | PPN,
+    //   executes sfence.vma, writes phase1 marker (0x1111_0000) to
+    //   0x8030_0000, then calls SBI HSM HART_STOP (a7=0x48534D, a6=1).
+    // Hart 0 polls until phase1 marker appears AND hart 1 status == STOPPED,
+    //   then restarts hart 1 at 0x8010_1000 (entry 2) with opaque=0xabcd_0000.
+    //   Entry 2 verifies csrr(satp) == 0, writes (a1 | 1) to 0x8030_0004,
+    //   and halts. Hart 0 verifies marker 2 and shuts down via SBI SRST.
+    // Helper: load an unsigned 32-bit page-aligned address (bit 31 may be 1,
+    // e.g. 0x8010_0000) into `rd` without RV64 LUI sign-extension.
+    let push_addr32 = |buf: &mut Vec<u32>, rd: u32, hi20: u32| {
+        buf.push(rv_lui(rd, hi20));
+        buf.push(rv_slli(rd, rd, 32));
+        // srli rd, rd, 32
+        buf.push((32u32 << 20) | (rd << 15) | (5 << 12) | (rd << 7) | 0x13);
+    };
+
+    let mut h0 = Vec::new();
+    // HART_START(1, 0x8010_0000, 0x5555_0000)
+    h0.push(rv_lui(17, 0x485));
+    h0.push(rv_addi(17, 17, 0x34D));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 1));
+    push_addr32(&mut h0, 11, 0x80100);
+    h0.push(rv_lui(12, 0x55550));
+    h0.push(0x0000_0073); // ecall
+
+    // Poll 0x8030_0000 == 0x1111_0000
+    push_addr32(&mut h0, 5, 0x80300);
+    h0.push(rv_lui(6, 0x11110));
+    h0.push(rv_lw(7, 5, 0));
+    h0.push(rv_bne(7, 6, -4));
+
+    // Poll HART_GET_STATUS(1) until a1 == 1 (STOPPED)
+    let poll_stop = h0.len();
+    h0.push(rv_lui(17, 0x485));
+    h0.push(rv_addi(17, 17, 0x34D));
+    h0.push(rv_addi(16, 0, 2)); // FID_HART_GET_STATUS
+    h0.push(rv_addi(10, 0, 1));
+    h0.push(0x0000_0073);
+    h0.push(rv_addi(7, 0, 1)); // HSM_STATE_STOPPED
+    let back = -(((h0.len() - poll_stop) * 4) as i32);
+    h0.push(rv_bne(11, 7, back));
+
+    // Restart hart 1 at 0x8010_1000 with opaque = 0x4321_0000
+    h0.push(rv_lui(17, 0x485));
+    h0.push(rv_addi(17, 17, 0x34D));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 1));
+    push_addr32(&mut h0, 11, 0x80101);
+    h0.push(rv_lui(12, 0x43210));
+    h0.push(0x0000_0073);
+
+    // Poll 0x8030_0004 == 0x4321_0001
+    h0.push(rv_lui(6, 0x43210));
+    h0.push(rv_addi(6, 6, 1));
+    h0.push(rv_lw(7, 5, 4));
+    h0.push(rv_bne(7, 6, -4));
+
+    // SBI SRST shutdown
+    h0.push(rv_lui(17, 0x53525));
+    h0.push(rv_addi(17, 17, 0x354));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 0));
+    h0.push(rv_addi(11, 0, 0));
+    h0.push(0x0000_0073);
+    h0.push(rv_jal(0, 0));
+
+    // Entry 1 (0x8010_0000): enable Sv39 identity gigapage at root 0x8020_0000
+    // VPN2 for 0x8000_0000 = 2 => PTE at 0x8020_0010.
+    // PTE = (0x80000 << 10) | 0xCF (V|R|W|X|A|D) = 0x2000_00cf.
+    let mut h1_a = Vec::new();
+    push_addr32(&mut h1_a, 5, 0x80200);
+    h1_a.push(rv_lui(6, 0x20000));
+    h1_a.push(rv_addi(6, 6, 0xcf));
+    h1_a.push(rv_sw(6, 5, 16)); // low 32 bits of PTE[2]
+    h1_a.push(rv_sw(0, 5, 20)); // high 32 bits = 0
+
+    // satp = (8 << 60) | 0x80200
+    h1_a.push(rv_addi(7, 0, 8));
+    h1_a.push(rv_slli(7, 7, 60));
+    h1_a.push(rv_lui(8, 0x80));
+    h1_a.push(rv_addi(8, 8, 0x200));
+    h1_a.push(rv_add(7, 7, 8));
+    h1_a.push(rv_csrw(0x180, 7)); // csrw satp, t2
+    h1_a.push(0x1200_0073); // sfence.vma
+
+    // Write phase1 marker through Sv39 translation
+    push_addr32(&mut h1_a, 5, 0x80300);
+    h1_a.push(rv_lui(6, 0x11110));
+    h1_a.push(rv_sw(6, 5, 0));
+
+    // Call SBI HSM HART_STOP (a7=0x48534D, a6=1)
+    h1_a.push(rv_lui(17, 0x485));
+    h1_a.push(rv_addi(17, 17, 0x34D));
+    h1_a.push(rv_addi(16, 0, 1));
+    h1_a.push(0x0000_0073);
+    h1_a.push(rv_jal(0, 0));
+
+    // Entry 2 (0x8010_1000): must run in bare mode with satp == 0 and
+    // a1 == 0x4321_0000.
+    let mut h1_b = Vec::new();
+    h1_b.push(rv_csrr(6, 0x180)); // csrr t1, satp
+    h1_b.push(rv_bne(6, 0, 0)); // hang if satp != 0
+    push_addr32(&mut h1_b, 5, 0x80300);
+    h1_b.push(rv_addi(7, 11, 1)); // a1 + 1 = 0x4321_0001
+    h1_b.push(rv_sw(7, 5, 4));
+    h1_b.push(rv_jal(0, 0));
+
+    let k_path = write_file(
+        dir.path(),
+        "hsm_sv39_h0.elf",
+        &make_elf64(243, 0x8000_0000, &insns_to_bytes(&h0)),
+    );
+    let e1_path =
+        write_file(dir.path(), "hsm_sv39_e1.bin", &insns_to_bytes(&h1_a));
+    let e2_path =
+        write_file(dir.path(), "hsm_sv39_e2.bin", &insns_to_bytes(&h1_b));
+
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut opts = MachineOptions::default();
+    opts.fixups.smp = Some(2);
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(k_path);
+    opts.loaders = vec![
+        LoaderSpec {
+            file: e1_path,
+            addr: Some(0x8010_0000),
+            cpu_num: None,
+            force_raw: true,
+        },
+        LoaderSpec {
+            file: e2_path,
+            addr: Some(0x8010_1000),
+            cpu_num: None,
+            force_raw: true,
+        },
+    ];
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &RuntimeBackends::new(),
+    )
+    .expect("build riscv64-ref smp2");
+    let res = run_with_timeout(&mut machine, Duration::from_secs(15));
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    assert_eq!(
+        machine.address_space().read_u32(GPA::new(0x8030_0004)),
+        0x4321_0001
+    );
 }

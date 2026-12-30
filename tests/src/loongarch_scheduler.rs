@@ -122,7 +122,8 @@ fn task83_runtime_cpu_owns_jit_state_and_receives_async_uart_irq() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    let runtime_cpu = prepared.cpu_mut();
+    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
+    let runtime_cpu = unsafe { prepared.cpu_mut() };
     let runtime_env = runtime_cpu.env_ptr();
     let board_env = {
         let mut board_cpu = board_cpu.lock().unwrap();
@@ -178,7 +179,8 @@ fn task88_runtime_cpu_uses_low_physical_ram_for_direct_map_alias() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    let runtime_cpu = prepared.cpu_mut();
+    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
+    let runtime_cpu = unsafe { prepared.cpu_mut() };
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     assert_eq!(runtime_cpu.cpu.ram_base_val(), ram_base);
@@ -216,7 +218,8 @@ fn task85_runtime_low_mmio_dispatches_before_low_ram_fast_path() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    let runtime_cpu = prepared.cpu_mut();
+    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
+    let runtime_cpu = unsafe { prepared.cpu_mut() };
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     let ipi_enable_pa = VIRT_IPI_BASE + 0x004;
@@ -256,7 +259,8 @@ fn task96_runtime_low_mmio_read_does_not_populate_ram_fast_tlb() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    let runtime_cpu = prepared.cpu_mut();
+    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
+    let runtime_cpu = unsafe { prepared.cpu_mut() };
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     let ipi_enable_pa = VIRT_IPI_BASE + 0x004;

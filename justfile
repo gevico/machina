@@ -79,17 +79,26 @@ install:
     mkdir -p "{{DESTDIR}}{{PREFIX}}/share/machina"
     mkdir -p "{{DESTDIR}}{{PREFIX}}/share/doc/machina"
     install -m 755 target/release/machina "{{DESTDIR}}{{PREFIX}}/bin/machina"
-    rm -rf "{{DESTDIR}}{{PREFIX}}/share/machina/boards" \
-           "{{DESTDIR}}{{PREFIX}}/share/machina/socs" \
-           "{{DESTDIR}}{{PREFIX}}/share/machina/include" \
-           "{{DESTDIR}}{{PREFIX}}/share/machina/snippets" \
-           "{{DESTDIR}}{{PREFIX}}/share/machina/firmware"
+    if [ -f "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest" ]; then \
+        while IFS= read -r rel; do \
+            [ -n "$rel" ] && rm -f "{{DESTDIR}}{{PREFIX}}/share/machina/$rel"; \
+        done < "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest"; \
+    fi
     cp -R catalog/boards catalog/socs catalog/include catalog/snippets catalog/firmware "{{DESTDIR}}{{PREFIX}}/share/machina/"
     target/release/machina --catalog-version > "{{DESTDIR}}{{PREFIX}}/share/machina/VERSION"
+    (cd catalog && find boards socs include snippets firmware -type f | LC_ALL=C sort) > "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest"
+    echo "VERSION" >> "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest"
     install -m 644 README.md LICENSE "{{DESTDIR}}{{PREFIX}}/share/doc/machina/"
 
-# Remove installed machina binary and catalog data from DESTDIR/PREFIX
+# Remove installed machina binary and catalog files recorded in manifest
 uninstall:
     rm -f "{{DESTDIR}}{{PREFIX}}/bin/machina"
-    rm -rf "{{DESTDIR}}{{PREFIX}}/share/machina"
-    rm -rf "{{DESTDIR}}{{PREFIX}}/share/doc/machina"
+    if [ -f "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest" ]; then \
+        while IFS= read -r rel; do \
+            [ -n "$rel" ] && rm -f "{{DESTDIR}}{{PREFIX}}/share/machina/$rel"; \
+        done < "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest"; \
+        rm -f "{{DESTDIR}}{{PREFIX}}/share/machina/.installed-manifest"; \
+        find "{{DESTDIR}}{{PREFIX}}/share/machina" -depth -type d -empty -exec rmdir {} + 2>/dev/null || true; \
+    fi
+    rm -f "{{DESTDIR}}{{PREFIX}}/share/doc/machina/README.md" "{{DESTDIR}}{{PREFIX}}/share/doc/machina/LICENSE"
+    rmdir "{{DESTDIR}}{{PREFIX}}/share/doc/machina" 2>/dev/null || true

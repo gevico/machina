@@ -393,7 +393,7 @@ impl Drop for ClusterCleanup {
             // for any in-flight GDB read_memory/write_memory to finish before
             // `Machine::run_with_hooks` returns.
             gs.clear_mem_access();
-            gs.clear_stop_flag();
+            gs.clear_runtime_hooks();
         }
         for slot in &self.reset_slots {
             slot.detach();
@@ -420,7 +420,7 @@ fn prepare_riscv_cluster(
     as_ptr: *const AddressSpace,
     consistency: PlatformConsistency,
     hooks: &RunHooks,
-    attach_debug_hooks: bool,
+    next_gdb_cpu_idx: &mut usize,
     htif_exits: &mut Vec<Arc<AtomicU64>>,
     cleanup: &mut ClusterCleanup,
 ) -> Result<PreparedCluster, PlatformError> {
@@ -437,33 +437,6 @@ fn prepare_riscv_cluster(
     let clint_dt = find_first_instance::<ClintDt>(machine);
     let mtime_addr = clint_dt.as_ref().map_or(0, |c| c.mtime_addr());
     let builtin_sbi = matches!(machine.bios(), BiosMode::Builtin);
-
-    if attach_debug_hooks {
-        cleanup.stop_signal = Some(Arc::clone(&stop_signal));
-        if let Some(ref ms) = hooks.monitor_state {
-            ms.clear_runtime_hooks();
-            ms.set_stop_flag(Arc::clone(&running_flag));
-            let ms_wake = Arc::clone(ms);
-            let id = stop_signal
-                .register_waiter(Arc::new(move || ms_wake.notify_stop()));
-            cleanup.debug_waiter_ids.push(id);
-            cleanup.monitor_state = Some(Arc::clone(ms));
-        }
-        if let Some(ref gs) = hooks.gdb_state {
-            gs.set_stop_flag(Arc::clone(&running_flag));
-            gs.set_mem_access(
-                ram.1.as_ptr(),
-                ram.1.size(),
-                ram.0,
-                as_ptr as u64,
-            );
-            let gs_wake = Arc::clone(gs);
-            let id = stop_signal
-                .register_waiter(Arc::new(move || gs_wake.notify_stop()));
-            cleanup.debug_waiter_ids.push(id);
-            cleanup.gdb_state = Some(Arc::clone(gs));
-        }
-    }
 
     let mut harts: Vec<Arc<RiscvHartDt>> = Vec::with_capacity(members.len());
     for (cpu_idx, resolved) in members {
@@ -525,25 +498,22 @@ fn prepare_riscv_cluster(
             fs_cpu.set_htif_tohost(tohost_gpa);
             htif_exits.push(fs_cpu.htif_exit_code());
         }
-        if attach_debug_hooks {
-            if let Some(ref ms) = hooks.monitor_state {
-                ms.add_wfi_waker(Arc::clone(hart.wfi_waker()));
-                fs_cpu.set_monitor_state(Arc::clone(ms));
-            }
-            if let Some(ref gs) = hooks.gdb_state {
-                fs_cpu.set_gdb_state(Arc::clone(gs));
-            }
+        let gdb_idx = *next_gdb_cpu_idx;
+        *next_gdb_cpu_idx += 1;
+        fs_cpu.set_gdb_cpu_idx(gdb_idx);
+        if let Some(ref ms) = hooks.monitor_state {
+            ms.add_wfi_waker(Arc::clone(hart.wfi_waker()));
+            fs_cpu.set_monitor_state(Arc::clone(ms));
+        }
+        if let Some(ref gs) = hooks.gdb_state {
+            gs.add_wfi_waker(Arc::clone(hart.wfi_waker()));
+            fs_cpu.set_gdb_state(Arc::clone(gs));
         }
         if builtin_sbi {
             fs_cpu.builtin_mode = true;
         }
         mgr.add_cpu(fs_cpu);
         harts.push(hart);
-    }
-    if attach_debug_hooks {
-        if let Some(ref gs) = hooks.gdb_state {
-            gs.set_cpu_count(harts.len());
-        }
     }
 
     if builtin_sbi {
@@ -607,10 +577,11 @@ fn prepare_riscv_cluster(
                 .connect_hart_wfi_waker(hid, Arc::clone(hart.wfi_waker()));
             clint.device().connect_exit_request(hid, exit_req);
         }
-        if attach_debug_hooks {
-            if let Some(ref ms) = hooks.monitor_state {
-                ms.add_neg_align_ptr(mgr.cpu(local_idx).neg_align_ptr());
-            }
+        if let Some(ref ms) = hooks.monitor_state {
+            ms.add_exit_request(mgr.cpu(local_idx).exit_request_handle());
+        }
+        if let Some(ref gs) = hooks.gdb_state {
+            gs.add_exit_request(mgr.cpu(local_idx).exit_request_handle());
         }
     }
 
@@ -758,7 +729,12 @@ impl DifftestRiscvCpu<'_> {
 
     /// Returns mutable access to `(shared_state, per_cpu_state, cpu)` while
     /// keeping `env` alive for the lifetime of the borrow.
-    pub fn parts_mut(
+    ///
+    /// # Safety
+    ///
+    /// The caller must not swap or move `FullSystemCpu` out of this handle
+    /// into another lifetime or [`Machine`].
+    pub unsafe fn parts_mut(
         &mut self,
     ) -> (
         Arc<machina_accel::exec::SharedState<HostBackend>>,
@@ -792,7 +768,12 @@ impl PreparedLoongArchCpu<'_> {
     }
 
     /// Returns a mutable reference to the prepared LoongArch CPU.
-    pub fn cpu_mut(&mut self) -> &mut LoongArchFullSystemCpu {
+    ///
+    /// # Safety
+    ///
+    /// The caller must not swap or move `LoongArchFullSystemCpu` out of this
+    /// handle into another lifetime or [`Machine`].
+    pub unsafe fn cpu_mut(&mut self) -> &mut LoongArchFullSystemCpu {
         &mut self.cpu
     }
 
@@ -1037,35 +1018,61 @@ impl Machine {
         let mut prepared = Vec::with_capacity(clusters.len());
         let mut cleanup = ClusterCleanup::default();
         let mut htif_exits: Vec<Arc<AtomicU64>> = Vec::new();
-        let boot_node = select_boot_cpu(self.tree()).ok().map(|c| c.node);
-        let debug_cluster_idx = clusters
-            .iter()
-            .position(|c| {
-                c.isa == ClusterIsa::Riscv
-                    && c.members.iter().any(|(idx, _)| {
-                        Some(self.cpus()[*idx].node) == boot_node
-                    })
-            })
-            .or_else(|| {
-                clusters.iter().position(|c| c.isa == ClusterIsa::Riscv)
-            });
-        for (cluster_idx, cluster) in clusters.into_iter().enumerate() {
-            let item = match cluster.isa {
-                ClusterIsa::Riscv => {
-                    let attach = Some(cluster_idx) == debug_cluster_idx;
-                    prepare_riscv_cluster(
-                        self,
-                        cluster.members,
-                        &ram,
-                        boot_rom.as_ref(),
-                        as_ptr,
-                        consistency.clone(),
-                        hooks,
-                        attach,
-                        &mut htif_exits,
-                        &mut cleanup,
-                    )?
+        let stop_signal = Arc::clone(self.stop_signal());
+        let running_flag = stop_signal.running_flag();
+
+        // Install machine-wide monitor and GDB hooks once before preparing
+        // clusters so every RISC-V cluster (e.g. K230 little + big clusters)
+        // participates in pause/resume/quit and receives a distinct GDB index.
+        if clusters.iter().any(|c| c.isa == ClusterIsa::Riscv) {
+            cleanup.stop_signal = Some(Arc::clone(&stop_signal));
+            if let Some(ref ms) = hooks.monitor_state {
+                ms.clear_runtime_hooks();
+                ms.set_stop_flag(Arc::clone(&running_flag));
+                let stop_on_quit = Arc::clone(&stop_signal);
+                ms.set_on_quit(Arc::new(move || stop_on_quit.stop()));
+                let ms_wake = Arc::clone(ms);
+                let id = stop_signal
+                    .register_waiter(Arc::new(move || ms_wake.notify_stop()));
+                cleanup.debug_waiter_ids.push(id);
+                cleanup.monitor_state = Some(Arc::clone(ms));
+            }
+            if let Some(ref gs) = hooks.gdb_state {
+                gs.clear_runtime_hooks();
+                gs.set_stop_flag(Arc::clone(&running_flag));
+                // SAFETY: `ram` and `as_ptr` live inside `self` until after
+                // `ClusterCleanup::drop` calls `gs.clear_mem_access()`.
+                unsafe {
+                    gs.set_mem_access(
+                        ram.1.as_ptr(),
+                        ram.1.size(),
+                        ram.0,
+                        as_ptr as u64,
+                    );
                 }
+                let gs_wake = Arc::clone(gs);
+                let id = stop_signal
+                    .register_waiter(Arc::new(move || gs_wake.notify_stop()));
+                cleanup.debug_waiter_ids.push(id);
+                cleanup.gdb_state = Some(Arc::clone(gs));
+            }
+        }
+
+        let mut next_gdb_cpu_idx = 0usize;
+        for cluster in clusters {
+            let item = match cluster.isa {
+                ClusterIsa::Riscv => prepare_riscv_cluster(
+                    self,
+                    cluster.members,
+                    &ram,
+                    boot_rom.as_ref(),
+                    as_ptr,
+                    consistency.clone(),
+                    hooks,
+                    &mut next_gdb_cpu_idx,
+                    &mut htif_exits,
+                    &mut cleanup,
+                )?,
                 ClusterIsa::LoongArch => prepare_loongarch_cluster(
                     self,
                     cluster.members,
@@ -1077,8 +1084,11 @@ impl Machine {
             };
             prepared.push(item);
         }
-
-        let stop_signal = Arc::clone(self.stop_signal());
+        if next_gdb_cpu_idx > 0 {
+            if let Some(ref gs) = hooks.gdb_state {
+                gs.set_cpu_count(next_gdb_cpu_idx);
+            }
+        }
         let mut exits: Vec<ExitReason> = Vec::with_capacity(prepared.len());
         let mut panic_msg: Option<String> = None;
 

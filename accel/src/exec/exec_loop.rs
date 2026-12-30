@@ -65,6 +65,12 @@ where
     'dispatch: loop {
         per_cpu.stats.loop_iters += 1;
 
+        // Check monitor/GDB pause BEFORE interrupt delivery or executing the
+        // first TB so `-S` freezes at the true initial architectural state.
+        if cpu.check_monitor_pause() {
+            return ExitReason::Halted;
+        }
+
         let stepping = cpu.gdb_single_step();
 
         // Suppress interrupts during GDB single-step

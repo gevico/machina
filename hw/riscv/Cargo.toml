@@ -13,6 +13,7 @@ categories = ["emulators", "hardware-support"]
 embed-firmware = []
 
 [dependencies]
+machina-catalog = { workspace = true }
 machina-core = { workspace = true }
 machina-hw-core = { workspace = true }
 machina-hw-firmware = { workspace = true }

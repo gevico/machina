@@ -5,26 +5,6 @@ use std::path::PathBuf;
 /// Kernel is loaded 2 MiB above RAM base when firmware is present.
 pub const KERNEL_OFFSET: u64 = 0x20_0000;
 
-/// Default embedded firmware (`fw_dynamic.bin`).
-#[cfg(feature = "embed-firmware")]
-const EMBEDDED_FW: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/rustsbi-riscv64-machina-fw_dynamic.bin"
-));
-
-#[cfg(not(feature = "embed-firmware"))]
-const EMBEDDED_FW: &[u8] = &[];
-
-/// K230 firmware linked for the K230 DDR base at `0x0`.
-#[cfg(feature = "embed-firmware")]
-const K230_EMBEDDED_FW: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/rustsbi-riscv64-machina-k230-fw_dynamic.bin"
-));
-
-#[cfg(not(feature = "embed-firmware"))]
-const K230_EMBEDDED_FW: &[u8] = &[];
-
 /// OpenSBI-compatible `fw_dynamic_info` structure (RV64).
 #[repr(C)]
 pub struct DynamicInfo {
@@ -73,12 +53,15 @@ pub const K230_FW_FILENAME: &str =
 /// `embed-firmware` and the blob is non-empty.
 #[must_use]
 pub fn embedded_firmware(name: &str) -> Option<&'static [u8]> {
-    let bytes = match name {
-        FW_FILENAME => EMBEDDED_FW,
-        K230_FW_FILENAME => K230_EMBEDDED_FW,
-        _ => return None,
-    };
-    (!bytes.is_empty()).then_some(bytes)
+    #[cfg(feature = "embed-firmware")]
+    {
+        machina_catalog::embedded_firmware(name).filter(|b| !b.is_empty())
+    }
+    #[cfg(not(feature = "embed-firmware"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 /// Search for firmware in standard data directories.

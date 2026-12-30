@@ -6,9 +6,11 @@
 // cross-thread CPU state access.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
+
+use machina_core::wfi::WfiWaker;
 
 /// CPU run state from the GDB stub's perspective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +101,10 @@ pub struct GdbState {
     mem_access: RwLock<Option<GdbMemAccess>>,
     /// Global stop flag shared with `CpuManager` / `StopSignal`.
     stop_flag: Mutex<Option<Arc<AtomicBool>>>,
+    /// Per-hart WFI wakers invoked when GDB requests a pause.
+    wfi_wakers: Mutex<Vec<Arc<WfiWaker>>>,
+    /// Per-hart exit-request callbacks invoked when GDB requests a pause.
+    exit_requests: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     /// Watchpoint count for fast bail-out in helpers.
     watchpoint_count: AtomicUsize,
     /// Physical memory mode (bypass MMU for GDB mem).
@@ -146,6 +152,8 @@ impl GdbState {
             cpu_count: AtomicUsize::new(1),
             mem_access: RwLock::new(None),
             stop_flag: Mutex::new(None),
+            wfi_wakers: Mutex::new(Vec::new()),
+            exit_requests: Mutex::new(Vec::new()),
             watchpoint_count: AtomicUsize::new(0),
             phy_mem_mode: AtomicBool::new(false),
         }
@@ -160,6 +168,33 @@ impl GdbState {
     /// Clear the global running flag reference on teardown.
     pub fn clear_stop_flag(&self) {
         *self.stop_flag.lock().unwrap() = None;
+    }
+
+    /// Register a hart's WFI waker so `request_pause()` wakes halted CPUs.
+    pub fn add_wfi_waker(&self, wk: Arc<WfiWaker>) {
+        self.wfi_wakers.lock().unwrap().push(wk);
+    }
+
+    /// Register a hart's exit-request callback so `request_pause()` breaks
+    /// `goto_tb` chains.
+    pub fn add_exit_request(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.exit_requests.lock().unwrap().push(cb);
+    }
+
+    /// Clear all per-run waker and exit-request hooks on teardown.
+    pub fn clear_runtime_hooks(&self) {
+        self.wfi_wakers.lock().unwrap().clear();
+        self.exit_requests.lock().unwrap().clear();
+        *self.stop_flag.lock().unwrap() = None;
+    }
+
+    fn wake_harts_for_pause(&self) {
+        for wk in self.wfi_wakers.lock().unwrap().iter() {
+            wk.monitor_wake();
+        }
+        for cb in self.exit_requests.lock().unwrap().iter() {
+            cb();
+        }
     }
 
     fn is_stopped(&self) -> bool {
@@ -240,9 +275,14 @@ impl GdbState {
     // -- Memory access configuration --
 
     /// Set the host RAM pointer and size for memory R/W.
-    /// Must be paired with [`Self::clear_mem_access`] before the backing
-    /// guest memory or `AddressSpace` is moved or dropped.
-    pub fn set_mem_access(
+    ///
+    /// # Safety
+    ///
+    /// `ram_ptr` (when non-null) must point to `ram_size` valid bytes of
+    /// guest RAM, and `as_ptr` (when non-zero) must point to a live
+    /// `AddressSpace`. Both must remain valid and pinned until
+    /// [`Self::clear_mem_access`] returns.
+    pub unsafe fn set_mem_access(
         &self,
         ram_ptr: *const u8,
         ram_size: u64,
@@ -269,7 +309,8 @@ impl GdbState {
         *guard = None;
     }
 
-    /// Read guest memory at physical address.
+    /// Read guest memory at physical address using atomic byte loads so
+    /// concurrent vCPUs or DMA do not cause Rust data races.
     pub fn read_memory(&self, addr: u64, len: usize) -> Vec<u8> {
         let guard = self.mem_access.read().unwrap();
         let Some(mem) = *guard else {
@@ -291,11 +332,13 @@ impl GdbState {
             // acquires the write lock, and bounds were checked above.
             unsafe {
                 let ptr = (mem.ram_ptr as *const u8).add(off);
-                std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), len);
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = (&*ptr.add(i).cast::<AtomicU8>())
+                        .load(Ordering::Relaxed);
+                }
             }
             buf
         } else if mem.as_ptr != 0 {
-            // MMIO: fall back to AddressSpace.
             let mut buf = vec![0u8; len];
             use machina_core::address::GPA;
             use machina_memory::address_space::AddressSpace;
@@ -313,7 +356,8 @@ impl GdbState {
         }
     }
 
-    /// Write guest memory at physical address.
+    /// Write guest memory at physical address using atomic byte stores so
+    /// concurrent vCPUs or DMA do not cause Rust data races.
     pub fn write_memory(&self, addr: u64, data: &[u8]) -> bool {
         let guard = self.mem_access.read().unwrap();
         let Some(mem) = *guard else {
@@ -334,7 +378,10 @@ impl GdbState {
             // acquires the write lock, and bounds were checked above.
             unsafe {
                 let ptr = (mem.ram_ptr as *mut u8).add(off);
-                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                for (i, &byte) in data.iter().enumerate() {
+                    (&*ptr.add(i).cast::<AtomicU8>())
+                        .store(byte, Ordering::Relaxed);
+                }
             }
             true
         } else if mem.as_ptr != 0 {
@@ -605,11 +652,14 @@ impl GdbState {
 
     /// Request the CPU to pause (non-blocking).
     pub fn request_pause(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.state == GdbRunState::Paused {
-            return;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.state == GdbRunState::Paused {
+                return;
+            }
+            inner.state = GdbRunState::PauseRequested;
         }
-        inner.state = GdbRunState::PauseRequested;
+        self.wake_harts_for_pause();
     }
 
     /// Force an attach-time pause handshake even when the
@@ -622,27 +672,33 @@ impl GdbState {
         {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.state = GdbRunState::PauseRequested;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.state = GdbRunState::PauseRequested;
+        }
+        self.wake_harts_for_pause();
     }
 
-    /// Wait until the exec loop has parked.
+    /// Wait until the exec loop has parked or global stop is requested.
     pub fn wait_paused(&self) {
         let mut inner = self.inner.lock().unwrap();
-        while inner.state != GdbRunState::Paused {
+        while inner.state != GdbRunState::Paused && !self.is_stopped() {
             inner = self.pause_cv.wait(inner).unwrap();
         }
     }
 
     /// Wait until the exec loop has parked, with timeout.
-    /// Returns true if paused, false if timed out.
+    /// Returns true if paused, false if timed out or stopped.
     pub fn wait_paused_timeout(&self, timeout: Duration) -> bool {
         let inner = self.inner.lock().unwrap();
+        if self.is_stopped() {
+            return false;
+        }
         if inner.state == GdbRunState::Paused {
             return true;
         }
         let result = self.pause_cv.wait_timeout(inner, timeout).unwrap();
-        result.0.state == GdbRunState::Paused
+        !self.is_stopped() && result.0.state == GdbRunState::Paused
     }
 
     /// Resume the CPU from paused state.

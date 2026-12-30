@@ -488,33 +488,71 @@ impl VirtioNet {
         queue: &mut VirtQueue,
         space: &AddressSpace,
     ) -> u32 {
-        let avail_idx = queue.read_avail_idx_space(space);
+        const MAX_NET_FRAME_BYTES: usize = 65536 + VIRTIO_NET_HDR_SIZE_MRG;
+        const CHUNK: usize = 4096;
+        let Some(avail_idx) = queue.read_avail_idx_space(space) else {
+            return 0;
+        };
         let mut processed = 0u32;
         let Some(mut used_idx) = queue.read_used_idx_space(space) else {
             return 0;
         };
         let hdr_size = self.hdr_size();
-        let mut scratch = Vec::new();
+        let mut chunk = [0u8; CHUNK];
         while queue.last_avail_idx != avail_idx {
-            let desc_head =
-                queue.read_avail_ring_space(queue.last_avail_idx, space);
-            let chain = queue.walk_chain_space(desc_head, space);
+            let Some(desc_head) =
+                queue.read_avail_ring_space(queue.last_avail_idx, space)
+            else {
+                break;
+            };
+            let Some(chain) = queue.walk_chain_space(desc_head, space) else {
+                break;
+            };
             let mut pkt = Vec::new();
+            let mut ok = true;
             for desc in &chain {
-                scratch.resize(desc.len as usize, 0);
-                if space.read_bytes(GPA::new(desc.addr), &mut scratch) {
-                    pkt.extend_from_slice(&scratch);
+                let len = desc.len as usize;
+                if pkt
+                    .len()
+                    .checked_add(len)
+                    .is_none_or(|t| t > MAX_NET_FRAME_BYTES)
+                {
+                    ok = false;
+                    break;
+                }
+                let mut copied = 0usize;
+                while copied < len {
+                    let step = (len - copied).min(CHUNK);
+                    let Some(addr) = desc.addr.checked_add(copied as u64)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !space.read_bytes(GPA::new(addr), &mut chunk[..step]) {
+                        ok = false;
+                        break;
+                    }
+                    pkt.extend_from_slice(&chunk[..step]);
+                    copied += step;
+                }
+                if !ok {
+                    break;
                 }
             }
-            if pkt.len() > hdr_size {
+            if ok && pkt.len() > hdr_size {
                 let _ = self.backend.write_packet(&pkt[hdr_size..]);
             }
-            queue.write_used_space(used_idx, u32::from(desc_head), 0, space);
+            if !queue.write_used_space(used_idx, u32::from(desc_head), 0, space)
+            {
+                break;
+            }
             used_idx = used_idx.wrapping_add(1);
             queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
             processed += 1;
         }
-        queue.write_used_idx_space(used_idx, space);
+        if processed > 0 {
+            let _ = queue.write_used_idx_space(used_idx, space);
+        }
         processed
     }
 }
@@ -626,6 +664,8 @@ fn rx_worker_loop(
         let used = if let Some(ref space) = dma_space {
             fill_rx_queue_space(hdr_size, queue, space, packet, total_len)
         } else {
+            // SAFETY: Legacy callers without `dma_space` configure `ram` via
+            // `VirtioMmio::new`/`set_ram` for `[ram_base, ram_base + ram_size)`.
             unsafe {
                 fill_rx_queue_raw(
                     hdr_size, queue, ram, ram_base, ram_size, packet, total_len,
@@ -678,7 +718,9 @@ fn fill_rx_queue_space(
     packet: &[u8],
     total_len: usize,
 ) -> u32 {
-    let avail_idx = queue.read_avail_idx_space(space);
+    let Some(avail_idx) = queue.read_avail_idx_space(space) else {
+        return 0;
+    };
     if queue.last_avail_idx == avail_idx {
         return 0;
     }
@@ -692,8 +734,14 @@ fn fill_rx_queue_space(
     }
     frame[hdr_size..].copy_from_slice(packet);
 
-    let desc_head = queue.read_avail_ring_space(queue.last_avail_idx, space);
-    let chain = queue.walk_chain_space(desc_head, space);
+    let Some(desc_head) =
+        queue.read_avail_ring_space(queue.last_avail_idx, space)
+    else {
+        return 0;
+    };
+    let Some(chain) = queue.walk_chain_space(desc_head, space) else {
+        return 0;
+    };
 
     let mut remaining = &frame[..];
     for desc in &chain {
@@ -714,10 +762,12 @@ fn fill_rx_queue_space(
     } else {
         total_len as u32
     };
-    queue.write_used_space(used_idx, u32::from(desc_head), written, space);
+    if !queue.write_used_space(used_idx, u32::from(desc_head), written, space) {
+        return 0;
+    }
     used_idx = used_idx.wrapping_add(1);
     queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
-    queue.write_used_idx_space(used_idx, space);
+    let _ = queue.write_used_idx_space(used_idx, space);
     1
 }
 

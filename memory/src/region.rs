@@ -103,7 +103,9 @@ impl MemoryRegion {
     }
 
     /// Create a RAM-backed region sharing an existing `RamBlock`.
-    pub fn ram_from_block(name: &str, size: u64, block: Arc<RamBlock>) -> Self {
+    /// The region size always matches `block.size()`.
+    pub fn ram_from_block(name: &str, block: Arc<RamBlock>) -> Self {
+        let size = block.size();
         Self {
             name: name.to_string(),
             size,
@@ -115,7 +117,9 @@ impl MemoryRegion {
     }
 
     /// Create a read-only ROM region sharing an existing `RamBlock`.
-    pub fn rom_from_block(name: &str, size: u64, block: Arc<RamBlock>) -> Self {
+    /// The region size always matches `block.size()`.
+    pub fn rom_from_block(name: &str, block: Arc<RamBlock>) -> Self {
+        let size = block.size();
         Self {
             name: name.to_string(),
             size,

@@ -3,8 +3,11 @@
 // Used by the exec loop (system crate) and monitor
 // console (monitor crate) to coordinate vCPU pausing.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Callback invoked to request an exec-loop exit or global stop.
+pub type MonitorCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// vCPU execution state as seen by the monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,9 +36,11 @@ pub struct MonitorState {
     snapshot: Mutex<Option<CpuSnapshot>>,
     /// CpuManager running flag — cleared on quit.
     stop_flag: Mutex<Option<Arc<AtomicBool>>>,
-    /// Raw pointers to CPU neg_align words. Guarded by the mutex across
-    /// every dereference so teardown cannot race with `request_quit`.
-    neg_align_ptrs: Mutex<Vec<u64>>,
+    /// Safe exit-request callbacks breaking `goto_tb` chains on pause/quit.
+    exit_requests: Mutex<Vec<MonitorCallback>>,
+    /// Optional global stop callback (e.g. `StopSignal::stop`) invoked on
+    /// `request_quit()` so sibling clusters and GDB waits also wake cleanly.
+    on_quit: Mutex<Option<MonitorCallback>>,
 }
 
 impl MonitorState {
@@ -48,7 +53,8 @@ impl MonitorState {
             wfi_wakers: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
             stop_flag: Mutex::new(None),
-            neg_align_ptrs: Mutex::new(Vec::new()),
+            exit_requests: Mutex::new(Vec::new()),
+            on_quit: Mutex::new(None),
         }
     }
 
@@ -60,11 +66,19 @@ impl MonitorState {
         }
     }
 
+    /// Register a global stop callback invoked by `request_quit()`.
+    /// Replays latched quit immediately if already requested.
+    pub fn set_on_quit(&self, cb: MonitorCallback) {
+        *self.on_quit.lock().unwrap() = Some(Arc::clone(&cb));
+        if self.is_quit_requested() {
+            cb();
+        }
+    }
+
     /// Set the CpuManager stop flag for quit and cross-cluster shutdown.
     /// Replays latched quit if already requested.
     pub fn set_stop_flag(&self, flag: Arc<AtomicBool>) {
         *self.stop_flag.lock().unwrap() = Some(Arc::clone(&flag));
-        // Replay latched quit.
         if self.is_quit_requested() {
             flag.store(false, Ordering::SeqCst);
         }
@@ -122,28 +136,16 @@ impl MonitorState {
         }
     }
 
-    /// Set a single neg_align pointer for breaking goto_tb chains on quit.
-    /// Passing `0` clears all registered pointers synchronously.
-    pub fn set_neg_align_ptr(&self, ptr: u64) {
-        let mut ptrs = self.neg_align_ptrs.lock().unwrap();
-        ptrs.clear();
-        if ptr != 0 {
-            ptrs.push(ptr);
-        }
+    /// Register a safe exit-request callback for breaking `goto_tb` chains.
+    pub fn add_exit_request(&self, cb: MonitorCallback) {
+        self.exit_requests.lock().unwrap().push(cb);
     }
 
-    /// Register an additional CPU `neg_align` pointer for multi-hart quit.
-    pub fn add_neg_align_ptr(&self, ptr: u64) {
-        if ptr != 0 {
-            self.neg_align_ptrs.lock().unwrap().push(ptr);
-        }
-    }
-
-    /// Clear all raw CPU pointers and per-run waker references synchronously
-    /// before `CpuManager` drops its vCPUs.
+    /// Clear all per-run callbacks and waker references before teardown.
     pub fn clear_runtime_hooks(&self) {
-        self.neg_align_ptrs.lock().unwrap().clear();
+        self.exit_requests.lock().unwrap().clear();
         self.wfi_wakers.lock().unwrap().clear();
+        *self.on_quit.lock().unwrap() = None;
         *self.stop_flag.lock().unwrap() = None;
     }
 
@@ -158,8 +160,9 @@ impl MonitorState {
         for wk in self.wfi_wakers.lock().unwrap().iter() {
             wk.monitor_wake();
         }
-        // Wait for exec loop to park, or for cancel
-        // (cont/quit/stop changed state back to Running).
+        for cb in self.exit_requests.lock().unwrap().iter() {
+            cb();
+        }
         while *state == VmState::PauseRequested && !self.is_stopped() {
             state = self.pause_barrier.wait(state).unwrap();
         }
@@ -174,8 +177,6 @@ impl MonitorState {
         *state = VmState::Running;
         self.resume_cv.notify_all();
         self.pause_barrier.notify_all();
-        // Clear stale monitor_wake so it doesn't affect
-        // future WFI instructions.
         for wk in self.wfi_wakers.lock().unwrap().iter() {
             wk.clear_monitor_wake();
         }
@@ -184,34 +185,23 @@ impl MonitorState {
     /// Request clean process exit.
     pub fn request_quit(&self) {
         self.quit_requested.store(true, Ordering::SeqCst);
-        // Clear CpuManager running flag so the outer
-        // run() loop exits after cpu_exec_loop returns.
         if let Some(ref flag) = *self.stop_flag.lock().unwrap() {
             flag.store(false, Ordering::SeqCst);
         }
-        // Resume if paused, so exec loop can exit.
         let mut state = self.inner.lock().unwrap();
         *state = VmState::Running;
         self.resume_cv.notify_all();
         self.pause_barrier.notify_all();
         drop(state);
-        // Wake all WFI waiters.
         for wk in self.wfi_wakers.lock().unwrap().iter() {
             wk.stop();
         }
-        // Hold the pointer mutex across every dereference so teardown
-        // cannot free CPU storage while `request_quit` stores `-1`.
-        let ptrs = self.neg_align_ptrs.lock().unwrap();
-        for &neg_align_ptr in ptrs.iter() {
-            if neg_align_ptr != 0 {
-                // SAFETY: Every pointer in `neg_align_ptrs` refers to a live
-                // `AtomicI32` inside `FullSystemCpu` and is removed under this
-                // same mutex by `clear_runtime_hooks`/`set_neg_align_ptr(0)`
-                // before `CpuManager` drops the CPU.
-                let neg_align =
-                    unsafe { &*(neg_align_ptr as *const AtomicI32) };
-                neg_align.store(-1, Ordering::Release);
-            }
+        for cb in self.exit_requests.lock().unwrap().iter() {
+            cb();
+        }
+        let on_quit = self.on_quit.lock().unwrap().clone();
+        if let Some(cb) = on_quit {
+            cb();
         }
     }
 
@@ -232,7 +222,6 @@ impl MonitorState {
         if *state == VmState::PauseRequested || *state == VmState::Paused {
             *state = VmState::Paused;
             self.pause_barrier.notify_all();
-            // Wait for resume, quit, or global stop.
             while *state == VmState::Paused && !self.is_stopped() {
                 state = self.resume_cv.wait(state).unwrap();
             }

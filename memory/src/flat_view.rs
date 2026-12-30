@@ -109,26 +109,32 @@ impl FlatView {
 
         match &region.region_type {
             RegionType::Ram { block } => {
-                out.push(RawRange {
-                    addr: base,
-                    size: region.size,
-                    priority: prio,
-                    kind: FlatRangeKind::Ram {
-                        block: Arc::clone(block),
-                    },
-                    offset_in_region: 0,
-                });
+                let size = region.size.min(block.size());
+                if size > 0 {
+                    out.push(RawRange {
+                        addr: base,
+                        size,
+                        priority: prio,
+                        kind: FlatRangeKind::Ram {
+                            block: Arc::clone(block),
+                        },
+                        offset_in_region: 0,
+                    });
+                }
             }
             RegionType::Rom { block } => {
-                out.push(RawRange {
-                    addr: base,
-                    size: region.size,
-                    priority: prio,
-                    kind: FlatRangeKind::Rom {
-                        block: Arc::clone(block),
-                    },
-                    offset_in_region: 0,
-                });
+                let size = region.size.min(block.size());
+                if size > 0 {
+                    out.push(RawRange {
+                        addr: base,
+                        size,
+                        priority: prio,
+                        kind: FlatRangeKind::Rom {
+                            block: Arc::clone(block),
+                        },
+                        offset_in_region: 0,
+                    });
+                }
             }
             RegionType::Io { ops } => {
                 out.push(RawRange {
@@ -179,26 +185,34 @@ impl FlatView {
         }
         match &target.region_type {
             RegionType::Ram { block } => {
-                out.push(RawRange {
-                    addr: base,
-                    size: alias_size,
-                    priority: prio,
-                    kind: FlatRangeKind::Ram {
-                        block: Arc::clone(block),
-                    },
-                    offset_in_region: alias_off,
-                });
+                let size =
+                    alias_size.min(block.size().saturating_sub(alias_off));
+                if size > 0 {
+                    out.push(RawRange {
+                        addr: base,
+                        size,
+                        priority: prio,
+                        kind: FlatRangeKind::Ram {
+                            block: Arc::clone(block),
+                        },
+                        offset_in_region: alias_off,
+                    });
+                }
             }
             RegionType::Rom { block } => {
-                out.push(RawRange {
-                    addr: base,
-                    size: alias_size,
-                    priority: prio,
-                    kind: FlatRangeKind::Rom {
-                        block: Arc::clone(block),
-                    },
-                    offset_in_region: alias_off,
-                });
+                let size =
+                    alias_size.min(block.size().saturating_sub(alias_off));
+                if size > 0 {
+                    out.push(RawRange {
+                        addr: base,
+                        size,
+                        priority: prio,
+                        kind: FlatRangeKind::Rom {
+                            block: Arc::clone(block),
+                        },
+                        offset_in_region: alias_off,
+                    });
+                }
             }
             RegionType::Io { ops } => {
                 out.push(RawRange {

@@ -96,11 +96,17 @@ pub fn embedded_firmware(name: &str) -> Option<&'static [u8]> {
     FIRMWARE.get_file(name).map(|f| f.contents())
 }
 
-/// True when every embedded file exists under `dir` with its exact size.
+/// True when `VERSION` and every embedded file exist under `dir` with exact
+/// matching contents.
 fn is_complete(dir: &Path, entries: &[(PathBuf, &[u8])]) -> bool {
+    let expected_stamp = format!("{}\n", version_stamp());
+    if fs::read_to_string(dir.join("VERSION")).ok().as_deref()
+        != Some(expected_stamp.as_str())
+    {
+        return false;
+    }
     entries.iter().all(|(path, data)| {
-        fs::metadata(dir.join(path))
-            .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        fs::read(dir.join(path)).is_ok_and(|bytes| bytes.as_slice() == *data)
     })
 }
 
@@ -170,18 +176,35 @@ pub fn materialise_in(base: &Path) -> Result<PathBuf, MaterialiseError> {
     if is_complete(&target, &entries) {
         return Ok(target);
     }
-    if target.exists() {
-        let _ = fs::remove_dir_all(&target);
-    }
     match fs::rename(tmp.path(), &target) {
         Ok(()) => {
             let _ = tmp.keep();
             Ok(target)
         }
         Err(_) if is_complete(&target, &entries) => Ok(target),
-        Err(source) => Err(MaterialiseError::Io {
-            path: target,
-            source,
-        }),
+        Err(_) => {
+            // Move an incomplete/corrupt directory aside atomically rather
+            // than deleting a live directory that another process might win.
+            if let Ok(stale) = tempfile::Builder::new()
+                .prefix(".catalog-stale-")
+                .tempdir_in(base)
+            {
+                let stale_path = stale.keep();
+                let _ = fs::remove_dir(&stale_path);
+                let _ = fs::rename(&target, &stale_path);
+                let _ = fs::remove_dir_all(&stale_path);
+            }
+            match fs::rename(tmp.path(), &target) {
+                Ok(()) => {
+                    let _ = tmp.keep();
+                    Ok(target)
+                }
+                Err(_) if is_complete(&target, &entries) => Ok(target),
+                Err(source) => Err(MaterialiseError::Io {
+                    path: target,
+                    source,
+                }),
+            }
+        }
     }
 }

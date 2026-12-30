@@ -341,7 +341,6 @@ impl AddressSpace {
                 FlatRangeKind::Ram { block } => {
                     let base = MemoryRegion::ram_from_block(
                         &format!("dma.ram{idx}"),
-                        block.size(),
                         std::sync::Arc::clone(block),
                     );
                     if fr.offset_in_region == 0 && fr.size == block.size() {
@@ -358,7 +357,6 @@ impl AddressSpace {
                 FlatRangeKind::Rom { block } => {
                     let base = MemoryRegion::rom_from_block(
                         &format!("dma.rom{idx}"),
-                        block.size(),
                         std::sync::Arc::clone(block),
                     );
                     if fr.offset_in_region == 0 && fr.size == block.size() {
@@ -421,8 +419,14 @@ impl AddressSpace {
                 }
                 FlatRangeKind::Io { .. } => unreachable!("validated RAM/ROM"),
             };
-            // SAFETY: Pass 1 verified `[cur, cur + step)` lies within `fr`, so
-            // `[region_off, region_off + step)` lies within `block`.
+            if region_off
+                .checked_add(step as u64)
+                .is_none_or(|end| end > block.size())
+            {
+                return false;
+            }
+            // SAFETY: Both flat-range bounds and `block.size()` were verified
+            // above, so `[region_off, region_off + step)` lies within `block`.
             unsafe {
                 let src_ptr = block.as_ptr().add(region_off as usize);
                 for (i, slot) in
@@ -474,8 +478,14 @@ impl AddressSpace {
             let FlatRangeKind::Ram { block } = &fr.kind else {
                 unreachable!("validated RAM");
             };
-            // SAFETY: Pass 1 verified `[cur, cur + step)` lies within `fr`, so
-            // `[region_off, region_off + step)` lies within `block`.
+            if region_off
+                .checked_add(step as u64)
+                .is_none_or(|end| end > block.size())
+            {
+                return false;
+            }
+            // SAFETY: Both flat-range bounds and `block.size()` were verified
+            // above, so `[region_off, region_off + step)` lies within `block`.
             unsafe {
                 let dst_ptr = block.as_ptr().add(region_off as usize);
                 for (i, &byte) in src[offset..offset + step].iter().enumerate()

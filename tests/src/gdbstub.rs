@@ -860,7 +860,10 @@ fn test_serve_integration_full_path() {
 
     // Create GdbState and configure memory access.
     let gs = Arc::new(GdbState::new());
-    gs.set_mem_access(ram.as_ptr(), ram_size, 0x8000_0000, 0);
+    // SAFETY: `ram` stays pinned and live for the duration of this test.
+    unsafe {
+        gs.set_mem_access(ram.as_ptr(), ram_size, 0x8000_0000, 0);
+    }
     gs.set_connected(true);
 
     // Start mock exec loop thread.
@@ -983,7 +986,10 @@ fn test_gdb_memory_access_uses_configured_ram_base() {
     ram[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
 
     let gs = GdbState::new();
-    gs.set_mem_access(ram.as_ptr(), ram.len() as u64, 0, 0);
+    // SAFETY: `ram` stays pinned and live for the duration of this test.
+    unsafe {
+        gs.set_mem_access(ram.as_ptr(), ram.len() as u64, 0, 0);
+    }
 
     assert_eq!(gs.read_memory(0, 4), vec![0xde, 0xad, 0xbe, 0xef]);
     assert!(gs.write_memory(4, &[0xca, 0xfe]));

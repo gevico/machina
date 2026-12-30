@@ -15,13 +15,18 @@ use machina_accel::ir::tb::{
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
 use machina_difftest::gdb::{GdbClient, RegState};
-use machina_platform::{BiosMode, Machine, MachineOptions};
+use machina_platform::{BiosMode, HwRoot, Machine, MachineOptions};
 use machina_system::cpus::FullSystemCpu;
 
 const GDB_PORT: u16 = 1234;
 
 /// Run difftest: launch QEMU, connect, compare instruction-by-instruction.
-pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
+pub fn run_difftest(
+    machine: &Machine,
+    opts: &MachineOptions,
+    root: Option<&HwRoot>,
+    ram_mib: u64,
+) {
     let stop_flag = machine.stop_signal().running_flag();
     let mut prepared =
         match machine.prepare_difftest_riscv_cpu(Arc::clone(&stop_flag)) {
@@ -32,7 +37,9 @@ pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
             }
         };
     let ram_base = prepared.ram_base();
-    let (shared, per_cpu, fs_cpu) = prepared.parts_mut();
+    // SAFETY: `fs_cpu` is only borrowed locally inside `run_difftest` and is
+    // never swapped or moved out of `prepared`.
+    let (shared, per_cpu, fs_cpu) = unsafe { prepared.parts_mut() };
 
     // Capture DUT initial PC.
     let init_pc = fs_cpu.get_pc();
@@ -40,7 +47,7 @@ pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
 
     // Launch QEMU as subprocess, keeping any materialized firmware temp file
     // alive until QEMU exits.
-    let (mut qemu, _fw_temp) = launch_qemu(machine, opts, ram_mib);
+    let (mut qemu, _fw_temp) = launch_qemu(machine, opts, root, ram_mib);
     eprintln!("difftest: QEMU launched, pid={}", qemu.id());
 
     // Connect GDB client.
@@ -141,6 +148,7 @@ enum DifftestResult {
 fn launch_qemu(
     machine: &Machine,
     opts: &MachineOptions,
+    root: Option<&HwRoot>,
     ram_mib: u64,
 ) -> (Child, Option<tempfile::NamedTempFile>) {
     let mut cmd = Command::new("qemu-system-riscv64");
@@ -162,9 +170,10 @@ fn launch_qemu(
                     machine.tree().get_str(c, "machina,firmware").ok()
                 })
                 .unwrap_or(machina_hw_riscv::boot::FW_FILENAME);
-            if let Some(p) = machina_hw_riscv::boot::find_firmware(fw_name) {
-                cmd.arg("-bios").arg(p);
-            } else if let Some(bytes) =
+            // Match `load_default_firmware`: prefer the embedded firmware
+            // blob (from `machina-catalog`), falling back to `HwRoot` so
+            // Machina and QEMU always execute identical firmware bytes.
+            if let Some(bytes) =
                 machina_hw_riscv::boot::embedded_firmware(fw_name)
             {
                 use std::io::Write;
@@ -179,6 +188,11 @@ fn launch_qemu(
                 }
                 cmd.arg("-bios").arg(tmp.path());
                 fw_temp = Some(tmp);
+            } else if let Some(p) = root
+                .and_then(|r| r.find_firmware(fw_name))
+                .or_else(|| machina_hw_riscv::boot::find_firmware(fw_name))
+            {
+                cmd.arg("-bios").arg(p);
             } else {
                 cmd.arg("-bios").arg("none");
             }

@@ -149,6 +149,8 @@ pub struct FullSystemCpu {
     power_state: Arc<CpuPowerState>,
     monitor_state: Option<Arc<machina_core::monitor::MonitorState>>,
     gdb_state: Option<Arc<crate::gdb::GdbState>>,
+    gdb_cpu_idx: usize,
+    exit_guard: Arc<std::sync::Mutex<usize>>,
     // HTIF tohost: offset within RAM to poll for exit.
     htif_tohost_off: Option<u64>,
     htif_exit_code: Arc<AtomicU64>,
@@ -158,6 +160,12 @@ pub struct FullSystemCpu {
     pub builtin_mode: bool,
     instret_write_suppression: bool,
     atomic_lock: Option<SharedAtomicLock>,
+}
+
+impl Drop for FullSystemCpu {
+    fn drop(&mut self) {
+        *self.exit_guard.lock().expect("exit_guard lock") = 0;
+    }
 }
 
 // SAFETY: ram_ptr points to mmap'd memory owned by
@@ -202,6 +210,8 @@ impl FullSystemCpu {
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             monitor_state: None,
             gdb_state: None,
+            gdb_cpu_idx: 0,
+            exit_guard: Arc::new(std::sync::Mutex::new(0)),
             htif_tohost_off: None,
             htif_exit_code: Arc::new(AtomicU64::new(0)),
             builtin_mode: false,
@@ -260,6 +270,12 @@ impl FullSystemCpu {
         self.gdb_state = Some(gs);
     }
 
+    /// Set the global 0-indexed CPU slot used in [`crate::gdb::GdbState`]
+    /// snapshots and register restores.
+    pub fn set_gdb_cpu_idx(&mut self, idx: usize) {
+        self.gdb_cpu_idx = idx;
+    }
+
     /// Install or clear the transient run gate used by `CpuManager` for
     /// `BufferFull` TB flush barriers.
     pub fn set_run_gate(&mut self, run_gate: Option<Arc<AtomicBool>>) {
@@ -294,6 +310,7 @@ impl FullSystemCpu {
             // builtin SBI mode.
             self.cpu.set_priv(PrivLevel::Machine);
             self.cpu.csr.satp = 0;
+            self.cpu.mmu.set_satp(0);
             self.cpu.csr.mstatus &= !(1u64 << 1);
             if self.builtin_mode {
                 for (addr, val) in [
@@ -459,14 +476,24 @@ impl FullSystemCpu {
         &self.cpu.neg_align as *const std::sync::atomic::AtomicI32 as u64
     }
 
-    /// Return a shareable callback that requests an exec-loop exit.
+    /// Return a shareable callback that safely requests an exec-loop exit.
+    ///
+    /// Guards the `neg_align` pointer behind a mutex cleared in `Drop` so
+    /// invoking the callback after CPU teardown is a safe no-op.
     pub fn exit_request_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let ptr = self.neg_align_ptr();
+        let ptr = self.neg_align_ptr() as usize;
+        *self.exit_guard.lock().expect("exit_guard lock") = ptr;
+        let guard = Arc::clone(&self.exit_guard);
         Arc::new(move || {
-            // SAFETY: `ptr` points to this CPU's inline neg_align field.
-            // Callers unregister or cancel timers before CPU teardown.
-            let neg_align = unsafe { &*(ptr as *const AtomicI32) };
-            neg_align.store(-1, Ordering::SeqCst);
+            let locked = guard.lock().expect("exit_guard lock");
+            let addr = *locked;
+            if addr != 0 {
+                // SAFETY: `addr` points to `FullSystemCpu::cpu.neg_align` and
+                // is zeroed under this same mutex in `FullSystemCpu::drop`
+                // before the CPU storage is freed.
+                let neg_align = unsafe { &*(addr as *const AtomicI32) };
+                neg_align.store(-1, Ordering::SeqCst);
+            }
         })
     }
 
@@ -927,7 +954,7 @@ impl GuestCpu for FullSystemCpu {
                 {
                     let csrs = self.collect_gdb_csrs();
                     gs.save_snapshot(
-                        0,
+                        self.gdb_cpu_idx,
                         &self.cpu.gpr,
                         &self.cpu.fpr,
                         self.cpu.pc,
@@ -935,7 +962,8 @@ impl GuestCpu for FullSystemCpu {
                         &csrs,
                     );
                     let quit = gs.check_and_wait();
-                    if let Some(snap) = gs.take_dirty_snapshot(0) {
+                    if let Some(snap) = gs.take_dirty_snapshot(self.gdb_cpu_idx)
+                    {
                         unsafe {
                             let cpu_ptr =
                                 &self.cpu as *const RiscvCpu as *mut RiscvCpu;
@@ -1059,7 +1087,7 @@ impl GuestCpu for FullSystemCpu {
         if let Some(ref gs) = self.gdb_state {
             let csrs = self.collect_gdb_csrs();
             gs.save_snapshot(
-                0,
+                self.gdb_cpu_idx,
                 &self.cpu.gpr,
                 &self.cpu.fpr,
                 self.cpu.pc,

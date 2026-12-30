@@ -635,13 +635,10 @@ fn resolve_dir_target(
     base_root: HwRoot,
 ) -> Result<PlatformTarget, String> {
     if dir.join("board.yml").is_file() {
-        let mut root = HwRoot::open(dir).map_err(|e| e.to_string())?;
-        for d in base_root.dirs().map_err(|e| e.to_string())? {
-            root.add_root(d).map_err(|e| e.to_string())?;
-        }
+        let project_root = HwRoot::open(dir).map_err(|e| e.to_string())?;
         let target_canon =
             std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let boards = root.list_boards().map_err(|e| e.to_string())?;
+        let boards = project_root.list_boards().map_err(|e| e.to_string())?;
         let entry = boards
             .into_iter()
             .find(|b| {
@@ -652,6 +649,12 @@ fn resolve_dir_target(
                 format!("no board definition found in {}", dir.display())
             })?;
         let name = entry.file.board.name.clone();
+        // Put the project directory first so it overrides any built-in board
+        // of the same name (e.g. a directory created by `--export-board`).
+        let mut root = project_root;
+        for d in base_root.dirs().map_err(|e| e.to_string())? {
+            root.add_root(d).map_err(|e| e.to_string())?;
+        }
         let target = root.resolve_target(&name).map_err(|e| e.to_string())?;
         let auto_overlays = discover_project_overlays(
             dir,
@@ -1063,7 +1066,7 @@ fn run_platform_cli(
             );
             return 1;
         }
-        difftest::run_difftest(machine, &options, ram_mib);
+        difftest::run_difftest(machine, &options, inc_root.as_ref(), ram_mib);
         return 0;
     }
 
