@@ -10,7 +10,7 @@ use machina_softfloat::env::{ExcFlags, FloatEnv, RoundMode};
 use machina_softfloat::ops::{compare, convert, minmax, round};
 use machina_softfloat::types::{BFloat16, Float16, Float32, Float64};
 
-use super::cpu::RiscvCpu;
+use super::cpu::{RiscvCpu, USTATUS_FS_DIRTY, USTATUS_FS_MASK};
 
 // ---------------------------------------------------------------
 // RISC-V fflags / frm constants
@@ -89,10 +89,15 @@ fn make_env_or_invalid(cpu: &mut RiscvCpu, rm: u64) -> FloatEnv {
     }
 }
 
-/// Accumulate softfloat flags into cpu.fflags.
+/// Accumulate softfloat flags into cpu.fflags and mark mstatus.FS dirty
+/// whenever any exception flag is raised.
 fn commit_flags(cpu: &mut RiscvCpu, fe: &FloatEnv) {
     let rv = flags_to_rv(fe.flags());
-    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    if rv != 0 {
+        cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+        cpu.csr.mstatus =
+            (cpu.csr.mstatus & !USTATUS_FS_MASK) | USTATUS_FS_DIRTY;
+    }
 }
 
 /// Comparison / min-max environment: RNE + default-NaN.
@@ -1417,9 +1422,17 @@ fn is_nan_f64(b: u64) -> (bool, bool) {
     (nan, snan)
 }
 
+/// Helper: mark FS dirty when a Zfa/Zfbfmin helper raises an NV flag directly.
+#[inline]
+fn raise_nv(cpu: &mut RiscvCpu) {
+    cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+    cpu.csr.mstatus = (cpu.csr.mstatus & !USTATUS_FS_MASK) | USTATUS_FS_DIRTY;
+}
+
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fminm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let af = unbox_f32(a);
     let bf = unbox_f32(b);
@@ -1427,7 +1440,7 @@ pub fn helper_fminm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let (bn, bsn) = is_nan_f32(bf.to_bits());
     if an || bn {
         if asn || bsn {
-            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+            raise_nv(cpu);
         }
         return nanbox(0x7fc0_0000);
     }
@@ -1440,6 +1453,7 @@ pub fn helper_fminm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fmaxm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let af = unbox_f32(a);
     let bf = unbox_f32(b);
@@ -1447,7 +1461,7 @@ pub fn helper_fmaxm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let (bn, bsn) = is_nan_f32(bf.to_bits());
     if an || bn {
         if asn || bsn {
-            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+            raise_nv(cpu);
         }
         return nanbox(0x7fc0_0000);
     }
@@ -1460,12 +1474,13 @@ pub fn helper_fmaxm_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fminm_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let (an, asn) = is_nan_f64(a);
     let (bn, bsn) = is_nan_f64(b);
     if an || bn {
         if asn || bsn {
-            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+            raise_nv(cpu);
         }
         return 0x7ff8_0000_0000_0000;
     }
@@ -1479,12 +1494,13 @@ pub fn helper_fminm_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fmaxm_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let (an, asn) = is_nan_f64(a);
     let (bn, bsn) = is_nan_f64(b);
     if an || bn {
         if asn || bsn {
-            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+            raise_nv(cpu);
         }
         return 0x7ff8_0000_0000_0000;
     }
@@ -1498,6 +1514,7 @@ pub fn helper_fmaxm_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fminm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let af = unbox_f16(a);
     let bf = unbox_f16(b);
@@ -1505,7 +1522,7 @@ pub fn helper_fminm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let (bn, bsn) = is_nan_f16(bf.to_bits());
     if an || bn {
         if asn || bsn {
-            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+            raise_nv(cpu);
         }
         return nanbox_h(0x7e00);
     }
@@ -1518,6 +1535,7 @@ pub fn helper_fminm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fmaxm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let af = unbox_f16(a);
     let bf = unbox_f16(b);
@@ -1525,7 +1543,7 @@ pub fn helper_fmaxm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
     let (bn, bsn) = is_nan_f16(bf.to_bits());
     if an || bn {
         if asn || bsn {
-            cpu.fflags = (cpu.fflags | FFLAGS_NV) & FFLAGS_MASK;
+            raise_nv(cpu);
         }
         return nanbox_h(0x7e00);
     }
@@ -1538,17 +1556,21 @@ pub fn helper_fmaxm_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fround_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = round::round_to_int(unbox_f32(a), &mut fe);
     let rv = flags_to_rv(fe.flags()) & !FFLAGS_NX;
-    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    if rv != 0 {
+        cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    }
     nanbox(res.to_bits())
 }
 
 #[no_mangle]
 #[jit_abi]
 pub fn helper_froundnx_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = round::round_to_int(unbox_f32(a), &mut fe);
@@ -1559,17 +1581,21 @@ pub fn helper_froundnx_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fround_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = round::round_to_int(Float64::from_bits(a), &mut fe);
     let rv = flags_to_rv(fe.flags()) & !FFLAGS_NX;
-    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    if rv != 0 {
+        cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    }
     res.to_bits()
 }
 
 #[no_mangle]
 #[jit_abi]
 pub fn helper_froundnx_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = round::round_to_int(Float64::from_bits(a), &mut fe);
@@ -1580,17 +1606,21 @@ pub fn helper_froundnx_d(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fround_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = round::round_to_int(unbox_f16(a), &mut fe);
     let rv = flags_to_rv(fe.flags()) & !FFLAGS_NX;
-    cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    if rv != 0 {
+        cpu.fflags = (cpu.fflags | rv) & FFLAGS_MASK;
+    }
     nanbox_h(res.to_bits())
 }
 
 #[no_mangle]
 #[jit_abi]
 pub fn helper_froundnx_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res = round::round_to_int(unbox_f16(a), &mut fe);
@@ -1601,6 +1631,7 @@ pub fn helper_froundnx_h(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fcvtmod_w_d(env: *mut RiscvCpu, a: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = FloatEnv::new(RoundMode::ToZero);
     fe.set_default_nan(true);
@@ -1642,6 +1673,7 @@ pub fn helper_fcvtmod_w_d(env: *mut RiscvCpu, a: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fltq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let ord = compare::compare_quiet(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -1652,6 +1684,7 @@ pub fn helper_fltq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fleq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let ord = compare::compare_quiet(unbox_f32(a), unbox_f32(b), &mut fe);
@@ -1662,6 +1695,7 @@ pub fn helper_fleq_s(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fltq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let ord = compare::compare_quiet(
@@ -1676,6 +1710,7 @@ pub fn helper_fltq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fleq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let ord = compare::compare_quiet(
@@ -1690,6 +1725,7 @@ pub fn helper_fleq_d(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fltq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let ord = compare::compare_quiet(unbox_f16(a), unbox_f16(b), &mut fe);
@@ -1700,6 +1736,7 @@ pub fn helper_fltq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fleq_h(env: *mut RiscvCpu, a: u64, b: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_cmp_env();
     let ord = compare::compare_quiet(unbox_f16(a), unbox_f16(b), &mut fe);
@@ -1722,6 +1759,7 @@ fn unbox_bf16(raw: u64) -> BFloat16 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fcvt_s_bf16(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: Float32 = convert::convert(unbox_bf16(a), &mut fe);
@@ -1732,6 +1770,7 @@ pub fn helper_fcvt_s_bf16(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
 #[no_mangle]
 #[jit_abi]
 pub fn helper_fcvt_bf16_s(env: *mut RiscvCpu, a: u64, rm: u64) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let mut fe = make_env_or_invalid(cpu, rm);
     let res: BFloat16 = convert::convert(unbox_f32(a), &mut fe);

@@ -176,42 +176,129 @@ impl Pmp {
             }
         }
 
+        if size == 0 {
+            return Ok(());
+        }
+        let access_start = u128::from(addr);
+        let access_end = access_start + u128::from(size);
+
         for i in 0..PMP_COUNT {
             let entry = &self.entries[i];
-            let a_mode = PmpAddrMatch::from_cfg(entry.cfg);
-            if a_mode == PmpAddrMatch::Off {
+            let Some((base, end)) = self.entry_range_u128(i) else {
                 continue;
-            }
-
-            let (base, end) = match a_mode {
-                PmpAddrMatch::Napot => napot_range(entry.addr),
-                PmpAddrMatch::Na4 => {
-                    let b = entry.addr << 2;
-                    (b, b.wrapping_add(4))
-                }
-                PmpAddrMatch::Tor => {
-                    let prev = if i == 0 {
-                        0
-                    } else {
-                        self.entries[i - 1].addr << 2
-                    };
-                    (prev, entry.addr << 2)
-                }
-                PmpAddrMatch::Off => unreachable!(),
             };
 
-            // Check if [addr, addr+size) falls within
-            // [base, end).
-            if addr >= base && addr.wrapping_add(size) <= end {
+            // RISC-V Priv Spec 3.7.1: the lowest-numbered PMP entry that
+            // matches ANY byte of the access controls the ENTIRE access.
+            // Partial containment must fail immediately rather than falling
+            // through to a lower-priority entry.
+            if access_end > base && access_start < end {
+                if access_start < base || access_end > end {
+                    return Err(access_fault(access));
+                }
                 return self.check_permission(entry, access, priv_level);
             }
         }
 
-        // No entry matched. Under Smepmp MMWP, M-mode also faults.
+        // No entry matched.
+        // - MMWP=1: deny all modes.
+        // - MML=1, MMWP=0: M-mode allows R/W only (no execute); S/U denied.
+        // - MML=0, MMWP=0: M-mode allowed; S/U denied.
         if priv_level == PrivLevel::Machine && !mmwp {
-            Ok(())
+            if mml && access == AccessType::Execute {
+                Err(access_fault(access))
+            } else {
+                Ok(())
+            }
         } else {
             Err(access_fault(access))
+        }
+    }
+
+    /// Return `(base, end)` in `u128` byte space for an active entry `i`,
+    /// or `None` if OFF or empty (`base >= end`).
+    fn entry_range_u128(&self, i: usize) -> Option<(u128, u128)> {
+        let entry = &self.entries[i];
+        let a_mode = PmpAddrMatch::from_cfg(entry.cfg);
+        let (base, end) = match a_mode {
+            PmpAddrMatch::Off => return None,
+            PmpAddrMatch::Napot => napot_range_u128(entry.addr),
+            PmpAddrMatch::Na4 => {
+                let b = u128::from(entry.addr) << 2;
+                (b, b + 4)
+            }
+            PmpAddrMatch::Tor => {
+                let prev = if i == 0 {
+                    0u128
+                } else {
+                    u128::from(self.entries[i - 1].addr) << 2
+                };
+                (prev, u128::from(entry.addr) << 2)
+            }
+        };
+        if base < end {
+            Some((base, end))
+        } else {
+            None
+        }
+    }
+
+    /// Compute uniform `(allow_read, allow_write, allow_exec)` permissions
+    /// for an entire 4 KiB physical page `[page_pa, page_pa + 4096)`.
+    ///
+    /// Returns `None` if any active PMP entry partially overlaps the page
+    /// (sub-page granularity), signalling that the TLB must not install a
+    /// direct fast-path tag for this page.
+    pub fn check_page_perms(
+        &self,
+        page_pa: u64,
+        priv_level: PrivLevel,
+    ) -> Option<(bool, bool, bool)> {
+        let mml = (self.mseccfg & MSECCFG_MML) != 0;
+        let mmwp = (self.mseccfg & MSECCFG_MMWP) != 0;
+        if !self.enforced {
+            return if priv_level == PrivLevel::Machine {
+                Some((true, true, true))
+            } else {
+                Some((false, false, false))
+            };
+        }
+        if priv_level == PrivLevel::Machine && !mml && !mmwp {
+            let has_locked = self.entries.iter().any(|e| e.cfg & PMP_L != 0);
+            if !has_locked {
+                return Some((true, true, true));
+            }
+        }
+        let page_start = u128::from(page_pa & !0xfffu64);
+        let page_end = page_start + 4096u128;
+
+        for i in 0..PMP_COUNT {
+            let Some((base, end)) = self.entry_range_u128(i) else {
+                continue;
+            };
+            if page_end > base && page_start < end {
+                if page_start < base || page_end > end {
+                    // Sub-page PMP boundary: disable direct TLB caching.
+                    return None;
+                }
+                let entry = &self.entries[i];
+                let r = self
+                    .check_permission(entry, AccessType::Read, priv_level)
+                    .is_ok();
+                let w = self
+                    .check_permission(entry, AccessType::Write, priv_level)
+                    .is_ok();
+                let x = self
+                    .check_permission(entry, AccessType::Execute, priv_level)
+                    .is_ok();
+                return Some((r, w, x));
+            }
+        }
+
+        if priv_level == PrivLevel::Machine && !mmwp {
+            Some((true, true, !mml))
+        } else {
+            Some((false, false, false))
         }
     }
 
@@ -310,6 +397,17 @@ pub fn napot_range(pmpaddr: u64) -> (u64, u64) {
     let mask = size - 1;
     let base = (pmpaddr << 2) & !mask;
     (base, base.wrapping_add(size))
+}
+
+fn napot_range_u128(pmpaddr: u64) -> (u128, u128) {
+    let g = (!pmpaddr).trailing_zeros();
+    if g >= 61 {
+        return (0, 1u128 << 64);
+    }
+    let size: u128 = 1u128 << (g + 3);
+    let mask = size - 1;
+    let base = (u128::from(pmpaddr) << 2) & !mask;
+    (base, base + size)
 }
 
 /// Map an access type to its corresponding access-fault

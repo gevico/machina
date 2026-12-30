@@ -30,8 +30,6 @@ const NUM_FPRS: usize = 32;
 const GDB_NUM_REGS: usize = NUM_GPRS + 1 + NUM_FPRS;
 // RAM_BASE is no longer hardcoded here — it is passed
 // as `ram_base` to FullSystemCpu::new by the board.
-const MSTATUS_SIE: u64 = 1 << 1;
-const MSTATUS_MIE: u64 = 1 << 3;
 const MSTATUS_MPRV: u64 = 1 << 17;
 const MSTATUS_MPP_MASK: u64 = 0x3 << 11;
 const MSTATUS_MPP_SHIFT: u32 = 11;
@@ -178,6 +176,10 @@ pub struct FullSystemCpu {
     pub builtin_mode: bool,
     instret_write_suppression: bool,
     atomic_lock: Option<SharedAtomicLock>,
+    last_res_epoch: u64,
+    registered_cpu_addr: u64,
+    peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
+    timebase_hz: u64,
 }
 
 impl Drop for FullSystemCpu {
@@ -236,6 +238,10 @@ impl FullSystemCpu {
             builtin_mode: false,
             instret_write_suppression: false,
             atomic_lock: None,
+            last_res_epoch: 0,
+            registered_cpu_addr: 0,
+            peer_waker_handle: None,
+            timebase_hz: 10_000_000,
         }
     }
 
@@ -273,7 +279,34 @@ impl FullSystemCpu {
     /// invocations serialize with all engines sharing this lock.
     pub fn set_atomic_lock(&mut self, lock: SharedAtomicLock) {
         self.cpu.atomic_lock_ptr = Arc::as_ptr(&lock) as u64;
+        self.last_res_epoch = lock.reservation_epoch();
+        self.registered_cpu_addr = 0;
+        self.peer_waker_handle = None;
         self.atomic_lock = Some(lock);
+    }
+
+    /// Register this CPU's exit-request callback with the shared atomic lock
+    /// using its current pinned address so sibling-hart LR reservations break
+    /// direct `goto_tb` chains and flush writable TLB tags.
+    pub fn register_atomic_peer_waker(&mut self) {
+        let cur_addr = &self.cpu as *const RiscvCpu as u64;
+        if self.registered_cpu_addr == cur_addr {
+            return;
+        }
+        let Some(lock) = self.atomic_lock.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let waker = self.exit_request_handle();
+        lock.register_peer_waker(cur_addr, Arc::downgrade(&waker));
+        self.peer_waker_handle = Some(waker);
+        self.registered_cpu_addr = cur_addr;
+    }
+
+    /// Set the timebase frequency in Hz used to compute Sstc WFI deadlines.
+    pub fn set_timebase_hz(&mut self, hz: u64) {
+        if hz > 0 {
+            self.timebase_hz = hz;
+        }
     }
 
     /// Attach monitor state for pause/resume control.
@@ -387,6 +420,45 @@ impl FullSystemCpu {
         if let Some(ref lock) = self.atomic_lock {
             let key = &self.cpu as *const RiscvCpu as u64;
             lock.clear_reservation(key);
+        }
+    }
+
+    /// Flush writable TLB tags whenever any hart has installed a new LR
+    /// reservation so subsequent stores route through the reservation-aware
+    /// store helper.
+    fn sync_reservation_tlb(&mut self) {
+        self.register_atomic_peer_waker();
+        if let Some(ref lock) = self.atomic_lock {
+            let epoch = lock.reservation_epoch();
+            if epoch != self.last_res_epoch {
+                self.last_res_epoch = epoch;
+                self.cpu.mmu.flush_write_tags();
+            }
+        }
+    }
+
+    /// Synchronize `WfiWaker`'s supervisor Sstc timer deadline with `stimecmp`
+    /// without clobbering the machine ACLINT `mtimecmp` deadline.
+    pub fn sync_sstc_wfi_deadline(&self) {
+        if !self.cpu.csr.sstc_active(self.cpu.profile())
+            || (self.cpu.csr.mie & (1u64 << 5)) == 0
+        {
+            self.wfi_waker.clear_sstc_deadline();
+            return;
+        }
+        let now_ticks = self.read_time_mmio();
+        if now_ticks >= self.cpu.csr.stimecmp {
+            self.wfi_waker.clear_sstc_deadline();
+            self.wfi_waker.wake();
+            return;
+        }
+        let delta_ticks = self.cpu.csr.stimecmp - now_ticks;
+        let nanos = (u128::from(delta_ticks) * 1_000_000_000u128)
+            / u128::from(self.timebase_hz.max(1));
+        let capped = nanos.min(u128::from(u64::MAX / 2)) as u64;
+        let dur = std::time::Duration::from_nanos(capped.max(1));
+        if let Some(deadline) = std::time::Instant::now().checked_add(dur) {
+            self.wfi_waker.set_sstc_deadline(deadline);
         }
     }
 
@@ -606,6 +678,7 @@ impl GuestCpu for FullSystemCpu {
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
         LAST_TB_PC.store(pc, Ordering::Relaxed);
+        self.sync_reservation_tlb();
 
         // Clear fault_pc so fetch faults don't inherit
         // a stale value from a prior data instruction.
@@ -824,28 +897,15 @@ impl GuestCpu for FullSystemCpu {
         if pending == 0 {
             return false;
         }
-
-        let cur_priv = self.cpu.priv_level as u64;
-        for irq in [11u64, 3, 7, 9, 1, 5] {
-            let bit = 1u64 << irq;
-            if pending & bit == 0 {
-                continue;
-            }
-
-            let delegated = (self.cpu.csr.mideleg >> irq) & 1 != 0;
-            if delegated {
-                let s = PrivLevel::Supervisor as u64;
-                return cur_priv < s
-                    || (cur_priv == s
-                        && self.cpu.csr.mstatus & MSTATUS_SIE != 0);
-            }
-
-            let m = PrivLevel::Machine as u64;
-            return cur_priv < m
-                || (cur_priv == m && self.cpu.csr.mstatus & MSTATUS_MIE != 0);
-        }
-
-        false
+        self.cpu
+            .csr
+            .select_deliverable_irq(
+                pending,
+                self.cpu.priv_level,
+                self.cpu.profile.cfg.ext_smaia,
+                self.cpu.profile.cfg.ext_ssaia,
+            )
+            .is_some()
     }
 
     fn pending_wfi_wakeup(&self) -> bool {
@@ -936,8 +996,9 @@ impl GuestCpu for FullSystemCpu {
     fn check_sfence_trap(&self) -> bool {
         use machina_guest_riscv::riscv::csr::PrivLevel;
         const MSTATUS_TVM: u64 = 1 << 20;
-        self.cpu.priv_level == PrivLevel::Supervisor
-            && (self.cpu.csr.mstatus & MSTATUS_TVM) != 0
+        self.cpu.priv_level == PrivLevel::User
+            || (self.cpu.priv_level == PrivLevel::Supervisor
+                && (self.cpu.csr.mstatus & MSTATUS_TVM) != 0)
     }
 
     fn tlb_flush(&mut self) {
@@ -957,6 +1018,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn reset_exit_request(&mut self) {
+        self.sync_reservation_tlb();
         self.cpu.neg_align.store(0, Ordering::SeqCst);
         // Re-check after clearing neg_align (Dekker's protocol) so a
         // concurrent stop, run_gate pause, or power_off cannot be lost.
@@ -1076,6 +1138,12 @@ impl GuestCpu for FullSystemCpu {
         let insns = u64::from(guest_insns);
         self.cpu.csr.cycle = self.cpu.csr.cycle.wrapping_add(cycles);
         self.cpu.csr.instret = self.cpu.csr.instret.wrapping_add(insns);
+        self.cpu.csr.advance_hpm_counters(
+            cycles,
+            insns,
+            self.cpu.priv_level,
+            self.cpu.profile.cfg.ext_sscofpmf,
+        );
     }
 
     fn take_tb_flush_pending(&mut self) -> bool {
@@ -1122,6 +1190,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn wait_for_interrupt(&self) -> bool {
+        self.sync_sstc_wfi_deadline();
         self.wfi_waker.wait_until(|| self.should_exit_control())
     }
 
@@ -1309,11 +1378,16 @@ impl GuestCpu for FullSystemCpu {
                 self.cpu
                     .pmp
                     .sync_from_csr(&self.cpu.csr.pmpcfg, &self.cpu.csr.pmpaddr);
+                self.cpu.mmu.flush();
+                self.cpu.tb_flush_pending = true;
             }
             if matches!(csr_addr, CSR_MENVCFG | CSR_MSECCFG) {
                 self.cpu.sync_csr_runtime();
+                if csr_addr == CSR_MSECCFG {
+                    self.cpu.tb_flush_pending = true;
+                }
             }
-            if csr_addr == CSR_STIMECMP
+            if matches!(csr_addr, CSR_STIMECMP | CSR_MENVCFG)
                 && self.cpu.csr.sstc_active(self.cpu.profile())
             {
                 if self.read_time_mmio() >= self.cpu.csr.stimecmp {
@@ -1321,6 +1395,7 @@ impl GuestCpu for FullSystemCpu {
                 } else {
                     self.cpu.csr.mip &= !(1u64 << 5);
                 }
+                self.sync_sstc_wfi_deadline();
             }
             if csr_addr == CSR_SATP {
                 // Use csr.satp (post-validation) not
@@ -1393,17 +1468,34 @@ unsafe fn translate_for_helper(
                 return None;
             }
         }
-        // Fill TLB with identity mapping.
+        // Fill TLB with page-accurate PMP permissions (disabling direct
+        // caching on sub-page PMP splits and disabling fast-path writes on
+        // pages with active LR reservations).
         let ram_end = cpu.ram_end;
         let addend = if gva >= cpu.ram_base && gva < ram_end {
             cpu.guest_base as usize
         } else {
             TLB_MMIO_ADDEND
         };
-        cpu.mmu.fill_identity(gva, addend);
+        let page_reserved = cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
+            .is_some_and(|lock| lock.is_page_reserved(gva >> 12));
+        if let Some((pr, pw, px)) =
+            cpu.pmp.check_page_perms(gva & PAGE_MASK, eff_priv)
+        {
+            cpu.mmu.fill_identity_with_perms(
+                gva,
+                addend,
+                pr,
+                pw && !page_reserved,
+                px,
+            );
+        } else {
+            cpu.mmu
+                .fill_identity_with_perms(gva, addend, false, false, false);
+        }
         Some(gva)
     } else {
-        // Sv39: full MMU translation.
+        // Sv39/Sv48/Sv57: full MMU translation.
         let priv_level = eff_priv;
         let mstatus = cpu.csr.mstatus;
         let ram_end = cpu.ram_end;
@@ -1415,7 +1507,7 @@ unsafe fn translate_for_helper(
         let mem_read =
             |pa: u64| -> u64 { read_phys(cpu_ptr as *const RiscvCpu, pa) };
         let mut mem_write = |pa: u64, val: u64| {
-            write_phys(cpu_ptr, pa, val);
+            write_phys_pte(cpu_ptr, pa, val);
         };
 
         let pmp = &(*cpu_ptr).pmp;
@@ -1440,6 +1532,11 @@ unsafe fn translate_for_helper(
                     TLB_MMIO_ADDEND
                 };
                 cpu.mmu.fill_addend(gva, addend);
+                if cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
+                    .is_some_and(|lock| lock.is_page_reserved(pa >> 12))
+                {
+                    cpu.mmu.clear_write_tag(gva);
+                }
                 Some(pa)
             }
             Err(e) => {
@@ -1459,19 +1556,41 @@ unsafe fn translate_for_helper(
     }
 }
 
-/// Read from guest physical memory (RAM or MMIO).
+/// Read from guest physical memory (RAM or MMIO) using atomic RAM loads
+/// so concurrent multi-hart accesses are free of Rust data races.
 unsafe fn read_phys_sized(cpu: *const RiscvCpu, pa: u64, size: u32) -> u64 {
+    use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8};
     let cpu_ref = &*cpu;
     let ram_end = cpu_ref.ram_end;
-    if pa >= cpu_ref.ram_base && pa < ram_end {
+    if pa >= cpu_ref.ram_base
+        && pa
+            .checked_add(u64::from(size))
+            .is_some_and(|end| end <= ram_end)
+    {
         let gb = cpu_ref.guest_base;
-        let ptr = (gb + pa) as *const u8;
+        let addr = gb.wrapping_add(pa) as usize;
         match size {
-            1 => *ptr as u64,
-            2 => (ptr as *const u16).read_unaligned() as u64,
-            4 => (ptr as *const u32).read_unaligned() as u64,
-            8 => (ptr as *const u64).read_unaligned(),
-            _ => 0,
+            1 => {
+                u64::from((*(addr as *const AtomicU8)).load(Ordering::Relaxed))
+            }
+            2 if addr.is_multiple_of(2) => {
+                u64::from((*(addr as *const AtomicU16)).load(Ordering::Relaxed))
+            }
+            4 if addr.is_multiple_of(4) => {
+                u64::from((*(addr as *const AtomicU32)).load(Ordering::Relaxed))
+            }
+            8 if addr.is_multiple_of(8) => {
+                (*(addr as *const AtomicU64)).load(Ordering::Relaxed)
+            }
+            _ => {
+                let base = addr as *const AtomicU8;
+                let mut val = 0u64;
+                for i in 0..size as usize {
+                    let b = (*base.add(i)).load(Ordering::Relaxed);
+                    val |= u64::from(b) << (i * 8);
+                }
+                val
+            }
         }
     } else {
         let asp = cpu_ref.as_ptr;
@@ -1510,19 +1629,46 @@ unsafe fn record_code_page_write(cpu: *mut RiscvCpu, pa: u64) {
     }
 }
 
-/// Write to guest physical memory (RAM or MMIO).
+/// Write to guest physical memory (RAM or MMIO) using atomic RAM stores and
+/// invalidating any conflicting LR/SC reservation under the shared atomic lock.
 unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
+    use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8};
     let cpu_ref = &*cpu;
+    let lock = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr);
+    let _guard = lock
+        .filter(|l| l.has_active_reservations())
+        .and_then(|l| l.lock_if_not_held());
+    if let Some(l) = lock {
+        l.invalidate_line(pa);
+    }
     let ram_end = cpu_ref.ram_end;
-    if pa >= cpu_ref.ram_base && pa < ram_end {
+    if pa >= cpu_ref.ram_base
+        && pa
+            .checked_add(u64::from(size))
+            .is_some_and(|end| end <= ram_end)
+    {
         let gb = cpu_ref.guest_base;
-        let ptr = (gb + pa) as *mut u8;
+        let addr = gb.wrapping_add(pa) as usize;
         match size {
-            1 => *ptr = val as u8,
-            2 => (ptr as *mut u16).write_unaligned(val as u16),
-            4 => (ptr as *mut u32).write_unaligned(val as u32),
-            8 => (ptr as *mut u64).write_unaligned(val),
-            _ => {}
+            1 => {
+                (*(addr as *const AtomicU8)).store(val as u8, Ordering::Release)
+            }
+            2 if addr.is_multiple_of(2) => (*(addr as *const AtomicU16))
+                .store(val as u16, Ordering::Release),
+            4 if addr.is_multiple_of(4) => (*(addr as *const AtomicU32))
+                .store(val as u32, Ordering::Release),
+            8 if addr.is_multiple_of(8) => {
+                (*(addr as *const AtomicU64)).store(val, Ordering::Release)
+            }
+            _ => {
+                let base = addr as *const AtomicU8;
+                for i in 0..size as usize {
+                    (*base.add(i)).store(
+                        ((val >> (i * 8)) & 0xff) as u8,
+                        Ordering::Release,
+                    );
+                }
+            }
         }
         record_code_page_write(cpu, pa);
     } else {
@@ -1533,9 +1679,30 @@ unsafe fn write_phys_sized(cpu: *mut RiscvCpu, pa: u64, val: u64, size: u32) {
             record_code_page_write(cpu, pa);
         }
     }
-    if let Some(lock) = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr) {
-        lock.invalidate_line(pa);
+}
+
+/// Atomically set PTE A/D bits in guest RAM (preventing lost concurrent OS
+/// updates to other PTE bits).
+unsafe fn write_phys_pte(cpu: *mut RiscvCpu, pa: u64, new_pte: u64) {
+    use std::sync::atomic::AtomicU64;
+    let cpu_ref = &*cpu;
+    let ram_end = cpu_ref.ram_end;
+    if pa >= cpu_ref.ram_base
+        && pa.checked_add(8).is_some_and(|end| end <= ram_end)
+    {
+        let addr = cpu_ref.guest_base.wrapping_add(pa) as usize;
+        if addr.is_multiple_of(8) {
+            let ad_bits = new_pte & ((1u64 << 6) | (1u64 << 7));
+            let atomic = &*(addr as *const AtomicU64);
+            let _ = atomic.fetch_or(ad_bits, Ordering::AcqRel);
+            if let Some(l) = cpu_atomic_lock_ref(cpu_ref.atomic_lock_ptr) {
+                l.invalidate_line(pa);
+            }
+            record_code_page_write(cpu, pa);
+            return;
+        }
     }
+    write_phys_sized(cpu, pa, new_pte, 8);
 }
 
 /// Read 8 bytes from guest physical memory (for page
@@ -1547,7 +1714,25 @@ unsafe fn read_phys(cpu: *const RiscvCpu, pa: u64) -> u64 {
 /// Write 8 bytes to guest physical memory (for PTE A/D
 /// bit updates).
 unsafe fn write_phys(cpu: *mut RiscvCpu, pa: u64, val: u64) {
-    write_phys_sized(cpu, pa, val, 8);
+    write_phys_pte(cpu, pa, val);
+}
+
+/// Check whether a physical address range lies inside writable RAM/SRAM
+/// (excluding ROM, MMIO, and unmapped addresses).
+fn is_ram_backed(cpu: &RiscvCpu, pa: u64, size: u32) -> bool {
+    if pa >= cpu.ram_base
+        && pa
+            .checked_add(u64::from(size))
+            .is_some_and(|end| end <= cpu.ram_end)
+    {
+        return true;
+    }
+    let asp = cpu.as_ptr;
+    if asp == 0 {
+        return false;
+    }
+    let as_ = unsafe { &*(asp as *const AddressSpace) };
+    as_.is_writable_ram(GPA::new(pa), u64::from(size))
 }
 
 /// Check whether a physical address range is backed by
@@ -1600,6 +1785,9 @@ pub unsafe fn machina_mem_read(env: *mut u8, gva: u64, size: u32) -> u64 {
                 cpu.mem_fault_tval = gva;
                 return 0;
             }
+            let _guard = cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
+                .filter(|l| l.has_active_reservations())
+                .and_then(|l| l.lock_if_not_held());
             read_phys_sized(cpu, pa, size)
         }
         None => 0,
@@ -2035,7 +2223,7 @@ unsafe fn amocas_op(
         };
         return Err((excp, tval));
     };
-    if !is_phys_backed(cpu, pa, size) {
+    if !is_ram_backed(cpu, pa, size) {
         return Err((Exception::StoreAccessFault, gva));
     }
     let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
@@ -2153,7 +2341,7 @@ unsafe fn cbo_op(cpu: &mut RiscvCpu, gva: u64, kind: u64) -> HelperResult {
             };
             return Err((excp, gva));
         };
-        if !is_phys_backed(cpu, pa, 64) {
+        if !is_ram_backed(cpu, pa, 64) {
             return Err((Exception::StoreAccessFault, gva));
         }
         let _guard = acquire_cpu_atomic_lock(cpu.atomic_lock_ptr);
@@ -2163,32 +2351,36 @@ unsafe fn cbo_op(cpu: &mut RiscvCpu, gva: u64, kind: u64) -> HelperResult {
         return Ok(0);
     }
 
-    // cbo.inval / cbo.clean / cbo.flush: permitted if either Read or Write
-    // access to the cache block is allowed; otherwise raise Store fault.
-    if let Some(pa) = translate_for_helper(cpu, block_va, AccessType::Read, 64)
-    {
-        if is_phys_backed(cpu, pa, 64) {
-            return Ok(0);
-        }
-        return Err((Exception::StoreAccessFault, gva));
-    }
-    cpu.mem_fault_cause = 0;
-    cpu.mem_fault_tval = 0;
-    if let Some(pa) = translate_for_helper(cpu, block_va, AccessType::Write, 64)
-    {
-        if is_phys_backed(cpu, pa, 64) {
-            return Ok(0);
-        }
-        return Err((Exception::StoreAccessFault, gva));
-    }
-    let cause = cpu.mem_fault_cause;
-    cpu.mem_fault_cause = 0;
-    cpu.mem_fault_tval = 0;
-    let excp = match cause {
-        7 => Exception::StoreAccessFault,
-        _ => Exception::StorePageFault,
+    // cbo.inval / cbo.clean / cbo.flush: check Read OR Write permission
+    // without mutating PTE_D, preserving exact PageFault vs AccessFault
+    // priority and reporting `tval = gva`.
+    let eff_priv = effective_data_priv(cpu.priv_level, cpu.csr.mstatus);
+    let mstatus = cpu.csr.mstatus;
+    let cpu_ptr = cpu as *mut RiscvCpu;
+    let mem_read =
+        |pa: u64| -> u64 { read_phys(cpu_ptr as *const RiscvCpu, pa) };
+    let mut mem_write = |pa: u64, val: u64| {
+        write_phys_pte(cpu_ptr, pa, val);
     };
-    Err((excp, gva))
+    let pmp = &(*cpu_ptr).pmp;
+    match cpu.mmu.translate_cbo_mgmt(
+        block_va,
+        eff_priv,
+        mstatus,
+        64,
+        Some(pmp),
+        &mem_read,
+        &mut mem_write,
+    ) {
+        Ok(pa) => {
+            if is_phys_backed(cpu, pa, 64) {
+                Ok(0)
+            } else {
+                Err((Exception::StoreAccessFault, gva))
+            }
+        }
+        Err(excp) => Err((excp, gva)),
+    }
 }
 
 // ---- CSR helper for JIT ----
@@ -2284,9 +2476,14 @@ unsafe fn csr_op(
                 .contains(&csr_addr);
         if is_pmp {
             cpu.pmp.sync_from_csr(&cpu.csr.pmpcfg, &cpu.csr.pmpaddr);
+            cpu.mmu.flush();
+            cpu.tb_flush_pending = true;
         }
         if matches!(csr_addr, CSR_MENVCFG | CSR_MSECCFG) {
             cpu.sync_csr_runtime();
+            if csr_addr == CSR_MSECCFG {
+                cpu.tb_flush_pending = true;
+            }
         }
         if csr_addr == CSR_STIMECMP && cpu.csr.sstc_active(&profile) {
             if read_time(cpu) >= cpu.csr.stimecmp {

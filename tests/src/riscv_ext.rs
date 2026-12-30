@@ -82,6 +82,8 @@ fn run_bytes(cpu: &mut RiscvCpu, cfg: RiscvCfg, code: &[u8]) -> usize {
 
     let base = mem.as_ptr();
     cpu.guest_base = base as u64;
+    cpu.ram_base = 0;
+    cpu.ram_end = mem.len() as u64;
     cpu.pc = 0;
 
     let mut backend = new_host_backend();
@@ -315,10 +317,25 @@ fn test_zimop_zcmop_zawrs_svinval() {
     assert_eq!(cpu.gpr[5], 0);
     assert_eq!(cpu.gpr[6], 0);
 
-    // c.mop.1 (011 0 00001 00000 01 = 0x6081)
+    // c.mop.1 (011 0 00001 00000 01 = 0x6081) succeeds; reserved 0x6881 fails.
     let c_mop_1: u16 = 0x6081;
+    let c_mop_reserved: u16 = 0x6881;
     let exit = run_insns16(&mut cpu, cfg, &[c_mop_1]);
     assert_ne!(exit, EXCP_UNDEF as usize);
+    let exit_bad = run_insns16(&mut cpu, cfg, &[c_mop_reserved]);
+    assert_eq!(exit_bad, EXCP_UNDEF as usize);
+
+    // Svinval sfence.w.inval / sfence.inval.ir trap in U-mode.
+    cpu.set_priv(PrivLevel::User);
+    assert_eq!(
+        run_insns32(&mut cpu, cfg, &[sfence_w_inval]),
+        EXCP_UNDEF as usize
+    );
+    assert_eq!(
+        run_insns32(&mut cpu, cfg, &[sfence_inval_ir]),
+        EXCP_UNDEF as usize
+    );
+    cpu.set_priv(PrivLevel::Machine);
 
     // Rejected when disabled.
     let exit = run_insns16(
@@ -568,19 +585,44 @@ fn test_zfa_fli_minmaxm_round_fcvtmod_quiet_cmp() {
     assert_eq!(f64::from_bits(cpu.fpr[7]), 3.0);
     assert_eq!(cpu.fflags, 1); // NX
 
-    // fcvtmod.w.d: 2^32 + 1.5 -> 1 (with NV); +Inf -> 0 (with NV).
+    // fcvtmod.w.d: -2147483648.0 (i32::MIN boundary, no panic!),
+    // 2^32 + 1.5 -> 1 (with NV), 2^128 -> 0 (with NV), +Inf -> 0 (with NV).
     let fcvtmod = rv_r(0b1100001, 0b01000, 1, 0b001, 10, 0b1010011);
+    cpu.fpr[1] = (-2_147_483_648.0f64).to_bits();
+    cpu.fflags = 0;
+    run_insns32(&mut cpu, cfg, &[fcvtmod]);
+    assert_eq!(cpu.gpr[10] as i64, i64::from(i32::MIN));
+    assert_eq!(cpu.fflags, 0);
+
     cpu.fpr[1] = (4_294_967_297.5f64).to_bits();
     cpu.fflags = 0;
+    cpu.csr.mstatus = (cpu.csr.mstatus & !(3 << 13)) | (1 << 13); // FS=Initial
     run_insns32(&mut cpu, cfg, &[fcvtmod]);
     assert_eq!(cpu.gpr[10], 1);
     assert_ne!(cpu.fflags & (1 << 4), 0); // NV
+    assert_eq!((cpu.csr.mstatus >> 13) & 3, 3); // FS=Dirty after fflags write
+
+    cpu.fpr[1] = f64::from_bits(0x47f0_0000_0000_0000).to_bits(); // 2^128
+    cpu.fflags = 0;
+    run_insns32(&mut cpu, cfg, &[fcvtmod]);
+    assert_eq!(cpu.gpr[10], 0);
+    assert_ne!(cpu.fflags & (1 << 4), 0); // NV must be raised!
 
     cpu.fpr[1] = f64::INFINITY.to_bits();
     cpu.fflags = 0;
     run_insns32(&mut cpu, cfg, &[fcvtmod]);
     assert_eq!(cpu.gpr[10], 0);
     assert_ne!(cpu.fflags & (1 << 4), 0);
+
+    // fli.h requires full Zfh (rejected under Zfhmin-only RVA22U64).
+    let zfa_zfhmin = RiscvCfg {
+        ext_zfa: true,
+        ..RiscvCfg::RVA22U64
+    };
+    assert_eq!(
+        run_insns32(&mut cpu, zfa_zfhmin, &[fli_h_29]),
+        EXCP_UNDEF as usize
+    );
 
     // fltq.d / fleq.d: QNaN returns 0 WITHOUT raising NV.
     let fltq_d = rv_r(0b1010001, 2, 1, 0b101, 11, 0b1010011);
@@ -605,6 +647,41 @@ fn test_zfbfmin_and_zfhmin_gating() {
     // 1.5 in BF16 is 0x3fc0, NaN-boxed in FPR.
     assert_eq!(cpu.fpr[2], nanbox_f16(0x3fc0));
     assert_eq!(cpu.fpr[3], nanbox_f32(1.5f32.to_bits()));
+
+    // Bidirectional BF16 SNaN (0x7f81 -> F32, F32 SNaN 0x7f80_0001 -> BF16)
+    // must raise NV (FFLAGS bit 4) and return canonical QNaN.
+    cpu.fpr[1] = nanbox_f16(0x7f81);
+    cpu.fflags = 0;
+    run_insns32(
+        &mut cpu,
+        cfg,
+        &[rv_r(0b0100000, 0b00110, 1, 0b000, 4, 0b1010011)],
+    );
+    assert_eq!(cpu.fpr[4], nanbox_f32(0x7fc0_0000));
+    assert_ne!(cpu.fflags & (1 << 4), 0);
+
+    cpu.fpr[1] = nanbox_f32(0x7f80_0001);
+    cpu.fflags = 0;
+    run_insns32(
+        &mut cpu,
+        cfg,
+        &[rv_r(0b0100010, 0b01000, 1, 0b000, 5, 0b1010011)],
+    );
+    assert_eq!(cpu.fpr[5], nanbox_f16(0x7fc0));
+    assert_ne!(cpu.fflags & (1 << 4), 0);
+
+    // Standalone Zfbfmin (without Zfh/Zfhmin) permits fmv.h.x / fmv.x.h.
+    let zfbfmin_only = RiscvCfg {
+        misa: MisaExt::I.union(MisaExt::F),
+        ext_zfbfmin: true,
+        ..RiscvCfg::RV64I_MIN
+    };
+    let fmv_h_x = rv_r(0b1111010, 0, 1, 0b000, 6, 0b1010011);
+    let fmv_x_h = rv_r(0b1110010, 0, 6, 0b000, 7, 0b1010011);
+    cpu.gpr[1] = 0x3fc0;
+    run_insns32(&mut cpu, zfbfmin_only, &[fmv_h_x, fmv_x_h]);
+    assert_eq!(cpu.fpr[6], nanbox_f16(0x3fc0));
+    assert_eq!(cpu.gpr[7], 0x3fc0);
 
     // Zfhmin allows fcvt.s.h but rejects fadd.h.
     let fcvt_s_h = rv_r(0b0100000, 0b00010, 1, 0b000, 2, 0b1010011);
@@ -771,9 +848,17 @@ fn test_scalar_crypto_sm4_sm3_sha_and_zkr_seed() {
     ];
     assert_eq!(ct, [0x681e_df34, 0xd206_965e, 0x86b3_e94f, 0x536e_4246]);
 
-    // JIT SHA256/SHA512/SM3 verification.
+    // JIT SHA256/SHA512/SM3 verification against independent bit formulas.
+    let x: u64 = 0x0123_4567_89ab_cdef;
+    let lo = x as u32;
+    let exp_sha256sum0 = ((lo.rotate_right(2)
+        ^ lo.rotate_right(13)
+        ^ lo.rotate_right(22)) as i32) as i64 as u64;
+    let exp_sha512sig0 = x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+    let exp_sm3p0 =
+        ((lo ^ lo.rotate_left(9) ^ lo.rotate_left(17)) as i32) as i64 as u64;
     let mut cpu = RiscvCpu::new();
-    cpu.gpr[1] = 0x8000_0001;
+    cpu.gpr[1] = x;
     let sha256sum0 = rv_i(0x100, 1, 0b001, 2, 0b0010011);
     let sha512sig0 = rv_i(0x106, 1, 0b001, 3, 0b0010011);
     let sm3p0 = rv_i(0x108, 1, 0b001, 4, 0b0010011);
@@ -782,9 +867,9 @@ fn test_scalar_crypto_sm4_sm3_sha_and_zkr_seed() {
         RiscvCfg::MAX_RV64,
         &[sha256sum0, sha512sig0, sm3p0],
     );
-    assert_eq!(cpu.gpr[2], crypto::helper_sha256sum0(0x8000_0001));
-    assert_eq!(cpu.gpr[3], crypto::helper_sha512sig0(0x8000_0001));
-    assert_eq!(cpu.gpr[4], crypto::helper_sm3p0(0x8000_0001));
+    assert_eq!(cpu.gpr[2], exp_sha256sum0);
+    assert_eq!(cpu.gpr[3], exp_sha512sig0);
+    assert_eq!(cpu.gpr[4], exp_sm3p0);
 
     // Zkr CSR_SEED: read-write succeeds (OPST=ES16), read-only traps, S/U gated.
     let mut scpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
@@ -837,13 +922,19 @@ fn test_sstc_stimecmp_and_stip_delivery() {
     fcpu.cpu.as_ptr = Arc::as_ptr(&aspace) as u64;
     fcpu.cpu.time_mmio_addr = 0x8000_0100;
 
-    // S-mode stimecmp access fails while menvcfg.STCE = 0.
+    // S-mode stimecmp access fails while menvcfg.STCE = 0 or mcounteren.TM = 0.
     fcpu.cpu.set_priv(PrivLevel::Supervisor);
     assert!(fcpu.cpu.try_csr_read(CSR_STIMECMP).is_err());
 
-    // Enable menvcfg.STCE, delegate STIP, enable STIE & SIE.
+    // Enable menvcfg.STCE WITHOUT mcounteren.TM -> S-mode still traps!
     fcpu.cpu.set_priv(PrivLevel::Machine);
     fcpu.cpu.csr_write(CSR_MENVCFG, MENVCFG_STCE);
+    fcpu.cpu.set_priv(PrivLevel::Supervisor);
+    assert!(fcpu.cpu.try_csr_read(CSR_STIMECMP).is_err());
+
+    // Now enable mcounteren.TM (bit 1), delegate STIP, enable STIE & SIE.
+    fcpu.cpu.set_priv(PrivLevel::Machine);
+    fcpu.cpu.csr_write(0x306, 1 << 1); // mcounteren.TM
     fcpu.cpu.csr_write(CSR_MIDELEG, 1 << 5);
     fcpu.cpu.csr_write(CSR_MIE, 1 << 5);
     fcpu.cpu.csr.mstatus |= 1 << 1; // SIE
@@ -860,6 +951,13 @@ fn test_sstc_stimecmp_and_stip_delivery() {
     // Raising stimecmp above time clears STIP.
     fcpu.cpu.csr_write(CSR_STIMECMP, 5000);
     assert!(!fcpu.pending_interrupt());
+
+    // Verify Sstc WFI deadline wakes wait_for_interrupt when stimecmp is soon.
+    fcpu.set_timebase_hz(10_000_000);
+    fcpu.cpu.csr_write(CSR_STIMECMP, 1000 + 10_000); // 1 ms ahead
+    let start = std::time::Instant::now();
+    assert!(fcpu.wait_for_interrupt());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
 }
 
 #[test]
@@ -998,25 +1096,37 @@ fn test_sv57_and_svade_svadu_mmu() {
 fn test_smstateen_sscofpmf_and_aia_csrs() {
     let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
 
-    // Smstateen: S-mode access to sstateen0 and senvcfg gated by mstateen0.
+    // Smstateen: S-mode access to sstateen0, senvcfg, siselect, stopi gated.
     cpu.set_priv(PrivLevel::Supervisor);
     assert!(cpu.try_csr_read(CSR_SSTATEEN0).is_err());
     assert!(cpu.try_csr_read(CSR_SENVCFG).is_err());
+    assert!(cpu.try_csr_read(CSR_SISELECT).is_err());
+    assert!(cpu.try_csr_read(CSR_STOPI).is_err());
 
     cpu.set_priv(PrivLevel::Machine);
-    cpu.csr_write(CSR_MSTATEEN0, MSTATEEN_SE0 | MSTATEEN_ENVCFG | 0x3);
+    cpu.csr_write(
+        CSR_MSTATEEN0,
+        MSTATEEN_SE0
+            | MSTATEEN_ENVCFG
+            | (1 << 60) // CSRIND
+            | (1 << 59) // AIA
+            | (1 << 58), // IMSIC
+    );
     cpu.set_priv(PrivLevel::Supervisor);
     cpu.csr_write(CSR_SSTATEEN0, 0x7);
-    assert_eq!(cpu.csr_read(CSR_SSTATEEN0), 0x3); // masked by mstateen0
+    assert_eq!(cpu.csr_read(CSR_SSTATEEN0), 0); // unimplemented bits RO 0
     cpu.csr_write(CSR_SENVCFG, MENVCFG_CBZE);
     assert_eq!(cpu.csr_read(CSR_SENVCFG), MENVCFG_CBZE);
 
-    // Sscofpmf: OF bit (63) in mhpmevent3 surfaces in scountovf bit 3.
+    // Sscofpmf: real counting + overflow sets OF bit (63) & mip.LCOFIP (13).
     cpu.set_priv(PrivLevel::Machine);
-    cpu.csr_write(CSR_MHPMEVENT3, 1u64 << 63);
-    cpu.csr_write(CSR_MHPMCOUNTER3, 0x1234);
+    cpu.csr_write(CSR_MHPMEVENT3, 2); // selector 2 = instret
+    cpu.csr_write(CSR_MHPMCOUNTER3, u64::MAX - 1);
+    cpu.csr.advance_hpm_counters(4, 3, PrivLevel::Machine, true);
+    assert_eq!(cpu.csr_read(CSR_MHPMCOUNTER3), 1);
     assert_eq!(cpu.csr_read(CSR_SCOUNTOVF), 1u64 << 3);
-    // S-mode view is filtered by mcounteren.
+    assert_ne!(cpu.csr.mip & (1u64 << 13), 0); // LCOFIP raised!
+                                               // S-mode view of scountovf is filtered by mcounteren.
     cpu.set_priv(PrivLevel::Supervisor);
     assert_eq!(cpu.csr_read(CSR_SCOUNTOVF), 0);
     cpu.set_priv(PrivLevel::Machine);
@@ -1024,23 +1134,142 @@ fn test_smstateen_sscofpmf_and_aia_csrs() {
     cpu.set_priv(PrivLevel::Supervisor);
     assert_eq!(cpu.csr_read(CSR_SCOUNTOVF), 1u64 << 3);
 
-    // Smaia / Ssaia: mtopi / stopi and indirect iprio registers.
+    // Smaia / Ssaia: explicit iprio (1..=255) outranks default iprio (0 -> 256),
+    // MEI/SEI iprio bytes are RO zero, and handle_interrupt matches mtopi!
     cpu.set_priv(PrivLevel::Machine);
     cpu.csr_write(CSR_MISELECT, 0x30);
-    cpu.csr_write(CSR_MIREG, 0x05 << 24); // iprio for iid 3 = 5
+    cpu.csr_write(CSR_MIREG, 0x05 << 24); // iid 3 (MSI) iprio = 5
     assert_eq!(cpu.csr_read(CSR_MIREG), 0x05 << 24);
+    cpu.csr_write(CSR_MISELECT, 0x32);
+    cpu.csr_write(CSR_MIREG, 0x02 << 24); // attempt write to MEI (iid 11) RO 0
+    assert_eq!(cpu.csr_read(CSR_MIREG), 0);
     cpu.csr.mip = (1 << 3) | (1 << 7);
     cpu.csr_write(CSR_MIE, (1 << 3) | (1 << 7));
-    // iid 7 has default iprio 1 < iid 3 iprio 5 -> mtopi selects iid 7!
-    assert_eq!(cpu.csr_read(CSR_MTOPI), (7 << 16) | 1);
+    // iid 3 has explicit iprio=5, iid 7 has default (0 -> 256) => iid 3 wins!
+    assert_eq!(cpu.csr_read(CSR_MTOPI), (3 << 16) | 5);
+    // Raising iid 7 to explicit iprio=2 makes iid 7 outrank iid 3 (iprio=5).
+    cpu.csr_write(CSR_MISELECT, 0x30);
+    cpu.csr_write(CSR_MIREG, (0x05 << 24) | (0x02 << 56));
+    assert_eq!(cpu.csr_read(CSR_MTOPI), (7 << 16) | 2);
+    // Actual trap delivery uses the exact same AIA priority!
+    cpu.csr.mstatus |= 1 << 3; // MIE
+    cpu.csr.mtvec = 0x4000;
+    assert!(cpu.handle_interrupt());
+    assert_eq!(cpu.csr.mcause, (1u64 << 63) | 7);
 
-    cpu.csr_write(CSR_MIDELEG, 1 << 9);
-    cpu.csr.mip |= 1 << 9;
-    cpu.csr_write(CSR_MIE, (1 << 9) | (1 << 3));
+    cpu.set_priv(PrivLevel::Machine);
+    cpu.csr_write(CSR_MIDELEG, (1 << 9) | (1 << 1));
+    cpu.csr.mip = (1 << 9) | (1 << 1);
+    cpu.csr_write(CSR_MIE, (1 << 9) | (1 << 1));
     cpu.set_priv(PrivLevel::Supervisor);
-    cpu.csr_write(CSR_SISELECT, 0x32);
-    cpu.csr_write(CSR_SIREG, 0x02 << 8); // iid 9 iprio = 2
-    assert_eq!(cpu.csr_read(CSR_STOPI), (9 << 16) | 2);
+    cpu.csr_write(CSR_SISELECT, 0x30);
+    cpu.csr_write(CSR_SIREG, 0x04 << 8); // iid 1 (SSI) iprio = 4
+                                         // SSI (iprio=4) outranks SEI (RO iprio=0 -> default 256).
+    assert_eq!(cpu.csr_read(CSR_STOPI), (1 << 16) | 4);
+}
+
+#[test]
+fn test_smepmp_mml_unmatched_exec_and_partial_overlap_and_page_tlb() {
+    // MML=1, MMWP=0: unmatched M-mode allows R/W but denies Execute.
+    let mut pmp = Pmp::new();
+    pmp.set_mseccfg(MSECCFG_MML);
+    assert!(pmp
+        .check_access(0x8000, 4, AccessType::Read, PrivLevel::Machine)
+        .is_ok());
+    assert!(pmp
+        .check_access(0x8000, 4, AccessType::Write, PrivLevel::Machine)
+        .is_ok());
+    assert!(pmp
+        .check_access(0x8000, 4, AccessType::Execute, PrivLevel::Machine)
+        .is_err());
+
+    // Partial overlap with higher-priority entry 0 MUST fail immediately,
+    // never falling through to permissive entry 1!
+    let mut pmp2 = Pmp::new();
+    // Entry 0: NA4 at 0x2000..0x2004 (RWX for S-mode)
+    pmp2.set_addr(0, 0x2000 >> 2);
+    pmp2.set_cfg(0, 0x17); // NA4 | RWX
+                           // Entry 1: NAPOT covering all memory (RWX)
+    pmp2.set_addr(1, u64::MAX);
+    pmp2.set_cfg(1, 0x1f);
+    assert!(pmp2
+        .check_access(0x2000, 16, AccessType::Write, PrivLevel::Supervisor)
+        .is_err());
+    assert_eq!(pmp2.check_page_perms(0x2000, PrivLevel::Supervisor), None);
+    let mut pmp_ro = Pmp::new();
+    pmp_ro.set_addr(0, (0x4000u64 >> 2) | 0x1ff);
+    pmp_ro.set_cfg(0, 0x19); // NAPOT | R only
+    assert_eq!(
+        pmp_ro.check_page_perms(0x4000, PrivLevel::Supervisor),
+        Some((true, false, false))
+    );
+}
+
+#[test]
+fn test_cross_hart_plain_jit_store_invalidates_lr_sc_aba() {
+    use machina_system::cpus::machina_mem_write;
+
+    let lock = Arc::new(AtomicTbLock::new());
+    let ram = Arc::new(RamBlock::new(4096));
+    let ram_ptr = ram.as_ptr();
+    let mut root = MemoryRegion::container("root", u64::MAX);
+    root.add_subregion(
+        MemoryRegion::ram_from_block("ram", Arc::clone(&ram)),
+        GPA::new(0x1000),
+    );
+    let aspace = Arc::new(AddressSpace::new(root));
+    aspace.write(GPA::new(0x1100), 8, 0x42);
+
+    let mk_cpu = || unsafe {
+        let mut fc = FullSystemCpu::new(
+            RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
+            ram_ptr,
+            0x1000,
+            4096,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(WfiWaker::new()),
+            Arc::as_ptr(&aspace),
+            Arc::new(AtomicBool::new(true)),
+        );
+        fc.set_atomic_lock(Arc::clone(&lock));
+        fc
+    };
+
+    let mut h0 = Box::new(mk_cpu());
+    let mut h1 = Box::new(mk_cpu());
+    h0.register_atomic_peer_waker();
+    h1.register_atomic_peer_waker();
+
+    // Hart 1 warms its TLB on page 0x1000 via a plain store.
+    let env1 = &mut h1.cpu as *mut RiscvCpu as *mut u8;
+    unsafe { machina_mem_write(env1, 0x1108, 1, 8) };
+    assert!(h1.cpu.mmu.tlb_lookup_write(0x1100).is_some());
+
+    // Hart 0 executes LR on 0x1100 -> bumps epoch & signals Hart 1 to exit.
+    let env0 = &mut h0.cpu as *mut RiscvCpu as *mut u8;
+    assert_eq!(unsafe { machina_lr_op(env0, 0x1100, 8) }, 0);
+    assert_eq!(h0.cpu.helper_result, 0x42);
+    assert_eq!(
+        h1.cpu.neg_align.load(std::sync::atomic::Ordering::SeqCst),
+        -1
+    );
+
+    // Hart 1 re-enters loop (reset_exit_request flushes writable TLB tags!).
+    h1.reset_exit_request();
+    assert!(h1.cpu.mmu.tlb_lookup_write(0x1100).is_none());
+
+    // Hart 1 performs plain store ABA (writes 0x99 then restores 0x42).
+    let env1 = &mut h1.cpu as *mut RiscvCpu as *mut u8;
+    unsafe {
+        machina_mem_write(env1, 0x1100, 0x99, 8);
+        machina_mem_write(env1, 0x1100, 0x42, 8);
+    }
+
+    // Hart 0's SC MUST fail despite value returning to 0x42!
+    let env0 = &mut h0.cpu as *mut RiscvCpu as *mut u8;
+    assert_eq!(unsafe { machina_sc_op(env0, 0x1100, 0x77, 8) }, 0);
+    assert_eq!(h0.cpu.helper_result, 1);
+    assert_eq!(aspace.read(GPA::new(0x1100), 8), 0x42);
 }
 
 #[test]

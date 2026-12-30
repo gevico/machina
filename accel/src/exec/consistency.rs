@@ -25,6 +25,9 @@ fn current_thread_id() -> u64 {
     CURRENT_THREAD_ID.with(|&id| id)
 }
 
+/// Weak exit-request callback registered for a sibling hart.
+type PeerWaker = Weak<dyn Fn() + Send + Sync>;
+
 /// Platform-wide spin lock serializing guest atomic operations across
 /// all engines and clusters, plus a shared LR/SC reservation table.
 pub struct AtomicTbLock {
@@ -32,8 +35,14 @@ pub struct AtomicTbLock {
     owner: AtomicU64,
     /// Number of currently active LR/SC reservations (fast-path check).
     active_reservations: AtomicU64,
+    /// Monotonically incremented whenever a new reservation is installed
+    /// so sibling harts flush writable TLB tags on reserved pages.
+    reservation_epoch: AtomicU64,
     /// Active `(owner_key, cache_line_pa)` reservations.
     reservations: Mutex<Vec<(u64, u64)>>,
+    /// Weak exit-request handles of sibling harts to break goto_tb chains
+    /// when a new reservation is installed.
+    peer_wakers: Mutex<Vec<(u64, PeerWaker)>>,
 }
 
 /// Guard releasing an [`AtomicTbLock`] when dropped.
@@ -52,8 +61,29 @@ impl AtomicTbLock {
         Self {
             owner: AtomicU64::new(0),
             active_reservations: AtomicU64::new(0),
+            reservation_epoch: AtomicU64::new(0),
             reservations: Mutex::new(Vec::new()),
+            peer_wakers: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Register a hart's exit-request handle so installing an LR reservation
+    /// on another hart can interrupt running goto_tb loops and force writable
+    /// TLB entries on the reserved page through the store helper.
+    pub fn register_peer_waker(
+        &self,
+        owner_key: u64,
+        waker: Weak<dyn Fn() + Send + Sync>,
+    ) {
+        let mut peers = self.peer_wakers.lock().unwrap();
+        peers.retain(|(k, w)| *k != owner_key && w.strong_count() > 0);
+        peers.push((owner_key, waker));
+    }
+
+    /// Return current reservation epoch for fast TLB staleness checks.
+    #[inline]
+    pub fn reservation_epoch(&self) -> u64 {
+        self.reservation_epoch.load(Ordering::Acquire)
     }
 
     /// Return true if any hart currently holds a live LR/SC reservation.
@@ -62,16 +92,48 @@ impl AtomicTbLock {
         self.active_reservations.load(Ordering::Acquire) != 0
     }
 
+    /// Return true if any active reservation lies within the 4 KiB page
+    /// `phys_page` (`pa >> 12`).
+    pub fn is_page_reserved(&self, phys_page: u64) -> bool {
+        if !self.has_active_reservations() {
+            return false;
+        }
+        let table = self.reservations.lock().unwrap();
+        table.iter().any(|&(_, line)| (line >> 12) == phys_page)
+    }
+
     /// Record or replace the LR reservation for `owner_key` at `phys_addr`.
     pub fn reserve(&self, owner_key: u64, phys_addr: u64) {
         let line = phys_addr & RESERVATION_GRANULE_MASK;
-        let mut table = self.reservations.lock().unwrap();
-        if let Some(entry) = table.iter_mut().find(|(k, _)| *k == owner_key) {
-            entry.1 = line;
-        } else {
-            table.push((owner_key, line));
-            self.active_reservations
-                .store(table.len() as u64, Ordering::Release);
+        {
+            let mut table = self.reservations.lock().unwrap();
+            if let Some(entry) = table.iter_mut().find(|(k, _)| *k == owner_key)
+            {
+                entry.1 = line;
+            } else {
+                table.push((owner_key, line));
+                self.active_reservations
+                    .store(table.len() as u64, Ordering::Release);
+            }
+        }
+        self.reservation_epoch.fetch_add(1, Ordering::AcqRel);
+        // Wake sibling harts so they flush writable TLB tags on this page.
+        let targets: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut peers = self.peer_wakers.lock().unwrap();
+            let mut live = Vec::new();
+            peers.retain(|(k, weak)| match weak.upgrade() {
+                Some(cb) => {
+                    if *k != owner_key {
+                        live.push(cb);
+                    }
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for cb in targets {
+            cb();
         }
     }
 

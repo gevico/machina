@@ -13,9 +13,10 @@ struct WfiState {
     stopped: bool,
     /// Set by monitor pause to wake without IRQ.
     monitor_wake: bool,
-    /// Nearest timer deadline (if any). wait() uses
-    /// condvar::wait_timeout when this is set.
+    /// Nearest machine timer deadline (ACLINT mtimecmp).
     deadline: Option<Instant>,
+    /// Nearest supervisor timer deadline (Sstc stimecmp).
+    sstc_deadline: Option<Instant>,
 }
 
 /// Wakeup signal for WFI (Wait For Interrupt).
@@ -38,6 +39,7 @@ impl WfiWaker {
                 stopped: false,
                 monitor_wake: false,
                 deadline: None,
+                sstc_deadline: None,
             }),
             cv: Condvar::new(),
         }
@@ -91,6 +93,7 @@ impl WfiWaker {
         s.stopped = false;
         s.monitor_wake = false;
         s.deadline = None;
+        s.sstc_deadline = None;
     }
 
     /// Wake waiting CPUs transiently (e.g. for `run_gate` pause or
@@ -123,6 +126,25 @@ impl WfiWaker {
             .lock()
             .expect("WFI state mutex poisoned in clear_deadline");
         s.deadline = None;
+    }
+
+    /// Set the supervisor Sstc timer deadline without clobbering ACLINT.
+    pub fn set_sstc_deadline(&self, deadline: Instant) {
+        let mut s = self
+            .state
+            .lock()
+            .expect("WFI state mutex poisoned in set_sstc_deadline");
+        s.sstc_deadline = Some(deadline);
+        self.cv.notify_all();
+    }
+
+    /// Clear the supervisor Sstc timer deadline.
+    pub fn clear_sstc_deadline(&self) {
+        let mut s = self
+            .state
+            .lock()
+            .expect("WFI state mutex poisoned in clear_sstc_deadline");
+        s.sstc_deadline = None;
     }
 
     /// Block until woken by `wake()`, `stop()`,
@@ -160,11 +182,21 @@ impl WfiWaker {
                 // continuing past WFI.
                 return true;
             }
-            if let Some(deadline) = s.deadline {
+            let nearest = match (s.deadline, s.sstc_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(deadline) = nearest {
                 let now = Instant::now();
                 if now >= deadline {
-                    // Deadline already passed.
-                    s.deadline = None;
+                    if s.deadline.is_some_and(|d| now >= d) {
+                        s.deadline = None;
+                    }
+                    if s.sstc_deadline.is_some_and(|d| now >= d) {
+                        s.sstc_deadline = None;
+                    }
                     return true;
                 }
                 let remaining = deadline - now;
@@ -174,7 +206,13 @@ impl WfiWaker {
                     .expect("WFI condvar wait_timeout failed (mutex poisoned)");
                 s = new_s;
                 if result.timed_out() {
-                    s.deadline = None;
+                    let after = Instant::now();
+                    if s.deadline.is_some_and(|d| after >= d) {
+                        s.deadline = None;
+                    }
+                    if s.sstc_deadline.is_some_and(|d| after >= d) {
+                        s.sstc_deadline = None;
+                    }
                     return true;
                 }
             } else {

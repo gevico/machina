@@ -246,6 +246,20 @@ impl AddressSpace {
             .max_by_key(|(_, _, size)| *size)
     }
 
+    /// Return whether `[addr, addr + size)` lies completely within a writable
+    /// RAM region (rejecting ROM, MMIO, and unmapped addresses).
+    pub fn is_writable_ram(&self, addr: GPA, size: u64) -> bool {
+        let Some(end) = addr.0.checked_add(size) else {
+            return false;
+        };
+        let fv = self.flat_view.read().unwrap();
+        let Some(fr) = fv.lookup(addr) else {
+            return false;
+        };
+        matches!(fr.kind, FlatRangeKind::Ram { .. })
+            && end <= fr.addr.0.saturating_add(fr.size)
+    }
+
     /// Return whether the full byte range `[addr, addr + size)`
     /// is mapped by some region.
     pub fn is_mapped(&self, addr: GPA, size: u32) -> bool {

@@ -246,7 +246,9 @@ impl CpuManager {
 
     /// Add a CPU to be managed. Ownership is transferred.
     pub fn add_cpu(&mut self, cpu: FullSystemCpu) {
-        self.cpus.push(ManagedCpu::Riscv(Box::new(cpu)));
+        let mut boxed = Box::new(cpu);
+        boxed.register_atomic_peer_waker();
+        self.cpus.push(ManagedCpu::Riscv(boxed));
     }
 
     /// Add a LoongArch CPU to be managed. Ownership is transferred.

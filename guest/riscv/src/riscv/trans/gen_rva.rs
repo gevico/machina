@@ -277,18 +277,18 @@ impl RiscvDisasContext {
         let size_arg = ir.new_const(Type::I64, size);
         let args = [self.env, addr, rd_arg, rs2_arg, size_arg];
 
-        if self.amocas_helper != 0 {
-            let status = ir.new_temp(Type::I64);
-            ir.gen_call(status, self.amocas_helper, &args);
-            let zero = ir.new_const(Type::I64, 0);
-            let ok = ir.new_label();
-            ir.gen_brcond(Type::I64, status, zero, Cond::Eq, ok);
-            ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
-            ir.gen_set_label(ok);
+        let target_helper = if self.amocas_helper != 0 {
+            self.amocas_helper
         } else {
-            let unused = ir.new_temp(Type::I64);
-            ir.gen_call(unused, helper_amocas as *const () as u64, &args);
-        }
+            helper_amocas as *const () as u64
+        };
+        let status = ir.new_temp(Type::I64);
+        ir.gen_call(status, target_helper, &args);
+        let zero = ir.new_const(Type::I64, 0);
+        let ok = ir.new_label();
+        ir.gen_brcond(Type::I64, status, zero, Cond::Eq, ok);
+        ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
+        ir.gen_set_label(ok);
 
         if a.aq != 0 {
             ir.gen_mb(TCG_MO_ALL | TCG_BAR_LDAQ);
@@ -325,12 +325,19 @@ impl RiscvDisasContext {
                 &[self.env, addr, kind_arg],
             );
         } else if kind == CBO_ZERO {
-            let unused = ir.new_temp(Type::I64);
+            let pc = ir.new_const(Type::I64, self.base.pc_next);
+            ir.gen_mov(Type::I64, self.pc, pc);
+            let status = ir.new_temp(Type::I64);
             ir.gen_call(
-                unused,
+                status,
                 helper_cbo_zero as *const () as u64,
                 &[self.env, addr],
             );
+            let zero = ir.new_const(Type::I64, 0);
+            let ok = ir.new_label();
+            ir.gen_brcond(Type::I64, status, zero, Cond::Eq, ok);
+            ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
+            ir.gen_set_label(ok);
         }
         true
     }

@@ -35,6 +35,7 @@ use self::gen_rva::{
     AMO_ADD, AMO_AND, AMO_OR, AMO_XOR, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
     CBO_ZERO,
 };
+use super::cpu::PRIV_LEVEL_OFFSET;
 use super::crypto;
 use super::ext::MisaExt;
 use super::fpu;
@@ -44,8 +45,8 @@ use crate::DisasJumpType;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{
     EXCP_RISCV_EBREAK, EXCP_RISCV_ECALL, EXCP_RISCV_FENCE_I, EXCP_RISCV_MRET,
-    EXCP_RISCV_SFENCE_VMA, EXCP_RISCV_SRET, EXCP_RISCV_WFI, TB_EXIT_IDX0,
-    TB_EXIT_NOCHAIN,
+    EXCP_RISCV_SFENCE_VMA, EXCP_RISCV_SRET, EXCP_RISCV_WFI, EXCP_UNDEF,
+    TB_EXIT_IDX0, TB_EXIT_NOCHAIN,
 };
 use machina_accel::ir::types::{Cond, MemOp, Type};
 
@@ -472,6 +473,17 @@ impl Decode<Context> for RiscvDisasContext {
         _a: &ArgsEmpty,
     ) -> bool {
         require_cfg!(self, ext_svinval);
+        // Svinval: illegal in U-mode (priv_level == 0); legal in S/M regardless
+        // of mstatus.TVM.
+        let priv_val = ir.new_temp(Type::I64);
+        ir.gen_ld8u(Type::I64, priv_val, self.env, PRIV_LEVEL_OFFSET);
+        let zero = ir.new_const(Type::I64, 0);
+        let ok = ir.new_label();
+        ir.gen_brcond(Type::I64, priv_val, zero, Cond::Ne, ok);
+        let cur_pc = ir.new_const(Type::I64, self.base.pc_next);
+        ir.gen_mov(Type::I64, self.pc, cur_pc);
+        ir.gen_exit_tb(EXCP_UNDEF);
+        ir.gen_set_label(ok);
         ir.gen_mb(TCG_MO_ALL | TCG_BAR_SC);
         true
     }
@@ -482,6 +494,15 @@ impl Decode<Context> for RiscvDisasContext {
         _a: &ArgsEmpty,
     ) -> bool {
         require_cfg!(self, ext_svinval);
+        let priv_val = ir.new_temp(Type::I64);
+        ir.gen_ld8u(Type::I64, priv_val, self.env, PRIV_LEVEL_OFFSET);
+        let zero = ir.new_const(Type::I64, 0);
+        let ok = ir.new_label();
+        ir.gen_brcond(Type::I64, priv_val, zero, Cond::Ne, ok);
+        let cur_pc = ir.new_const(Type::I64, self.base.pc_next);
+        ir.gen_mov(Type::I64, self.pc, cur_pc);
+        ir.gen_exit_tb(EXCP_UNDEF);
+        ir.gen_set_label(ok);
         ir.gen_mb(TCG_MO_ALL | TCG_BAR_SC);
         true
     }
@@ -1399,9 +1420,7 @@ impl Decode<Context> for RiscvDisasContext {
     fn trans_fli_h(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
         require_ext!(self, MisaExt::F);
         require_cfg!(self, ext_zfa);
-        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
-            return false;
-        }
+        require_cfg!(self, ext_zfh);
         self.gen_fp_check(ir);
         self.gen_set_fs_dirty(ir);
         let bits = fpu::FLI_H_TABLE[(a.rs1 & 0x1f) as usize];
@@ -2803,13 +2822,13 @@ impl Decode<Context> for RiscvDisasContext {
     // ============================================================
 
     fn trans_flh(&mut self, ir: &mut Context, a: &ArgsI) -> bool {
-        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin && !self.cfg.ext_zfbfmin {
             return false;
         }
         self.gen_fp_load_h(ir, a)
     }
     fn trans_fsh(&mut self, ir: &mut Context, a: &ArgsS) -> bool {
-        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin && !self.cfg.ext_zfbfmin {
             return false;
         }
         self.gen_fp_store_h(ir, a)
@@ -3264,7 +3283,7 @@ impl Decode<Context> for RiscvDisasContext {
     // -- Bitcast moves (half) ------------------------
 
     fn trans_fmv_x_h(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
-        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin && !self.cfg.ext_zfbfmin {
             return false;
         }
         self.gen_fp_check(ir);
@@ -3279,7 +3298,7 @@ impl Decode<Context> for RiscvDisasContext {
         true
     }
     fn trans_fmv_h_x(&mut self, ir: &mut Context, a: &ArgsR2) -> bool {
-        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin {
+        if !self.cfg.ext_zfh && !self.cfg.ext_zfhmin && !self.cfg.ext_zfbfmin {
             return false;
         }
         self.gen_fp_check(ir);

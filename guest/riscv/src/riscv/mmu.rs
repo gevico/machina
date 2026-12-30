@@ -497,8 +497,9 @@ impl Mmu {
             p.check_access(pa, access_size, access, priv_level)?;
         }
 
-        // Refill TLB entry with three-tag format.
-        // Tags are set based on the page's permissions.
+        // Refill TLB entry with three-tag format intersected with uniform
+        // page-level PMP permissions (sub-page PMP splits disable direct
+        // TLB caching so every access enforces exact PMP bounds).
         let tag = gva & PAGE_MASK;
         let r = updated_perm & PTE_R != 0;
         let w = updated_perm & PTE_W != 0;
@@ -506,16 +507,25 @@ impl Mmu {
         let d = updated_perm & PTE_D != 0;
         let mxr = mstatus & MSTATUS_MXR != 0;
         let asid = ((self.satp >> SATP_ASID_SHIFT) & SATP_ASID_MASK) as u16;
+        let pmp_perms = pmp
+            .map(|p| p.check_page_perms(pa & PAGE_MASK, priv_level))
+            .unwrap_or(Some((true, true, true)));
 
         let idx = tlb_index(gva);
         let entry = &mut self.tlb[idx];
-        entry.addr_read = if r || (mxr && x) {
-            tag
+        if let Some((pr, pw, px)) = pmp_perms {
+            entry.addr_read = if (r || (mxr && x)) && pr {
+                tag
+            } else {
+                TLB_INVALID_TAG
+            };
+            entry.addr_write = if w && d && pw { tag } else { TLB_INVALID_TAG };
+            entry.addr_code = if x && px { tag } else { TLB_INVALID_TAG };
         } else {
-            TLB_INVALID_TAG
-        };
-        entry.addr_write = if w && d { tag } else { TLB_INVALID_TAG };
-        entry.addr_code = if x { tag } else { TLB_INVALID_TAG };
+            entry.addr_read = TLB_INVALID_TAG;
+            entry.addr_write = TLB_INVALID_TAG;
+            entry.addr_code = TLB_INVALID_TAG;
+        }
         // Addend will be set by the caller (fill_addend)
         // after checking RAM vs MMIO. Default to 0.
         entry.addend = 0;
@@ -524,6 +534,110 @@ impl Mmu {
         entry.asid = asid;
         entry.page_size = pg_size;
 
+        Ok(pa)
+    }
+
+    /// Translate and permission-check a cache management operation
+    /// (`cbo.inval` / `cbo.clean` / `cbo.flush`) without mutating `PTE_D`.
+    ///
+    /// Per RISC-V CMO spec, management ops succeed if either Read or Write
+    /// permission is granted by both virtual translation and PMP; faults are
+    /// always reported as Store/AMO page or access faults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_cbo_mgmt(
+        &mut self,
+        gva: u64,
+        priv_level: PrivLevel,
+        mstatus: u64,
+        access_size: u64,
+        pmp: Option<&Pmp>,
+        mem_read: &impl Fn(u64) -> u64,
+        mem_write: &mut impl FnMut(u64, u64),
+    ) -> Result<u64, Exception> {
+        let mode = self.satp_mode();
+        if mode == SATP_MODE_BARE || priv_level == PrivLevel::Machine {
+            if let Some(p) = pmp {
+                let r_ok = p
+                    .check_access(
+                        gva,
+                        access_size,
+                        AccessType::Read,
+                        priv_level,
+                    )
+                    .is_ok();
+                let w_ok = p
+                    .check_access(
+                        gva,
+                        access_size,
+                        AccessType::Write,
+                        priv_level,
+                    )
+                    .is_ok();
+                if !r_ok && !w_ok {
+                    return Err(Exception::StoreAccessFault);
+                }
+            }
+            return Ok(gva);
+        }
+        if mode != SATP_MODE_SV39
+            && mode != SATP_MODE_SV48
+            && mode != SATP_MODE_SV57
+        {
+            return Err(Exception::StorePageFault);
+        }
+        if mode > self.max_satp_mode || !is_canonical_sv(gva, mode) {
+            return Err(Exception::StorePageFault);
+        }
+
+        let (ppn, perm, pg_size, pte_addr, pte) = self.walk_page_table(
+            gva,
+            AccessType::Write,
+            pmp,
+            priv_level,
+            mem_read,
+        )?;
+
+        // Check Read OR Write permission on the PTE (never Write-only fault
+        // masking an AccessFault, and never set PTE_D).
+        let read_ok = self
+            .check_perm(perm, AccessType::Read, priv_level, mstatus)
+            .is_ok();
+        let write_ok = self
+            .check_perm(perm, AccessType::Write, priv_level, mstatus)
+            .is_ok();
+        if !read_ok && !write_ok {
+            return Err(Exception::StorePageFault);
+        }
+
+        if (pte & (PTE_A as u64)) == 0 {
+            if !self.hw_ad_update {
+                return Err(Exception::StorePageFault);
+            }
+            if let Some(p) = pmp {
+                p.check_access(
+                    pte_addr,
+                    PTE_SIZE,
+                    AccessType::Write,
+                    priv_level,
+                )
+                .map_err(|_| Exception::StoreAccessFault)?;
+            }
+            mem_write(pte_addr, pte | (PTE_A as u64));
+        }
+
+        let offset = gva & (pg_size - 1);
+        let pa = (ppn << 12) | offset;
+        if let Some(p) = pmp {
+            let r_ok = p
+                .check_access(pa, access_size, AccessType::Read, priv_level)
+                .is_ok();
+            let w_ok = p
+                .check_access(pa, access_size, AccessType::Write, priv_level)
+                .is_ok();
+            if !r_ok && !w_ok {
+                return Err(Exception::StoreAccessFault);
+            }
+        }
         Ok(pa)
     }
 
@@ -538,14 +652,30 @@ impl Mmu {
         self.tlb[idx].addend = addend;
     }
 
-    /// Fill TLB with an identity mapping for M-mode
-    /// (VA == PA, all permissions granted).
-    ///
-    /// For MMIO (addend == TLB_MMIO_ADDEND), tags are set
-    /// to TLB_INVALID_TAG so the JIT fast path always
-    /// misses, forcing the slow path through the MMIO
-    /// dispatch.
-    pub fn fill_identity(&mut self, gva: u64, addend: usize) {
+    /// Clear `addr_write` on the TLB entry for `gva` so writes route through
+    /// the store helper (used when a page holds an active LR reservation).
+    pub fn clear_write_tag(&mut self, gva: u64) {
+        let idx = tlb_index(gva);
+        self.tlb[idx].addr_write = TLB_INVALID_TAG;
+    }
+
+    /// Invalidate all writable TLB tags without discarding read/code entries.
+    pub fn flush_write_tags(&mut self) {
+        for e in self.tlb.iter_mut() {
+            e.addr_write = TLB_INVALID_TAG;
+        }
+    }
+
+    /// Fill TLB with an identity mapping for BARE mode, respecting exact
+    /// page-level read/write/execute permissions.
+    pub fn fill_identity_with_perms(
+        &mut self,
+        gva: u64,
+        addend: usize,
+        allow_r: bool,
+        allow_w: bool,
+        allow_x: bool,
+    ) {
         let tag = gva & PAGE_MASK;
         let idx = tlb_index(gva);
         let entry = &mut self.tlb[idx];
@@ -554,15 +684,24 @@ impl Mmu {
             entry.addr_write = TLB_INVALID_TAG;
             entry.addr_code = TLB_INVALID_TAG;
         } else {
-            entry.addr_read = tag;
-            entry.addr_write = tag;
-            entry.addr_code = tag;
+            entry.addr_read = if allow_r { tag } else { TLB_INVALID_TAG };
+            entry.addr_write = if allow_w { tag } else { TLB_INVALID_TAG };
+            entry.addr_code = if allow_x { tag } else { TLB_INVALID_TAG };
         }
         entry.addend = addend;
         entry.phys_page = gva >> 12;
-        entry.perm = PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+        entry.perm = (if allow_r { PTE_R } else { 0 })
+            | (if allow_w { PTE_W } else { 0 })
+            | (if allow_x { PTE_X } else { 0 })
+            | PTE_A
+            | PTE_D;
         entry.asid = 0;
         entry.page_size = PAGE_SIZE;
+    }
+
+    /// Fill TLB with an identity mapping with full RWX permissions.
+    pub fn fill_identity(&mut self, gva: u64, addend: usize) {
+        self.fill_identity_with_perms(gva, addend, true, true, true);
     }
 
     /// Sv39 or Sv48 page table walk.

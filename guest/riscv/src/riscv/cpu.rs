@@ -204,6 +204,9 @@ pub const HELPER_RESULT_HI_OFFSET: i64 =
 pub const MSTATUS_OFFSET: i64 =
     (offset_of!(RiscvCpu, csr) + offset_of!(CsrFile, mstatus)) as i64;
 
+/// Byte offset of `priv_level` (`u8`).
+pub const PRIV_LEVEL_OFFSET: i64 = offset_of!(RiscvCpu, priv_level) as i64;
+
 /// USTATUS FS bits mask.
 pub const USTATUS_FS_MASK: u64 = 0x0000_6000;
 /// USTATUS FS = Dirty.
@@ -221,6 +224,9 @@ impl RiscvCpu {
         csr.set_machine_ids(profile.mvendorid, profile.marchid);
         csr.set_max_satp_mode(profile.max_satp_mode);
         let hw_ad = profile.cfg.ext_svadu && !profile.cfg.ext_svade;
+        if hw_ad {
+            csr.menvcfg |= super::csr::MENVCFG_ADUE;
+        }
         Self {
             gpr: [0u64; NUM_GPRS],
             fpr: [0u64; NUM_FPRS],
@@ -307,10 +313,7 @@ impl RiscvCpu {
     /// Write a CSR, using the current privilege level.
     /// Panics on illegal access.
     pub fn csr_write(&mut self, addr: u16, val: u64) {
-        let profile = self.profile;
-        self.csr
-            .write_for_profile(addr, val, self.priv_level, &profile)
-            .expect("illegal CSR write");
+        self.try_csr_write(addr, val).expect("illegal CSR write");
     }
 
     /// Try to read a CSR with privilege check.
@@ -319,11 +322,37 @@ impl RiscvCpu {
             .read_for_profile(addr, self.priv_level, self.profile())
     }
 
-    /// Try to write a CSR with privilege check.
+    /// Try to write a CSR with privilege check and synchronize dependent
+    /// runtime MMU/PMP state.
     pub fn try_csr_write(&mut self, addr: u16, val: u64) -> Result<(), u64> {
+        use super::csr::{
+            CSR_MENVCFG, CSR_MSECCFG, CSR_MSTATUS, CSR_PMPADDR0, CSR_PMPCFG0,
+            CSR_SATP, CSR_SSTATUS, PMP_COUNT,
+        };
         let profile = self.profile;
         self.csr
-            .write_for_profile(addr, val, self.priv_level, &profile)
+            .write_for_profile(addr, val, self.priv_level, &profile)?;
+        let is_pmp = (CSR_PMPCFG0..=CSR_PMPCFG0 + 3).contains(&addr)
+            || (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_COUNT as u16).contains(&addr);
+        if is_pmp {
+            self.pmp.sync_from_csr(&self.csr.pmpcfg, &self.csr.pmpaddr);
+            self.mmu.flush();
+            self.tb_flush_pending = true;
+        }
+        if matches!(addr, CSR_MENVCFG | CSR_MSECCFG) {
+            self.sync_csr_runtime();
+            self.mmu.flush();
+            if addr == CSR_MSECCFG {
+                self.tb_flush_pending = true;
+            }
+        }
+        if addr == CSR_SATP {
+            self.mmu.set_satp(self.csr.satp);
+            self.mmu.flush();
+        } else if matches!(addr, CSR_MSTATUS | CSR_SSTATUS) {
+            self.mmu.flush();
+        }
+        Ok(())
     }
 }
 

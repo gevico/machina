@@ -236,17 +236,34 @@ pub fn helper_sc(
 }
 
 /// User-mode fallback helper for `cbo.zero` (64-byte cache block zeroing).
+///
+/// Validates `[ram_base, ram_end)` bounds and raises `StoreAccessFault` with
+/// `tval = addr` on out-of-range access. Returns `0` on success, `1` on fault.
 #[no_mangle]
 #[jit_abi]
 pub fn helper_cbo_zero(
     env: *mut super::super::cpu::RiscvCpu,
     addr: u64,
 ) -> u64 {
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
     let block_va = addr & !63u64;
+    let in_bounds = cpu.ram_end > cpu.ram_base
+        && block_va >= cpu.ram_base
+        && block_va
+            .checked_add(64)
+            .is_some_and(|end| end <= cpu.ram_end);
+    if !in_bounds {
+        cpu.raise_exception(
+            super::super::exception::Exception::StoreAccessFault,
+            addr,
+        );
+        return 1;
+    }
     let host =
         (cpu.guest_base as usize).wrapping_add(block_va as usize) as *mut u8;
-    // SAFETY: Caller uses direct user-mode memory mapping at `guest_base`.
+    // SAFETY: `[block_va, block_va + 64)` was verified to lie within the live
+    // guest RAM mapping `[ram_base, ram_end)` at `guest_base`.
     unsafe {
         core::ptr::write_bytes(host, 0, 64);
     }
@@ -254,6 +271,9 @@ pub fn helper_cbo_zero(
 }
 
 /// User-mode fallback helper for Zacas `amocas.{b,h,w,d,q}`.
+///
+/// Enforces natural alignment and `[ram_base, ram_end)` bounds, raising
+/// `StoreMisaligned` or `StoreAccessFault` and returning `1` on failure.
 #[no_mangle]
 #[jit_abi]
 pub fn helper_amocas(
@@ -263,13 +283,31 @@ pub fn helper_amocas(
     rs2: u64,
     size: u64,
 ) -> u64 {
+    use super::super::exception::Exception;
+    // SAFETY: JIT passes the live `RiscvCpu` env pointer.
     let cpu = unsafe { &mut *env };
+    if !matches!(size, 1 | 2 | 4 | 8 | 16) {
+        cpu.raise_exception(Exception::StoreAccessFault, addr);
+        return 1;
+    }
+    if (addr & (size - 1)) != 0 {
+        cpu.raise_exception(Exception::StoreMisaligned, addr);
+        return 1;
+    }
+    let in_bounds = cpu.ram_end > cpu.ram_base
+        && addr >= cpu.ram_base
+        && addr.checked_add(size).is_some_and(|end| end <= cpu.ram_end);
+    if !in_bounds {
+        cpu.raise_exception(Exception::StoreAccessFault, addr);
+        return 1;
+    }
     let rd = rd as usize;
     let rs2 = rs2 as usize;
     let host = (cpu.guest_base as usize).wrapping_add(addr as usize) as *mut u8;
     let exp_lo = if rd == 0 { 0 } else { cpu.gpr[rd] };
     let des_lo = if rs2 == 0 { 0 } else { cpu.gpr[rs2] };
-    // SAFETY: Direct user-mode memory access at `guest_base + addr`.
+    // SAFETY: `addr` is naturally aligned and `[addr, addr + size)` was
+    // verified within `[ram_base, ram_end)` at `guest_base`.
     unsafe {
         match size {
             1 => {
@@ -316,7 +354,7 @@ pub fn helper_amocas(
                 cpu.helper_result = old_lo;
                 cpu.helper_result_hi = old_hi;
             }
-            _ => {}
+            _ => unreachable!(),
         }
     }
     0

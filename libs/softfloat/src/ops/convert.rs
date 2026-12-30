@@ -18,6 +18,9 @@ const INT_BIT: u32 = 126;
 /// Convert from format F to format G (widen or narrow).
 pub fn convert<F: FloatFormat, G: FloatFormat>(a: F, env: &mut FloatEnv) -> G {
     let mut parts = unpack::<F>(a);
+    if parts.cls == FloatClass::SNaN {
+        env.raise(ExcFlags::INVALID);
+    }
     round_pack::<G>(&mut parts, env)
 }
 
@@ -54,7 +57,9 @@ fn float_to_uint128<F: FloatFormat>(
         (parts.frac, false)
     } else {
         let lshift = (-shift) as u32;
-        if lshift >= 128 {
+        // `parts.frac` has bit `INT_BIT` (126) set, so any left shift >= 2
+        // overflows u128 (magnitude >= 2^128).
+        if lshift >= 2 {
             return (parts, u128::MAX, false);
         }
         (parts.frac << lshift, false)
@@ -92,7 +97,7 @@ pub fn to_i32<F: FloatFormat>(a: F, env: &mut FloatEnv) -> i32 {
         if inexact {
             env.raise(ExcFlags::INEXACT);
         }
-        -(mag as i32)
+        (mag as u32).wrapping_neg() as i32
     } else {
         if mag > 0x7FFF_FFFF {
             env.raise(ExcFlags::INVALID);
@@ -171,7 +176,7 @@ pub fn to_i64<F: FloatFormat>(a: F, env: &mut FloatEnv) -> i64 {
         if inexact {
             env.raise(ExcFlags::INEXACT);
         }
-        -(mag as i64)
+        (mag as u64).wrapping_neg() as i64
     } else {
         if mag > 0x7FFF_FFFF_FFFF_FFFF {
             env.raise(ExcFlags::INVALID);

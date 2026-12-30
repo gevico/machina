@@ -188,6 +188,13 @@ const SSTATUS_WRITE_MASK: u64 = MSTATUS_SIE
 
 /// S-mode visible interrupt bits (SSIP, STIP, SEIP).
 const SIP_MASK: u64 = (1 << 1) | (1 << 5) | (1 << 9);
+/// Sscofpmf Local Counter Overflow Interrupt bit (LCOFI = bit 13).
+pub const MIP_LCOFIP: u64 = 1 << 13;
+const MHPMEVENT_OF: u64 = 1 << 63;
+const MHPMEVENT_MINH: u64 = 1 << 62;
+const MHPMEVENT_SINH: u64 = 1 << 60;
+const MHPMEVENT_UINH: u64 = 1 << 59;
+const MHPMEVENT_SEL_MASK: u64 = (1u64 << 56) - 1;
 
 // ── FP CSR masks ────────────────────────────────────────────────
 
@@ -388,43 +395,148 @@ impl CsrFile {
         profile.cfg.ext_sstc && (self.menvcfg & MENVCFG_STCE) != 0
     }
 
+    /// Advance Sscofpmf programmable HPM counters (`mhpmcounter3..31`) on
+    /// TB execution, honoring `mcountinhibit`, privilege inhibit bits, and
+    /// latching overflow (`OF` + `mip.LCOFIP`) on 64-bit wrap-around.
+    pub fn advance_hpm_counters(
+        &mut self,
+        cycles: u64,
+        insns: u64,
+        priv_level: PrivLevel,
+        ext_sscofpmf: bool,
+    ) {
+        if !ext_sscofpmf {
+            return;
+        }
+        for i in 0..29 {
+            let ctr_bit = 1u64 << (i + 3);
+            if (self.mcountinhibit & ctr_bit) != 0 {
+                continue;
+            }
+            let ev = self.mhpmevent[i];
+            let sel = ev & MHPMEVENT_SEL_MASK;
+            let delta = match sel {
+                1 => cycles,
+                2 => insns,
+                _ => continue,
+            };
+            if delta == 0 {
+                continue;
+            }
+            let inhibited = match priv_level {
+                PrivLevel::Machine => (ev & MHPMEVENT_MINH) != 0,
+                PrivLevel::Supervisor => (ev & MHPMEVENT_SINH) != 0,
+                PrivLevel::User => (ev & MHPMEVENT_UINH) != 0,
+            };
+            if inhibited {
+                continue;
+            }
+            let (next, overflow) = self.mhpmcounter[i].overflowing_add(delta);
+            self.mhpmcounter[i] = next;
+            if overflow {
+                let was_of = (ev & MHPMEVENT_OF) != 0;
+                self.mhpmevent[i] |= MHPMEVENT_OF;
+                if !was_of {
+                    self.mip |= MIP_LCOFIP;
+                }
+            }
+        }
+    }
+
+    /// Select the highest-priority pending interrupt among `pending` for
+    /// either M-mode (`supervisor = false`) or S-mode (`supervisor = true`).
+    ///
+    /// Returns `Some((iid, reported_iprio))` where `reported_iprio` follows
+    /// AIA v1.0 (`1..=255`, with default-priority `0` saturating to `255`
+    /// for interrupts whose default priority is below external interrupts).
+    pub fn select_highest_priority_irq(
+        &self,
+        pending: u64,
+        supervisor: bool,
+        use_aia: bool,
+    ) -> Option<(u64, u64)> {
+        if pending == 0 {
+            return None;
+        }
+        let order: &[u64] = if supervisor {
+            &[9, 1, 5, 13]
+        } else {
+            &[11, 3, 7, 9, 1, 5, 13]
+        };
+        let mut best: Option<(u64, u64)> = None;
+        for &iid in order {
+            if (pending & (1u64 << iid)) == 0 {
+                continue;
+            }
+            if !use_aia {
+                return Some((iid, 1));
+            }
+            let raw = self.aia_major_iprio(supervisor, iid as usize);
+            let eff = if raw == 0 { 256 } else { raw };
+            match best {
+                None => best = Some((iid, eff)),
+                Some((_, best_eff)) if eff < best_eff => {
+                    best = Some((iid, eff));
+                }
+                _ => {}
+            }
+        }
+        best.map(|(iid, eff)| (iid, eff.min(255)))
+    }
+
+    /// Select the highest-priority deliverable interrupt taking privilege
+    /// level, delegation (`mideleg`), `mstatus.{MIE,SIE}`, and AIA priorities
+    /// into account. Shared by `handle_interrupt` and `pending_interrupt`.
+    pub fn select_deliverable_irq(
+        &self,
+        pending: u64,
+        priv_level: PrivLevel,
+        ext_smaia: bool,
+        ext_ssaia: bool,
+    ) -> Option<u64> {
+        let m_pending = pending & !self.mideleg;
+        let m_can_take = priv_level < PrivLevel::Machine
+            || (priv_level == PrivLevel::Machine
+                && (self.mstatus & MSTATUS_MIE) != 0);
+        if m_can_take {
+            if let Some((iid, _)) =
+                self.select_highest_priority_irq(m_pending, false, ext_smaia)
+            {
+                return Some(iid);
+            }
+        }
+
+        let s_pending = pending & self.mideleg;
+        let s_can_take = priv_level < PrivLevel::Supervisor
+            || (priv_level == PrivLevel::Supervisor
+                && (self.mstatus & MSTATUS_SIE) != 0);
+        if s_can_take {
+            if let Some((iid, _)) =
+                self.select_highest_priority_irq(s_pending, true, ext_ssaia)
+            {
+                return Some(iid);
+            }
+        }
+        None
+    }
+
     /// Compute highest-priority pending enabled interrupt for MTOPI/STOPI.
     fn compute_topi(&self, supervisor: bool) -> u64 {
         let pending = if supervisor {
-            self.mip & self.mie & self.mideleg & SIP_MASK
+            self.mip & self.mie & self.mideleg
         } else {
             self.mip & self.mie & !self.mideleg
         };
-        if pending == 0 {
-            return 0;
-        }
-        // Standard major interrupt priority order: MEI, MSI, MTI, SEI, SSI, STI.
-        let order: [u64; 6] = if supervisor {
-            [9, 1, 5, 0, 0, 0]
-        } else {
-            [11, 3, 7, 9, 1, 5]
-        };
-        let mut best_iid = 0u64;
-        let mut best_prio = 256u64;
-        for &iid in &order {
-            if iid == 0 || (pending & (1u64 << iid)) == 0 {
-                continue;
-            }
-            let iprio = self.aia_major_iprio(supervisor, iid as usize);
-            let eff = if iprio == 0 { 1 } else { iprio };
-            if eff < best_prio {
-                best_prio = eff;
-                best_iid = iid;
-            }
-        }
-        if best_iid == 0 {
-            0
-        } else {
-            (best_iid << 16) | (best_prio & 0xff)
+        match self.select_highest_priority_irq(pending, supervisor, true) {
+            Some((iid, iprio)) => (iid << 16) | (iprio & 0xff),
+            None => 0,
         }
     }
 
     fn aia_major_iprio(&self, supervisor: bool, iid: usize) -> u64 {
+        if (!supervisor && iid == 11) || (supervisor && iid == 9) {
+            return 0;
+        }
         let reg_idx = (iid / 8) * 2;
         let byte_idx = iid % 8;
         let arr = if supervisor {
@@ -440,7 +552,6 @@ impl CsrFile {
         supervisor: bool,
         iselect: u64,
     ) -> Result<u64, u64> {
-        // Major interrupt priority arrays: 0x30..=0x3F (even indices on RV64).
         if (0x30..=0x3f).contains(&iselect) {
             if iselect & 1 != 0 {
                 return Err(CAUSE_ILLEGAL_INSN);
@@ -467,27 +578,30 @@ impl CsrFile {
                 return Err(CAUSE_ILLEGAL_INSN);
             }
             let idx = (iselect - 0x30) as usize;
+            let mut masked = val;
+            if idx == 2 {
+                let ro_byte = if supervisor { 1 } else { 3 };
+                masked &= !(0xffu64 << (ro_byte * 8));
+            }
             let arr = if supervisor {
                 &mut self.siprio
             } else {
                 &mut self.miprio
             };
-            arr[idx] = val;
+            arr[idx] = masked;
             return Ok(());
         }
         Err(CAUSE_ILLEGAL_INSN)
     }
 
-    /// Generate a 16-bit entropy word for Zkr `seed` CSR (OPST = ES16).
+    /// Generate a 16-bit entropy word for Zkr `seed` CSR from the host OS
+    /// CSPRNG (`OPST = ES16` on success, `OPST = DEAD` on OS failure).
     pub fn read_seed_entropy() -> u64 {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        let state = RandomState::new();
-        let mut h = state.build_hasher();
-        h.write_u64(0x5249_5343_565A_4B52);
-        let entropy = h.finish() & 0xffff;
-        // OPST[31:30] = 0b10 (ES16: 16 bits of valid entropy in [15:0]).
-        (0b10u64 << 30) | entropy
+        let mut buf = [0u8; 2];
+        match getrandom::fill(&mut buf) {
+            Ok(()) => (0b10u64 << 30) | u64::from(u16::from_le_bytes(buf)),
+            Err(_) => 0b11u64 << 30,
+        }
     }
 
     pub fn read_for_profile(
@@ -574,11 +688,28 @@ impl CsrFile {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 if priv_level == PrivLevel::Supervisor
-                    && (self.menvcfg & MENVCFG_STCE) == 0
+                    && ((self.menvcfg & MENVCFG_STCE) == 0
+                        || (self.mcounteren & (1 << 1)) == 0)
                 {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 Some(Ok(self.stimecmp))
+            }
+            CSR_SIE => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let sip_mask =
+                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
+                Some(Ok(self.mie & self.mideleg & sip_mask))
+            }
+            CSR_SIP => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let sip_mask =
+                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
+                Some(Ok(self.mip & self.mideleg & sip_mask))
             }
             CSR_MSTATEEN0..=CSR_MSTATEEN3 => {
                 if priv_level < PrivLevel::Machine || !cfg.ext_smstateen {
@@ -658,10 +789,22 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_CSRIND) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
                 Some(Ok(self.siselect))
             }
             CSR_SIREG => {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_CSRIND) == 0
+                {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 Some(self.read_aia_ireg(true, self.siselect))
@@ -670,10 +813,22 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_IMSIC) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
                 Some(Ok(0))
             }
             CSR_STOPI => {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_AIA) == 0
+                {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 Some(Ok(self.compute_topi(true)))
@@ -792,7 +947,8 @@ impl CsrFile {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 if priv_level == PrivLevel::Supervisor
-                    && (self.menvcfg & MENVCFG_STCE) == 0
+                    && ((self.menvcfg & MENVCFG_STCE) == 0
+                        || (self.mcounteren & (1 << 1)) == 0)
                 {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
@@ -805,13 +961,11 @@ impl CsrFile {
                 }
                 let idx = (addr - CSR_MSTATEEN0) as usize;
                 let mask = if idx == 0 {
-                    MSTATEEN_SE0
-                        | MSTATEEN_ENVCFG
-                        | MSTATEEN_CSRIND
-                        | MSTATEEN_AIA
-                        | MSTATEEN_IMSIC
-                        | MSTATEEN_CONTEXT
-                        | 0x7
+                    let mut m = MSTATEEN_SE0 | MSTATEEN_ENVCFG;
+                    if cfg.ext_ssaia {
+                        m |= MSTATEEN_CSRIND | MSTATEEN_AIA | MSTATEEN_IMSIC;
+                    }
+                    m
                 } else {
                     MSTATEEN_SE0
                 };
@@ -828,7 +982,26 @@ impl CsrFile {
                 {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
-                self.sstateen[idx] = val & self.mstateen[idx] & 0x7;
+                self.sstateen[idx] = 0;
+                Some(Ok(()))
+            }
+            CSR_MIDELEG => {
+                if priv_level < PrivLevel::Machine {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mask =
+                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
+                self.mideleg = val & mask;
+                Some(Ok(()))
+            }
+            CSR_SIE => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let sip_mask =
+                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
+                let mask = self.mideleg & sip_mask;
+                self.mie = (self.mie & !mask) | (val & mask);
                 Some(Ok(()))
             }
             CSR_MIP => {
@@ -836,7 +1009,8 @@ impl CsrFile {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 // When Sstc is active (menvcfg.STCE = 1), STIP (bit 5) is RO.
-                let mut mask = SIP_MASK;
+                let mut mask =
+                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
                 if self.sstc_active(profile) {
                     mask &= !(1u64 << 5);
                 }
@@ -847,7 +1021,9 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
-                let mut mask = self.mideleg & SIP_MASK;
+                let sip_mask =
+                    SIP_MASK | if cfg.ext_sscofpmf { MIP_LCOFIP } else { 0 };
+                let mut mask = self.mideleg & sip_mask;
                 if self.sstc_active(profile) {
                     mask &= !(1u64 << 5);
                 }
@@ -877,6 +1053,12 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_CSRIND) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
                 self.siselect = val;
                 Some(Ok(()))
             }
@@ -884,10 +1066,22 @@ impl CsrFile {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_CSRIND) == 0
+                {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
                 Some(self.write_aia_ireg(true, self.siselect, val))
             }
             CSR_STOPEI => {
                 if priv_level < PrivLevel::Supervisor || !cfg.ext_ssaia {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                if cfg.ext_smstateen
+                    && priv_level == PrivLevel::Supervisor
+                    && (self.mstateen[0] & MSTATEEN_IMSIC) == 0
+                {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 Some(Ok(()))
