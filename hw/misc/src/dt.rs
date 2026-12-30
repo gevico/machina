@@ -1,15 +1,31 @@
-//! Devicetree drivers for SRAM, ROM and system memory regions.
+//! Devicetree drivers for memory regions, stubs, and miscellaneous MMIO
+//! peripherals.
 
 use std::sync::{Arc, Mutex};
 
+use machina_accel::timer::{ClockType, VirtualClock};
 use machina_core::address::GPA;
 use machina_core::mobject::MObjectInfo;
 use machina_hw_core::dt::{
-    DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
-    DtProbeCtx, DtPropKind, DtPropSpec,
+    DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
+    DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, PowerRequest,
 };
+use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 use machina_memory::RamBlock;
+
+use crate::pl050::{Pl050, Pl050Mmio};
+use crate::pvpanic::{
+    event as pvpanic_event, Pvpanic, PvpanicMmio, PVPANIC_MMIO_SIZE,
+};
+use crate::sifive_e_aon::{
+    SiFiveEAon, SiFiveEAonMmio, SIFIVE_E_LFCLK_DEFAULT_FREQ,
+};
+use crate::sifive_e_prci::{SifiveEPRCI, SifiveEPRCIMmio};
+use crate::sifive_u_otp::{SiFiveUOtp, SiFiveUOtpMmio};
+use crate::sifive_u_prci::{SifiveUPRCI, SifiveUPRCIMmio};
+use crate::unimp::{Unimp, UnimpMmio};
+use crate::virt_ctrl::{VirtCtrl, VirtCtrlAction, VirtCtrlMmio};
 
 static SRAM_BINDING: DtBinding = DtBinding {
     compatible: &["mmio-sram"],
@@ -154,6 +170,705 @@ impl DtDevice for MemoryDt {
     }
 }
 
+static UNIMP_BINDING: DtBinding = DtBinding {
+    compatible: &["machina,unimplemented-device"],
+    description: "Unimplemented MMIO stub returning zero on reads",
+    properties: &[DtPropSpec {
+        name: "reg",
+        kind: DtPropKind::U32List,
+        required: true,
+        description: "MMIO windows of the stubbed device",
+    }],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct UnimpDriver;
+
+/// Unimplemented MMIO stub(s) instantiated from one devicetree node.
+pub struct UnimpDt {
+    devices: Vec<Arc<Unimp>>,
+}
+
+impl UnimpDt {
+    /// Returns the stub devices instantiated for the node's `reg` entries.
+    #[must_use]
+    pub fn devices(&self) -> &[Arc<Unimp>] {
+        &self.devices
+    }
+}
+
+fn bus_error(path: String, err: impl std::fmt::Display) -> DtError {
+    DtError::Bus {
+        node: path,
+        reason: err.to_string(),
+    }
+}
+
+impl DtDriver for UnimpDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &UNIMP_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let count = ctx.mmio_count()?;
+        if count == 0 {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: String::from("reg"),
+                reason: String::from("no MMIO window is listed"),
+            });
+        }
+        let mut devices = Vec::with_capacity(count);
+        for index in 0..count {
+            let (base, size) = ctx.mmio(index)?;
+            if size == 0 {
+                return Err(DtError::InvalidProperty {
+                    node: path,
+                    prop: String::from("reg"),
+                    reason: format!("entry {index} has a zero size"),
+                });
+            }
+            let dev_name = if count == 1 {
+                name.clone()
+            } else {
+                format!("{name}.{index}")
+            };
+            let dev = Unimp::new(&dev_name, size);
+            dev.attach_to_bus(ctx.sysbus())
+                .map_err(|e| bus_error(path.clone(), e))?;
+            let region = MemoryRegion::io(
+                &dev_name,
+                size,
+                Arc::new(UnimpMmio(Arc::clone(&dev))),
+            );
+            dev.register_mmio(region, GPA::new(base))
+                .map_err(|e| bus_error(path.clone(), e))?;
+            devices.push(dev);
+        }
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(UnimpDt { devices }),
+        })
+    }
+}
+
+impl DtDevice for UnimpDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        for dev in &self.devices {
+            dev.realize_onto(sysbus, space)
+                .map_err(|e| bus_error(path.clone(), e))?;
+        }
+        Ok(())
+    }
+
+    fn reset(&self) {
+        for dev in &self.devices {
+            dev.reset_runtime();
+        }
+    }
+}
+
+/// Forwards a level to a resolved devicetree interrupt line.
+struct LineSink(IrqLine);
+
+impl IrqSink for LineSink {
+    fn set_irq(&self, _irq: u32, level: bool) {
+        self.0.set(level);
+    }
+}
+
+/// SiFive E310 AON register space covers WDT, RTC, and PMU up to 0x150.
+const SIFIVE_E_AON_MIN_SIZE: u64 = 0x150;
+/// SiFive E310 PRCI registers end with PLLOUTDIV at 0x0c (4 bytes).
+const SIFIVE_E_PRCI_MIN_SIZE: u64 = 0x10;
+/// SiFive FU540 PRCI registers end with CLKMUXSTATUS at 0x2c (4 bytes).
+const SIFIVE_U_PRCI_MIN_SIZE: u64 = 0x30;
+/// SiFive FU540 OTP registers end with PWE at 0x38 (4 bytes).
+const SIFIVE_U_OTP_MIN_SIZE: u64 = 0x3c;
+/// ARM PL050 PrimeCell ID registers occupy 0xfe0..0x1000.
+const PL050_MIN_SIZE: u64 = 0x1000;
+/// Virt system controller registers are FEATURES (0x00) and CMD (0x04).
+const VIRT_CTRL_MIN_SIZE: u64 = 0x8;
+/// Default pvpanic supported events bitmask.
+const PVPANIC_DEFAULT_EVENTS: u8 = pvpanic_event::PANICKED
+    | pvpanic_event::CRASH_LOADED
+    | pvpanic_event::SHUTDOWN;
+
+const REG_SPEC: DtPropSpec = DtPropSpec {
+    name: "reg",
+    kind: DtPropKind::U32List,
+    required: true,
+    description: "MMIO window of the register block",
+};
+
+const IRQ_SPEC: DtPropSpec = DtPropSpec {
+    name: "interrupts",
+    kind: DtPropKind::U32List,
+    required: false,
+    description: "Interrupt specifier of the device",
+};
+
+static SIFIVE_E_AON_BINDING: DtBinding = DtBinding {
+    compatible: &["sifive,e310-aon"],
+    description: "SiFive E310 Always-On block (watchdog)",
+    properties: &[
+        REG_SPEC,
+        IRQ_SPEC,
+        DtPropSpec {
+            name: "clock-frequency",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Watchdog clock frequency in Hz (default 32768)",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct SifiveEAonDriver;
+
+/// A SiFive E310 AON instance built from a devicetree node.
+pub struct SifiveEAonDt {
+    aon: Arc<SiFiveEAon>,
+    clock: Arc<VirtualClock>,
+}
+
+impl SifiveEAonDt {
+    /// Returns the probed SiFive E310 AON device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<SiFiveEAon> {
+        &self.aon
+    }
+
+    /// Returns the virtual clock driving the AON watchdog counter.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<VirtualClock> {
+        &self.clock
+    }
+}
+
+impl DtDriver for SifiveEAonDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &SIFIVE_E_AON_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let freq =
+            ctx.u32_or("clock-frequency", SIFIVE_E_LFCLK_DEFAULT_FREQ as u32)?;
+        if freq == 0 {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: String::from("clock-frequency"),
+                reason: String::from("clock-frequency must be non-zero"),
+            });
+        }
+        let (base, size) = ctx.mmio_min(0, SIFIVE_E_AON_MIN_SIZE)?;
+
+        let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+        let aon = Arc::new(SiFiveEAon::new_named_with_freq(
+            &name,
+            Arc::clone(&clock),
+            u64::from(freq),
+        ));
+        aon.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(SiFiveEAonMmio(Arc::clone(&aon))),
+        );
+        aon.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(SifiveEAonDt { aon, clock }),
+        })
+    }
+}
+
+impl DtDevice for SifiveEAonDt {
+    fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        if ctx.irq_count()? == 0 {
+            return Ok(());
+        }
+        let line = ctx.irq(0)?;
+        let irq = line.irq_num();
+        self.aon
+            .connect_irq(InterruptSource::new(Arc::new(LineSink(line)), irq));
+        Ok(())
+    }
+
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.aon
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.aon.reset_runtime();
+    }
+}
+
+static SIFIVE_E_PRCI_BINDING: DtBinding = DtBinding {
+    compatible: &["sifive,e310-prci", "sifive,e-prci0"],
+    description: "SiFive E310 Power, Reset, Clock, Interrupt controller",
+    properties: &[REG_SPEC],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct SifiveEPrciDriver;
+
+/// A SiFive E310 PRCI instance built from a devicetree node.
+pub struct SifiveEPrciDt {
+    prci: Arc<SifiveEPRCI>,
+}
+
+impl SifiveEPrciDt {
+    /// Returns the probed SiFive E310 PRCI device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<SifiveEPRCI> {
+        &self.prci
+    }
+}
+
+impl DtDriver for SifiveEPrciDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &SIFIVE_E_PRCI_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, SIFIVE_E_PRCI_MIN_SIZE)?;
+
+        let prci = SifiveEPRCI::new_named(&name);
+        prci.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(SifiveEPRCIMmio(Arc::clone(&prci))),
+        );
+        prci.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(SifiveEPrciDt { prci }),
+        })
+    }
+}
+
+impl DtDevice for SifiveEPrciDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.prci
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.prci.reset_runtime();
+    }
+}
+
+static SIFIVE_U_PRCI_BINDING: DtBinding = DtBinding {
+    compatible: &["sifive,fu540-c000-prci"],
+    description: "SiFive FU540-C000 Power, Reset, Clock, Interrupt controller",
+    properties: &[REG_SPEC],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct SifiveUPrciDriver;
+
+/// A SiFive FU540 PRCI instance built from a devicetree node.
+pub struct SifiveUPrciDt {
+    prci: Arc<SifiveUPRCI>,
+}
+
+impl SifiveUPrciDt {
+    /// Returns the probed SiFive FU540 PRCI device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<SifiveUPRCI> {
+        &self.prci
+    }
+}
+
+impl DtDriver for SifiveUPrciDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &SIFIVE_U_PRCI_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, SIFIVE_U_PRCI_MIN_SIZE)?;
+
+        let prci = SifiveUPRCI::new_named(&name);
+        prci.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(SifiveUPRCIMmio(Arc::clone(&prci))),
+        );
+        prci.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(SifiveUPrciDt { prci }),
+        })
+    }
+}
+
+impl DtDevice for SifiveUPrciDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.prci
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.prci.reset_runtime();
+    }
+}
+
+static SIFIVE_U_OTP_BINDING: DtBinding = DtBinding {
+    compatible: &["sifive,fu540-c000-otp"],
+    description: "SiFive FU540-C000 one-time programmable memory",
+    properties: &[
+        REG_SPEC,
+        DtPropSpec {
+            name: "machina,serial",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Board serial number preloaded into OTP fuses",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct SifiveUOtpDriver;
+
+/// A SiFive FU540 OTP instance built from a devicetree node.
+pub struct SifiveUOtpDt {
+    otp: Arc<SiFiveUOtp>,
+}
+
+impl SifiveUOtpDt {
+    /// Returns the probed SiFive FU540 OTP device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<SiFiveUOtp> {
+        &self.otp
+    }
+}
+
+impl DtDriver for SifiveUOtpDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &SIFIVE_U_OTP_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let serial = ctx.u32_or("machina,serial", 0)?;
+        let (base, size) = ctx.mmio_min(0, SIFIVE_U_OTP_MIN_SIZE)?;
+
+        let otp = Arc::new(SiFiveUOtp::new_named_with_serial(&name, serial));
+        otp.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(SiFiveUOtpMmio(Arc::clone(&otp))),
+        );
+        otp.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(SifiveUOtpDt { otp }),
+        })
+    }
+}
+
+impl DtDevice for SifiveUOtpDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.otp
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.otp.reset_runtime();
+    }
+}
+
+static PVPANIC_BINDING: DtBinding = DtBinding {
+    compatible: &["qemu,pvpanic-mmio"],
+    description: "Paravirtualized panic MMIO device",
+    properties: &[REG_SPEC],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct PvpanicDriver;
+
+/// A pvpanic MMIO instance built from a devicetree node.
+pub struct PvpanicDt {
+    pvpanic: Arc<Pvpanic>,
+}
+
+impl PvpanicDt {
+    /// Returns the probed pvpanic device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<Pvpanic> {
+        &self.pvpanic
+    }
+}
+
+impl DtDriver for PvpanicDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &PVPANIC_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, PVPANIC_MMIO_SIZE)?;
+
+        let pvpanic = Pvpanic::new_named(&name, PVPANIC_DEFAULT_EVENTS);
+        match ctx.power() {
+            Ok(power) => pvpanic.set_event_handler(Box::new(move |ev| {
+                let req = if ev == pvpanic_event::SHUTDOWN {
+                    PowerRequest::Shutdown
+                } else {
+                    PowerRequest::Fail(u32::from(ev))
+                };
+                power(req);
+            })),
+            Err(DtError::MissingBackend { .. }) => {}
+            Err(err) => return Err(err),
+        }
+        pvpanic
+            .attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(PvpanicMmio(Arc::clone(&pvpanic))),
+        );
+        pvpanic
+            .register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(PvpanicDt { pvpanic }),
+        })
+    }
+}
+
+impl DtDevice for PvpanicDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.pvpanic
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.pvpanic.reset_runtime();
+    }
+}
+
+static PL050_BINDING: DtBinding = DtBinding {
+    compatible: &["arm,pl050"],
+    description: "ARM PrimeCell PL050 PS/2 keyboard and mouse interface",
+    properties: &[REG_SPEC, IRQ_SPEC],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct Pl050Driver;
+
+/// An ARM PL050 instance built from a devicetree node.
+pub struct Pl050Dt {
+    pl050: Arc<Pl050>,
+}
+
+impl Pl050Dt {
+    /// Returns the probed PL050 device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<Pl050> {
+        &self.pl050
+    }
+}
+
+impl DtDriver for Pl050Driver {
+    fn binding(&self) -> &'static DtBinding {
+        &PL050_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, PL050_MIN_SIZE)?;
+
+        let pl050 = Arc::new(Pl050::new_named(&name));
+        pl050
+            .attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(Pl050Mmio(Arc::clone(&pl050))),
+        );
+        pl050
+            .register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(Pl050Dt { pl050 }),
+        })
+    }
+}
+
+impl DtDevice for Pl050Dt {
+    fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        if ctx.irq_count()? == 0 {
+            return Ok(());
+        }
+        let line = ctx.irq(0)?;
+        let irq = line.irq_num();
+        self.pl050
+            .connect_irq(InterruptSource::new(Arc::new(LineSink(line)), irq));
+        Ok(())
+    }
+
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.pl050
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.pl050.reset_runtime();
+    }
+}
+
+static VIRT_CTRL_BINDING: DtBinding = DtBinding {
+    compatible: &["machina,virt-ctrl"],
+    description: "Machina virtual system power controller",
+    properties: &[REG_SPEC],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct VirtCtrlDriver;
+
+/// A virtual system controller instance built from a devicetree node.
+pub struct VirtCtrlDt {
+    ctrl: Arc<VirtCtrl>,
+}
+
+impl VirtCtrlDt {
+    /// Returns the probed virtual system controller device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<VirtCtrl> {
+        &self.ctrl
+    }
+}
+
+impl DtDriver for VirtCtrlDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &VIRT_CTRL_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, VIRT_CTRL_MIN_SIZE)?;
+        let power = ctx.power()?;
+
+        let ctrl = VirtCtrl::new_named(&name);
+        ctrl.set_action_handler(Box::new(move |action| {
+            power(match action {
+                VirtCtrlAction::Reset => PowerRequest::Reset,
+                VirtCtrlAction::Halt => PowerRequest::Shutdown,
+                VirtCtrlAction::Panic => PowerRequest::Fail(1),
+            });
+        }));
+        ctrl.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(VirtCtrlMmio(Arc::clone(&ctrl))),
+        );
+        ctrl.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(VirtCtrlDt { ctrl }),
+        })
+    }
+}
+
+impl DtDevice for VirtCtrlDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        self.ctrl
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.ctrl.reset_runtime();
+    }
+}
+
 static SRAM_DRIVER: MemoryDriver = MemoryDriver {
     binding: &SRAM_BINDING,
     access: Access::ReadWrite,
@@ -166,8 +881,27 @@ static MEMORY_DRIVER: MemoryDriver = MemoryDriver {
     binding: &MEMORY_BINDING,
     access: Access::ReadWrite,
 };
-static DRIVERS: [&dyn DtDriver; 3] =
-    [&SRAM_DRIVER, &ROM_DRIVER, &MEMORY_DRIVER];
+static UNIMP_DRIVER: UnimpDriver = UnimpDriver;
+static SIFIVE_E_AON_DRIVER: SifiveEAonDriver = SifiveEAonDriver;
+static SIFIVE_E_PRCI_DRIVER: SifiveEPrciDriver = SifiveEPrciDriver;
+static SIFIVE_U_PRCI_DRIVER: SifiveUPrciDriver = SifiveUPrciDriver;
+static SIFIVE_U_OTP_DRIVER: SifiveUOtpDriver = SifiveUOtpDriver;
+static PVPANIC_DRIVER: PvpanicDriver = PvpanicDriver;
+static PL050_DRIVER: Pl050Driver = Pl050Driver;
+static VIRT_CTRL_DRIVER: VirtCtrlDriver = VirtCtrlDriver;
+static DRIVERS: [&dyn DtDriver; 11] = [
+    &SRAM_DRIVER,
+    &ROM_DRIVER,
+    &MEMORY_DRIVER,
+    &UNIMP_DRIVER,
+    &SIFIVE_E_AON_DRIVER,
+    &SIFIVE_E_PRCI_DRIVER,
+    &SIFIVE_U_PRCI_DRIVER,
+    &SIFIVE_U_OTP_DRIVER,
+    &PVPANIC_DRIVER,
+    &PL050_DRIVER,
+    &VIRT_CTRL_DRIVER,
+];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

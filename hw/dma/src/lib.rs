@@ -1,5 +1,6 @@
 //! DMA controller devices.
 
+pub mod dt;
 mod pl080;
 mod sifive_pdma;
 

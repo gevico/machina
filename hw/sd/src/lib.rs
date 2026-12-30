@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use machina_core::device_cell::DeviceRefCell;
 
 pub mod card;
+pub mod dt;
 pub mod pl181;
 pub mod sdhci;
 pub mod ssi_sd;

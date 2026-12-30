@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use machina_core::device_cell::{DeviceRefCell, DeviceRegs};
 use machina_hw_core::bus::{SysBus, SysBusDeviceState, SysBusError};
-use machina_hw_core::chardev::CharFrontend;
+use machina_hw_core::chardev::{ByteCb, CharFrontend};
 use machina_hw_core::irq::{InterruptSource, IrqSink};
+use machina_hw_core::mdev::MDeviceError;
 use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MmioOps;
 
@@ -155,6 +156,20 @@ impl SiFiveUart {
             output: parking_lot::Mutex::new(None),
             chardev: DeviceRefCell::new(None),
             configured_chardev: parking_lot::Mutex::new(None),
+        }
+    }
+
+    pub fn attach_chardev(&self, fe: CharFrontend) -> Result<(), MDeviceError> {
+        if self.state.lock().device().is_realized() {
+            return Err(MDeviceError::LateMutation("chardev"));
+        }
+        *self.configured_chardev.lock() = Some(fe);
+        Ok(())
+    }
+
+    pub fn start_chardev_input(&self, rx_cb: ByteCb) {
+        if let Some(ref mut fe) = *self.chardev.borrow() {
+            fe.start_input(rx_cb);
         }
     }
 

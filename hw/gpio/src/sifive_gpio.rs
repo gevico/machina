@@ -233,10 +233,13 @@ pub struct SiFiveGpio {
 impl SiFiveGpio {
     #[must_use]
     pub fn new() -> Self {
+        Self::new_named("sifive_gpio")
+    }
+
+    #[must_use]
+    pub fn new_named(local_id: &str) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new(
-                "sifive_gpio",
-            )),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SiFiveGpioRegs::new()),
             outputs: parking_lot::Mutex::new(
                 [const { None }; SIFIVE_GPIO_PINS],

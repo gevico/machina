@@ -1,5 +1,6 @@
 //! Sensor devices.
 
+pub mod dt;
 mod tmp105;
 mod tmp421;
 

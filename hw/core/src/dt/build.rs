@@ -7,12 +7,15 @@
 //! [`DtBuild::post_build_all`] runs the post-build phase once the
 //! whole machine is linked.
 
-use machina_dt::DeviceTree;
+use std::sync::Arc;
+
+use machina_dt::{DeviceTree, NodeId};
 use machina_memory::address_space::AddressSpace;
 
 use super::{
-    plan_build, validate, BuildPlan, DriverRegistry, DtBackends, DtConnectCtx,
-    DtError, DtInstance, DtPostBuildCtx, DtProbeCtx, IrqDomainMap,
+    plan_build, validate, BuildPlan, BusMap, DriverRegistry, DtBackends,
+    DtConnectCtx, DtError, DtInstance, DtPostBuildCtx, DtProbeCtx,
+    IrqDomainMap,
 };
 use crate::bus::SysBus;
 
@@ -31,6 +34,8 @@ pub struct DtBuild<'t> {
     /// Interrupt domains registered during probe, keyed by controller
     /// node.
     irq_domains: IrqDomainMap,
+    /// Child buses registered during probe, keyed by controller node.
+    buses: BusMap,
 }
 
 impl<'t> DtBuild<'t> {
@@ -54,6 +59,7 @@ impl<'t> DtBuild<'t> {
     ) -> Result<Self, DtError> {
         let plan = plan_build(tree, registry)?;
         let mut irq_domains = IrqDomainMap::new();
+        let mut buses = BusMap::new();
         let mut instances = Vec::new();
         for (node, driver) in &plan.order {
             validate(driver.binding(), tree, *node)?;
@@ -64,7 +70,8 @@ impl<'t> DtBuild<'t> {
                 &mut irq_domains,
                 backends,
             )
-            .with_instances(&instances);
+            .with_instances(&instances)
+            .with_buses(&mut buses);
             instances.push(driver.probe(&mut ctx)?);
         }
         Ok(Self {
@@ -72,6 +79,7 @@ impl<'t> DtBuild<'t> {
             plan,
             instances,
             irq_domains,
+            buses,
         })
     }
 
@@ -137,5 +145,16 @@ impl<'t> DtBuild<'t> {
     #[must_use]
     pub fn irq_domains(&self) -> &IrqDomainMap {
         &self.irq_domains
+    }
+
+    /// Returns the child bus registered by `node` as `Arc<T>`, if any.
+    #[must_use]
+    pub fn bus<T: Send + Sync + std::any::Any>(
+        &self,
+        node: NodeId,
+    ) -> Option<Arc<T>> {
+        self.buses
+            .get(&node)
+            .and_then(|bus| Arc::clone(bus).downcast::<T>().ok())
     }
 }

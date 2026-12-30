@@ -1,4 +1,4 @@
-//! Devicetree driver for RISC-V harts.
+//! Devicetree drivers for RISC-V harts and platform devices.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 use machina_core::address::GPA;
 use machina_core::mobject::MObjectInfo;
 use machina_core::wfi::WfiWaker;
+use machina_guest_riscv::riscv::cpu_model::RiscvCpuModel;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
     DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain, PowerRequest,
@@ -13,11 +14,13 @@ use machina_hw_core::dt::{
 use machina_hw_core::irq::{IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
+use crate::dt_k230;
+pub use crate::dt_k230::{K230GzipDmaDt, K230KpuDt, K230PufsDt};
 use crate::ref_machine::RiscvCpuIrqSink;
 use crate::sifive_test::{ShutdownReason, SifiveTest};
 
 static BINDING: DtBinding = DtBinding {
-    compatible: &["riscv"],
+    compatible: &["riscv", "thead,c908"],
     description: "RISC-V hart",
     properties: &[
         DtPropSpec {
@@ -64,6 +67,7 @@ pub struct RiscvHartDt {
     /// Name of the node the hart was instantiated from.
     name: String,
     hart_id: u32,
+    model: RiscvCpuModel,
     mip: Arc<AtomicU64>,
     wfi_waker: Arc<WfiWaker>,
 }
@@ -73,6 +77,12 @@ impl RiscvHartDt {
     #[must_use]
     pub fn hart_id(&self) -> u32 {
         self.hart_id
+    }
+
+    /// Returns the CPU model selected from the node's `compatible` list.
+    #[must_use]
+    pub fn model(&self) -> RiscvCpuModel {
+        self.model
     }
 
     /// Returns the mip word shared with the executing CPU.
@@ -145,6 +155,16 @@ impl DtDriver for RiscvHartDriver {
         }
         let hart_id = ctx.u32("reg")?;
         let name = ctx.tree.name(ctx.node)?.to_string();
+        let model = if ctx
+            .tree
+            .compatible(ctx.node)
+            .iter()
+            .any(|c| c == "thead,c908")
+        {
+            RiscvCpuModel::TheadC908
+        } else {
+            RiscvCpuModel::GenericRv64
+        };
 
         let intc = ctx
             .tree
@@ -179,6 +199,7 @@ impl DtDriver for RiscvHartDriver {
             device: Arc::new(RiscvHartDt {
                 name,
                 hart_id,
+                model,
                 mip,
                 wfi_waker,
             }),
@@ -268,7 +289,13 @@ impl DtDevice for SifiveTestDt {
 
 static DRIVER: RiscvHartDriver = RiscvHartDriver;
 static SIFIVE_TEST_DRIVER: SifiveTestDriver = SifiveTestDriver;
-static DRIVERS: [&dyn DtDriver; 2] = [&DRIVER, &SIFIVE_TEST_DRIVER];
+static DRIVERS: [&dyn DtDriver; 5] = [
+    &DRIVER,
+    &SIFIVE_TEST_DRIVER,
+    &dt_k230::KPU_DRIVER,
+    &dt_k230::GZIP_DMA_DRIVER,
+    &dt_k230::PUFS_DRIVER,
+];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

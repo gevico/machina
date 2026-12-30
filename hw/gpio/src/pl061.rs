@@ -175,18 +175,28 @@ impl Pl061 {
     }
 
     #[must_use]
+    pub fn new_named(local_id: &str) -> Self {
+        Self::new_named_variant(local_id, 0xFF, 0x00, false)
+    }
+
+    #[must_use]
     pub fn new_with_pull(pullups: u8, pulldowns: u8) -> Self {
-        Self::new_variant(pullups, pulldowns, false)
+        Self::new_named_variant("pl061", pullups, pulldowns, false)
     }
 
     #[must_use]
     pub fn new_luminary() -> Self {
-        Self::new_variant(0xFF, 0x00, true)
+        Self::new_named_variant("pl061", 0xFF, 0x00, true)
     }
 
-    fn new_variant(pullups: u8, pulldowns: u8, luminary: bool) -> Self {
+    fn new_named_variant(
+        local_id: &str,
+        pullups: u8,
+        pulldowns: u8,
+        luminary: bool,
+    ) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new("pl061")),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(Pl061Regs::new(pullups, pulldowns, luminary)),
             output: parking_lot::Mutex::new(None),
             gpio_outputs: parking_lot::Mutex::new([

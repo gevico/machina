@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
+pub mod dt;
 pub mod eeprom_at24c;
 pub mod smbus_eeprom;
 

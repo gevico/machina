@@ -103,6 +103,15 @@ impl Ds1338 {
     pub fn get_offset(&self) -> i64 {
         self.offset.load(Ordering::Relaxed)
     }
+
+    /// Reset runtime state to power-on defaults.
+    pub fn reset_runtime(&self) {
+        self.offset.store(0, Ordering::Relaxed);
+        self.wday_offset.store(0, Ordering::Relaxed);
+        *self.nvram.lock().unwrap() = [0u8; NVRAM_SIZE];
+        *self.ptr.lock().unwrap() = 0;
+        *self.addr_byte.lock().unwrap() = false;
+    }
 }
 
 /// Simple days-to-date conversion.

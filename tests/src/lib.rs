@@ -61,13 +61,19 @@ mod hw_dma;
 #[cfg(test)]
 mod hw_dt_build;
 #[cfg(test)]
+mod hw_dt_bus_devices;
+#[cfg(test)]
 mod hw_dt_clint;
 #[cfg(test)]
 mod hw_dt_cpu;
 #[cfg(test)]
+mod hw_dt_k230;
+#[cfg(test)]
 mod hw_dt_loongarch;
 #[cfg(test)]
 mod hw_dt_memory;
+#[cfg(test)]
+mod hw_dt_peripherals;
 #[cfg(test)]
 mod hw_dt_plan;
 #[cfg(test)]
