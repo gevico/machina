@@ -323,6 +323,13 @@ impl FullSystemCpu {
                 return (self.mrom_ptr, self.mrom_base, self.mrom_size);
             }
         }
+        if self.cpu.as_ptr != 0 {
+            // SAFETY: `as_ptr` is valid for the lifetime of `FullSystemCpu`.
+            let as_ = unsafe { &*(self.cpu.as_ptr as *const AddressSpace) };
+            if let Some(win) = as_.host_window(GPA::new(pa), 2) {
+                return win;
+            }
+        }
         (std::ptr::null(), 0, 0)
     }
 
@@ -457,7 +464,7 @@ impl FullSystemCpu {
         self.cpu.fault_pc = saved_fp;
         let (rp, rb, rs) = self.resolve_fetch_region(phys_pc);
         let off = phys_pc.wrapping_sub(rb);
-        if rp.is_null() || off >= rs {
+        if rp.is_null() || off.saturating_add(4) > rs {
             return 0;
         }
         unsafe {
@@ -509,25 +516,13 @@ impl GuestCpu for FullSystemCpu {
         self.cpu.last_phys_pc = phys_pc;
 
         // Resolve phys_pc to host pointer and region size.
-        let (region_ptr, region_base, region_size) = {
-            let ram_off = phys_pc.wrapping_sub(self.cpu.ram_base);
-            if ram_off < self.ram_size {
-                (self.ram_ptr, self.cpu.ram_base, self.ram_size)
-            } else if !self.mrom_ptr.is_null() {
-                let mrom_off = phys_pc.wrapping_sub(self.mrom_base);
-                if mrom_off < self.mrom_size {
-                    (self.mrom_ptr, self.mrom_base, self.mrom_size)
-                } else {
-                    self.cpu.mem_fault_cause = 1;
-                    self.cpu.mem_fault_tval = pc;
-                    return 0;
-                }
-            } else {
-                self.cpu.mem_fault_cause = 1;
-                self.cpu.mem_fault_tval = pc;
-                return 0;
-            }
-        };
+        let (region_ptr, region_base, region_size) =
+            self.resolve_fetch_region(phys_pc);
+        if region_ptr.is_null() {
+            self.cpu.mem_fault_cause = 1;
+            self.cpu.mem_fault_tval = pc;
+            return 0;
+        }
         let phys_offset = phys_pc.wrapping_sub(region_base);
 
         // TB must not cross physical page boundary

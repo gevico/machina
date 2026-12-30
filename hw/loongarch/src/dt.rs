@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use machina_core::address::GPA;
-use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
+use machina_guest_loongarch::loongarch::cpu::{
+    LoongArchCpu, LoongArchCpuInterruptState,
+};
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
     DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain, PowerRequest,
@@ -52,6 +54,7 @@ struct LoongArchCpuDriver;
 pub struct LoongArchCpuDt {
     cpu_id: u32,
     cpu: Arc<Mutex<LoongArchCpu>>,
+    interrupts: Arc<LoongArchCpuInterruptState>,
 }
 
 impl LoongArchCpuDt {
@@ -65,6 +68,12 @@ impl LoongArchCpuDt {
     #[must_use]
     pub fn cpu(&self) -> Arc<Mutex<LoongArchCpu>> {
         Arc::clone(&self.cpu)
+    }
+
+    /// Returns the async interrupt state shared with the live runtime CPU.
+    #[must_use]
+    pub fn interrupt_state(&self) -> &Arc<LoongArchCpuInterruptState> {
+        &self.interrupts
     }
 }
 
@@ -93,6 +102,7 @@ impl DtDriver for LoongArchCpuDriver {
             device: Arc::new(LoongArchCpuDt {
                 cpu_id,
                 cpu: Arc::new(Mutex::new(cpu)),
+                interrupts: Arc::new(LoongArchCpuInterruptState::default()),
             }),
         })
     }
@@ -135,8 +145,31 @@ const HWI_COUNT: u32 = 8;
 /// interrupts come first.
 const HWI_FIRST_CELL: u32 = 2;
 
+/// Interrupt endpoints of one enabled LoongArch CPU: both the probed CPU
+/// (for unit inspection) and the async interrupt state (for runtime vCPUs).
+pub(crate) struct CpuEndpoint {
+    pub cpu: Arc<Mutex<LoongArchCpu>>,
+    pub interrupts: Arc<LoongArchCpuInterruptState>,
+}
+
+/// Sink that delivers a hardware interrupt pin update to both the probed
+/// CPU and the runtime async interrupt state.
+struct DualHwiSink {
+    cpu_sink: LoongArchCpuHwiSink,
+    interrupts: Arc<LoongArchCpuInterruptState>,
+}
+
+impl IrqSink for DualHwiSink {
+    fn set_irq(&self, irq: u32, level: bool) {
+        self.cpu_sink.set_irq(irq, level);
+        if let Ok(hwi) = u8::try_from(irq) {
+            self.interrupts.set_hwi_interrupt_pending(hwi, level);
+        }
+    }
+}
+
 /// CPUs by core id.
-pub(crate) type CpuList = Vec<(u32, Arc<Mutex<LoongArchCpu>>)>;
+pub(crate) type CpuList = Vec<(u32, CpuEndpoint)>;
 
 struct LoongArchCpuIcDriver;
 
@@ -184,12 +217,12 @@ impl LoongArchCpuIcDt {
     /// outputs of `eiointc`, which then picks the target core from
     /// its coremap. The output of a disabled core takes an empty sink.
     pub fn connect_eiointc(&self, eiointc: &Arc<Eiointc>, hwi: u8) {
-        for (cpu_id, cpu) in &self.slots {
-            let sink = match cpu {
-                Some(cpu) => {
-                    Arc::new(LoongArchCpuHwiSink::new(Arc::clone(cpu)))
-                        as Arc<dyn IrqSink>
-                }
+        for (cpu_id, ep) in &self.slots {
+            let sink = match ep {
+                Some(ep) => Arc::new(DualHwiSink {
+                    cpu_sink: LoongArchCpuHwiSink::new(Arc::clone(&ep.cpu)),
+                    interrupts: Arc::clone(&ep.interrupts),
+                }) as Arc<dyn IrqSink>,
                 None => empty_sink(),
             };
             eiointc.connect_hwi_output(
@@ -204,7 +237,7 @@ impl LoongArchCpuIcDt {
 impl DtDevice for LoongArchCpuIcDt {}
 
 /// Core slots by core id; a disabled core has a slot without a CPU.
-pub(crate) type CpuSlots = Vec<(u32, Option<Arc<Mutex<LoongArchCpu>>>)>;
+pub(crate) type CpuSlots = Vec<(u32, Option<CpuEndpoint>)>;
 
 /// Returns the CPUs the phandle list `prop` of the probed node names,
 /// by ascending core id.
@@ -222,9 +255,15 @@ pub(crate) fn listed_cpus(
 ) -> Result<CpuSlots, DtError> {
     let mut slots = CpuSlots::new();
     for node in ctx.phandle_nodes(prop)? {
-        let (id, cpu) = if ctx.tree.is_enabled(node) {
+        let (id, ep) = if ctx.tree.is_enabled(node) {
             let cpu = ctx.device_as::<LoongArchCpuDt>(node)?;
-            (cpu.cpu_id(), Some(cpu.cpu()))
+            (
+                cpu.cpu_id(),
+                Some(CpuEndpoint {
+                    cpu: cpu.cpu(),
+                    interrupts: Arc::clone(cpu.interrupt_state()),
+                }),
+            )
         } else {
             (ctx.tree.get_u32(node, "reg")?, None)
         };
@@ -238,7 +277,7 @@ pub(crate) fn listed_cpus(
                 ),
             });
         }
-        slots.push((id, cpu));
+        slots.push((id, ep));
     }
     slots.sort_by_key(|(id, _)| *id);
     Ok(slots)
@@ -248,7 +287,17 @@ pub(crate) fn listed_cpus(
 pub(crate) fn enabled_of(slots: &CpuSlots) -> CpuList {
     slots
         .iter()
-        .filter_map(|(id, cpu)| cpu.as_ref().map(|cpu| (*id, Arc::clone(cpu))))
+        .filter_map(|(id, ep)| {
+            ep.as_ref().map(|ep| {
+                (
+                    *id,
+                    CpuEndpoint {
+                        cpu: Arc::clone(&ep.cpu),
+                        interrupts: Arc::clone(&ep.interrupts),
+                    },
+                )
+            })
+        })
         .collect()
 }
 
@@ -264,7 +313,7 @@ pub(crate) fn core_count(slots: &CpuSlots) -> u32 {
 /// [`connect_eiointc`]: LoongArchCpuIcDt::connect_eiointc
 struct CpuIcDomain {
     path: String,
-    boot_cpu: Arc<Mutex<LoongArchCpu>>,
+    boot_cpu: CpuEndpoint,
 }
 
 impl IrqDomain for CpuIcDomain {
@@ -286,8 +335,10 @@ impl IrqDomain for CpuIcDomain {
             .ok_or_else(|| {
                 invalid(format!("interrupt {hwi} is not a hardware interrupt"))
             })?;
-        let sink: Arc<dyn IrqSink> =
-            Arc::new(LoongArchCpuHwiSink::new(Arc::clone(&self.boot_cpu)));
+        let sink: Arc<dyn IrqSink> = Arc::new(DualHwiSink {
+            cpu_sink: LoongArchCpuHwiSink::new(Arc::clone(&self.boot_cpu.cpu)),
+            interrupts: Arc::clone(&self.boot_cpu.interrupts),
+        });
         Ok(IrqLine::new(sink, pin))
     }
 }

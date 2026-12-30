@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use machina_core::address::GPA;
+use machina_guest_loongarch::loongarch::cpu::LoongArchCpuInterruptState;
 use machina_hw_core::dt::{
     DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError, DtInstance,
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
@@ -691,14 +692,29 @@ impl DtDriver for IpiDriver {
     }
 }
 
+struct DualIpiSink {
+    cpu_sink: LoongArchCpuIpiSink,
+    interrupts: Arc<LoongArchCpuInterruptState>,
+}
+
+impl IrqSink for DualIpiSink {
+    fn set_irq(&self, irq: u32, level: bool) {
+        self.cpu_sink.set_irq(irq, level);
+        self.interrupts.set_ipi_interrupt_pending(level);
+    }
+}
+
 impl DtDevice for LoongArchIpiDt {
     fn connect(&self, _ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
         // The mailbox of a disabled core keeps its place and drives an
         // empty sink.
-        for (cpu_id, cpu) in &self.slots {
-            let sink = match cpu {
-                Some(cpu) => Arc::new(LoongArchCpuIpiSink {
-                    cpu: Arc::clone(cpu),
+        for (cpu_id, ep) in &self.slots {
+            let sink = match ep {
+                Some(ep) => Arc::new(DualIpiSink {
+                    cpu_sink: LoongArchCpuIpiSink {
+                        cpu: Arc::clone(&ep.cpu),
+                    },
+                    interrupts: Arc::clone(&ep.interrupts),
                 }) as Arc<dyn IrqSink>,
                 None => empty_sink(),
             };

@@ -388,6 +388,29 @@ fn loongarch_timer_counting(cpu: &LoongArchCpu) -> bool {
     cpu.csr_read(CSR_TCFG) & 1 != 0 && cpu.tval() != 0
 }
 
+fn resolve_loongarch_fetch_window(
+    cpu: &LoongArchCpu,
+    phys_pc: u64,
+) -> Option<(*const u8, u64, u64)> {
+    let ram_base = cpu.ram_base_val();
+    let ram_end = cpu.ram_end_val();
+    if phys_pc >= ram_base
+        && phys_pc.checked_add(4).is_some_and(|end| end <= ram_end)
+    {
+        let ptr = (cpu.guest_base_val() as usize)
+            .wrapping_add(ram_base as usize) as *const u8;
+        return Some((ptr, ram_base, ram_end - ram_base));
+    }
+    let as_ptr = cpu.address_space_ptr();
+    if as_ptr != 0 {
+        // SAFETY: `as_ptr` points to the machine's `AddressSpace` for the
+        // duration of execution.
+        let as_ = unsafe { &*(as_ptr as *const AddressSpace) };
+        return as_.host_window(GPA::new(phys_pc), 4);
+    }
+    None
+}
+
 fn loongarch_gen_code(
     cpu: &mut LoongArchCpu,
     ir: &mut Context,
@@ -408,12 +431,25 @@ fn loongarch_gen_code(
         }
     };
     cpu.set_last_phys_pc(phys_pc);
-    let guest_base = (cpu.guest_base_val() as usize)
-        .wrapping_add(phys_pc as usize)
+    let Some((region_ptr, region_base, region_size)) =
+        resolve_loongarch_fetch_window(cpu, phys_pc)
+    else {
+        return 0;
+    };
+    let phys_offset = phys_pc.wrapping_sub(region_base);
+    let region_remain = region_size.saturating_sub(phys_offset);
+    let page_remain = TARGET_PAGE_SIZE - (phys_pc & TARGET_PAGE_OFFSET_MASK);
+    let avail_insns = (region_remain.min(page_remain) / 4) as u32;
+    if avail_insns == 0 {
+        return 0;
+    }
+
+    let guest_base = (region_ptr as usize)
+        .wrapping_add(phys_offset as usize)
         .wrapping_sub(pc as usize) as *const u8;
     let cfg = LoongArchCfg::default();
     let mut ctx = LoongArchDisasContext::new(pc, guest_base, cfg);
-    ctx.base.max_insns = max_insns.min(LOONGARCH_MAX_TB_INSNS);
+    ctx.base.max_insns = max_insns.min(LOONGARCH_MAX_TB_INSNS).min(avail_insns);
 
     if ir.nb_globals() == 0 {
         LoongArchTranslator::init_disas_context(&mut ctx, ir);

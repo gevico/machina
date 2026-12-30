@@ -256,6 +256,12 @@ impl StopSignal {
         !self.is_running()
     }
 
+    /// Re-arm this stop signal before starting a fresh execution cycle after
+    /// a guest reset.
+    pub fn reset(&self) {
+        self.running.store(true, Ordering::SeqCst);
+    }
+
     /// Trigger graceful stop across all clusters sharing this signal:
     /// 1. Set global stop flag (`running = false`).
     /// 2. Send exit requests to all registered vCPUs.

@@ -88,7 +88,8 @@ struct MemoryDriver {
 pub struct MemoryDt {
     /// Name of the node the regions were instantiated from.
     name: String,
-    /// Whether guest writes are accepted (`true` for RAM/SRAM, `false` for ROM).
+    /// Whether guest writes are accepted (`true` for RAM/SRAM, `false`
+    /// for ROM).
     writable: bool,
     /// Regions waiting to be added to the address space.
     pending: Mutex<Vec<(MemoryRegion, GPA)>>,

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::RwLock;
 
 use machina_core::address::GPA;
@@ -51,6 +52,74 @@ impl AddressSpace {
         removed
     }
 
+    /// Atomically load 1/2/4/8 bytes from `ptr` so concurrent vCPU threads
+    /// sharing guest RAM/SRAM do not incur Rust non-atomic data races.
+    ///
+    /// # Safety
+    /// `ptr` must point to `size` readable bytes of backing RAM/ROM memory.
+    unsafe fn atomic_read_bytes(ptr: *const u8, size: u32) -> u64 {
+        let addr = ptr as usize;
+        match size {
+            1 => u64::from(unsafe {
+                (&*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed)
+            }),
+            2 if addr.is_multiple_of(2) => u64::from(unsafe {
+                (&*ptr.cast::<AtomicU16>()).load(Ordering::Relaxed)
+            }),
+            4 if addr.is_multiple_of(4) => u64::from(unsafe {
+                (&*ptr.cast::<AtomicU32>()).load(Ordering::Relaxed)
+            }),
+            8 if addr.is_multiple_of(8) => unsafe {
+                (&*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed)
+            },
+            _ => {
+                let mut buf = [0u8; 8];
+                for (i, slot) in buf.iter_mut().take(size as usize).enumerate()
+                {
+                    *slot = unsafe {
+                        (&*ptr.add(i).cast::<AtomicU8>())
+                            .load(Ordering::Relaxed)
+                    };
+                }
+                u64::from_le_bytes(buf)
+            }
+        }
+    }
+
+    /// Atomically store 1/2/4/8 bytes to `ptr` so concurrent vCPU threads
+    /// sharing guest RAM/SRAM do not incur Rust non-atomic data races.
+    ///
+    /// # Safety
+    /// `ptr` must point to `size` writable bytes of backing RAM memory.
+    unsafe fn atomic_write_bytes(ptr: *mut u8, size: u32, val: u64) {
+        let addr = ptr as usize;
+        match size {
+            1 => unsafe {
+                (&*ptr.cast::<AtomicU8>()).store(val as u8, Ordering::Relaxed);
+            },
+            2 if addr.is_multiple_of(2) => unsafe {
+                (&*ptr.cast::<AtomicU16>())
+                    .store(val as u16, Ordering::Relaxed);
+            },
+            4 if addr.is_multiple_of(4) => unsafe {
+                (&*ptr.cast::<AtomicU32>())
+                    .store(val as u32, Ordering::Relaxed);
+            },
+            8 if addr.is_multiple_of(8) => unsafe {
+                (&*ptr.cast::<AtomicU64>()).store(val, Ordering::Relaxed);
+            },
+            _ => {
+                let bytes = val.to_le_bytes();
+                for (i, &b) in bytes.iter().take(size as usize).enumerate() {
+                    unsafe {
+                        (&*ptr.add(i).cast::<AtomicU8>())
+                            .store(b, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
     // ----- sized read / write -----
 
     /// Read 1/2/4/8 bytes from guest physical address `addr`.
@@ -66,22 +135,22 @@ impl AddressSpace {
             None => return 0, // Unmapped read returns 0.
         };
 
-        let region_off = fr.offset_in_region + (addr.0 - fr.addr.0);
+        let range_off = addr.0 - fr.addr.0;
+        let region_off = fr.offset_in_region + range_off;
 
         match &fr.kind {
             FlatRangeKind::Ram { block } | FlatRangeKind::Rom { block } => {
-                let mut buf = [0u8; 8];
-                // SAFETY: region_off + size is within the
-                // mmap'd allocation.
-                let src = unsafe { block.as_ptr().add(region_off as usize) };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src,
-                        buf.as_mut_ptr(),
-                        size as usize,
-                    );
+                if range_off
+                    .checked_add(u64::from(size))
+                    .is_none_or(|end| end > fr.size)
+                {
+                    return 0;
                 }
-                u64::from_le_bytes(buf)
+                // SAFETY: range_off + size <= fr.size lies within the
+                // mmap'd backing block; atomic access avoids Rust data
+                // races across concurrent vCPU threads.
+                let src = unsafe { block.as_ptr().add(region_off as usize) };
+                unsafe { Self::atomic_read_bytes(src, size) }
             }
             FlatRangeKind::Io { ops } => {
                 let val = ops.read(region_off, size);
@@ -104,21 +173,22 @@ impl AddressSpace {
             None => return, // Silently drop unmapped writes.
         };
 
-        let region_off = fr.offset_in_region + (addr.0 - fr.addr.0);
+        let range_off = addr.0 - fr.addr.0;
+        let region_off = fr.offset_in_region + range_off;
 
         match &fr.kind {
             FlatRangeKind::Ram { block } => {
-                let bytes = val.to_le_bytes();
-                // SAFETY: region_off + size is within the
-                // mmap'd allocation.
-                let dst = unsafe { block.as_ptr().add(region_off as usize) };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        dst,
-                        size as usize,
-                    );
+                if range_off
+                    .checked_add(u64::from(size))
+                    .is_none_or(|end| end > fr.size)
+                {
+                    return;
                 }
+                // SAFETY: range_off + size <= fr.size lies within the
+                // mmap'd backing block; atomic access avoids Rust data
+                // races across concurrent vCPU threads.
+                let dst = unsafe { block.as_ptr().add(region_off as usize) };
+                unsafe { Self::atomic_write_bytes(dst, size, val) };
             }
             FlatRangeKind::Rom { .. } => {
                 // Writes to ROM are silently dropped.
@@ -127,6 +197,30 @@ impl AddressSpace {
                 machina_util::trace::trace_mmio(addr.0, size, val, true);
                 ops.write(region_off, size, val);
             }
+        }
+    }
+
+    /// Return the host window containing `[addr, addr + min_size)` if
+    /// backed by RAM or ROM, as `(host_ptr, range_base_gpa, range_size)`.
+    pub fn host_window(
+        &self,
+        addr: GPA,
+        min_size: u64,
+    ) -> Option<(*const u8, u64, u64)> {
+        let fv = self.flat_view.read().unwrap();
+        let fr = fv.lookup(addr)?;
+        let end = addr.0.checked_add(min_size)?;
+        if end > fr.addr.0 + fr.size {
+            return None;
+        }
+        match &fr.kind {
+            FlatRangeKind::Ram { block } | FlatRangeKind::Rom { block } => {
+                // SAFETY: `offset_in_region` lies within `block`.
+                let ptr =
+                    unsafe { block.as_ptr().add(fr.offset_in_region as usize) };
+                Some((ptr, fr.addr.0, fr.size))
+            }
+            FlatRangeKind::Io { .. } => None,
         }
     }
 

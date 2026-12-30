@@ -1,6 +1,6 @@
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::csr::{
     ASID_WRITE_MASK, CRMD_DA, CRMD_IE, CRMD_PG, CRMD_PLV_MASK, CSR_ASID,
@@ -139,6 +139,7 @@ pub struct LoongArchCpuInterruptState {
     ipi_pending: AtomicBool,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
+    exit_request: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for LoongArchCpuInterruptState {
@@ -148,11 +149,25 @@ impl Default for LoongArchCpuInterruptState {
             ipi_pending: AtomicBool::new(false),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
+            exit_request: Mutex::new(None),
         }
     }
 }
 
 impl LoongArchCpuInterruptState {
+    /// Installs or clears an exec-loop exit-request callback invoked when
+    /// an asynchronous HWI or IPI is asserted.
+    pub fn set_exit_request(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.exit_request.lock().unwrap() = cb;
+    }
+
+    fn request_exit(&self) {
+        let cb = self.exit_request.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     pub fn set_hwi_interrupt_pending(&self, hwi: u8, pending: bool) {
         if hwi >= 8 {
             return;
@@ -160,6 +175,7 @@ impl LoongArchCpuInterruptState {
         let mask = 1_u32 << hwi;
         if pending {
             self.hwi_pending.fetch_or(mask, Ordering::Release);
+            self.request_exit();
         } else {
             self.hwi_pending.fetch_and(!mask, Ordering::Release);
         }
@@ -168,6 +184,9 @@ impl LoongArchCpuInterruptState {
 
     pub fn set_ipi_interrupt_pending(&self, pending: bool) {
         self.ipi_pending.store(pending, Ordering::Release);
+        if pending {
+            self.request_exit();
+        }
         self.wake_waiters();
     }
 
