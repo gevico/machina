@@ -3,6 +3,8 @@
 //! Provides the register sets, frame and env-register setup,
 //! and `HostCodeGen` implementation for AArch64 hosts.
 
+use std::sync::Mutex;
+
 use crate::aarch64::constraints::{
     self, ALLOCATABLE_REGS, CALLER_SAVED, CALL_ARG_REGS_NUM, RESERVED_REGS,
     SCRATCH_REG,
@@ -734,6 +736,9 @@ pub struct Aarch64CodeGen {
     /// When non-zero, emit_goto_tb checks `[X19 + neg_align_off]`
     /// before the direct jump.
     pub neg_align_off: i32,
+    /// Per-TB `goto_tb` patch/reset offsets recorded during
+    /// translation for slots 0 and 1.
+    goto_tb_info: Mutex<[Option<(usize, usize)>; 2]>,
 }
 
 impl Aarch64CodeGen {
@@ -746,6 +751,7 @@ impl Aarch64CodeGen {
             mmio: None,
             guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
+            goto_tb_info: Mutex::new([None, None]),
         }
     }
 
@@ -764,6 +770,35 @@ impl Aarch64CodeGen {
             emitter::mov_imm(buf, true, regs::X0, val);
             self.emit_br(buf, self.tb_ret_offset);
         }
+    }
+
+    /// Emit `goto_tb`: optional `neg_align_off` exit-request check
+    /// followed by a 4-byte-aligned patchable `B reset` instruction.
+    /// Returns `(jmp_offset, reset_offset)`.
+    fn emit_goto_tb(&self, buf: &mut CodeBuffer) -> (usize, usize) {
+        let tbnz_off = if self.neg_align_off != 0 {
+            emit_load_offset(
+                buf,
+                emitter::MemSize::W,
+                regs::TMP0,
+                regs::ENV,
+                i64::from(self.neg_align_off),
+            );
+            let off = buf.offset();
+            emitter::tbnz(buf, regs::TMP0, 31, 0);
+            Some(off)
+        } else {
+            None
+        };
+        let jmp_off = buf.offset();
+        assert!(jmp_off.is_multiple_of(4), "goto_tb branch not aligned");
+        // Initial unlinked state jumps directly to `reset_off` (+4 B).
+        emitter::b(buf, 1);
+        let reset_off = buf.offset();
+        if let Some(off) = tbnz_off {
+            emitter::patch_branch(buf, off, BranchKind::Imm14, reset_off);
+        }
+        (jmp_off, reset_off)
     }
 
     /// Emit a post-helper fault check: if `mem_fault_cause != 0`,
@@ -1037,11 +1072,21 @@ impl HostCodeGen for Aarch64CodeGen {
 
     fn patch_jump(
         &self,
-        _buf: &CodeBuffer,
-        _jump_offset: usize,
-        _target_offset: usize,
+        buf: &CodeBuffer,
+        jump_offset: usize,
+        target_offset: usize,
     ) {
-        unimplemented!("aarch64 patch_jump (goto_tb): not implemented yet")
+        let disp = target_offset as i64 - jump_offset as i64;
+        assert!(disp % 4 == 0, "goto_tb target not 4-byte aligned");
+        let imm26 = disp / 4;
+        assert!(
+            (-(1i64 << 25)..(1i64 << 25)).contains(&imm26),
+            "goto_tb displacement {disp} out of B imm26 range"
+        );
+        let word = 0x1400_0000u32 | ((imm26 as u32) & 0x03ff_ffff);
+        buf.patch_scope(jump_offset, 4, |buf| {
+            buf.patch_u32(jump_offset, word);
+        });
     }
 
     fn epilogue_offset(&self) -> usize {
@@ -1613,6 +1658,24 @@ impl HostCodeGen for Aarch64CodeGen {
                 }
             }
 
+            Opcode::GotoTb => {
+                let slot = usize::try_from(cargs[0])
+                    .expect("goto_tb slot must fit usize");
+                assert!(slot < 2, "goto_tb slot {slot} out of range");
+                let (jmp, reset) = self.emit_goto_tb(buf);
+                let mut info = self.goto_tb_info.lock().unwrap();
+                assert!(info[slot].is_none(), "duplicate goto_tb slot {slot}");
+                info[slot] = Some((jmp, reset));
+            }
+            Opcode::GotoPtr => {
+                emitter::br(buf, iregs[0]);
+            }
+            Opcode::Call => {
+                let func = (cargs[1] as u64) << 32 | (cargs[0] as u64);
+                emitter::mov_imm(buf, true, regs::TMP0, func);
+                emitter::blr(buf, regs::TMP0);
+            }
+
             _ => {
                 unimplemented!(
                     "aarch64 tcg_out_op: {:?} not implemented yet",
@@ -1695,10 +1758,10 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn goto_tb_offsets(&self) -> [Option<(usize, usize)>; 2] {
-        unimplemented!("aarch64 goto_tb_offsets: not implemented yet")
+        *self.goto_tb_info.lock().unwrap()
     }
 
     fn clear_goto_tb_offsets(&self) {
-        unimplemented!("aarch64 clear_goto_tb_offsets: not implemented yet")
+        *self.goto_tb_info.lock().unwrap() = [None, None];
     }
 }
