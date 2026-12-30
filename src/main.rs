@@ -4,7 +4,7 @@
 mod difftest;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use machina_guest_loongarch::loongarch::cpu::{
 };
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_hw_char::uart::Uart16550;
+use machina_hw_core::dt::PowerRequest;
 use machina_hw_intc::aclint::Aclint;
 use machina_hw_loongarch::virt_machine::LoongArchVirtMachine;
 use machina_hw_riscv::k230::{K230Machine, K230MemMap, K230_MEMMAP};
@@ -29,6 +30,13 @@ use machina_hw_riscv::ref_machine::{
 };
 use machina_hw_riscv::sbi::SbiBackend;
 use machina_hw_riscv::sifive_test::ShutdownReason;
+use machina_hw_storage::FileBackend;
+use machina_platform::{
+    build_machine, build_machine_from_dtb, build_machine_from_dts, dump_dts,
+    dump_dts_from_dtb, dump_dts_from_dts, list_compatibles, parse_serial_specs,
+    BiosMode, CliFixups, HwRoot, LoaderSpec as PlatformLoaderSpec,
+    MachineOptions, RuntimeBackends,
+};
 #[cfg(unix)]
 use machina_system::cpus::LAST_TB_PC;
 use machina_system::cpus::{
@@ -43,9 +51,17 @@ fn usage() {
     eprintln!("Usage: machina [options]");
     eprintln!("Options:");
     eprintln!(
-        "  -M machine    Machine type \
-         (default: riscv64-ref; supports loongarch64-ref)"
+        "  -M target     Board name (<board>[/<soc>[/<variant>]]), \
+         .dts/.dtb file, project dir, or '?' to list"
     );
+    eprintln!("  --board-root dir  Add external board / DTS project root");
+    eprintln!("  -dt-overlay file  Apply .dts/.dtsi/.overlay/.dtbo overlay");
+    eprintln!("  -snippet name     Apply catalog snippet");
+    eprintln!(
+        "  -serial spec      Serial backend (stdio|null|file:..|pipe:..)"
+    );
+    eprintln!("  --dump-dts        Print final fixed-up DTS and exit");
+    eprintln!("  --list-compatibles  List registered DT device drivers");
     eprintln!("  -m size       RAM size in MiB (default: 128)");
     eprintln!("  -smp cpus     Number of virtual CPUs (default: 1)");
     eprintln!("  -bios path    BIOS/firmware binary");
@@ -79,7 +95,7 @@ fn usage() {
          [,mac=XX:XX:XX:XX:XX:XX]"
     );
     eprintln!(
-        "  -device loader,file=<path>,addr=<addr>\
+        "  -device loader,file=<path>[,addr=<addr>][,cpu-num=<N>]\
          [,force-raw=on]"
     );
     eprintln!("  --trace file  Trace output file");
@@ -103,6 +119,7 @@ struct CliArgs {
     ram_mib: u64,
     ram_mib_explicit: bool,
     cpu_count: u32,
+    cpu_count_explicit: bool,
     bios: Option<PathBuf>,
     bios_builtin: bool,
     kernel: Option<PathBuf>,
@@ -117,6 +134,13 @@ struct CliArgs {
     start_paused: bool,
     initrd: Option<PathBuf>,
     loaders: Vec<LoaderSpec>,
+    platform_loaders: Vec<PlatformLoaderSpec>,
+    board_roots: Vec<PathBuf>,
+    overlays: Vec<PathBuf>,
+    snippets: Vec<String>,
+    serials: Vec<String>,
+    dump_dts: bool,
+    list_compatibles: bool,
     #[cfg(target_os = "linux")]
     netdev_raw: Option<String>,
     #[cfg(target_os = "linux")]
@@ -131,6 +155,7 @@ impl Default for CliArgs {
             ram_mib: 128,
             ram_mib_explicit: false,
             cpu_count: 1,
+            cpu_count_explicit: false,
             bios: None,
             bios_builtin: false,
             kernel: None,
@@ -145,6 +170,13 @@ impl Default for CliArgs {
             start_paused: false,
             initrd: None,
             loaders: Vec::new(),
+            platform_loaders: Vec::new(),
+            board_roots: Vec::new(),
+            overlays: Vec::new(),
+            snippets: Vec::new(),
+            serials: Vec::new(),
+            dump_dts: false,
+            list_compatibles: false,
             #[cfg(target_os = "linux")]
             netdev_raw: None,
             #[cfg(target_os = "linux")]
@@ -189,6 +221,33 @@ fn parse_args() -> Result<CliArgs, String> {
                         "-smp: CPU count must be greater than 0".to_string()
                     );
                 }
+                cli.cpu_count_explicit = true;
+            }
+            "--board-root" => {
+                i += 1;
+                let s = args.get(i).ok_or("--board-root requires argument")?;
+                cli.board_roots.push(PathBuf::from(s));
+            }
+            "-dt-overlay" => {
+                i += 1;
+                let s = args.get(i).ok_or("-dt-overlay requires argument")?;
+                cli.overlays.push(PathBuf::from(s));
+            }
+            "-snippet" => {
+                i += 1;
+                let s = args.get(i).ok_or("-snippet requires argument")?;
+                cli.snippets.push(s.clone());
+            }
+            "-serial" => {
+                i += 1;
+                let s = args.get(i).ok_or("-serial requires argument")?;
+                cli.serials.push(s.clone());
+            }
+            "--dump-dts" => {
+                cli.dump_dts = true;
+            }
+            "--list-compatibles" => {
+                cli.list_compatibles = true;
             }
             "-bios" => {
                 i += 1;
@@ -299,7 +358,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 i += 1;
                 let val = args.get(i).ok_or("-device requires argument")?;
                 if val.starts_with("loader,") {
-                    cli.loaders.push(LoaderSpec::parse(val)?);
+                    let parsed = PlatformLoaderSpec::parse_device_arg(val)
+                        .map_err(|e| e.to_string())?
+                        .expect("loader prefix checked");
+                    if parsed.cpu_num.is_none() {
+                        if let Ok(legacy) = LoaderSpec::parse(val) {
+                            cli.loaders.push(legacy);
+                        }
+                    }
+                    cli.platform_loaders.push(parsed);
                     i += 1;
                     continue;
                 }
@@ -1052,6 +1119,308 @@ fn loongarch_shutdown_reason(exit: ExitReason) -> Option<ShutdownReason> {
     }
 }
 
+fn open_hw_root(extra_roots: &[PathBuf]) -> Result<HwRoot, String> {
+    let mut root = HwRoot::embedded();
+    root.add_roots_from_env().map_err(|e| e.to_string())?;
+    for dir in extra_roots {
+        root.add_root(dir).map_err(|e| e.to_string())?;
+    }
+    Ok(root)
+}
+
+enum PlatformTarget {
+    Dts {
+        path: PathBuf,
+        auto_overlays: Vec<PathBuf>,
+    },
+    Dtb(PathBuf),
+    Catalog {
+        root: HwRoot,
+        target: Box<machina_platform::ResolvedTarget>,
+        auto_overlays: Vec<PathBuf>,
+    },
+}
+
+fn resolve_dir_target(
+    dir: &Path,
+    base_root: HwRoot,
+) -> Result<PlatformTarget, String> {
+    let mut auto_overlays = Vec::new();
+    let app_overlay = dir.join("app.overlay");
+    if app_overlay.is_file() {
+        auto_overlays.push(app_overlay);
+    }
+
+    if dir.join("board.yml").is_file() {
+        let mut root = HwRoot::open(dir).map_err(|e| e.to_string())?;
+        for d in base_root.dirs().map_err(|e| e.to_string())? {
+            let _ = root.add_root(d);
+        }
+        let boards = root.list_boards().map_err(|e| e.to_string())?;
+        let entry =
+            boards.into_iter().find(|b| b.dir == dir).ok_or_else(|| {
+                format!("no board definition found in {}", dir.display())
+            })?;
+        let name = entry.file.board.name.clone();
+        let target = root.resolve_target(&name).map_err(|e| e.to_string())?;
+        return Ok(PlatformTarget::Catalog {
+            root,
+            target: Box::new(target),
+            auto_overlays,
+        });
+    }
+
+    if let Some(stem) = dir.file_name().and_then(|n| n.to_str()) {
+        let named = dir.join(format!("{stem}.dts"));
+        if named.is_file() {
+            return Ok(PlatformTarget::Dts {
+                path: named,
+                auto_overlays,
+            });
+        }
+    }
+
+    let mut dts_files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("dts")
+        })
+        .collect();
+    dts_files.sort();
+    match dts_files.len() {
+        1 => Ok(PlatformTarget::Dts {
+            path: dts_files.remove(0),
+            auto_overlays,
+        }),
+        0 => Err(format!(
+            "directory {} contains no board.yml or .dts file",
+            dir.display()
+        )),
+        n => Err(format!(
+            "directory {} contains {n} .dts files; pass a specific .dts \
+             file or use --board-root {}",
+            dir.display(),
+            dir.display()
+        )),
+    }
+}
+
+fn is_legacy_machine_name(name: &str) -> bool {
+    matches!(name, "riscv64-ref" | "k230" | "loongarch64-ref")
+}
+
+fn should_use_platform_path(cli: &CliArgs) -> bool {
+    if cli.dump_dts
+        || !cli.board_roots.is_empty()
+        || !cli.overlays.is_empty()
+        || !cli.snippets.is_empty()
+        || !cli.serials.is_empty()
+        || cli.platform_loaders.iter().any(|l| l.cpu_num.is_some())
+    {
+        return true;
+    }
+    let path = Path::new(&cli.machine);
+    if cli.machine.ends_with(".dts")
+        || cli.machine.ends_with(".dtb")
+        || path.is_file()
+        || path.is_dir()
+    {
+        return true;
+    }
+    !is_legacy_machine_name(&cli.machine)
+}
+
+fn build_platform_options(
+    cli: &CliArgs,
+    auto_overlays: &[PathBuf],
+    netdev_present: bool,
+) -> Result<MachineOptions, String> {
+    let serials = parse_serial_specs(&cli.serials)
+        .map_err(|e| format!("-serial: {e}"))?;
+    let bios = if cli.bios_builtin {
+        BiosMode::Builtin
+    } else if let Some(ref p) = cli.bios {
+        BiosMode::parse(&p.to_string_lossy())
+    } else {
+        BiosMode::Default
+    };
+    let mut overlays = auto_overlays.to_vec();
+    overlays.extend(cli.overlays.iter().cloned());
+    let mut drives = std::collections::BTreeSet::new();
+    if cli.drive.is_some() {
+        drives.insert(0);
+    }
+    let mut netdevs = std::collections::BTreeSet::new();
+    if netdev_present {
+        netdevs.insert(0);
+    }
+    let fixups = CliFixups {
+        smp: cli.cpu_count_explicit.then_some(cli.cpu_count),
+        memory_size: cli.ram_mib_explicit.then_some(cli.ram_mib * 1024 * 1024),
+        drives,
+        netdevs,
+    };
+    Ok(MachineOptions {
+        snippets: cli.snippets.clone(),
+        overlays,
+        fixups,
+        serials,
+        nographic: cli.nographic,
+        bios,
+        kernel: cli.kernel.clone(),
+        initrd: cli.initrd.clone(),
+        cmdline: cli.append.clone(),
+        dtb: cli.dtb.clone(),
+        loaders: cli.platform_loaders.clone(),
+    })
+}
+
+fn run_platform_cli(
+    cli: &CliArgs,
+    netdev: Option<machina_core::machine::NetdevOpts>,
+) -> i32 {
+    let root = match open_hw_root(&cli.board_roots) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("machina: {e}");
+            return 1;
+        }
+    };
+
+    let path = Path::new(&cli.machine);
+    let target = if path.is_dir() {
+        match resolve_dir_target(path, root) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("machina: {e}");
+                return 1;
+            }
+        }
+    } else if cli.machine.ends_with(".dts") {
+        PlatformTarget::Dts {
+            path: path.to_path_buf(),
+            auto_overlays: Vec::new(),
+        }
+    } else if cli.machine.ends_with(".dtb") {
+        PlatformTarget::Dtb(path.to_path_buf())
+    } else {
+        match root.resolve_target(&cli.machine) {
+            Ok(resolved) => PlatformTarget::Catalog {
+                root,
+                target: Box::new(resolved),
+                auto_overlays: Vec::new(),
+            },
+            Err(err) => {
+                eprintln!("machina: unknown machine: {} ({err})", cli.machine);
+                return 1;
+            }
+        }
+    };
+
+    let auto_overlays = match &target {
+        PlatformTarget::Dts { auto_overlays, .. }
+        | PlatformTarget::Catalog { auto_overlays, .. } => {
+            auto_overlays.as_slice()
+        }
+        PlatformTarget::Dtb(_) => &[],
+    };
+    let options =
+        match build_platform_options(cli, auto_overlays, netdev.is_some()) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("machina: {e}");
+                return 1;
+            }
+        };
+
+    if cli.dump_dts {
+        let rendered = match &target {
+            PlatformTarget::Dts { path, .. } => {
+                let inc_root = open_hw_root(&cli.board_roots).ok();
+                dump_dts_from_dts(path, inc_root.as_ref(), &options)
+            }
+            PlatformTarget::Dtb(path) => dump_dts_from_dtb(path, &options),
+            PlatformTarget::Catalog { root, target, .. } => {
+                dump_dts(root, target, &options)
+            }
+        };
+        return match rendered {
+            Ok(text) => {
+                print!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("machina: {e}");
+                1
+            }
+        };
+    }
+
+    let mut backends = RuntimeBackends::new();
+    if let Some(ref drive_path) = cli.drive {
+        match FileBackend::open(drive_path, false) {
+            Ok(fb) => backends.drives.push(Arc::new(fb)),
+            Err(e) => {
+                eprintln!(
+                    "machina: cannot open drive {}: {e}",
+                    drive_path.display()
+                );
+                return 1;
+            }
+        }
+    }
+    if let Some(nd) = netdev {
+        backends.netdevs.push(nd);
+    }
+
+    let inc_root = open_hw_root(&cli.board_roots).ok();
+    loop {
+        let mut machine = match &target {
+            PlatformTarget::Dts { path, .. } => build_machine_from_dts(
+                path,
+                inc_root.as_ref(),
+                &options,
+                &backends,
+            ),
+            PlatformTarget::Dtb(path) => {
+                build_machine_from_dtb(path, &options, &backends)
+            }
+            PlatformTarget::Catalog { root, target, .. } => {
+                build_machine(root, target, &options, &backends)
+            }
+        };
+        let machine = match &mut machine {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("machina: {e}");
+                return 1;
+            }
+        };
+        match machine.run() {
+            Ok(res) => match res.power {
+                Some(PowerRequest::Reset) => continue,
+                Some(PowerRequest::Shutdown) => return 0,
+                Some(PowerRequest::Fail(code)) => {
+                    return i32::try_from(code.clamp(1, 255)).unwrap_or(1);
+                }
+                None => match res.exit {
+                    ExitReason::Halted => return 0,
+                    ExitReason::Exit(code) => {
+                        return i32::try_from(code).unwrap_or(1);
+                    }
+                    _ => return 1,
+                },
+            },
+            Err(e) => {
+                eprintln!("machina: {e}");
+                return 1;
+            }
+        }
+    }
+}
+
 fn main() {
     install_crash_handler();
     let cli = match parse_args() {
@@ -1064,24 +1433,82 @@ fn main() {
         }
     };
 
-    if cli.machine == "?" {
-        eprintln!("Available machines:");
-        eprintln!("  riscv64-ref      RISC-V reference machine");
-        eprintln!(
-            "  k230             Kendryte K230 SDK-compatible RISC-V machine"
-        );
-        eprintln!("  loongarch64-ref  LoongArch64 reference machine");
+    if cli.list_compatibles {
+        for entry in list_compatibles() {
+            println!("{:<36} {}", entry.compatible, entry.description);
+        }
         machina_hw_core::chardev::restore_terminal();
         process::exit(0);
     }
-    if cli.machine != "riscv64-ref"
-        && cli.machine != "loongarch64-ref"
-        && cli.machine != "k230"
-    {
-        eprintln!("machina: unknown machine: {}", cli.machine);
+
+    if cli.machine == "?" {
+        match open_hw_root(&cli.board_roots)
+            .and_then(|r| r.list_boards().map_err(|e| e.to_string()))
+        {
+            Ok(boards) => {
+                eprintln!("Available machines:");
+                for b in boards {
+                    let desc = if b.file.board.full_name.is_empty() {
+                        b.dir.display().to_string()
+                    } else {
+                        b.file.board.full_name.clone()
+                    };
+                    eprintln!("  {:<16} {desc}", b.file.board.name);
+                }
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("machina: {e}");
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(1);
+            }
+        }
+    }
+
+    // Parse netdev options early if provided so both legacy and platform
+    // paths share the same validation.
+    #[cfg(target_os = "linux")]
+    if cli.device_net_raw.is_some() && cli.netdev_raw.is_none() {
+        eprintln!(
+            "machina: -device virtio-net-device \
+             requires a matching -netdev"
+        );
         machina_hw_core::chardev::restore_terminal();
         process::exit(1);
     }
+
+    #[cfg(target_os = "linux")]
+    let netdev = if let Some(ref raw) = cli.netdev_raw {
+        match NetdevOpts::parse(raw, cli.device_net_raw.as_deref()) {
+            Ok(nd) => Some(nd),
+            Err(e) => {
+                eprintln!("machina: {}", e);
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let netdev: Option<machina_core::machine::NetdevOpts> = None;
+
+    if should_use_platform_path(&cli) {
+        if let Some(ref trace_path) = cli.trace {
+            if let Err(e) = machina_util::trace::init_trace(
+                trace_path.to_str().unwrap_or(""),
+            ) {
+                eprintln!("machina: failed to init trace: {}", e);
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(1);
+            }
+        }
+        let code = run_platform_cli(&cli, netdev);
+        machina_hw_core::chardev::restore_terminal();
+        process::exit(code);
+    }
+
     if cli.machine == "loongarch64-ref"
         && (cli.start_paused || cli.gdb.is_some())
     {
@@ -1098,17 +1525,7 @@ fn main() {
     // Issue #50: surface a clear error when riscv64-ref is launched
     // with no -kernel and no firmware that might supply its own
     // payload, instead of silently sitting inside the bundled SBI
-    // firmware with nothing to run. The check is intentionally
-    // narrow:
-    //   - Only riscv64-ref hits the bundled-RustSBI hang path; the
-    //     k230 and loongarch64-ref machines have their own boot
-    //     contracts and are validated separately downstream.
-    //   - `-device loader,...` supplies the payload directly into
-    //     RAM (e.g. K230 SDK U-Boot flow), so a loader-driven boot
-    //     is allowed without -kernel.
-    //   - `-bios <ext>` (path other than "none") may be a self-
-    //     contained firmware that drives its own boot, so it is
-    //     also exempt.
+    // firmware with nothing to run.
     if cli.machine == "riscv64-ref"
         && cli.kernel.is_none()
         && cli.loaders.is_empty()
@@ -1128,36 +1545,6 @@ fn main() {
             process::exit(1);
         }
     }
-
-    // Reject -device virtio-net-device without -netdev.
-    #[cfg(target_os = "linux")]
-    if cli.device_net_raw.is_some() && cli.netdev_raw.is_none() {
-        eprintln!(
-            "machina: -device virtio-net-device \
-             requires a matching -netdev"
-        );
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    // Parse netdev options if provided. Only Linux supports
-    // the TAP backend; other hosts reject -netdev during
-    // argument parsing above.
-    #[cfg(target_os = "linux")]
-    let netdev = if let Some(ref raw) = cli.netdev_raw {
-        match NetdevOpts::parse(raw, cli.device_net_raw.as_deref()) {
-            Ok(nd) => Some(nd),
-            Err(e) => {
-                eprintln!("machina: {}", e);
-                machina_hw_core::chardev::restore_terminal();
-                process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "linux"))]
-    let netdev = None;
 
     if let Some(ref trace_path) = cli.trace {
         if let Err(e) =

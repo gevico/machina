@@ -219,6 +219,8 @@ mod platform_registry;
 #[cfg(test)]
 mod platform_roots;
 #[cfg(test)]
+mod platform_run;
+#[cfg(test)]
 mod platform_serial;
 #[cfg(test)]
 mod platform_validate;
