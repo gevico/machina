@@ -382,6 +382,7 @@ fn exec_neg_and_not_i32_and_i64() {
         let mut slots = [0u64; 16];
         slots[0] = a;
         let mut backend = Aarch64CodeGen::new();
+        backend.set_guest_base_offset(0);
         let mut buf = CodeBuffer::new(1 << 16).unwrap();
         backend.emit_prologue(&mut buf);
         backend.emit_epilogue(&mut buf);
@@ -445,6 +446,7 @@ fn exec_div2_i64_slow_path_preserves_live_caller_saved_temps() {
     }
 
     let mut backend = Aarch64CodeGen::new();
+    backend.set_guest_base_offset(0);
     let mut buf = CodeBuffer::new(1 << 16).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -621,6 +623,7 @@ fn exec_brcond_backward_loop() {
     slots[1] = 0; // accumulator
 
     let mut backend = Aarch64CodeGen::new();
+    backend.set_guest_base_offset(0);
     let mut buf = CodeBuffer::new(1 << 16).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -673,6 +676,7 @@ fn exec_cond_never_and_always_runtime_operands() {
     slots[3] = 0x1111_2222_3333_4444;
 
     let mut backend = Aarch64CodeGen::new();
+    backend.set_guest_base_offset(0);
     let mut buf = CodeBuffer::new(1 << 16).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -785,4 +789,830 @@ fn carry_chain_rejects_flag_clobber_between_producer_and_consumer() {
     ctx.gen_exit_tb(0);
 
     let _ = translate(&mut ctx, &backend, &mut buf);
+}
+
+// -- T3b.5 host Ld*/St* and guest QemuLd/QemuSt tests --
+
+#[test]
+fn default_guest_base_offset_matches_x86_64() {
+    let gen = Aarch64CodeGen::new();
+    assert_eq!(
+        gen.guest_base_offset,
+        machina_accel::x86_64::emitter::DEFAULT_GUEST_BASE_OFFSET
+    );
+    assert_eq!(gen.guest_base_offset, 520);
+}
+
+#[test]
+fn host_ld_st_uses_ldur_stur_for_unscaled_simm9_offsets() {
+    use machina_accel::ir::{Op, OpIdx, Opcode};
+
+    let gen = Aarch64CodeGen::new();
+    let ctx = Context::new();
+    let ld_op = Op::new(OpIdx(0), Opcode::Ld, Type::I64);
+    let lds_op = Op::new(OpIdx(1), Opcode::Ld8S, Type::I64);
+    let st_op = Op::new(OpIdx(2), Opcode::St, Type::I64);
+
+    let mut buf = CodeBuffer::new(4096).unwrap();
+    buf.write_scope(|buf| {
+        gen.tcg_out_op(
+            buf,
+            &ctx,
+            &ld_op,
+            &[regs::X0],
+            &[regs::X1],
+            &[(-8i32) as u32],
+        );
+        gen.tcg_out_op(
+            buf,
+            &ctx,
+            &lds_op,
+            &[regs::X2],
+            &[regs::X1],
+            &[(-256i32) as u32],
+        );
+        gen.tcg_out_op(
+            buf,
+            &ctx,
+            &st_op,
+            &[],
+            &[regs::X3, regs::X1],
+            &[255u32],
+        );
+    });
+
+    let mut expect = CodeBuffer::new(4096).unwrap();
+    expect.write_scope(|b| {
+        assert!(emitter::ldur(
+            b,
+            emitter::MemSize::X,
+            regs::X0,
+            regs::X1,
+            -8
+        ));
+        assert!(emitter::ldurs(
+            b,
+            emitter::MemSize::B,
+            true,
+            regs::X2,
+            regs::X1,
+            -256
+        ));
+        assert!(emitter::stur(
+            b,
+            emitter::MemSize::X,
+            regs::X3,
+            regs::X1,
+            255
+        ));
+    });
+    assert_eq!(buf.offset(), expect.offset());
+    for off in (0..buf.offset()).step_by(4) {
+        assert_eq!(buf.read_u32(off), expect.read_u32(off));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exec_qemu_ld_st_direct_sizes_signedness_bswap_and_i32_addr() {
+    use machina_accel::ir::MemOp;
+    use machina_accel::translate::translate_and_execute;
+
+    const RAM_BASE: u64 = 0x8000_0000;
+    let mut ram = vec![0u8; 4096];
+    let guest_base = (ram.as_mut_ptr() as u64).wrapping_sub(RAM_BASE);
+
+    // 128 u64 slots -> 1024 bytes, covering DEFAULT_GUEST_BASE_OFFSET (520).
+    let mut env_words = vec![0u64; 128];
+    env_words[520 / 8] = guest_base;
+
+    let mut backend = Aarch64CodeGen::new();
+    let mut buf = CodeBuffer::new(1 << 16).unwrap();
+    backend.emit_prologue(&mut buf);
+    backend.emit_epilogue(&mut buf);
+
+    let mut ctx = Context::new();
+    backend.init_context(&mut ctx);
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+    let out: Vec<_> = (0..12)
+        .map(|i| ctx.new_global(Type::I64, env, (i * 8) as i64, "out"))
+        .collect();
+    // Upper 32 bits carry garbage to verify I32 addr zero-extension.
+    env_words[16] = 0xdead_beef_0000_0100;
+
+    ctx.gen_insn_start(0x4000);
+
+    // Store 64-bit pattern at RAM_BASE + 0x10 via QemuSt.
+    let addr0 = ctx.new_const(Type::I64, RAM_BASE + 0x10);
+    let val64 = ctx.new_const(Type::I64, 0x8123_4567_89ab_cde0);
+    ctx.gen_qemu_st(Type::I64, val64, addr0, u32::from(MemOp::uq().bits()));
+
+    // Read back with every size / signedness combination.
+    let t_ub = ctx.new_temp(Type::I64);
+    let t_sb = ctx.new_temp(Type::I64);
+    let t_uw = ctx.new_temp(Type::I64);
+    let t_sw = ctx.new_temp(Type::I64);
+    let t_ul = ctx.new_temp(Type::I64);
+    let t_sl = ctx.new_temp(Type::I64);
+    let t_uq = ctx.new_temp(Type::I64);
+    ctx.gen_qemu_ld(Type::I64, t_ub, addr0, u32::from(MemOp::ub().bits()));
+    ctx.gen_qemu_ld(Type::I64, t_sb, addr0, u32::from(MemOp::sb().bits()));
+    ctx.gen_qemu_ld(Type::I64, t_uw, addr0, u32::from(MemOp::uw().bits()));
+    ctx.gen_qemu_ld(Type::I64, t_sw, addr0, u32::from(MemOp::sw().bits()));
+    ctx.gen_qemu_ld(Type::I64, t_ul, addr0, u32::from(MemOp::ul().bits()));
+    ctx.gen_qemu_ld(Type::I64, t_sl, addr0, u32::from(MemOp::sl().bits()));
+    ctx.gen_qemu_ld(Type::I64, t_uq, addr0, u32::from(MemOp::uq().bits()));
+    ctx.gen_mov(Type::I64, out[0], t_ub);
+    ctx.gen_mov(Type::I64, out[1], t_sb);
+    ctx.gen_mov(Type::I64, out[2], t_uw);
+    ctx.gen_mov(Type::I64, out[3], t_sw);
+    ctx.gen_mov(Type::I64, out[4], t_ul);
+    ctx.gen_mov(Type::I64, out[5], t_sl);
+    ctx.gen_mov(Type::I64, out[6], t_uq);
+
+    // Big-endian (BSWAP) store & load for 16-, 32-, and 64-bit.
+    let addr_be = ctx.new_const(Type::I64, RAM_BASE + 0x40);
+    let be16 = MemOp::new(MemOp::SIZE_16 | MemOp::BSWAP);
+    let be16s = MemOp::new(MemOp::SIZE_16 | MemOp::SIGN | MemOp::BSWAP);
+    let be32 = MemOp::new(MemOp::SIZE_32 | MemOp::BSWAP);
+    let be32s = MemOp::new(MemOp::SIZE_32 | MemOp::SIGN | MemOp::BSWAP);
+    let be64 = MemOp::new(MemOp::SIZE_64 | MemOp::BSWAP);
+
+    let v16 = ctx.new_const(Type::I64, 0x80fe);
+    ctx.gen_qemu_st(Type::I64, v16, addr_be, u32::from(be16.bits()));
+    let r_be16s = ctx.new_temp(Type::I64);
+    ctx.gen_qemu_ld(Type::I64, r_be16s, addr_be, u32::from(be16s.bits()));
+    ctx.gen_mov(Type::I64, out[7], r_be16s);
+
+    let addr_be32 = ctx.new_const(Type::I64, RAM_BASE + 0x48);
+    let v32 = ctx.new_const(Type::I64, 0x8123_4567);
+    ctx.gen_qemu_st(Type::I64, v32, addr_be32, u32::from(be32.bits()));
+    let r_be32s = ctx.new_temp(Type::I64);
+    ctx.gen_qemu_ld(Type::I64, r_be32s, addr_be32, u32::from(be32s.bits()));
+    ctx.gen_mov(Type::I64, out[8], r_be32s);
+
+    let addr_be64 = ctx.new_const(Type::I64, RAM_BASE + 0x50);
+    ctx.gen_qemu_st(Type::I64, val64, addr_be64, u32::from(be64.bits()));
+    let r_be64 = ctx.new_temp(Type::I64);
+    ctx.gen_qemu_ld(Type::I64, r_be64, addr_be64, u32::from(be64.bits()));
+    ctx.gen_mov(Type::I64, out[9], r_be64);
+
+    // Narrow stores (byte over word).
+    let addr_sub = ctx.new_const(Type::I64, RAM_BASE + 0x80);
+    let v_sub = ctx.new_const(Type::I64, 0x1122_3344);
+    ctx.gen_qemu_st(Type::I64, v_sub, addr_sub, u32::from(MemOp::ul().bits()));
+    let b_val = ctx.new_const(Type::I64, 0xaa);
+    ctx.gen_qemu_st(Type::I64, b_val, addr_sub, u32::from(MemOp::ub().bits()));
+    let r_sub = ctx.new_temp(Type::I64);
+    ctx.gen_qemu_ld(Type::I64, r_sub, addr_sub, u32::from(MemOp::ul().bits()));
+    ctx.gen_mov(Type::I64, out[10], r_sub);
+
+    // Verify dst == addr aliasing on I64.
+    let alias_t = ctx.new_temp(Type::I64);
+    ctx.gen_mov(Type::I64, alias_t, addr0);
+    ctx.gen_qemu_ld(Type::I64, alias_t, alias_t, u32::from(MemOp::uq().bits()));
+    ctx.gen_mov(Type::I64, out[11], alias_t);
+
+    ctx.gen_exit_tb(0);
+
+    // SAFETY: `env_words` and `ram` outlive the call and match the
+    // registered globals and guest_base offset.
+    let rc = unsafe {
+        translate_and_execute(
+            &mut ctx,
+            &backend,
+            &mut buf,
+            env_words.as_mut_ptr() as *mut u8,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(env_words[0], 0xe0);
+    assert_eq!(env_words[1], (-32i8) as i64 as u64);
+    assert_eq!(env_words[2], 0xcde0);
+    assert_eq!(env_words[3], (0xcde0u16 as i16) as i64 as u64);
+    assert_eq!(env_words[4], 0x89ab_cde0);
+    assert_eq!(env_words[5], (0x89ab_cde0u32 as i32) as i64 as u64);
+    assert_eq!(env_words[6], 0x8123_4567_89ab_cde0);
+    assert_eq!(&ram[0x40..0x42], &0x80feu16.to_be_bytes());
+    assert_eq!(env_words[7], (0x80feu16 as i16) as i64 as u64);
+    assert_eq!(&ram[0x48..0x4c], &0x8123_4567u32.to_be_bytes());
+    assert_eq!(env_words[8], (0x8123_4567u32 as i32) as i64 as u64);
+    assert_eq!(&ram[0x50..0x58], &0x8123_4567_89ab_cde0u64.to_be_bytes());
+    assert_eq!(env_words[9], 0x8123_4567_89ab_cde0);
+    assert_eq!(env_words[10], 0x1122_33aa);
+    assert_eq!(env_words[11], 0x8123_4567_89ab_cde0);
+
+    // Also test I32 guest address zero-extension on direct path.
+    env_words[520 / 8] = ram.as_mut_ptr() as u64;
+    let mut ctx32 = Context::new();
+    backend.init_context(&mut ctx32);
+    let env32 = ctx32.new_fixed(Type::I64, ctx32.env_reg(), "env");
+    let g_addr32 = ctx32.new_global(Type::I32, env32, 16 * 8, "addr32");
+    let g_out32 = ctx32.new_global(Type::I64, env32, 0, "out32");
+    ctx32.gen_insn_start(0x4100);
+    let v_tag = ctx32.new_const(Type::I64, 0xfeed_face_cafe_babe);
+    ctx32.gen_qemu_st(
+        Type::I64,
+        v_tag,
+        g_addr32,
+        u32::from(MemOp::uq().bits()),
+    );
+    let r_tag = ctx32.new_temp(Type::I64);
+    ctx32.gen_qemu_ld(
+        Type::I64,
+        r_tag,
+        g_addr32,
+        u32::from(MemOp::uq().bits()),
+    );
+    ctx32.gen_mov(Type::I64, g_out32, r_tag);
+    ctx32.gen_exit_tb(0);
+
+    // SAFETY: `env_words` and `ram` outlive the call; `g_addr32`
+    // zero-extends 0x100 within `ram`.
+    let rc32 = unsafe {
+        translate_and_execute(
+            &mut ctx32,
+            &backend,
+            &mut buf,
+            env_words.as_mut_ptr() as *mut u8,
+        )
+    };
+    assert_eq!(rc32, 0);
+    assert_eq!(env_words[0], 0xfeed_face_cafe_babe);
+    assert_eq!(
+        u64::from_le_bytes(ram[0x100..0x108].try_into().unwrap()),
+        0xfeed_face_cafe_babe
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+mod softmmu_tests {
+    use std::mem::{offset_of, size_of};
+
+    use machina_accel::aarch64::Aarch64CodeGen;
+    use machina_accel::code_buffer::CodeBuffer;
+    use machina_accel::ir::tb::TB_EXIT_NOCHAIN;
+    use machina_accel::ir::{Context, MemOp, Type};
+    use machina_accel::softmmu::SoftMmuConfig;
+    use machina_accel::translate::translate_and_execute;
+    use machina_accel::HostCodeGen;
+
+    const TLB_SIZE: usize = 256;
+    const TLB_INVALID_TAG: u64 = u64::MAX;
+    const TLB_MMIO_ADDEND: u64 = u64::MAX;
+
+    /// Matches the 40-byte non-power-of-two layout of `RiscvCpu`'s
+    /// `TlbEntry` to exercise general `entry_size` scaling.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestTlbEntry {
+        addr_read: u64,
+        addr_write: u64,
+        addr_code: u64,
+        addend: u64,
+        dirty: u8,
+    }
+
+    impl Default for TestTlbEntry {
+        fn default() -> Self {
+            Self {
+                addr_read: TLB_INVALID_TAG,
+                addr_write: TLB_INVALID_TAG,
+                addr_code: TLB_INVALID_TAG,
+                addend: 0,
+                dirty: 0,
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct TestSoftMmuEnv {
+        slots: [u64; 24],
+        tlb_ptr: *mut TestTlbEntry,
+        mem_fault_cause: u64,
+        fault_pc: u64,
+        guest_base: u64,
+        load_calls: u64,
+        store_calls: u64,
+        last_gva: u64,
+        last_val: u64,
+        last_size: u64,
+        inject_fault: u64,
+        mmio_ret: u64,
+        ram_ptr: *mut u8,
+        ram_base: u64,
+        ram_len: u64,
+    }
+
+    fn tlb_index(gva: u64) -> usize {
+        let vpn = gva >> 12;
+        ((vpn ^ (vpn >> 8)) as usize) & (TLB_SIZE - 1)
+    }
+
+    #[machina_accel::jit_abi]
+    unsafe fn helper_load(env: *mut u8, gva: u64, size: u32) -> u64 {
+        let e = &mut *(env as *mut TestSoftMmuEnv);
+        e.load_calls += 1;
+        e.last_gva = gva;
+        e.last_size = u64::from(size);
+        if e.inject_fault != 0 {
+            e.mem_fault_cause = e.inject_fault;
+            return 0;
+        }
+        if !e.ram_ptr.is_null()
+            && gva >= e.ram_base
+            && gva.saturating_add(u64::from(size)) <= e.ram_base + e.ram_len
+        {
+            let off = (gva - e.ram_base) as usize;
+            let mut v = 0u64;
+            for i in 0..size as usize {
+                v |= u64::from(*e.ram_ptr.add(off + i)) << (i * 8);
+            }
+            return v;
+        }
+        e.mmio_ret
+    }
+
+    #[machina_accel::jit_abi]
+    unsafe fn helper_store(env: *mut u8, gva: u64, val: u64, size: u32) {
+        let e = &mut *(env as *mut TestSoftMmuEnv);
+        e.store_calls += 1;
+        e.last_gva = gva;
+        e.last_val = val;
+        e.last_size = u64::from(size);
+        if e.inject_fault != 0 {
+            e.mem_fault_cause = e.inject_fault;
+            return;
+        }
+        if !e.ram_ptr.is_null()
+            && gva >= e.ram_base
+            && gva.saturating_add(u64::from(size)) <= e.ram_base + e.ram_len
+        {
+            let off = (gva - e.ram_base) as usize;
+            for i in 0..size as usize {
+                *e.ram_ptr.add(off + i) = (val >> (i * 8)) as u8;
+            }
+        }
+    }
+
+    fn make_backend() -> (Aarch64CodeGen, CodeBuffer) {
+        let mut backend = Aarch64CodeGen::new();
+        backend.set_guest_base_offset(offset_of!(TestSoftMmuEnv, guest_base));
+        backend.mmio = Some(SoftMmuConfig {
+            tlb_ptr_offset: offset_of!(TestSoftMmuEnv, tlb_ptr),
+            entry_size: size_of::<TestTlbEntry>(),
+            addr_read_off: offset_of!(TestTlbEntry, addr_read),
+            addr_write_off: offset_of!(TestTlbEntry, addr_write),
+            addend_off: offset_of!(TestTlbEntry, addend),
+            index_mask: (TLB_SIZE - 1) as u64,
+            load_helper: helper_load as *const () as u64,
+            store_helper: helper_store as *const () as u64,
+            fault_cause_offset: offset_of!(TestSoftMmuEnv, mem_fault_cause),
+            fault_pc_offset: offset_of!(TestSoftMmuEnv, fault_pc),
+            dirty_offset: offset_of!(TestTlbEntry, dirty),
+            tb_ret_addr: 0,
+        });
+        let mut buf = CodeBuffer::new(1 << 16).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+        (backend, buf)
+    }
+
+    fn new_env(
+        tlb: &mut [TestTlbEntry; TLB_SIZE],
+        ram: &mut [u8],
+        ram_base: u64,
+    ) -> TestSoftMmuEnv {
+        TestSoftMmuEnv {
+            slots: [0; 24],
+            tlb_ptr: tlb.as_mut_ptr(),
+            mem_fault_cause: 0,
+            fault_pc: 0,
+            guest_base: 0,
+            load_calls: 0,
+            store_calls: 0,
+            last_gva: 0,
+            last_val: 0,
+            last_size: 0,
+            inject_fault: 0,
+            mmio_ret: 0,
+            ram_ptr: ram.as_mut_ptr(),
+            ram_base,
+            ram_len: ram.len() as u64,
+        }
+    }
+
+    #[test]
+    fn exec_softmmu_tlb_hit_load_store_and_dirty_bit() {
+        const PAGE: u64 = 0x8001_2000;
+        let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+        let mut ram = vec![0u8; 4096];
+        let idx = tlb_index(PAGE);
+        tlb[idx] = TestTlbEntry {
+            addr_read: PAGE,
+            addr_write: PAGE,
+            addr_code: PAGE,
+            addend: (ram.as_mut_ptr() as u64).wrapping_sub(PAGE),
+            dirty: 0,
+        };
+
+        let mut env = new_env(&mut tlb, &mut ram, PAGE);
+        let (backend, mut buf) = make_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let out0 = ctx.new_global(Type::I64, env_r, 0, "out0");
+        let out1 = ctx.new_global(Type::I64, env_r, 8, "out1");
+        let out2 = ctx.new_global(Type::I64, env_r, 16, "out2");
+
+        ctx.gen_insn_start(0x5000);
+        // Access at exact end of page (0xff8, 8 bytes) stays on fast path.
+        let end_addr = ctx.new_const(Type::I64, PAGE + 0xff8);
+        let val = ctx.new_const(Type::I64, 0xfedc_ba98_7654_3290);
+        ctx.gen_qemu_st(
+            Type::I64,
+            val,
+            end_addr,
+            u32::from(MemOp::uq().bits()),
+        );
+        let r_uq = ctx.new_temp(Type::I64);
+        let r_sb = ctx.new_temp(Type::I64);
+        let r_sl = ctx.new_temp(Type::I64);
+        ctx.gen_qemu_ld(
+            Type::I64,
+            r_uq,
+            end_addr,
+            u32::from(MemOp::uq().bits()),
+        );
+        ctx.gen_qemu_ld(
+            Type::I64,
+            r_sb,
+            end_addr,
+            u32::from(MemOp::sb().bits()),
+        );
+        let hi_word = ctx.new_const(Type::I64, PAGE + 0xffc);
+        ctx.gen_qemu_ld(
+            Type::I64,
+            r_sl,
+            hi_word,
+            u32::from(MemOp::sl().bits()),
+        );
+        ctx.gen_mov(Type::I64, out0, r_uq);
+        ctx.gen_mov(Type::I64, out1, r_sb);
+        ctx.gen_mov(Type::I64, out2, r_sl);
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `env`, `tlb`, and `ram` outlive execution and match
+        // the `SoftMmuConfig` field offsets.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(env.load_calls, 0, "TLB hit load must not call helper");
+        assert_eq!(env.store_calls, 0, "TLB hit store must not call helper");
+        assert_eq!(tlb[idx].dirty, 1, "fast-path store must set dirty bit");
+        assert_eq!(env.slots[0], 0xfedc_ba98_7654_3290);
+        assert_eq!(env.slots[1], (0x90u8 as i8) as i64 as u64);
+        assert_eq!(env.slots[2], (0xfedc_ba98u32 as i32) as i64 as u64);
+    }
+
+    #[test]
+    fn exec_softmmu_readonly_page_hits_load_and_misses_store() {
+        const PAGE: u64 = 0x8004_0000;
+        let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+        let mut ram = vec![0u8; 4096];
+        ram[0x10..0x18]
+            .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        let idx = tlb_index(PAGE);
+        tlb[idx] = TestTlbEntry {
+            addr_read: PAGE,
+            addr_write: TLB_INVALID_TAG,
+            addr_code: TLB_INVALID_TAG,
+            addend: (ram.as_mut_ptr() as u64).wrapping_sub(PAGE),
+            dirty: 0,
+        };
+
+        let mut env = new_env(&mut tlb, &mut ram, PAGE);
+        let (backend, mut buf) = make_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let out0 = ctx.new_global(Type::I64, env_r, 0, "out0");
+
+        ctx.gen_insn_start(0x5080);
+        let addr = ctx.new_const(Type::I64, PAGE + 0x10);
+        let r = ctx.new_temp(Type::I64);
+        ctx.gen_qemu_ld(Type::I64, r, addr, u32::from(MemOp::uq().bits()));
+        ctx.gen_mov(Type::I64, out0, r);
+        let v = ctx.new_const(Type::I64, 0x99aa_bbcc_ddee_ff00);
+        ctx.gen_qemu_st(Type::I64, v, addr, u32::from(MemOp::uq().bits()));
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `env`, `tlb`, and `ram` outlive execution.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(env.load_calls, 0, "read-only page load must hit fast path");
+        assert_eq!(
+            env.store_calls, 1,
+            "read-only page store must miss to slow path"
+        );
+        assert_eq!(env.slots[0], 0x1122_3344_5566_7788);
+        assert_eq!(tlb[idx].dirty, 0);
+    }
+
+    #[test]
+    fn exec_softmmu_tlb_miss_preserves_caller_saved_and_extends() {
+        const PAGE: u64 = 0x8002_0000;
+        let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+        let mut ram = vec![0u8; 4096];
+        let mut env = new_env(&mut tlb, &mut ram, PAGE);
+        // Seed 12 live input values to saturate caller-saved X0-X15.
+        for i in 0..12 {
+            env.slots[i] =
+                0x1000_0000_0000_0001u64.wrapping_mul((i + 1) as u64);
+        }
+
+        let (backend, mut buf) = make_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let live_in: Vec<_> = (0..12)
+            .map(|i| ctx.new_global(Type::I64, env_r, (i * 8) as i64, "lin"))
+            .collect();
+        let out_ld = ctx.new_global(Type::I64, env_r, 12 * 8, "out_ld");
+        let out_sum = ctx.new_global(Type::I64, env_r, 13 * 8, "out_sum");
+
+        ctx.gen_insn_start(0x5100);
+        let temps: Vec<_> = live_in
+            .iter()
+            .map(|&g| {
+                let t = ctx.new_temp(Type::I64);
+                ctx.gen_mov(Type::I64, t, g);
+                t
+            })
+            .collect();
+
+        // Store negative 16-bit value via TLB miss, then load signed.
+        let addr = ctx.new_const(Type::I64, PAGE + 0x20);
+        let val = ctx.new_const(Type::I64, 0x8042);
+        ctx.gen_qemu_st(Type::I64, val, addr, u32::from(MemOp::uw().bits()));
+        let loaded = ctx.new_temp(Type::I64);
+        ctx.gen_qemu_ld(Type::I64, loaded, addr, u32::from(MemOp::sw().bits()));
+        ctx.gen_mov(Type::I64, out_ld, loaded);
+
+        let mut acc = temps[0];
+        for &t in &temps[1..] {
+            let next = ctx.new_temp(Type::I64);
+            ctx.gen_add(Type::I64, next, acc, t);
+            acc = next;
+        }
+        ctx.gen_mov(Type::I64, out_sum, acc);
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `env`, `tlb`, and `ram` outlive execution.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(env.store_calls, 1);
+        assert_eq!(env.load_calls, 1);
+        assert_eq!(env.last_gva, PAGE + 0x20);
+        assert_eq!(env.last_size, 2);
+        assert_eq!(env.slots[12], (0x8042u16 as i16) as i64 as u64);
+        let want_sum: u64 =
+            env.slots[..12].iter().fold(0u64, |a, &x| a.wrapping_add(x));
+        assert_eq!(env.slots[13], want_sum);
+    }
+
+    #[test]
+    fn exec_softmmu_invalid_tag_on_top_page_must_miss() {
+        // Guard against tag comparisons that ignore low 12 bits:
+        // TLB_INVALID_TAG is u64::MAX, whose upper 52 bits match
+        // 0xffff_ffff_ffff_f000.
+        const TOP_PAGE_ADDR: u64 = 0xffff_ffff_ffff_f008;
+        let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+        let mut ram = Vec::new();
+        let mut env = new_env(&mut tlb, &mut ram, 0);
+        env.mmio_ret = 0x1234_5678_9abc_def0;
+
+        let (backend, mut buf) = make_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let out0 = ctx.new_global(Type::I64, env_r, 0, "out0");
+
+        ctx.gen_insn_start(0x5200);
+        let addr = ctx.new_const(Type::I64, TOP_PAGE_ADDR);
+        let r = ctx.new_temp(Type::I64);
+        ctx.gen_qemu_ld(Type::I64, r, addr, u32::from(MemOp::uq().bits()));
+        ctx.gen_mov(Type::I64, out0, r);
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `env` and `tlb` outlive execution.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(env.load_calls, 1);
+        assert_eq!(env.last_gva, TOP_PAGE_ADDR);
+        assert_eq!(env.slots[0], 0x1234_5678_9abc_def0);
+    }
+
+    #[test]
+    fn exec_softmmu_cross_page_takes_slow_path() {
+        const PAGE0: u64 = 0x8003_0000;
+        const PAGE1: u64 = 0x8003_1000;
+        let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+        let mut ram = vec![0u8; 8192];
+        // Map both pages in the TLB so only the cross-page check
+        // forces the slow path.
+        let idx0 = tlb_index(PAGE0);
+        let idx1 = tlb_index(PAGE1);
+        tlb[idx0] = TestTlbEntry {
+            addr_read: PAGE0,
+            addr_write: PAGE0,
+            addr_code: PAGE0,
+            addend: (ram.as_mut_ptr() as u64).wrapping_sub(PAGE0),
+            dirty: 0,
+        };
+        tlb[idx1] = TestTlbEntry {
+            addr_read: PAGE1,
+            addr_write: PAGE1,
+            addr_code: PAGE1,
+            addend: (ram.as_mut_ptr() as u64).wrapping_sub(PAGE0),
+            dirty: 0,
+        };
+
+        let mut env = new_env(&mut tlb, &mut ram, PAGE0);
+        let (backend, mut buf) = make_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let out0 = ctx.new_global(Type::I64, env_r, 0, "out0");
+
+        ctx.gen_insn_start(0x5300);
+        // 8-byte store and load straddling PAGE0/PAGE1 at offset 0xffc.
+        let cross_addr = ctx.new_const(Type::I64, PAGE0 + 0xffc);
+        let val = ctx.new_const(Type::I64, 0x0102_0304_0506_0708);
+        ctx.gen_qemu_st(
+            Type::I64,
+            val,
+            cross_addr,
+            u32::from(MemOp::uq().bits()),
+        );
+        let r = ctx.new_temp(Type::I64);
+        ctx.gen_qemu_ld(
+            Type::I64,
+            r,
+            cross_addr,
+            u32::from(MemOp::uq().bits()),
+        );
+        ctx.gen_mov(Type::I64, out0, r);
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `env`, `tlb`, and `ram` outlive execution.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(env.store_calls, 1, "cross-page store must use slow path");
+        assert_eq!(env.load_calls, 1, "cross-page load must use slow path");
+        assert_eq!(env.slots[0], 0x0102_0304_0506_0708);
+        assert_eq!(tlb[idx0].dirty, 0, "slow-path store must not touch dirty");
+    }
+
+    #[test]
+    fn exec_softmmu_mmio_sentinel_takes_slow_path() {
+        const MMIO_PAGE: u64 = 0x1000_0000;
+        let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+        let mut ram = Vec::new();
+        let idx = tlb_index(MMIO_PAGE);
+        tlb[idx] = TestTlbEntry {
+            addr_read: MMIO_PAGE,
+            addr_write: MMIO_PAGE,
+            addr_code: TLB_INVALID_TAG,
+            addend: TLB_MMIO_ADDEND,
+            dirty: 0,
+        };
+
+        let mut env = new_env(&mut tlb, &mut ram, 0);
+        env.mmio_ret = 0x0000_0000_cafe_babe;
+
+        let (backend, mut buf) = make_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+        let out0 = ctx.new_global(Type::I64, env_r, 0, "out0");
+
+        ctx.gen_insn_start(0x5400);
+        let addr = ctx.new_const(Type::I64, MMIO_PAGE + 0x14);
+        let val = ctx.new_const(Type::I64, 0xdead_beef);
+        ctx.gen_qemu_st(Type::I64, val, addr, u32::from(MemOp::ul().bits()));
+        let r = ctx.new_temp(Type::I64);
+        ctx.gen_qemu_ld(Type::I64, r, addr, u32::from(MemOp::ul().bits()));
+        ctx.gen_mov(Type::I64, out0, r);
+        ctx.gen_exit_tb(0);
+
+        // SAFETY: `env` and `tlb` outlive execution.
+        let rc = unsafe {
+            translate_and_execute(
+                &mut ctx,
+                &backend,
+                &mut buf,
+                (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(env.store_calls, 1);
+        assert_eq!(env.load_calls, 1);
+        assert_eq!(env.last_val, 0xdead_beef);
+        assert_eq!(env.slots[0], 0xcafe_babe);
+        assert_eq!(tlb[idx].dirty, 0);
+    }
+
+    #[test]
+    fn exec_softmmu_fault_exits_tb_with_nochain_and_preserves_fault_pc() {
+        for (is_store, cause, pc) in
+            [(false, 5u64, 0x6004u64), (true, 7, 0x6008)]
+        {
+            let mut tlb = Box::new([TestTlbEntry::default(); TLB_SIZE]);
+            let mut ram = Vec::new();
+            let mut env = new_env(&mut tlb, &mut ram, 0);
+            env.inject_fault = cause;
+
+            let (backend, mut buf) = make_backend();
+            let mut ctx = Context::new();
+            backend.init_context(&mut ctx);
+            let env_r = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
+            let sentinel = ctx.new_global(Type::I64, env_r, 0, "sentinel");
+
+            ctx.gen_insn_start(pc);
+            let addr = ctx.new_const(Type::I64, 0xdead_0000);
+            if is_store {
+                let v = ctx.new_const(Type::I64, 0x42);
+                ctx.gen_qemu_st(
+                    Type::I64,
+                    v,
+                    addr,
+                    u32::from(MemOp::uq().bits()),
+                );
+            } else {
+                let r = ctx.new_temp(Type::I64);
+                ctx.gen_qemu_ld(
+                    Type::I64,
+                    r,
+                    addr,
+                    u32::from(MemOp::uq().bits()),
+                );
+            }
+            // Must not be reached once the helper latches a fault.
+            let marker = ctx.new_const(Type::I64, 0xbad0_bad0);
+            ctx.gen_mov(Type::I64, sentinel, marker);
+            ctx.gen_exit_tb(0);
+
+            // SAFETY: `env` and `tlb` outlive execution.
+            let rc = unsafe {
+                translate_and_execute(
+                    &mut ctx,
+                    &backend,
+                    &mut buf,
+                    (&mut env as *mut TestSoftMmuEnv) as *mut u8,
+                )
+            };
+            assert_eq!(rc, TB_EXIT_NOCHAIN as usize);
+            assert_eq!(env.mem_fault_cause, cause);
+            assert_eq!(env.fault_pc, pc);
+            assert_eq!(
+                env.slots[0], 0,
+                "instructions after faulting access must not execute"
+            );
+        }
+    }
 }

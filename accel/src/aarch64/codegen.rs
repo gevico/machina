@@ -11,7 +11,9 @@ use crate::aarch64::emitter::{self, BarrierDomain, BranchKind};
 use crate::aarch64::regs;
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
-use crate::ir::{Cond as IrCond, Context, LabelUse, Op, Opcode, RegSet, Type};
+use crate::ir::{
+    Cond as IrCond, Context, LabelUse, MemOp, Op, Opcode, RegSet, Type,
+};
 use crate::softmmu::SoftMmuConfig;
 use crate::HostCodeGen;
 
@@ -55,10 +57,19 @@ extern "C" fn helper_divs2_i64(lo: u64, hi: u64, d: u64) -> DivRem {
 /// mirroring the x86-64 backend's `CPU_TEMP_BUF_NLONGS`.
 const CPU_TEMP_BUF_NLONGS: usize = 512;
 
-/// Space reserved for outgoing helper-call arguments on the
-/// stack, mirroring the x86-64 backend's
-/// `STATIC_CALL_ARGS_SIZE`.
+/// Space reserved for outgoing helper-call arguments and the
+/// SoftMMU slow-path caller-saved register save area (`X0-X15`),
+/// mirroring the x86-64 backend's `STATIC_CALL_ARGS_SIZE`.
 const STATIC_CALL_ARGS_SIZE: usize = 128;
+
+const _: () = assert!(
+    STATIC_CALL_ARGS_SIZE >= CALLER_SAVED.len() * 8,
+    "frame save area must fit all caller-saved GPRs"
+);
+
+/// Default byte offset of `guest_base` within the CPU env struct
+/// (matches `RiscvCpu` and `X86_64CodeGen::new()`).
+pub const DEFAULT_GUEST_BASE_OFFSET: i32 = 520;
 
 /// `LabelUse` kind: a B/BL imm26 field, instruction-offset units
 /// relative to the branch's own address.
@@ -228,9 +239,34 @@ fn ld_st_size(ty: Type) -> emitter::MemSize {
     }
 }
 
-/// Load `[base, #offset]` into `dst`, using the scaled-immediate
-/// encoding when it fits and otherwise materialising `offset`
-/// into TMP0 and falling back to register-offset addressing.
+/// Load `[base, #offset]` into `dst` (unsigned / zero-extended):
+/// uses scaled imm12 when aligned and in range, unscaled simm9
+/// when in `[-256, 255]`, and otherwise materialises `offset`
+/// into `tmp` and falls back to register-offset addressing.
+fn emit_load_offset_with_tmp(
+    buf: &mut CodeBuffer,
+    size: emitter::MemSize,
+    dst: u8,
+    base: u8,
+    offset: i64,
+    tmp: u8,
+) {
+    if let Ok(off) = u32::try_from(offset) {
+        if emitter::ldr(buf, size, dst, base, off) {
+            return;
+        }
+    }
+    if let Ok(off) = i32::try_from(offset) {
+        if emitter::ldur(buf, size, dst, base, off) {
+            return;
+        }
+    }
+    emitter::mov_imm(buf, true, tmp, offset as u64);
+    emitter::ldr_reg(buf, size, dst, base, tmp, false);
+}
+
+/// Load `[base, #offset]` into `dst` (unsigned / zero-extended),
+/// using `TMP0` when an out-of-range offset needs materialising.
 fn emit_load_offset(
     buf: &mut CodeBuffer,
     size: emitter::MemSize,
@@ -238,17 +274,36 @@ fn emit_load_offset(
     base: u8,
     offset: i64,
 ) {
+    emit_load_offset_with_tmp(buf, size, dst, base, offset, regs::TMP0);
+}
+
+/// Load `[base, #offset]` into `dst` (sign-extended to 32 or 64
+/// bits per `sf`), same addressing fallback as
+/// [`emit_load_offset`].
+fn emit_load_signed_offset(
+    buf: &mut CodeBuffer,
+    size: emitter::MemSize,
+    sf: bool,
+    dst: u8,
+    base: u8,
+    offset: i64,
+) {
     if let Ok(off) = u32::try_from(offset) {
-        if emitter::ldr(buf, size, dst, base, off) {
+        if emitter::ldrs(buf, size, sf, dst, base, off) {
+            return;
+        }
+    }
+    if let Ok(off) = i32::try_from(offset) {
+        if emitter::ldurs(buf, size, sf, dst, base, off) {
             return;
         }
     }
     emitter::mov_imm(buf, true, regs::TMP0, offset as u64);
-    emitter::ldr_reg(buf, size, dst, base, regs::TMP0, false);
+    emitter::ldrs_reg(buf, size, sf, dst, base, regs::TMP0, false);
 }
 
-/// Store `src` into `[base, #offset]`, same fallback as
-/// [`emit_load_offset`].
+/// Store `src` into `[base, #offset]`, same addressing fallback
+/// as [`emit_load_offset`].
 fn emit_store_offset(
     buf: &mut CodeBuffer,
     size: emitter::MemSize,
@@ -261,8 +316,235 @@ fn emit_store_offset(
             return;
         }
     }
+    if let Ok(off) = i32::try_from(offset) {
+        if emitter::stur(buf, size, src, base, off) {
+            return;
+        }
+    }
     emitter::mov_imm(buf, true, regs::TMP0, offset as u64);
     emitter::str_reg(buf, size, src, base, regs::TMP0, false);
+}
+
+fn mem_size_from_code(size: u16) -> emitter::MemSize {
+    match size {
+        0 => emitter::MemSize::B,
+        1 => emitter::MemSize::H,
+        2 => emitter::MemSize::W,
+        3 => emitter::MemSize::X,
+        _ => unreachable!("invalid MemOp size: {size}"),
+    }
+}
+
+/// True when the guest-address temp (`op.args[1]`) has `I32` type.
+fn qemu_addr_is_i32(ctx: &Context, op: &Op) -> bool {
+    let idx = op.args[1];
+    (idx.0 as usize) < (ctx.nb_temps() as usize)
+        && ctx.temp(idx).ty == Type::I32
+}
+
+/// Byte-swap a 16-, 32-, or 64-bit value from `src` into `dst`.
+fn emit_bswap_value(buf: &mut CodeBuffer, dst: u8, src: u8, size: u16) {
+    match size {
+        1 => emitter::rev16(buf, false, dst, src),
+        2 => emitter::rev(buf, false, dst, src),
+        3 => emitter::rev(buf, true, dst, src),
+        _ => unreachable!("bswap requires size 1..=3, got {size}"),
+    }
+}
+
+/// Emit a guest load from `[base, idx]` into `dst`, applying
+/// `memop`'s width, byte-swap, and signedness.
+fn emit_qemu_load_indexed(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    dst: u8,
+    base: u8,
+    idx: u8,
+    memop: MemOp,
+) {
+    let size = memop.size();
+    let sign = memop.is_signed();
+    let bswap = memop.is_bswap();
+    let msize = mem_size_from_code(size);
+    if bswap && size > 0 {
+        emitter::ldr_reg(buf, msize, dst, base, idx, false);
+        emit_bswap_value(buf, dst, dst, size);
+        if sign {
+            match size {
+                1 => emitter::sxth(buf, sf, dst, dst),
+                2 => emitter::sxtw(buf, dst, dst),
+                3 => {}
+                _ => unreachable!(),
+            }
+        }
+    } else if sign && size < 3 {
+        let ext_sf = if size == 2 { true } else { sf };
+        emitter::ldrs_reg(buf, msize, ext_sf, dst, base, idx, false);
+    } else {
+        emitter::ldr_reg(buf, msize, dst, base, idx, false);
+    }
+}
+
+/// Save all caller-saved allocatable GPRs `X0-X15` into the
+/// frame's `[SP + 0 .. SP + 128)` save area.
+fn emit_save_caller_regs(buf: &mut CodeBuffer) {
+    for i in 0..8u8 {
+        let fits = emitter::stp(
+            buf,
+            true,
+            i * 2,
+            i * 2 + 1,
+            regs::SP,
+            i32::from(i) * 16,
+            emitter::PairKind::SignedOffset,
+        );
+        debug_assert!(fits);
+    }
+}
+
+/// Restore all caller-saved allocatable GPRs `X0-X15` from the
+/// frame's `[SP + 0 .. SP + 128)` save area.
+fn emit_restore_caller_regs(buf: &mut CodeBuffer) {
+    for i in 0..8u8 {
+        let fits = emitter::ldp(
+            buf,
+            true,
+            i * 2,
+            i * 2 + 1,
+            regs::SP,
+            i32::from(i) * 16,
+            emitter::PairKind::SignedOffset,
+        );
+        debug_assert!(fits);
+    }
+}
+
+/// Emit the inline SoftMMU TLB check using only `TMP0` and `TMP1`.
+///
+/// Returns the code-buffer offsets of the Imm19 slow-path branches
+/// to patch once the slow path is placed. On fall-through (fast
+/// path), `TMP0` holds the TLB entry pointer and `TMP1` holds
+/// `entry.addend` (guaranteed `!= -1`).
+fn emit_tlb_lookup(
+    buf: &mut CodeBuffer,
+    cfg: &SoftMmuConfig,
+    addr: u8,
+    addr_is_32: bool,
+    size_bytes: u32,
+    tag_off: usize,
+) -> Vec<usize> {
+    let mut slow_branches = Vec::with_capacity(4);
+
+    // 1. Cross-page check: (addr & 0xfff) > (0x1000 - size_bytes).
+    if size_bytes > 1 {
+        let ok = emitter::and_imm(buf, true, regs::TMP0, addr, 0xfff);
+        debug_assert!(ok);
+        emitter::cmp_imm(buf, true, regs::TMP0, 0x1000 - size_bytes, false);
+        slow_branches.push(buf.offset());
+        emitter::b_cond(buf, emitter::Cond::Hi, 0);
+    }
+
+    // 2. TLB index: ((vpn ^ (vpn >> 8)) & index_mask), matching
+    // guest/*/mmu.rs.
+    emitter::lsr_imm(buf, !addr_is_32, regs::TMP0, addr, 12);
+    emitter::lsr_imm(buf, true, regs::TMP1, regs::TMP0, 8);
+    emitter::eor_reg(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+    if !emitter::and_imm(buf, true, regs::TMP0, regs::TMP0, cfg.index_mask) {
+        emitter::mov_imm(buf, true, regs::TMP1, cfg.index_mask);
+        emitter::and_reg(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+    }
+
+    // 3. entry_ptr = *(ENV + tlb_ptr_offset) + index * entry_size.
+    if cfg.entry_size.is_power_of_two() {
+        let shift = cfg.entry_size.trailing_zeros();
+        if shift > 0 {
+            emitter::lsl_imm(buf, true, regs::TMP0, regs::TMP0, shift);
+        }
+    } else {
+        emitter::mov_imm(buf, true, regs::TMP1, cfg.entry_size as u64);
+        emitter::mul(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+    }
+    emit_load_offset_with_tmp(
+        buf,
+        emitter::MemSize::X,
+        regs::TMP1,
+        regs::ENV,
+        cfg.tlb_ptr_offset as i64,
+        regs::TMP1,
+    );
+    emitter::add_reg(buf, true, regs::TMP0, regs::TMP1, regs::TMP0);
+
+    // 4. Tag check: entry.tag == (gva & !0xfff). First check the
+    // non-VPN bits of entry.tag (catching TLB_INVALID_TAG ==
+    // u64::MAX), then compare the VPN bits against addr while
+    // keeping entry_ptr intact in TMP0.
+    emit_load_offset_with_tmp(
+        buf,
+        emitter::MemSize::X,
+        regs::TMP1,
+        regs::TMP0,
+        tag_off as i64,
+        regs::TMP1,
+    );
+    if addr_is_32 {
+        let ok = emitter::tst_imm(buf, true, regs::TMP1, 0xffff_ffff_0000_0fff);
+        debug_assert!(ok);
+        slow_branches.push(buf.offset());
+        emitter::b_cond(buf, emitter::Cond::Ne, 0);
+        emitter::eor_reg(buf, false, regs::TMP1, regs::TMP1, addr);
+        emitter::lsr_imm(buf, false, regs::TMP1, regs::TMP1, 12);
+        slow_branches.push(buf.offset());
+        emitter::cbnz(buf, false, regs::TMP1, 0);
+    } else {
+        let ok = emitter::tst_imm(buf, true, regs::TMP1, 0xfff);
+        debug_assert!(ok);
+        slow_branches.push(buf.offset());
+        emitter::b_cond(buf, emitter::Cond::Ne, 0);
+        emitter::eor_reg(buf, true, regs::TMP1, regs::TMP1, addr);
+        emitter::lsr_imm(buf, true, regs::TMP1, regs::TMP1, 12);
+        slow_branches.push(buf.offset());
+        emitter::cbnz(buf, true, regs::TMP1, 0);
+    }
+
+    // 5. Load entry.addend and check MMIO sentinel (-1).
+    emit_load_offset_with_tmp(
+        buf,
+        emitter::MemSize::X,
+        regs::TMP1,
+        regs::TMP0,
+        cfg.addend_off as i64,
+        regs::TMP1,
+    );
+    emitter::cmn_imm(buf, true, regs::TMP1, 1, false);
+    slow_branches.push(buf.offset());
+    emitter::b_cond(buf, emitter::Cond::Eq, 0);
+
+    slow_branches
+}
+
+/// Mark the TLB entry at `TMP0` dirty (`*(u8*)(TMP0 + dirty_off) = 1`).
+/// Clobbers `TMP1` and, for offsets >= 4096, `TMP0`.
+fn emit_mark_tlb_dirty(buf: &mut CodeBuffer, cfg: &SoftMmuConfig) {
+    if let Ok(off) = u32::try_from(cfg.dirty_offset) {
+        if off <= 0xfff {
+            emitter::mov_imm(buf, false, regs::TMP1, 1);
+            let fits = emitter::str_(
+                buf,
+                emitter::MemSize::B,
+                regs::TMP1,
+                regs::TMP0,
+                off,
+            );
+            debug_assert!(fits);
+            return;
+        }
+    }
+    emitter::mov_imm(buf, true, regs::TMP1, cfg.dirty_offset as u64);
+    emitter::add_reg(buf, true, regs::TMP0, regs::TMP0, regs::TMP1);
+    emitter::mov_imm(buf, false, regs::TMP1, 1);
+    let fits =
+        emitter::str_(buf, emitter::MemSize::B, regs::TMP1, regs::TMP0, 0);
+    debug_assert!(fits);
 }
 
 /// Emit `MulS2`/`MulU2`: outputs `(dl, dh)`, inputs `(a, b)`.
@@ -462,7 +744,7 @@ impl Aarch64CodeGen {
             tb_ret_offset: 0,
             code_gen_start: 0,
             mmio: None,
-            guest_base_offset: 0,
+            guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
         }
     }
@@ -482,6 +764,226 @@ impl Aarch64CodeGen {
             emitter::mov_imm(buf, true, regs::X0, val);
             self.emit_br(buf, self.tb_ret_offset);
         }
+    }
+
+    /// Emit a post-helper fault check: if `mem_fault_cause != 0`,
+    /// exit the TB immediately with `TB_EXIT_NOCHAIN`.
+    fn emit_fault_check(&self, buf: &mut CodeBuffer, cfg: &SoftMmuConfig) {
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP0,
+            regs::ENV,
+            cfg.fault_cause_offset as i64,
+        );
+        let skip_off = buf.offset();
+        emitter::cbz(buf, true, regs::TMP0, 0);
+        self.emit_exit_tb(buf, crate::ir::tb::TB_EXIT_NOCHAIN);
+        let after = buf.offset();
+        emitter::patch_branch(buf, skip_off, BranchKind::Imm19, after);
+    }
+
+    /// Emit `QemuLd` with inline SoftMMU TLB lookup and slow-path
+    /// helper fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_qemu_ld_mmio(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+        sf: bool,
+        dst: u8,
+        addr: u8,
+        addr_is_32: bool,
+        memop: MemOp,
+    ) {
+        let size = memop.size();
+        let sign = memop.is_signed();
+        let bswap = memop.is_bswap();
+        let size_bytes = memop.size_bytes();
+
+        let slow_branches = emit_tlb_lookup(
+            buf,
+            cfg,
+            addr,
+            addr_is_32,
+            size_bytes,
+            cfg.addr_read_off,
+        );
+
+        // -- Fast path: load from [addend + gva] --
+        let idx = if addr_is_32 {
+            emitter::mov_reg(buf, false, regs::TMP0, addr);
+            regs::TMP0
+        } else {
+            addr
+        };
+        emit_qemu_load_indexed(buf, sf, dst, regs::TMP1, idx, memop);
+        let jmp_done = buf.offset();
+        emitter::b(buf, 0);
+
+        // -- Slow path: call load_helper(env, gva, size) --
+        let slow_off = buf.offset();
+        for br in slow_branches {
+            emitter::patch_branch(buf, br, BranchKind::Imm19, slow_off);
+        }
+
+        emit_save_caller_regs(buf);
+        // Set X1 (gva) before X0 (env) and X2 (size) so an addr in
+        // X0 or X2 is read intact.
+        if addr != regs::X1 || addr_is_32 {
+            emitter::mov_reg(buf, !addr_is_32, regs::X1, addr);
+        }
+        emitter::mov_reg(buf, true, regs::X0, regs::ENV);
+        emitter::mov_imm(buf, false, regs::X2, u64::from(size_bytes));
+        emitter::mov_imm(buf, true, regs::TMP0, cfg.load_helper);
+        emitter::blr(buf, regs::TMP0);
+
+        emitter::mov_reg(buf, true, regs::TMP0, regs::X0);
+        emit_restore_caller_regs(buf);
+        emitter::mov_reg(buf, true, dst, regs::TMP0);
+
+        if bswap && size > 0 {
+            emit_bswap_value(buf, dst, dst, size);
+        }
+        if sign {
+            match size {
+                0 => emitter::sxtb(buf, sf, dst, dst),
+                1 => emitter::sxth(buf, sf, dst, dst),
+                2 => emitter::sxtw(buf, dst, dst),
+                3 => {}
+                _ => unreachable!(),
+            }
+        } else {
+            match size {
+                0 => emitter::uxtb(buf, dst, dst),
+                1 => emitter::uxth(buf, dst, dst),
+                2 if !bswap => emitter::mov_reg(buf, false, dst, dst),
+                2 | 3 => {}
+                _ => unreachable!(),
+            }
+        }
+
+        self.emit_fault_check(buf, cfg);
+
+        let done_off = buf.offset();
+        emitter::patch_branch(buf, jmp_done, BranchKind::Imm26, done_off);
+    }
+
+    /// Emit `QemuSt` with inline SoftMMU TLB lookup, dirty-bit
+    /// tracking, and slow-path helper fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_qemu_st_mmio(
+        &self,
+        buf: &mut CodeBuffer,
+        cfg: &SoftMmuConfig,
+        val: u8,
+        addr: u8,
+        addr_is_32: bool,
+        memop: MemOp,
+    ) {
+        let size = memop.size();
+        let bswap = memop.is_bswap();
+        let size_bytes = memop.size_bytes();
+
+        let slow_branches = emit_tlb_lookup(
+            buf,
+            cfg,
+            addr,
+            addr_is_32,
+            size_bytes,
+            cfg.addr_write_off,
+        );
+
+        // -- Fast path: store to [addend + gva], mark dirty --
+        let msize = mem_size_from_code(size);
+        if !addr_is_32 && (!bswap || size == 0) {
+            emitter::str_reg(buf, msize, val, regs::TMP1, addr, false);
+        } else {
+            let fits = emitter::str_(
+                buf,
+                emitter::MemSize::X,
+                regs::TMP0,
+                regs::SP,
+                0,
+            );
+            debug_assert!(fits);
+            if addr_is_32 {
+                emitter::mov_reg(buf, false, regs::TMP0, addr);
+                emitter::add_reg(buf, true, regs::TMP1, regs::TMP1, regs::TMP0);
+            } else {
+                emitter::add_reg(buf, true, regs::TMP1, regs::TMP1, addr);
+            }
+            let src = if bswap && size > 0 {
+                emit_bswap_value(buf, regs::TMP0, val, size);
+                regs::TMP0
+            } else {
+                val
+            };
+            let fits = emitter::str_(buf, msize, src, regs::TMP1, 0);
+            debug_assert!(fits);
+            let fits =
+                emitter::ldr(buf, emitter::MemSize::X, regs::TMP0, regs::SP, 0);
+            debug_assert!(fits);
+        }
+        emit_mark_tlb_dirty(buf, cfg);
+        let jmp_done = buf.offset();
+        emitter::b(buf, 0);
+
+        // -- Slow path: call store_helper(env, gva, val, size) --
+        let slow_off = buf.offset();
+        for br in slow_branches {
+            emitter::patch_branch(buf, br, BranchKind::Imm19, slow_off);
+        }
+
+        emit_save_caller_regs(buf);
+        // Load gva (X1) and val (X2) from saved slots when they live
+        // in X0-X15 so aliasing (e.g. addr==X2, val==X1) never
+        // clobbers a source before it is read.
+        if addr <= regs::X15 {
+            let load_sz = if addr_is_32 {
+                emitter::MemSize::W
+            } else {
+                emitter::MemSize::X
+            };
+            let fits = emitter::ldr(
+                buf,
+                load_sz,
+                regs::X1,
+                regs::SP,
+                u32::from(addr) * 8,
+            );
+            debug_assert!(fits);
+        } else {
+            emitter::mov_reg(buf, !addr_is_32, regs::X1, addr);
+        }
+        if val <= regs::X15 {
+            let fits = emitter::ldr(
+                buf,
+                emitter::MemSize::X,
+                regs::X2,
+                regs::SP,
+                u32::from(val) * 8,
+            );
+            debug_assert!(fits);
+        } else {
+            emitter::mov_reg(buf, true, regs::X2, val);
+        }
+        if bswap && size > 0 {
+            emit_bswap_value(buf, regs::X2, regs::X2, size);
+            if size == 1 {
+                emitter::uxth(buf, regs::X2, regs::X2);
+            }
+        }
+        emitter::mov_reg(buf, true, regs::X0, regs::ENV);
+        emitter::mov_imm(buf, false, regs::X3, u64::from(size_bytes));
+        emitter::mov_imm(buf, true, regs::TMP0, cfg.store_helper);
+        emitter::blr(buf, regs::TMP0);
+
+        emit_restore_caller_regs(buf);
+        self.emit_fault_check(buf, cfg);
+
+        let done_off = buf.offset();
+        emitter::patch_branch(buf, jmp_done, BranchKind::Imm26, done_off);
     }
 }
 
@@ -932,6 +1434,183 @@ impl HostCodeGen for Aarch64CodeGen {
             Opcode::Extract2 => {
                 // IR order is (lo, hi); AArch64 EXTR takes (hi, lo).
                 emitter::extr(buf, sf, oregs[0], iregs[1], iregs[0], cargs[0]);
+            }
+
+            // -- Host memory loads & stores --
+            Opcode::Ld => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_offset(
+                    buf,
+                    ld_st_size(op.op_type),
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::Ld8U => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_offset(
+                    buf,
+                    emitter::MemSize::B,
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::Ld8S => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_signed_offset(
+                    buf,
+                    emitter::MemSize::B,
+                    sf,
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::Ld16U => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_offset(
+                    buf,
+                    emitter::MemSize::H,
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::Ld16S => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_signed_offset(
+                    buf,
+                    emitter::MemSize::H,
+                    sf,
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::Ld32U => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_offset(
+                    buf,
+                    emitter::MemSize::W,
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::Ld32S => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_load_signed_offset(
+                    buf,
+                    emitter::MemSize::W,
+                    true,
+                    oregs[0],
+                    iregs[0],
+                    offset,
+                );
+            }
+            Opcode::St => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_store_offset(
+                    buf,
+                    ld_st_size(op.op_type),
+                    iregs[0],
+                    iregs[1],
+                    offset,
+                );
+            }
+            Opcode::St8 => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_store_offset(
+                    buf,
+                    emitter::MemSize::B,
+                    iregs[0],
+                    iregs[1],
+                    offset,
+                );
+            }
+            Opcode::St16 => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_store_offset(
+                    buf,
+                    emitter::MemSize::H,
+                    iregs[0],
+                    iregs[1],
+                    offset,
+                );
+            }
+            Opcode::St32 => {
+                let offset = i64::from(cargs[0] as i32);
+                emit_store_offset(
+                    buf,
+                    emitter::MemSize::W,
+                    iregs[0],
+                    iregs[1],
+                    offset,
+                );
+            }
+
+            // -- Guest memory loads & stores --
+            Opcode::QemuLd => {
+                let dst = oregs[0];
+                let addr = iregs[0];
+                let memop = MemOp::new(cargs[0] as u16);
+                let addr_is_32 = qemu_addr_is_i32(ctx, op);
+                if let Some(ref cfg) = self.mmio {
+                    self.emit_qemu_ld_mmio(
+                        buf, cfg, sf, dst, addr, addr_is_32, memop,
+                    );
+                } else {
+                    let idx = if addr_is_32 {
+                        emitter::mov_reg(buf, false, regs::TMP0, addr);
+                        regs::TMP0
+                    } else {
+                        addr
+                    };
+                    emit_qemu_load_indexed(
+                        buf,
+                        sf,
+                        dst,
+                        regs::GUEST_BASE,
+                        idx,
+                        memop,
+                    );
+                }
+            }
+            Opcode::QemuSt => {
+                let val = iregs[0];
+                let addr = iregs[1];
+                let memop = MemOp::new(cargs[0] as u16);
+                let addr_is_32 = qemu_addr_is_i32(ctx, op);
+                if let Some(ref cfg) = self.mmio {
+                    self.emit_qemu_st_mmio(
+                        buf, cfg, val, addr, addr_is_32, memop,
+                    );
+                } else {
+                    let size = memop.size();
+                    let msize = mem_size_from_code(size);
+                    let idx = if addr_is_32 {
+                        emitter::mov_reg(buf, false, regs::TMP0, addr);
+                        regs::TMP0
+                    } else {
+                        addr
+                    };
+                    let src = if memop.is_bswap() && size > 0 {
+                        emit_bswap_value(buf, regs::TMP1, val, size);
+                        regs::TMP1
+                    } else {
+                        val
+                    };
+                    emitter::str_reg(
+                        buf,
+                        msize,
+                        src,
+                        regs::GUEST_BASE,
+                        idx,
+                        false,
+                    );
+                }
             }
 
             _ => {
