@@ -32,6 +32,7 @@ use machina_platform::CliFixups;
 use machina_platform::CpuBootState;
 use machina_platform::CpuPower;
 use machina_platform::HwRoot;
+use machina_platform::LoongarchLinuxBoot;
 use machina_platform::PlatformError;
 use machina_platform::RiscvFwDynamicBoot;
 
@@ -144,16 +145,11 @@ fn boot_state_starts_with_every_cpu_off() {
 }
 
 #[test]
-fn protocols_without_an_implementation_report_it() {
-    let err = match boot_protocol(BootProtocolId::LoongarchLinux) {
-        Ok(_) => panic!("loongarch-linux should still be unavailable"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(&err, PlatformError::BootProtocolUnavailable { protocol }
-            if *protocol == "loongarch-linux"),
-        "{err:?}"
-    );
+fn every_known_protocol_has_an_implementation() {
+    for id in BootProtocolId::ALL {
+        let proto = boot_protocol(id).expect("protocol implemented");
+        assert_eq!(proto.id(), id);
+    }
 }
 
 // -- elf protocol --
@@ -1290,4 +1286,163 @@ fn k230_sdk_rejects_initrd_without_dtb_and_builtin_without_kernel() {
         ),
         "{err:?}"
     );
+}
+
+// -- loongarch-linux protocol --
+
+fn compile_loongarch64_ref(smp: u32) -> DeviceTree {
+    let root = HwRoot::open(PLATFORM_DIR).unwrap();
+    let target = root.resolve_target("loongarch64-ref").unwrap();
+    let fixups = CliFixups {
+        smp: Some(smp),
+        ..Default::default()
+    };
+    machina_platform::build_devicetree(&root, &target, &[], &[], &fixups)
+        .unwrap()
+}
+
+fn loongarch_address_space(tree: &DeviceTree) -> AddressSpace {
+    let mut root = MemoryRegion::container("root", u64::MAX);
+    let mem = tree.node_by_path("/memory@0").expect("/memory@0");
+    for (idx, r) in tree.mmio_ranges(mem).unwrap().into_iter().enumerate() {
+        let (ram, _) = MemoryRegion::ram(&format!("ram{idx}"), r.size);
+        root.add_subregion(ram, GPA::new(r.addr));
+    }
+    AddressSpace::new(root)
+}
+
+fn read_as_u32(space: &AddressSpace, addr: u64) -> u32 {
+    space.read(GPA::new(addr), 4) as u32
+}
+
+fn read_as_u64(space: &AddressSpace, addr: u64) -> u64 {
+    space.read(GPA::new(addr), 8)
+}
+
+#[test]
+fn loongarch_linux_matches_wp6_golden_efi_memmap_and_handoff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = dir.path().join("vmlinux.bin");
+    std::fs::write(&kernel, 0x0340_0000u32.to_le_bytes()).unwrap();
+
+    // 1. Verify EFI memory map on -smp 1 (64 MiB) matches golden fixture.
+    let tree1 = compile_loongarch64_ref(1);
+    let space1 = loongarch_address_space(&tree1);
+    let mut opts1 = BootOptions::new(select_boot_cpu(&tree1).unwrap());
+    opts1.kernel = Some(kernel.clone());
+    let state1 = LoongarchLinuxBoot.boot(&tree1, &space1, &opts1).unwrap();
+    let sys_tbl = gpr_val(&state1.cpus[0], 6);
+    assert_eq!(sys_tbl, 0x3ff_0000);
+    assert_eq!(gpr_val(&state1.cpus[0], 4), 1);
+    assert_eq!(gpr_val(&state1.cpus[0], 5), 0x3fe_0000);
+    assert_eq!(state1.dtb_addr, Some(0x3fe_2000));
+
+    let nr_tables = read_as_u64(&space1, sys_tbl + 104);
+    let cfg_tbl = read_as_u64(&space1, sys_tbl + 112);
+    assert_eq!(nr_tables, 2);
+    let memmap_addr = read_as_u64(&space1, cfg_tbl + 16);
+    let dt_guid_addr = read_as_u64(&space1, cfg_tbl + 24 + 16);
+    assert_eq!(dt_guid_addr, 0x3fe_2000);
+
+    let desc_size = read_as_u64(&space1, memmap_addr);
+    let map_size = read_as_u64(&space1, memmap_addr + 8);
+    let count = map_size / desc_size;
+    let mut actual = String::new();
+    for i in 0..count {
+        let base = memmap_addr + 40 + i * desc_size;
+        let ty = read_as_u32(&space1, base);
+        let phys = read_as_u64(&space1, base + 8);
+        let pages = read_as_u64(&space1, base + 24);
+        let attr = read_as_u64(&space1, base + 32);
+        actual.push_str(&format!(
+            "type={ty} phys={phys:#x} pages={pages:#x} attr={attr:#x}\n"
+        ));
+    }
+    actual.push_str(&format!(
+        "system_table={sys_tbl:#x}\ndevice_tree_guid={dt_guid_addr:#x}\n"
+    ));
+    let golden_memmap = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/boards/loongarch64-ref_efi_memmap.txt"
+    ))
+    .unwrap();
+    assert_eq!(actual, golden_memmap);
+
+    // 2. Verify -smp 4 handoff registers & secondary boot code match golden.
+    let tree4 = compile_loongarch64_ref(4);
+    let space4 = loongarch_address_space(&tree4);
+    let mut opts4 = BootOptions::new(select_boot_cpu(&tree4).unwrap());
+    opts4.kernel = Some(kernel.clone());
+    let state4 = LoongarchLinuxBoot.boot(&tree4, &space4, &opts4).unwrap();
+    assert_eq!(state4.cpus.len(), 4);
+    assert_eq!(state4.cpus[0].power, CpuPower::On);
+    assert_eq!(state4.cpus[0].entry, 0x9000_0000_0020_0000);
+    assert_eq!(gpr_val(&state4.cpus[0], 4), 1);
+    assert_eq!(gpr_val(&state4.cpus[0], 5), 0x3fe_0000);
+    assert_eq!(gpr_val(&state4.cpus[0], 6), 0x3ff_0000);
+    for idx in 1..4 {
+        assert_eq!(state4.cpus[idx].power, CpuPower::On);
+        assert_eq!(state4.cpus[idx].entry, 0x9000_0000_0000_1000);
+        assert_eq!(gpr_val(&state4.cpus[idx], 4), 0);
+        assert_eq!(gpr_val(&state4.cpus[idx], 5), 0x3fe_0000);
+        assert_eq!(gpr_val(&state4.cpus[idx], 6), 0);
+    }
+    assert_eq!(read_as_u32(&space4, 0x1000), 0x0400_302c);
+
+    let guest4 =
+        DeviceTree::from_dtb(state4.guest_dtb.as_ref().unwrap()).unwrap();
+    let mem4 = guest4.node_by_path("/memory@0").unwrap();
+    let ranges4: Vec<(u64, u64)> = guest4
+        .mmio_ranges(mem4)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.addr, r.size))
+        .collect();
+    assert_eq!(
+        ranges4,
+        vec![
+            (0x0, 0x1000),
+            (0x2000, 0x6000),
+            (0x18000, 0xfe8000),
+            (0x1001000, 0xfff000),
+            (0x2010000, 0x1ff0000),
+        ]
+    );
+
+    // 3. Verify initrd placement and EFI initrd config table entry.
+    let initrd = dir.path().join("initrd.bin");
+    std::fs::write(&initrd, b"INIT").unwrap();
+    let tree_i = compile_loongarch64_ref(1);
+    let space_i = loongarch_address_space(&tree_i);
+    let mut opts_i = BootOptions::new(select_boot_cpu(&tree_i).unwrap());
+    opts_i.kernel = Some(kernel);
+    opts_i.initrd = Some(initrd);
+    let state_i = LoongarchLinuxBoot.boot(&tree_i, &space_i, &opts_i).unwrap();
+    let guest_i =
+        DeviceTree::from_dtb(state_i.guest_dtb.as_ref().unwrap()).unwrap();
+    let chosen_i = guest_i.node_by_path("/chosen").unwrap();
+    assert_eq!(
+        guest_i.get_u64(chosen_i, "linux,initrd-start").unwrap(),
+        0x3fdf000
+    );
+    assert_eq!(
+        guest_i.get_u64(chosen_i, "linux,initrd-end").unwrap(),
+        0x3fdf004
+    );
+    assert_eq!(read_as_u64(&space_i, 0x3ff_0000 + 104), 3);
+
+    // 4. Missing kernel returns BootKernelMissing.
+    let err = LoongarchLinuxBoot
+        .boot(
+            &tree1,
+            &space1,
+            &BootOptions::new(select_boot_cpu(&tree1).unwrap()),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PlatformError::BootKernelMissing {
+            protocol: "loongarch-linux"
+        }
+    ));
 }

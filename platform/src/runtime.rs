@@ -22,10 +22,11 @@ use machina_guest_loongarch::loongarch::cpu::{
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::csr::PrivLevel;
 use machina_hw_char::dt::Uart16550Dt;
-use machina_hw_core::dt::PowerRequest;
+use machina_hw_core::dt::{CpuResetSlot, CpuResetTarget, PowerRequest};
 use machina_hw_intc::aclint::Aclint;
 use machina_hw_intc::dt::ClintDt;
-use machina_hw_loongarch::dt::LoongArchCpuDt;
+use machina_hw_loongarch::dt::{EiointcDt, LoongArchCpuDt, LoongArchIpiDt};
+use machina_hw_loongarch::iocsr::VirtIocsrBus;
 use machina_hw_misc::dt::MemoryDt;
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_hw_riscv::sbi::SbiBackend;
@@ -316,9 +317,28 @@ fn power_state_for(boot: &CpuBootState) -> Arc<CpuPowerState> {
     }
 }
 
+struct PowerStateResetTarget(Arc<CpuPowerState>);
+
+impl CpuResetTarget for PowerStateResetTarget {
+    fn power_on(&self, entry_pc: u64) {
+        self.0.power_on(entry_pc);
+    }
+
+    fn power_off(&self) {
+        self.0.power_off();
+    }
+
+    fn is_powered_on(&self) -> bool {
+        self.0.is_powered_on()
+    }
+}
+
 struct PreparedCluster {
     mgr: CpuManager,
     env: ExecEnv<machina_accel::HostBackend>,
+    /// Shared LoongArch IOCSR bus kept alive for the lifetime of `mgr`
+    /// because each `LoongArchCpu` holds a raw pointer to it.
+    _iocsr_bus: Option<Arc<VirtIocsrBus>>,
 }
 
 /// RAII cleanup guard declared after `Vec<PreparedCluster>` so timers and
@@ -329,10 +349,14 @@ struct ClusterCleanup {
     riscv_harts: Vec<Arc<RiscvHartDt>>,
     clints: Vec<Arc<Aclint>>,
     loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
+    reset_slots: Vec<Arc<CpuResetSlot>>,
 }
 
 impl Drop for ClusterCleanup {
     fn drop(&mut self) {
+        for slot in &self.reset_slots {
+            slot.detach();
+        }
         for clint in &self.clints {
             clint.cancel_timers();
             clint.clear_exit_requests();
@@ -397,7 +421,11 @@ fn prepare_riscv_cluster(
         if let Some((rom_base, rom_block)) = boot_rom {
             fs_cpu.set_mrom(rom_block.as_ptr(), *rom_base, rom_block.size());
         }
-        fs_cpu.set_power_state(power_state_for(boot_cpu));
+        let power_state = power_state_for(boot_cpu);
+        hart.reset_slot()
+            .attach(Arc::new(PowerStateResetTarget(Arc::clone(&power_state))));
+        cleanup.reset_slots.push(Arc::clone(hart.reset_slot()));
+        fs_cpu.set_power_state(power_state);
         fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
         fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
         if builtin_sbi {
@@ -465,7 +493,11 @@ fn prepare_riscv_cluster(
         }
     }
 
-    Ok(PreparedCluster { mgr, env })
+    Ok(PreparedCluster {
+        mgr,
+        env,
+        _iocsr_bus: None,
+    })
 }
 
 fn prepare_loongarch_cluster(
@@ -488,6 +520,18 @@ fn prepare_loongarch_cluster(
     let running_flag = stop_signal.running_flag();
     let mut mgr = CpuManager::with_stop_signal(stop_signal);
 
+    // Wire shared IOCSR bus when both IPI and EIOINTC controllers are
+    // present in the devicetree.
+    let iocsr_bus = match (
+        find_first_instance::<LoongArchIpiDt>(machine),
+        find_first_instance::<EiointcDt>(machine),
+    ) {
+        (Some(ipi), Some(eiointc)) => {
+            Some(VirtIocsrBus::new(ipi.ipi(), eiointc.eiointc()))
+        }
+        _ => None,
+    };
+
     let mut irq_states: Vec<Arc<LoongArchCpuInterruptState>> =
         Vec::with_capacity(members.len());
     for (cpu_idx, resolved) in members {
@@ -498,6 +542,9 @@ fn prepare_loongarch_cluster(
         let mut cpu = LoongArchCpu::new();
         cpu.set_cpuid(u64::from(la_dt.cpu_id()));
         apply_loongarch_boot_state(&mut cpu, boot_cpu);
+        if let Some(ref bus) = iocsr_bus {
+            bus.install_on(&mut cpu);
+        }
 
         let interrupts = Arc::clone(la_dt.interrupt_state());
         // SAFETY: `ram` and `as_ptr` live inside `machine` for the full
@@ -513,7 +560,12 @@ fn prepare_loongarch_cluster(
                 Arc::clone(&interrupts),
             )
         };
-        fs_cpu.set_power_state(power_state_for(boot_cpu));
+        let power_state = power_state_for(boot_cpu);
+        la_dt
+            .reset_slot()
+            .attach(Arc::new(PowerStateResetTarget(Arc::clone(&power_state))));
+        cleanup.reset_slots.push(Arc::clone(la_dt.reset_slot()));
+        fs_cpu.set_power_state(power_state);
         fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
         mgr.add_loongarch_cpu(fs_cpu);
         irq_states.push(interrupts);
@@ -525,7 +577,11 @@ fn prepare_loongarch_cluster(
     }
     cleanup.loongarch_irqs.extend(irq_states);
 
-    PreparedCluster { mgr, env }
+    PreparedCluster {
+        mgr,
+        env,
+        _iocsr_bus: iocsr_bus,
+    }
 }
 
 fn exit_severity(reason: ExitReason) -> u8 {

@@ -34,6 +34,7 @@ machina-hw-watchdog = { workspace = true }
 machina-memory = { workspace = true }
 machina-system = { workspace = true }
 dirs = { workspace = true }
+flate2 = { workspace = true }
 include_dir = { workspace = true }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }

@@ -17,10 +17,12 @@ mod validate;
 pub use boot::{
     boot_protocol, enabled_cpus, run_boot, select_boot_cpu, BiosMode,
     BootOptions, BootPrivilege, BootProtocol, BootProtocolId, BootState,
-    CpuBootState, CpuPower, CpuRef, ElfBoot, K230SdkBoot, RiscvFwDynamicBoot,
+    CpuBootState, CpuPower, CpuRef, ElfBoot, K230SdkBoot, LoongarchLinuxBoot,
+    RiscvFwDynamicBoot,
 };
 pub use build::{
     build_devicetree, build_devicetree_from_dtb, build_devicetree_from_dts,
+    discover_project_overlays,
 };
 pub use embedded::materialise_embedded;
 pub use error::PlatformError;
