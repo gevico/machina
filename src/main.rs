@@ -32,10 +32,10 @@ use machina_hw_riscv::sbi::SbiBackend;
 use machina_hw_riscv::sifive_test::ShutdownReason;
 use machina_hw_storage::FileBackend;
 use machina_platform::{
-    build_machine, build_machine_from_dtb, build_machine_from_dts, dump_dts,
-    dump_dts_from_dtb, dump_dts_from_dts, list_compatibles, parse_serial_specs,
-    BiosMode, CliFixups, HwRoot, LoaderSpec as PlatformLoaderSpec,
-    MachineOptions, RuntimeBackends,
+    build_machine, build_machine_from_dtb, build_machine_from_dts,
+    discover_project_overlays, dump_dts, dump_dts_from_dtb, dump_dts_from_dts,
+    list_compatibles, parse_serial_specs, BiosMode, CliFixups, HwRoot,
+    LoaderSpec as PlatformLoaderSpec, MachineOptions, RuntimeBackends,
 };
 #[cfg(unix)]
 use machina_system::cpus::LAST_TB_PC;
@@ -1143,12 +1143,6 @@ fn resolve_dir_target(
     dir: &Path,
     base_root: HwRoot,
 ) -> Result<PlatformTarget, String> {
-    let mut auto_overlays = Vec::new();
-    let app_overlay = dir.join("app.overlay");
-    if app_overlay.is_file() {
-        auto_overlays.push(app_overlay);
-    }
-
     if dir.join("board.yml").is_file() {
         let mut root = HwRoot::open(dir).map_err(|e| e.to_string())?;
         for d in base_root.dirs().map_err(|e| e.to_string())? {
@@ -1168,6 +1162,12 @@ fn resolve_dir_target(
             })?;
         let name = entry.file.board.name.clone();
         let target = root.resolve_target(&name).map_err(|e| e.to_string())?;
+        let auto_overlays = discover_project_overlays(
+            dir,
+            &target.board.file.board.name,
+            Some(&target.soc),
+            target.variant.as_deref(),
+        );
         return Ok(PlatformTarget::Catalog {
             root,
             target: Box::new(target),
@@ -1178,6 +1178,8 @@ fn resolve_dir_target(
     if let Some(stem) = dir.file_name().and_then(|n| n.to_str()) {
         let named = dir.join(format!("{stem}.dts"));
         if named.is_file() {
+            let auto_overlays =
+                discover_project_overlays(dir, stem, None, None);
             return Ok(PlatformTarget::Dts {
                 path: named,
                 auto_overlays,
@@ -1195,10 +1197,19 @@ fn resolve_dir_target(
         .collect();
     dts_files.sort();
     match dts_files.len() {
-        1 => Ok(PlatformTarget::Dts {
-            path: dts_files.remove(0),
-            auto_overlays,
-        }),
+        1 => {
+            let dts_path = dts_files.remove(0);
+            let board_stem = dts_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app");
+            let auto_overlays =
+                discover_project_overlays(dir, board_stem, None, None);
+            Ok(PlatformTarget::Dts {
+                path: dts_path,
+                auto_overlays,
+            })
+        }
         0 => Err(format!(
             "directory {} contains no board.yml or .dts file",
             dir.display()
@@ -1345,11 +1356,12 @@ fn run_platform_cli(
     } else {
         match root.resolve_target(&cli.machine) {
             Ok(resolved) => {
-                let mut auto_overlays = Vec::new();
-                let app_overlay = resolved.board.dir.join("app.overlay");
-                if app_overlay.is_file() {
-                    auto_overlays.push(app_overlay);
-                }
+                let auto_overlays = discover_project_overlays(
+                    &resolved.board.dir,
+                    &resolved.board.file.board.name,
+                    Some(&resolved.soc),
+                    resolved.variant.as_deref(),
+                );
                 PlatformTarget::Catalog {
                     root,
                     target: Box::new(resolved),

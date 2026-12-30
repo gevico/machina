@@ -100,8 +100,18 @@ pub fn build_devicetree(
         overlays.add(path.clone())?;
     }
 
-    // Every root contributes `dts/` and `dts/include/`, first root first.
+    // Board directory + board-local `dts/` (if present), followed by every
+    // catalog root's `dts/` and `dts/include/` in search order.
     let mut include_dirs: Vec<PathBuf> = Vec::new();
+    include_dirs.push(target.board.dir.clone());
+    let board_dts = target.board.dir.join("dts");
+    if board_dts.is_dir() {
+        include_dirs.push(board_dts.clone());
+        let board_inc = board_dts.join("include");
+        if board_inc.is_dir() {
+            include_dirs.push(board_inc);
+        }
+    }
     for dir in root.dirs()? {
         include_dirs.push(dir.join("dts"));
         include_dirs.push(dir.join("dts").join("include"));
@@ -154,6 +164,43 @@ fn standalone_board_file(path: &Path) -> BoardFile {
     }
 }
 
+/// Discovers Zephyr-style project overlays inside `project_dir` in standard
+/// precedence order:
+/// 1. `app.overlay`
+/// 2. `boards/<board>.overlay`
+/// 3. `boards/<board>_<soc>.overlay` (when `soc` is provided)
+/// 4. `boards/<board>_<soc>_<variant>.overlay` (when both `soc` and
+///    `variant` are provided)
+#[must_use]
+pub fn discover_project_overlays(
+    project_dir: &Path,
+    board: &str,
+    soc: Option<&str>,
+    variant: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let app = project_dir.join("app.overlay");
+    if app.is_file() {
+        out.push(app);
+    }
+    let boards_dir = project_dir.join("boards");
+    let candidates: Vec<PathBuf> = [
+        Some(boards_dir.join(format!("{board}.overlay"))),
+        soc.map(|s| boards_dir.join(format!("{board}_{s}.overlay"))),
+        soc.zip(variant)
+            .map(|(s, v)| boards_dir.join(format!("{board}_{s}_{v}.overlay"))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for path in candidates {
+        if path.is_file() {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Builds a devicetree directly from an arbitrary `.dts` file.
 ///
 /// The file's parent directory plus every root's `dts/` and `dts/include/`
@@ -201,6 +248,14 @@ pub fn build_devicetree_from_dts(
     if let Some(parent) = dts_path.parent() {
         if !parent.as_os_str().is_empty() {
             include_dirs.push(parent.to_path_buf());
+            let local_dts = parent.join("dts");
+            if local_dts.is_dir() {
+                include_dirs.push(local_dts.clone());
+                let local_inc = local_dts.join("include");
+                if local_inc.is_dir() {
+                    include_dirs.push(local_inc);
+                }
+            }
         }
     }
     if let Some(root) = root {

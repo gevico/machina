@@ -1042,3 +1042,261 @@ fn intra_root_duplicate_board_names_and_unsupported_snippets_fail() {
         Err(PlatformError::SnippetUnsupported { .. })
     ));
 }
+
+#[test]
+fn cpu_reset_ctrl_releases_powered_off_loongarch_cluster() {
+    const RESET_CTRL_HETERO_DTS: &str = r#"/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "acme,hetero-reset-ctrl";
+
+    aliases {
+        serial0 = &uart0;
+        serial1 = &uart1;
+    };
+
+    chosen {
+        stdout-path = "serial0";
+        machina,boot-protocol = "elf";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        cpu-map {
+            cluster0 {
+                core0 { cpu = <&rv_cpu0>; };
+            };
+            cluster1 {
+                core0 { cpu = <&la_cpu1>; };
+            };
+        };
+
+        rv_cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            riscv,isa = "rv64imafdc";
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+
+        la_cpu1: cpu@1 {
+            device_type = "cpu";
+            compatible = "loongarch,la464";
+            reg = <1>;
+            machina,start-powered-off;
+        };
+    };
+
+    memory@10000000 {
+        device_type = "memory";
+        reg = <0x0 0x10000000 0x0 0x02000000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        sram0: sram@30000000 {
+            compatible = "mmio-sram";
+            reg = <0x0 0x30000000 0x0 0x10000>;
+        };
+
+        uart0: serial@20000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x20000000 0x0 0x100>;
+        };
+
+        uart1: serial@20001000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x20001000 0x0 0x100>;
+        };
+
+        reset_ctrl: cpu-reset@20020000 {
+            compatible = "machina,cpu-reset-ctrl";
+            reg = <0x0 0x20020000 0x0 0x100>;
+            cpus = <&la_cpu1>;
+        };
+
+        test0: test@20010000 {
+            compatible = "sifive,test0";
+            reg = <0x0 0x20010000 0x0 0x1000>;
+        };
+    };
+};
+"#;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dts = write_file(
+        dir.path(),
+        "reset_ctrl_hetero.dts",
+        RESET_CTRL_HETERO_DTS.as_bytes(),
+    );
+
+    // LoongArch cpu1 (starts powered OFF, loaded at 0x1010_0000):
+    // prints "WAKE-LA" to uart1 (0x2000_1000), writes 0x5678_0000 into
+    // shared SRAM (0x3000_0000), then loops.
+    let mut la_insns = Vec::new();
+    la_load_u32(&mut la_insns, 4, 0x2000_1000);
+    for &b in b"WAKE-LA" {
+        la_insns.push(la_ori(5, 0, u32::from(b)));
+        la_insns.push(la_st_b(5, 4, 0));
+    }
+    la_load_u32(&mut la_insns, 6, 0x3000_0000);
+    la_load_u32(&mut la_insns, 7, 0x5678_0000);
+    la_insns.push(la_st_w(7, 6, 0));
+    la_insns.push(la_b(0));
+    let la_elf = make_elf64(258, 0x1010_0000, &insns_to_bytes(&la_insns));
+    let la_path = write_file(dir.path(), "la_cpu1.elf", &la_elf);
+
+    // RISC-V cpu0 (loaded at 0x1000_0000):
+    // 1. Writes CPU_SEL=0, ENTRY_LO=0x1010_0000, ENTRY_HI=0, CTRL=1 to
+    //    reset_ctrl (0x2002_0000) to release LoongArch cpu1.
+    // 2. Polls SRAM 0x3000_0000 until 0x5678_0000 appears.
+    // 3. Prints "WAKE-RV" to uart0 (0x2000_0000) and shuts down via test0.
+    let mut rv_insns = Vec::new();
+    rv_insns.push(rv_lui(8, 0x20020)); // x8 = 0x2002_0000 (reset_ctrl)
+    rv_insns.push(rv_sw(0, 8, 0)); // CPU_SEL = 0 (&la_cpu1)
+    rv_insns.push(rv_lui(9, 0x10100)); // x9 = 0x1010_0000
+    rv_insns.push(rv_sw(9, 8, 4)); // ENTRY_LO = 0x1010_0000
+    rv_insns.push(rv_sw(0, 8, 8)); // ENTRY_HI = 0
+    rv_insns.push(rv_addi(10, 0, 1));
+    rv_insns.push(rv_sw(10, 8, 12)); // CTRL = 1 (power_on)
+
+    rv_insns.push(rv_lui(5, 0x30000)); // x5 = 0x3000_0000 (SRAM)
+    rv_insns.push(rv_lui(6, 0x56780)); // x6 = 0x5678_0000
+    rv_insns.push(rv_lw(7, 5, 0)); // loop: lw x7, 0(x5)
+    rv_insns.push(rv_bne(7, 6, -4)); // bne x7, x6, loop
+
+    rv_insns.push(rv_lui(1, 0x20000)); // uart0
+    for &b in b"WAKE-RV" {
+        rv_insns.push(rv_addi(2, 0, i32::from(b)));
+        rv_insns.push(rv_sb(2, 1, 0));
+    }
+    rv_insns.push(rv_lui(3, 0x20010)); // test0
+    rv_insns.push(rv_lui(4, 0x5));
+    rv_insns.push(rv_addi(4, 4, 0x555));
+    rv_insns.push(rv_sw(4, 3, 0));
+    rv_insns.push(rv_jal(0, 0));
+    let rv_elf = make_elf64(243, 0x1000_0000, &insns_to_bytes(&rv_insns));
+    let rv_path = write_file(dir.path(), "rv_cpu0.elf", &rv_elf);
+
+    let uart0_log = dir.path().join("uart0.log");
+    let uart1_log = dir.path().join("uart1.log");
+
+    let mut opts = MachineOptions::default();
+    opts.fixups.smp = Some(2);
+    opts.serials = vec![
+        SerialSpec::File(uart0_log.clone()),
+        SerialSpec::File(uart1_log.clone()),
+    ];
+    opts.loaders = vec![
+        LoaderSpec {
+            file: rv_path,
+            addr: None,
+            cpu_num: Some(0),
+            force_raw: false,
+        },
+        LoaderSpec {
+            file: la_path,
+            addr: None,
+            cpu_num: Some(1),
+            force_raw: false,
+        },
+    ];
+
+    let backends = RuntimeBackends::new();
+    let mut machine = build_machine_from_dts(&dts, None, &opts, &backends)
+        .expect("build reset-ctrl hetero machine");
+    // cpu1 must start powered off because of `machina,start-powered-off`.
+    assert_eq!(machine.boot().cpus[0].power, machina_platform::CpuPower::On);
+    assert_eq!(
+        machine.boot().cpus[1].power,
+        machina_platform::CpuPower::Off
+    );
+    let res = run_with_timeout(&mut machine, Duration::from_secs(10));
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    drop(machine);
+
+    assert_eq!(fs::read_to_string(&uart0_log).expect("uart0"), "WAKE-RV");
+    assert_eq!(fs::read_to_string(&uart1_log).expect("uart1"), "WAKE-LA");
+}
+
+#[test]
+fn zephyr_project_overlays_and_local_dts_includes_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let proj = dir.path().join("zephyr_app");
+    fs::create_dir_all(proj.join("boards")).expect("mkdir boards");
+    fs::create_dir_all(proj.join("dts/include")).expect("mkdir dts/include");
+    fs::write(
+        proj.join("dts/include/app_consts.h"),
+        "#define APP_RAM_SIZE 0x01000000\n",
+    )
+    .expect("write header");
+    fs::write(
+        proj.join("zephyr_app.dts"),
+        r#"/dts-v1/;
+#include <app_consts.h>
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    model = "Base";
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 APP_RAM_SIZE>;
+    };
+};
+"#,
+    )
+    .expect("write dts");
+    fs::write(
+        proj.join("app.overlay"),
+        "/ { model = \"From App Overlay\"; };\n",
+    )
+    .expect("write app.overlay");
+    fs::write(
+        proj.join("boards/zephyr_app.overlay"),
+        "/ { model = \"From Board Overlay\"; };\n",
+    )
+    .expect("write board overlay");
+
+    let discovered = machina_platform::discover_project_overlays(
+        &proj,
+        "zephyr_app",
+        None,
+        None,
+    );
+    assert_eq!(discovered.len(), 2);
+    assert!(discovered[0].ends_with("app.overlay"));
+    assert!(discovered[1].ends_with("zephyr_app.overlay"));
+
+    let mut opts = MachineOptions::default();
+    opts.overlays = discovered;
+    let rendered = dump_dts_from_dts(&proj.join("zephyr_app.dts"), None, &opts)
+        .expect("dump dts with local include + overlays");
+    assert!(rendered.contains("From Board Overlay"), "{rendered}");
+    assert!(rendered.contains("0x1000000"), "{rendered}");
+}
