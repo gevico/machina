@@ -112,7 +112,13 @@ pub const CSR_INSTRET: u16 = 0xC02;
 pub const CSR_HPMCOUNTER3: u16 = 0xC03;
 pub const CSR_HPMCOUNTER31: u16 = 0xC1F;
 
-// Vector CSRs (read-only)
+// Vector CSRs
+pub const CSR_VSTART: u16 = 0x008;
+pub const CSR_VXSAT: u16 = 0x009;
+pub const CSR_VXRM: u16 = 0x00A;
+pub const CSR_VCSR: u16 = 0x00F;
+pub const CSR_VL: u16 = 0xC20;
+pub const CSR_VTYPE: u16 = 0xC21;
 pub const CSR_VLENB: u16 = 0xC22;
 
 // Debug/Trace trigger CSRs (stubs)
@@ -134,8 +140,11 @@ const MSTATUS_MIE: u64 = 1 << 3;
 const MSTATUS_SPIE: u64 = 1 << 5;
 const MSTATUS_MPIE: u64 = 1 << 7;
 const MSTATUS_SPP: u64 = 1 << 8;
+pub const MSTATUS_VS: u64 = 3 << 9;
+pub const MSTATUS_VS_INIT: u64 = 1 << 9;
+pub const MSTATUS_VS_DIRTY: u64 = 3 << 9;
 const MSTATUS_MPP: u64 = 3 << 11;
-const MSTATUS_FS: u64 = 3 << 13;
+pub const MSTATUS_FS: u64 = 3 << 13;
 const MSTATUS_XS: u64 = 3 << 15;
 const MSTATUS_MPRV: u64 = 1 << 17;
 const MSTATUS_SUM: u64 = 1 << 18;
@@ -169,6 +178,7 @@ const MSTATUS_WRITE_MASK: u64 = MSTATUS_SIE
 const SSTATUS_MASK: u64 = MSTATUS_SIE
     | MSTATUS_SPIE
     | MSTATUS_SPP
+    | MSTATUS_VS
     | MSTATUS_FS
     | MSTATUS_XS
     | MSTATUS_SUM
@@ -318,6 +328,13 @@ pub struct CsrFile {
     pub fflags: u64,
     pub frm: u64,
 
+    // Vector CSRs (RVV 1.0)
+    pub vstart: u64,
+    pub vxsat: u64,
+    pub vxrm: u64,
+    pub vl: u64,
+    pub vtype: u64,
+
     // Machine info (read-only)
     pub hart_id: u64,
     pub mvendorid: u64,
@@ -369,6 +386,11 @@ impl CsrFile {
             instret: 0,
             fflags: 0,
             frm: 0,
+            vstart: 0,
+            vxsat: 0,
+            vxrm: 0,
+            vl: 0,
+            vtype: 1u64 << 63,
             hart_id: 0,
             mvendorid: 0,
             marchid: 0,
@@ -833,6 +855,23 @@ impl CsrFile {
                 }
                 Some(Ok(self.compute_topi(true)))
             }
+            CSR_VSTART | CSR_VXSAT | CSR_VXRM | CSR_VCSR | CSR_VL
+            | CSR_VTYPE | CSR_VLENB => {
+                if !cfg.has_vector() || (self.mstatus & MSTATUS_VS) == 0 {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let val = match addr {
+                    CSR_VSTART => self.vstart,
+                    CSR_VXSAT => self.vxsat & 1,
+                    CSR_VXRM => self.vxrm & 3,
+                    CSR_VCSR => ((self.vxrm & 3) << 1) | (self.vxsat & 1),
+                    CSR_VL => self.vl,
+                    CSR_VTYPE => self.vtype,
+                    CSR_VLENB => (cfg.effective_vlen() / 8) as u64,
+                    _ => unreachable!(),
+                };
+                Some(Ok(val))
+            }
             _ => None,
         }
     }
@@ -1086,6 +1125,49 @@ impl CsrFile {
                 }
                 Some(Ok(()))
             }
+            CSR_MSTATUS => {
+                if priv_level < PrivLevel::Machine {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mut mask = MSTATUS_WRITE_MASK;
+                if cfg.has_vector() {
+                    mask |= MSTATUS_VS;
+                }
+                self.mstatus = (self.mstatus & !mask) | (val & mask);
+                Some(Ok(()))
+            }
+            CSR_SSTATUS => {
+                if priv_level < PrivLevel::Supervisor {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                let mut mask = SSTATUS_WRITE_MASK;
+                if cfg.has_vector() {
+                    mask |= MSTATUS_VS;
+                }
+                self.mstatus = (self.mstatus & !mask) | (val & mask);
+                Some(Ok(()))
+            }
+            CSR_VSTART | CSR_VXSAT | CSR_VXRM | CSR_VCSR => {
+                if !cfg.has_vector() || (self.mstatus & MSTATUS_VS) == 0 {
+                    return Some(Err(CAUSE_ILLEGAL_INSN));
+                }
+                match addr {
+                    CSR_VSTART => {
+                        let mask = (cfg.effective_vlen() as u64) - 1;
+                        self.vstart = val & mask;
+                    }
+                    CSR_VXSAT => self.vxsat = val & 1,
+                    CSR_VXRM => self.vxrm = val & 3,
+                    CSR_VCSR => {
+                        self.vxsat = val & 1;
+                        self.vxrm = (val >> 1) & 3;
+                    }
+                    _ => unreachable!(),
+                }
+                self.mstatus |= MSTATUS_VS_DIRTY;
+                Some(Ok(()))
+            }
+            CSR_VL | CSR_VTYPE | CSR_VLENB => Some(Err(CAUSE_ILLEGAL_INSN)),
             CSR_SCOUNTOVF | CSR_MTOPI | CSR_STOPI => {
                 Some(Err(CAUSE_ILLEGAL_INSN))
             }
@@ -1392,8 +1474,9 @@ impl CsrFile {
     /// Compute the SD bit from FS/XS dirty state.
     fn sd_bit(&self) -> u64 {
         let fs = self.mstatus & MSTATUS_FS;
+        let vs = self.mstatus & MSTATUS_VS;
         let xs = self.mstatus & MSTATUS_XS;
-        if fs == MSTATUS_FS || xs == MSTATUS_XS {
+        if fs == MSTATUS_FS || vs == MSTATUS_VS || xs == MSTATUS_XS {
             MSTATUS_SD
         } else {
             0

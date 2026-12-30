@@ -231,6 +231,8 @@ mod riscv_pmp;
 #[cfg(test)]
 mod riscv_pmp_internal;
 #[cfg(test)]
+mod riscv_rvv;
+#[cfg(test)]
 mod riscv_scheduler;
 #[cfg(test)]
 mod riscv_thead_csr;

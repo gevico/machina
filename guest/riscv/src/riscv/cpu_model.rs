@@ -14,6 +14,7 @@ pub enum RiscvCpuModel {
     GenericRv64,
     TheadC908,
     Rva22,
+    Rva23,
     MaxRv64,
 }
 
@@ -74,6 +75,18 @@ impl RiscvCpuProfile {
         }
     }
 
+    pub const fn rva23() -> Self {
+        Self {
+            name: "rva23s64",
+            vendor: RiscvVendor::Generic,
+            misa: RiscvCfg::RVA23U64.misa,
+            cfg: RiscvCfg::RVA23U64,
+            mvendorid: 0,
+            marchid: 0,
+            max_satp_mode: 9,
+        }
+    }
+
     pub const fn max_rv64() -> Self {
         Self {
             name: "max-rv64",
@@ -93,6 +106,7 @@ impl RiscvCpuModel {
             Self::GenericRv64 => RiscvCpuProfile::generic_rv64(),
             Self::TheadC908 => RiscvCpuProfile::thead_c908(),
             Self::Rva22 => RiscvCpuProfile::rva22(),
+            Self::Rva23 => RiscvCpuProfile::rva23(),
             Self::MaxRv64 => RiscvCpuProfile::max_rv64(),
         }
     }

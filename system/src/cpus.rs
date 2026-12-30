@@ -797,6 +797,7 @@ impl GuestCpu for FullSystemCpu {
             d.amo_helper = machina_amo_op as *const () as u64;
             d.amocas_helper = machina_amocas_op as *const () as u64;
             d.cbo_helper = machina_cbo_op as *const () as u64;
+            d.vmem_helper = machina_rvv_mem as *const () as u64;
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
@@ -858,6 +859,7 @@ impl GuestCpu for FullSystemCpu {
             d.amo_helper = machina_amo_op as *const () as u64;
             d.amocas_helper = machina_amocas_op as *const () as u64;
             d.cbo_helper = machina_cbo_op as *const () as u64;
+            d.vmem_helper = machina_rvv_mem as *const () as u64;
             d.base.max_insns = limit;
             d.cross_page_insn = cross_page;
             d.cross_page_pc = xpage_pc;
@@ -2380,6 +2382,91 @@ unsafe fn cbo_op(cpu: &mut RiscvCpu, gva: u64, kind: u64) -> HelperResult {
             }
         }
         Err(excp) => Err((excp, gva)),
+    }
+}
+
+/// JIT helper: full-system RVV 1.0 vector load/store with MMU, PMP,
+/// exact `vstart` restartability, and `vle*ff` fault-only-first support.
+///
+/// Returns `0` on success, `1` if a memory exception was raised, or `2` on
+/// illegal instruction.
+///
+/// # Safety
+/// `env` must point to a valid `RiscvCpu`.
+#[machina_accel::jit_abi]
+#[no_mangle]
+pub unsafe fn machina_rvv_mem(env: *mut u8, insn: u64) -> u64 {
+    use machina_guest_riscv::riscv::vector::decode::{
+        decode_rvv_insn, RvvInsn,
+    };
+    use machina_guest_riscv::riscv::vector::memory::{
+        exec_vector_mem, VecMemErr,
+    };
+
+    // SAFETY: Caller passes a valid `RiscvCpu` pointer.
+    let cpu = &mut *(env as *mut RiscvCpu);
+    let Some(RvvInsn::Mem(mem_insn)) =
+        decode_rvv_insn(insn as u32, &cpu.profile.cfg)
+    else {
+        return 2;
+    };
+
+    let res = exec_vector_mem(
+        cpu,
+        mem_insn,
+        |cpu, gva, size| {
+            let Some(pa) =
+                translate_for_helper(cpu, gva, AccessType::Read, size)
+            else {
+                let cause = cpu.mem_fault_cause;
+                let tval = cpu.mem_fault_tval;
+                cpu.mem_fault_cause = 0;
+                cpu.mem_fault_tval = 0;
+                let excp = match cause {
+                    4 => Exception::LoadMisaligned,
+                    5 => Exception::LoadAccessFault,
+                    _ => Exception::LoadPageFault,
+                };
+                return Err((excp, tval));
+            };
+            if !is_phys_backed(cpu, pa, size) {
+                return Err((Exception::LoadAccessFault, gva));
+            }
+            let _guard = cpu_atomic_lock_ref(cpu.atomic_lock_ptr)
+                .filter(|l| l.has_active_reservations())
+                .and_then(|l| l.lock_if_not_held());
+            Ok(read_phys_sized(cpu, pa, size))
+        },
+        |cpu, gva, val, size| {
+            let Some(pa) =
+                translate_for_helper(cpu, gva, AccessType::Write, size)
+            else {
+                let cause = cpu.mem_fault_cause;
+                let tval = cpu.mem_fault_tval;
+                cpu.mem_fault_cause = 0;
+                cpu.mem_fault_tval = 0;
+                let excp = match cause {
+                    6 => Exception::StoreMisaligned,
+                    7 => Exception::StoreAccessFault,
+                    _ => Exception::StorePageFault,
+                };
+                return Err((excp, tval));
+            };
+            if !is_phys_backed(cpu, pa, size) {
+                return Err((Exception::StoreAccessFault, gva));
+            }
+            write_phys_sized(cpu, pa, val, size);
+            Ok(())
+        },
+    );
+
+    match res {
+        Ok(()) => 0,
+        Err(VecMemErr::IllegalInsn) => 2,
+        Err(VecMemErr::Fault(excp, tval)) => {
+            cpu.raise_exception(excp, tval);
+            1
+        }
     }
 }
 

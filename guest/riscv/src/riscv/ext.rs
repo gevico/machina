@@ -614,6 +614,41 @@ impl RiscvCfg {
         ..Self::RV64GC
     };
 
+    /// RVA23U64-style profile: RVA22 + full RVV 1.0 + Zvbb + Zvkt + Zvfhmin
+    /// + Zicond + Zcb + Zfa + Zfhmin + Zimop/Zcmop + Zawrs.
+    pub const RVA23U64: Self = Self {
+        misa: MisaExt::from_bits_truncate(
+            MisaExt::I.0
+                | MisaExt::M.0
+                | MisaExt::A.0
+                | MisaExt::F.0
+                | MisaExt::D.0
+                | MisaExt::C.0
+                | MisaExt::B.0
+                | MisaExt::V.0
+                | MisaExt::S.0
+                | MisaExt::U.0,
+        ),
+        ext_zicond: true,
+        ext_zcb: true,
+        ext_zimop: true,
+        ext_zcmop: true,
+        ext_zawrs: true,
+        ext_zfa: true,
+        ext_zfhmin: true,
+        ext_zve32x: true,
+        ext_zve64x: true,
+        ext_zve64f: true,
+        ext_zve64d: true,
+        ext_v: true,
+        ext_zvfhmin: true,
+        ext_zvbb: true,
+        ext_zvkt: true,
+        vlen: 128,
+        elen: 64,
+        ..Self::RVA22U64
+    };
+
     /// Maximum RV64 profile with all implemented standard extensions.
     pub const MAX_RV64: Self = Self {
         misa: MisaExt::from_bits_truncate(
@@ -624,6 +659,7 @@ impl RiscvCfg {
                 | MisaExt::D.0
                 | MisaExt::C.0
                 | MisaExt::B.0
+                | MisaExt::V.0
                 | MisaExt::S.0
                 | MisaExt::U.0,
         ),
@@ -654,6 +690,16 @@ impl RiscvCfg {
         ext_zfhmin: true,
         ext_zfa: true,
         ext_zfbfmin: true,
+        ext_zve32x: true,
+        ext_zve64x: true,
+        ext_zve64f: true,
+        ext_zve64d: true,
+        ext_v: true,
+        ext_zvfhmin: true,
+        ext_zvbb: true,
+        ext_zvkt: true,
+        vlen: 128,
+        elen: 64,
         ext_svpbmt: true,
         ext_ssvnapot: true,
         ext_svade: true,
@@ -709,6 +755,44 @@ impl RiscvCfg {
 
     /// Old alias for compatibility.
     pub const RV64IMAFDC: Self = Self::RV64GC;
+
+    /// Whether any standard RISC-V vector extension is enabled.
+    #[inline]
+    pub const fn has_vector(&self) -> bool {
+        self.ext_v || self.ext_zve32x || self.ext_zve64x
+    }
+
+    /// Whether 32-bit vector floating-point operations are supported.
+    #[inline]
+    pub const fn has_vec_fp32(&self) -> bool {
+        self.ext_v || self.ext_zve64f
+    }
+
+    /// Whether 64-bit vector floating-point operations are supported.
+    #[inline]
+    pub const fn has_vec_fp64(&self) -> bool {
+        self.ext_v || self.ext_zve64d
+    }
+
+    /// Effective vector register width in bits (clamped to supported range).
+    #[inline]
+    pub const fn effective_vlen(&self) -> usize {
+        if self.vlen >= 256 {
+            256
+        } else {
+            128
+        }
+    }
+
+    /// Effective maximum vector element width in bits (32 or 64).
+    #[inline]
+    pub const fn effective_elen(&self) -> usize {
+        if self.ext_v || self.ext_zve64x || self.elen >= 64 {
+            64
+        } else {
+            32
+        }
+    }
 
     /// Build the canonical RISC-V ISA string from `misa` and
     /// [`ISA_EXT_TABLE`].

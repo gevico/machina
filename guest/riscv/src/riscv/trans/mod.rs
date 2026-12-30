@@ -18,6 +18,7 @@ mod gen_priv;
 mod gen_rva;
 mod gen_rvi;
 mod gen_rvm;
+mod gen_rvv;
 mod gen_xthead;
 mod gen_zba;
 mod gen_zbb;
@@ -68,6 +69,14 @@ macro_rules! require_cfg {
             return false;
         }
     };
+}
+
+pub(super) fn decode_rvv(
+    ctx: &mut RiscvDisasContext,
+    ir: &mut Context,
+    insn: u32,
+) -> bool {
+    gen_rvv::decode_rvv(ctx, ir, insn)
 }
 
 pub(super) fn decode_vendor_thead(

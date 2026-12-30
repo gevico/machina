@@ -141,6 +141,9 @@ pub struct RiscvCpu {
     /// Physical pages written since last fence.i. Used
     /// for page-granularity TB invalidation.
     pub dirty_pages: Vec<u64>,
+
+    /// RVV 1.0 vector register file (`v0`..`v31`).
+    pub vec: super::vector::VectorState,
 }
 
 // Field offsets (bytes) from the start of RiscvCpu.
@@ -227,6 +230,9 @@ impl RiscvCpu {
         if hw_ad {
             csr.menvcfg |= super::csr::MENVCFG_ADUE;
         }
+        if profile.cfg.has_vector() {
+            csr.mstatus |= super::csr::MSTATUS_VS_INIT;
+        }
         Self {
             gpr: [0u64; NUM_GPRS],
             fpr: [0u64; NUM_FPRS],
@@ -277,6 +283,7 @@ impl RiscvCpu {
             helper_result_hi: 0,
             neg_align: AtomicI32::new(0),
             dirty_pages: Vec::new(),
+            vec: super::vector::VectorState::new(),
         }
     }
 
@@ -326,12 +333,17 @@ impl RiscvCpu {
     /// runtime MMU/PMP state.
     pub fn try_csr_write(&mut self, addr: u16, val: u64) -> Result<(), u64> {
         use super::csr::{
-            CSR_MENVCFG, CSR_MSECCFG, CSR_MSTATUS, CSR_PMPADDR0, CSR_PMPCFG0,
-            CSR_SATP, CSR_SSTATUS, PMP_COUNT,
+            CSR_FCSR, CSR_FFLAGS, CSR_FRM, CSR_MENVCFG, CSR_MSECCFG,
+            CSR_MSTATUS, CSR_PMPADDR0, CSR_PMPCFG0, CSR_SATP, CSR_SSTATUS,
+            PMP_COUNT,
         };
         let profile = self.profile;
         self.csr
             .write_for_profile(addr, val, self.priv_level, &profile)?;
+        if matches!(addr, CSR_FFLAGS | CSR_FRM | CSR_FCSR) {
+            self.fflags = self.csr.fflags;
+            self.frm = self.csr.frm;
+        }
         let is_pmp = (CSR_PMPCFG0..=CSR_PMPCFG0 + 3).contains(&addr)
             || (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_COUNT as u16).contains(&addr);
         if is_pmp {

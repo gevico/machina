@@ -11,6 +11,7 @@ mod insn_decode;
 pub mod mmu;
 pub mod pmp;
 mod trans;
+pub mod vector;
 pub mod vendor;
 
 use crate::{DisasContextBase, DisasJumpType, TranslatorOps};
@@ -74,6 +75,8 @@ pub struct RiscvDisasContext {
     pub amocas_helper: u64,
     /// Address of the full-system CBO helper function.
     pub cbo_helper: u64,
+    /// Address of the full-system RVV memory helper function.
+    pub vmem_helper: u64,
 }
 
 impl RiscvDisasContext {
@@ -108,6 +111,7 @@ impl RiscvDisasContext {
             amo_helper: 0,
             amocas_helper: 0,
             cbo_helper: 0,
+            vmem_helper: 0,
         }
     }
 
@@ -196,8 +200,9 @@ impl TranslatorOps for RiscvTranslator {
             insn_decode::decode(ctx, ir, insn)
         };
 
-        let decoded =
-            decoded || trans::decode_vendor_thead(ctx, ir, ctx.opcode);
+        let decoded = decoded
+            || trans::decode_rvv(ctx, ir, ctx.opcode)
+            || trans::decode_vendor_thead(ctx, ir, ctx.opcode);
 
         if !decoded {
             let pc_val = ctx.base.pc_next;
