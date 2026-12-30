@@ -7,19 +7,24 @@
 //! Reference: `~/qemu/accel/tcg/cpu-exec.c`,
 //! `~/qemu/accel/tcg/translate-all.c`.
 
+pub mod consistency;
 pub mod exec_loop;
 pub mod tb_store;
 
 mod arch_exit;
 
 pub use arch_exit::handle_riscv_arch_exit;
+pub use consistency::{
+    AtomicTbLock, AtomicTbLockGuard, CodePageInvalidator, CodePageRegistry,
+    PlatformConsistency, SharedAtomicLock, CODE_REFCOUNT_PAGES,
+};
 pub use exec_loop::{cpu_exec_loop_env, ExitReason};
 pub use tb_store::{ChainOutcome, TbStore};
 
 use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU8;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::code_buffer::CodeBuffer;
 use crate::ir::tb::JumpCache;
@@ -97,7 +102,7 @@ pub struct TranslateGuard {
     pub ir_ctx: Context,
 }
 
-/// Shared across all vCPU threads.
+/// Shared across all vCPU threads in an engine / cluster.
 pub struct SharedState<B: HostCodeGen> {
     pub tb_store: TbStore,
     /// Code buffer wrapped in UnsafeCell: emit methods need
@@ -108,7 +113,10 @@ pub struct SharedState<B: HostCodeGen> {
     pub code_gen_start: usize,
     /// Serializes code generation (IR + emit).
     pub translate_lock: Mutex<TranslateGuard>,
-    pub atomic_lock: AtomicTbLock,
+    /// Platform-wide atomic lock shared across engines/clusters.
+    pub atomic_lock: SharedAtomicLock,
+    /// Platform-wide code-page registry shared across engines/clusters.
+    pub code_pages: Arc<CodePageRegistry>,
 }
 
 // SAFETY: code_buf emit is serialized by translate_lock;
@@ -132,62 +140,34 @@ impl<B: HostCodeGen> SharedState<B> {
     pub unsafe fn code_buf_mut(&self) -> &mut CodeBuffer {
         &mut *self.code_buf.get()
     }
+
+    /// Raw pointer to the platform-wide code-page bitmap for JIT store
+    /// helpers.
+    pub fn code_pages_ptr(&self) -> *const AtomicU8 {
+        self.code_pages.bitmap_ptr()
+    }
+
+    /// Number of entries in the platform-wide code-page bitmap.
+    pub fn code_pages_len(&self) -> usize {
+        self.code_pages.bitmap_len()
+    }
+
+    /// Broadcast a guest write to `phys_page` to all engines registered
+    /// in the shared [`CodePageRegistry`].
+    pub fn notify_code_page_write(&self, phys_page: u64) {
+        self.code_pages.notify_write(phys_page);
+    }
 }
 
-/// Spin lock used only to serialize translated atomic TB execution.
-///
-pub struct AtomicTbLock {
-    locked: AtomicBool,
-}
-
-pub struct AtomicTbLockGuard<'a> {
-    lock: &'a AtomicTbLock,
-}
-
-impl AtomicTbLock {
-    pub fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
+impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
+    fn invalidate_code_page(&self, phys_page: u64) {
+        if self.tb_store.is_code_page(phys_page) {
+            self.tb_store.invalidate_phys_page(
+                phys_page,
+                self.code_buf(),
+                &self.backend,
+            );
         }
-    }
-
-    pub fn lock(&self) -> AtomicTbLockGuard<'_> {
-        let mut spins = 0usize;
-        while self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            std::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(64) {
-                std::thread::yield_now();
-            }
-        }
-        AtomicTbLockGuard { lock: self }
-    }
-
-    pub fn try_lock(&self) -> Result<AtomicTbLockGuard<'_>, &'static str> {
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| AtomicTbLockGuard { lock: self })
-            .map_err(|_| "WouldBlock")
-    }
-
-    pub(crate) fn force_unlock(&self) {
-        self.locked.store(false, Ordering::Release);
-    }
-}
-
-impl Default for AtomicTbLock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for AtomicTbLockGuard<'_> {
-    fn drop(&mut self) {
-        self.lock.force_unlock();
     }
 }
 
@@ -222,12 +202,32 @@ pub struct ExecEnv<B: HostCodeGen> {
     pub per_cpu: PerCpuState,
 }
 
-impl<B: HostCodeGen> ExecEnv<B> {
+impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
     pub fn new(backend: B) -> Self {
         Self::with_code_buffer_size(backend, 1024 * 1024 * 1024)
     }
 
-    pub fn with_code_buffer_size(mut backend: B, size: usize) -> Self {
+    pub fn with_code_buffer_size(backend: B, size: usize) -> Self {
+        Self::with_consistency(backend, size, PlatformConsistency::new())
+    }
+
+    /// Create an `ExecEnv` attached to a shared [`PlatformConsistency`]
+    /// bundle so atomic operations and code-page invalidations are
+    /// coordinated with sibling engines/clusters.
+    pub fn new_with_consistency(
+        backend: B,
+        consistency: PlatformConsistency,
+    ) -> Self {
+        Self::with_consistency(backend, 1024 * 1024 * 1024, consistency)
+    }
+
+    /// Create an `ExecEnv` with an explicit code buffer size and a
+    /// shared [`PlatformConsistency`] bundle.
+    pub fn with_consistency(
+        mut backend: B,
+        size: usize,
+        consistency: PlatformConsistency,
+    ) -> Self {
         let size = size.min(backend.max_code_buffer_size());
         let mut code_buf = CodeBuffer::new(size).expect("mmap failed");
         code_buf.write_scope(|buf| {
@@ -239,14 +239,21 @@ impl<B: HostCodeGen> ExecEnv<B> {
         let mut ir_ctx = Context::new();
         backend.init_context(&mut ir_ctx);
 
+        let tb_store = TbStore::with_code_page_registry(Arc::clone(
+            &consistency.code_pages,
+        ));
         let shared = Arc::new(SharedState {
-            tb_store: TbStore::new(),
+            tb_store,
             code_buf: UnsafeCell::new(code_buf),
             backend,
             code_gen_start,
             translate_lock: Mutex::new(TranslateGuard { ir_ctx }),
-            atomic_lock: AtomicTbLock::new(),
+            atomic_lock: consistency.atomic_lock,
+            code_pages: consistency.code_pages,
         });
+        shared
+            .code_pages
+            .register(Arc::downgrade(&shared) as Weak<dyn CodePageInvalidator>);
 
         Self {
             shared,

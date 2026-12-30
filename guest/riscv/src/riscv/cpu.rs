@@ -103,6 +103,9 @@ pub struct RiscvCpu {
     pub code_pages_ptr: u64,
     /// Length of the code-page bitmap in bytes.
     pub code_pages_len: u64,
+    /// Pointer to the platform-wide AtomicTbLock for JIT atomic helpers
+    /// invoked outside `cpu_exec_loop`. Zero means not attached.
+    pub atomic_lock_ptr: u64,
 
     /// Set by handle_priv_csr when satp is written.
     /// The exec loop checks this flag and performs
@@ -251,6 +254,7 @@ impl RiscvCpu {
             ram_end: 0,
             code_pages_ptr: 0,
             code_pages_len: 0,
+            atomic_lock_ptr: 0,
             tb_flush_pending: false,
             last_phys_pc: 0,
             fault_pc: 0,

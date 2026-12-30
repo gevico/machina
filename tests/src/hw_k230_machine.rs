@@ -348,3 +348,56 @@ fn memory_window_dtb(base: u64, size: u64) -> Vec<u8> {
     fdt.end_node();
     fdt.finish()
 }
+
+#[test]
+fn k230_machine_routes_per_hart_interrupts_and_sets_hart_id() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut machine = K230Machine::new();
+    let opts = MachineOpts {
+        cpu_count: 2,
+        ..opts()
+    };
+    machine.init(&opts).expect("init failed");
+
+    {
+        let cpus = machine.cpus_lock();
+        assert_eq!(cpus[0].as_ref().unwrap().csr.hart_id, 0);
+        assert_eq!(cpus[1].as_ref().unwrap().csr.hart_id, 1);
+    }
+
+    let mip0 = machine.shared_mip_for_hart(0).expect("hart 0 mip");
+    let mip1 = machine.shared_mip_for_hart(1).expect("hart 1 mip");
+    let wk0 = machine.wfi_waker_for_hart(0).expect("hart 0 waker");
+    let wk1 = machine.wfi_waker_for_hart(1).expect("hart 1 waker");
+    let exits0 = Arc::new(AtomicUsize::new(0));
+    let exits1 = Arc::new(AtomicUsize::new(0));
+    let e0 = Arc::clone(&exits0);
+    machine.connect_exit_request(
+        0,
+        Arc::new(move || {
+            e0.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    let e1 = Arc::clone(&exits1);
+    machine.connect_exit_request(
+        1,
+        Arc::new(move || {
+            e1.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+
+    let clint_base = K230_MEMMAP[K230MemMap::Clint as usize].base;
+    machine
+        .address_space()
+        .write(GPA::new(clint_base + 4), 4, 1);
+
+    assert_eq!(mip1.load(Ordering::SeqCst), 1 << 3);
+    assert_eq!(mip0.load(Ordering::SeqCst), 0);
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    assert!(wk1.wait(), "hart 1 WFI should wake on K230 MSIP");
+    wk0.stop();
+    assert!(!wk0.wait(), "hart 0 WFI must remain idle");
+}

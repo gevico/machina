@@ -1,5 +1,5 @@
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use super::csr::{
@@ -110,7 +110,7 @@ pub struct LoongArchCpu {
 
     pub(crate) interrupt_request: AtomicU32,
     pub(crate) halted: AtomicBool,
-    pub(crate) neg_align: i32,
+    pub(crate) neg_align: AtomicI32,
     pub(crate) last_phys_pc: u64,
 
     pub(crate) mmu: LoongArchMmu,
@@ -126,6 +126,7 @@ pub struct LoongArchCpu {
     pub(crate) ram_end: u64,
     pub(crate) code_pages_ptr: u64,
     pub(crate) code_pages_len: u64,
+    pub(crate) dirty_pages: Vec<u64>,
     pub(crate) tb_flush_pending: bool,
     pub(crate) translation_fault_pending: bool,
     pub(crate) mem_fault_cause: u64,
@@ -182,15 +183,23 @@ impl LoongArchCpuInterruptState {
         running: &AtomicBool,
         run_gate: Option<&AtomicBool>,
     ) -> bool {
+        self.wait_for_irq_until(|| {
+            !running.load(Ordering::Acquire)
+                || run_gate.is_some_and(|gate| !gate.load(Ordering::Acquire))
+        })
+    }
+
+    #[must_use]
+    pub fn wait_for_irq_until<F>(&self, should_abort: F) -> bool
+    where
+        F: Fn() -> bool,
+    {
         let mut guard = self.wait_lock.lock().unwrap();
         loop {
             if self.has_pending_irq() {
                 return true;
             }
-            if !running.load(Ordering::Acquire) {
-                return false;
-            }
-            if run_gate.is_some_and(|gate| !gate.load(Ordering::Acquire)) {
+            if should_abort() {
                 return false;
             }
             guard = self.wait_cv.wait(guard).unwrap();
@@ -493,7 +502,7 @@ impl LoongArchCpu {
             gcsr,
             interrupt_request: AtomicU32::new(0),
             halted: AtomicBool::new(false),
-            neg_align: 0,
+            neg_align: AtomicI32::new(0),
             last_phys_pc: 0,
             mmu: LoongArchMmu::new(),
             guest_mmu: Box::new(LoongArchMmu::new()),
@@ -506,6 +515,7 @@ impl LoongArchCpu {
             ram_end: 0,
             code_pages_ptr: 0,
             code_pages_len: 0,
+            dirty_pages: Vec::new(),
             tb_flush_pending: false,
             translation_fault_pending: false,
             mem_fault_cause: 0,
@@ -1889,22 +1899,62 @@ impl LoongArchCpu {
         self.as_ptr = ptr;
     }
 
+    pub fn set_code_pages(
+        &mut self,
+        ptr: *const std::sync::atomic::AtomicU8,
+        len: usize,
+    ) {
+        self.code_pages_ptr = ptr as u64;
+        self.code_pages_len = len as u64;
+    }
+
+    #[must_use]
+    pub fn code_pages_ptr(&self) -> u64 {
+        self.code_pages_ptr
+    }
+
+    #[must_use]
+    pub fn code_pages_len(&self) -> u64 {
+        self.code_pages_len
+    }
+
+    pub fn record_dirty_page(&mut self, phys_page: u64) {
+        if !self.dirty_pages.contains(&phys_page) {
+            self.dirty_pages.push(phys_page);
+        }
+    }
+
+    pub fn take_dirty_pages(&mut self) -> Vec<u64> {
+        let mut pages = std::mem::take(&mut self.dirty_pages);
+        for page in self.mmu.take_dirty_fast_tlb_pages() {
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
+        }
+        pages
+    }
+
     #[must_use]
     pub fn fault_pc_val(&self) -> u64 {
         self.fault_pc
     }
 
     pub fn set_exit_request(&mut self) {
-        self.neg_align = -1;
+        self.neg_align.store(-1, Ordering::SeqCst);
     }
 
     pub fn reset_exit_request(&mut self) {
-        self.neg_align = 0;
+        self.neg_align.store(0, Ordering::SeqCst);
     }
 
     #[must_use]
     pub fn neg_align_val(&self) -> i32 {
-        self.neg_align
+        self.neg_align.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn neg_align_ptr(&self) -> u64 {
+        &self.neg_align as *const AtomicI32 as u64
     }
 
     pub fn set_last_phys_pc(&mut self, val: u64) {

@@ -497,11 +497,12 @@ impl RiscvRuntimeMachine for RefMachine {
         hart: u32,
         request: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.aclint().connect_exit_request(hart, request);
+        self.connect_exit_request(hart, request);
     }
 
     fn cancel_timers(&self) {
         self.aclint().cancel_timers();
+        self.clear_exit_requests();
     }
 
     fn uart_for_sbi(&self) -> Option<Arc<Uart16550>> {
@@ -577,11 +578,12 @@ impl RiscvRuntimeMachine for K230Machine {
         hart: u32,
         request: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.aclint().connect_exit_request(hart, request);
+        self.connect_exit_request(hart, request);
     }
 
     fn cancel_timers(&self) {
         self.aclint().cancel_timers();
+        self.clear_exit_requests();
     }
 
     fn uart_for_sbi(&self) -> Option<Arc<Uart16550>> {
@@ -853,11 +855,9 @@ fn run_machine_cycle(
     if let Some(tohost_gpa) = htif_tohost {
         fs_cpu.set_htif_tohost(tohost_gpa);
     }
-    // Set code-page bitmap for store helper.
-    fs_cpu.set_code_pages(
-        shared.tb_store.code_pages_ptr(),
-        shared.tb_store.code_pages_len(),
-    );
+    // Set platform code-page bitmap and shared atomic lock.
+    fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+    fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
     let htif_exit = fs_cpu.htif_exit_code();
     if let Some(ref ms) = monitor_state {
         ms.set_wfi_waker(wfi_waker.clone());
@@ -1010,7 +1010,7 @@ fn run_loongarch_machine_cycle(
         }
     };
     for (cpu_state, interrupts) in cpu_states {
-        let cpu = unsafe {
+        let mut cpu = unsafe {
             // The guest-visible LoongArch RAM window starts at physical 0.
             // VIRT_RAM_BASE is the high direct-map boot alias; DA/MMU
             // translation canonicalizes it back to low physical RAM here.
@@ -1024,6 +1024,7 @@ fn run_loongarch_machine_cycle(
                 interrupts,
             )
         };
+        cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
         cpu_mgr.add_loongarch_cpu(cpu);
     }
 

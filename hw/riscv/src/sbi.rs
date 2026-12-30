@@ -9,10 +9,11 @@
 //   EID 0x00        Legacy SET_TIMER
 //   EID 0x01        Legacy CONSOLE_PUTCHAR
 //   EID 0x02        Legacy CONSOLE_GETCHAR
+//   EID 0x03        Legacy CLEAR_IPI
 //   EID 0x08        Legacy SHUTDOWN
 //   EID 0x10        Base extension (spec query)
 //   EID 0x54494D45  TIME (sbi_set_timer)
-//   EID 0x735049    IPI  (noop for single CPU)
+//   EID 0x735049    IPI  (sbi_send_ipi via ACLINT MSIP)
 //   EID 0x52464E43  RFENCE (noop for single CPU)
 //   EID 0x53525354  SRST (system_reset)
 //   EID 0x4442434E  DBCN (debug console write_byte)
@@ -28,6 +29,7 @@ use machina_hw_intc::aclint::Aclint;
 const EID_LEGACY_SET_TIMER: u64 = sbi_spec::legacy::LEGACY_SET_TIMER as u64;
 const EID_LEGACY_PUTCHAR: u64 = sbi_spec::legacy::LEGACY_CONSOLE_PUTCHAR as u64;
 const EID_LEGACY_GETCHAR: u64 = sbi_spec::legacy::LEGACY_CONSOLE_GETCHAR as u64;
+const EID_LEGACY_CLEAR_IPI: u64 = sbi_spec::legacy::LEGACY_CLEAR_IPI as u64;
 const EID_LEGACY_SHUTDOWN: u64 = sbi_spec::legacy::LEGACY_SHUTDOWN as u64;
 const EID_BASE: u64 = sbi_spec::base::EID_BASE as u64;
 const EID_TIME: u64 = sbi_spec::time::EID_TIME as u64;
@@ -37,6 +39,7 @@ const EID_SRST: u64 = sbi_spec::srst::EID_SRST as u64;
 const EID_DBCN: u64 = sbi_spec::dbcn::EID_DBCN as u64;
 
 const FID_SET_TIMER: u64 = sbi_spec::time::SET_TIMER as u64;
+const FID_SEND_IPI: u64 = sbi_spec::spi::SEND_IPI as u64;
 const FID_SYSTEM_RESET: u64 = sbi_spec::srst::SYSTEM_RESET as u64;
 const FID_WRITE_BYTE: u64 = sbi_spec::dbcn::CONSOLE_WRITE_BYTE as u64;
 const FID_GET_SPEC_VERSION: u64 = sbi_spec::base::GET_SBI_SPEC_VERSION as u64;
@@ -51,8 +54,11 @@ const FID_GET_MIMPID: u64 = sbi_spec::base::GET_MIMPID as u64;
 const SBI_SUCCESS: i64 = sbi_spec::binary::RET_SUCCESS as i64;
 const SBI_ERR_NOT_SUPPORTED: i64 =
     sbi_spec::binary::RET_ERR_NOT_SUPPORTED as i64;
+const SBI_ERR_INVALID_PARAM: i64 =
+    sbi_spec::binary::RET_ERR_INVALID_PARAM as i64;
 
-// S-mode timer interrupt pending bit (STIP = bit 5).
+// S-mode software and timer interrupt pending bits.
+const SSIP: u64 = 1 << 1;
 const STIP: u64 = 1 << 5;
 
 fn is_supported_eid(eid: u64) -> bool {
@@ -61,6 +67,7 @@ fn is_supported_eid(eid: u64) -> bool {
         EID_LEGACY_SET_TIMER
             | EID_LEGACY_PUTCHAR
             | EID_LEGACY_GETCHAR
+            | EID_LEGACY_CLEAR_IPI
             | EID_LEGACY_SHUTDOWN
             | EID_BASE
             | EID_TIME
@@ -126,7 +133,11 @@ impl SbiBackend {
     ) -> (i64, i64) {
         match eid {
             EID_LEGACY_SET_TIMER => {
-                self.sbi_set_timer(args[0], &mut cpu.csr.mip);
+                self.sbi_set_timer(
+                    cpu.csr.hart_id as usize,
+                    args[0],
+                    &mut cpu.csr.mip,
+                );
                 (0, 0)
             }
             EID_LEGACY_PUTCHAR => {
@@ -134,6 +145,10 @@ impl SbiBackend {
                 (0, 0)
             }
             EID_LEGACY_GETCHAR => (self.sbi_getchar(), 0),
+            EID_LEGACY_CLEAR_IPI => {
+                self.sbi_clear_ipi(cpu.csr.hart_id as usize, &mut cpu.csr.mip);
+                (0, 0)
+            }
             EID_LEGACY_SHUTDOWN => {
                 (self.shutdown_cb)(0);
                 (SBI_SUCCESS, 0)
@@ -141,14 +156,24 @@ impl SbiBackend {
             EID_BASE => self.dispatch_base(fid, args[0]),
             EID_TIME => {
                 if fid == FID_SET_TIMER {
-                    self.sbi_set_timer(args[0], &mut cpu.csr.mip);
+                    self.sbi_set_timer(
+                        cpu.csr.hart_id as usize,
+                        args[0],
+                        &mut cpu.csr.mip,
+                    );
                     (SBI_SUCCESS, 0)
                 } else {
                     (SBI_ERR_NOT_SUPPORTED, 0)
                 }
             }
-            // Single CPU: IPI and RFENCE are no-ops.
-            EID_IPI | EID_RFENCE => (SBI_SUCCESS, 0),
+            EID_IPI => {
+                if fid == FID_SEND_IPI {
+                    self.sbi_send_ipi(args[0], args[1])
+                } else {
+                    (SBI_ERR_NOT_SUPPORTED, 0)
+                }
+            }
+            EID_RFENCE => (SBI_SUCCESS, 0),
             EID_SRST => {
                 if fid == FID_SYSTEM_RESET {
                     (self.shutdown_cb)(args[0] as u32);
@@ -192,14 +217,52 @@ impl SbiBackend {
         }
     }
 
-    /// Program mtimecmp and clear the pending S-mode timer
-    /// interrupt bit (STIP) from the CPU mip register.
-    fn sbi_set_timer(&self, stime_value: u64, mip: &mut u64) {
+    /// Program mtimecmp for `hart_id` and clear the pending
+    /// S-mode timer interrupt bit (STIP) from the CPU mip CSR.
+    fn sbi_set_timer(&self, hart_id: usize, stime_value: u64, mip: &mut u64) {
         // Clear STIP so the kernel's timer handler doesn't
         // see a spurious interrupt from the previous timer.
         *mip &= !STIP;
-        // Program hart 0 mtimecmp via ACLINT.
-        self.aclint.set_mtimecmp(0, stime_value);
+        self.aclint.set_mtimecmp(hart_id, stime_value);
+    }
+
+    /// Clear pending software interrupt on `hart_id`.
+    fn sbi_clear_ipi(&self, hart_id: usize, mip: &mut u64) {
+        *mip &= !SSIP;
+        self.aclint.set_msip(hart_id, false);
+    }
+
+    /// Send IPIs via ACLINT MSIP to every hart selected by
+    /// `(hart_mask, hart_mask_base)`.
+    fn sbi_send_ipi(&self, hart_mask: u64, hart_mask_base: u64) -> (i64, i64) {
+        let num_harts = u64::from(self.aclint.num_harts());
+        if hart_mask_base == u64::MAX {
+            for hart in 0..num_harts as usize {
+                self.aclint.set_msip(hart, true);
+            }
+            return (SBI_SUCCESS, 0);
+        }
+        if hart_mask_base >= num_harts {
+            return (SBI_ERR_INVALID_PARAM, 0);
+        }
+        // Validate all target hart IDs before delivering any IPI.
+        for bit in 0..64u64 {
+            if (hart_mask >> bit) & 1 != 0 {
+                let Some(target) = hart_mask_base.checked_add(bit) else {
+                    return (SBI_ERR_INVALID_PARAM, 0);
+                };
+                if target >= num_harts {
+                    return (SBI_ERR_INVALID_PARAM, 0);
+                }
+            }
+        }
+        for bit in 0..64u64 {
+            if (hart_mask >> bit) & 1 != 0 {
+                let target = (hart_mask_base + bit) as usize;
+                self.aclint.set_msip(target, true);
+            }
+        }
+        (SBI_SUCCESS, 0)
     }
 
     /// Transmit one byte through the emulated UART.

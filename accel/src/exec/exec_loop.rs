@@ -189,14 +189,10 @@ where
             let dirty = cpu.take_dirty_pages();
             if !dirty.is_empty() {
                 for page in &dirty {
-                    // Only invalidate TBs on code pages.
-                    // Data-page writes don't affect TBs.
-                    if shared.tb_store.is_code_page(*page) {
-                        shared.tb_store.invalidate_phys_page(
-                            *page,
-                            shared.code_buf(),
-                            &shared.backend,
-                        );
+                    // Notify all engines when writing to any tracked
+                    // code page. Data-only writes do not affect TBs.
+                    if shared.code_pages.is_code_page(*page) {
+                        shared.notify_code_page_write(*page);
                     }
                 }
                 per_cpu.jump_cache.invalidate();
@@ -283,6 +279,9 @@ where
                         }
                         continue 'dispatch;
                     }
+                    if cpu.should_exit() {
+                        return ExitReason::Halted;
+                    }
                     next_tb_hint = Some(cached);
                     continue 'dispatch;
                 }
@@ -342,11 +341,7 @@ where
                             );
                         } else {
                             for page in &dirty {
-                                shared.tb_store.invalidate_phys_page(
-                                    *page,
-                                    shared.code_buf(),
-                                    &shared.backend,
-                                );
+                                shared.notify_code_page_write(*page);
                             }
                         }
                         per_cpu.jump_cache.invalidate();
@@ -530,7 +525,7 @@ where
     let mut cur_max = orig_max;
     let saved_offset = shared.code_buf().offset();
 
-    let (tb_idx, host_offset) = loop {
+    let (tb_idx, host_offset, phys_pc) = loop {
         // SAFETY: we hold translate_lock.
         let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, cflags) }?;
 
@@ -558,13 +553,12 @@ where
             tb.gen
                 .store(shared.tb_store.global_gen(), Ordering::Release);
         }
-        shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
 
         shared.backend.clear_goto_tb_offsets();
 
         let code_buf_mut = unsafe { shared.code_buf_mut() };
         match translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut) {
-            Ok(host_offset) => break (tb_idx, host_offset),
+            Ok(host_offset) => break (tb_idx, host_offset, phys_pc),
             Err(TranslateError::BufferFull) => {
                 // Discard the unpublished TB and its bytes,
                 // then retry with fewer instructions.
@@ -610,6 +604,7 @@ where
     if ephemeral {
         per_cpu.stats.translate += 1;
     } else {
+        shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
         shared.tb_store.insert(tb_idx);
         per_cpu.jump_cache.insert(pc, tb_idx);
     }

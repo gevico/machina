@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use machina_core::address::GPA;
+use machina_core::wfi::WfiWaker;
 use machina_hw_core::bus::SysBus;
 use machina_hw_core::irq::{IrqLine, IrqSink};
 use machina_hw_intc::aclint::{Aclint, AclintMmio};
@@ -701,4 +702,128 @@ fn test_aclint_lifecycle_and_mom_identity() {
         .unrealize_from(&mut bus, &mut address_space)
         .unwrap_err();
     assert!(err.to_string().contains("not realized"));
+}
+
+#[test]
+fn test_aclint_msip_routes_to_target_hart_only() {
+    let aclint = Aclint::new(2);
+    let sink0 = Arc::new(TestIrqSink::new(16));
+    let sink1 = Arc::new(TestIrqSink::new(16));
+    let wk0 = Arc::new(WfiWaker::new());
+    let wk1 = Arc::new(WfiWaker::new());
+    let exits0 = Arc::new(AtomicUsize::new(0));
+    let exits1 = Arc::new(AtomicUsize::new(0));
+
+    aclint.connect_msi(0, IrqLine::new(Arc::clone(&sink0) as _, 3));
+    aclint.connect_msi(1, IrqLine::new(Arc::clone(&sink1) as _, 3));
+    aclint.connect_hart_wfi_waker(0, Arc::clone(&wk0));
+    aclint.connect_hart_wfi_waker(1, Arc::clone(&wk1));
+    let e0 = Arc::clone(&exits0);
+    aclint.connect_exit_request(
+        0,
+        Arc::new(move || {
+            e0.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    let e1 = Arc::clone(&exits1);
+    aclint.connect_exit_request(
+        1,
+        Arc::new(move || {
+            e1.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+
+    // Raise MSIP on hart 1 only.
+    aclint.write(0x0004, 4, 1);
+
+    assert!(sink1.level(3), "hart 1 MSI should be asserted");
+    assert!(!sink0.level(3), "hart 0 MSI must remain clear");
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    assert!(wk1.wait(), "hart 1 WFI waker should be woken by MSIP");
+    wk0.stop();
+    assert!(!wk0.wait(), "hart 0 WFI waker must not be woken");
+
+    // Clearing MSIP lowers hart 1 MSI without triggering another exit.
+    aclint.write(0x0004, 4, 0);
+    assert!(!sink1.level(3), "hart 1 MSI should lower on msip=0");
+    assert_eq!(exits1.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn test_aclint_mtimecmp_routes_to_target_hart_only() {
+    let aclint = Aclint::new(2);
+    let sink0 = Arc::new(TestIrqSink::new(16));
+    let sink1 = Arc::new(TestIrqSink::new(16));
+    let wk0 = Arc::new(WfiWaker::new());
+    let wk1 = Arc::new(WfiWaker::new());
+    let exits0 = Arc::new(AtomicUsize::new(0));
+    let exits1 = Arc::new(AtomicUsize::new(0));
+
+    aclint.connect_mti(0, IrqLine::new(Arc::clone(&sink0) as _, 7));
+    aclint.connect_mti(1, IrqLine::new(Arc::clone(&sink1) as _, 7));
+    aclint.connect_hart_wfi_waker(0, Arc::clone(&wk0));
+    aclint.connect_hart_wfi_waker(1, Arc::clone(&wk1));
+    let e0 = Arc::clone(&exits0);
+    aclint.connect_exit_request(
+        0,
+        Arc::new(move || {
+            e0.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    let e1 = Arc::clone(&exits1);
+    aclint.connect_exit_request(
+        1,
+        Arc::new(move || {
+            e1.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+
+    // Arm hart 1 timer 10ms in the future; leave hart 0 disabled.
+    let now = aclint.read(0xBFF8, 8);
+    aclint.write(0x4008, 8, now + 100_000);
+
+    assert!(
+        wait_with_deadline(
+            || sink1.level(7) && exits1.load(Ordering::Acquire) == 1,
+            Duration::from_millis(200),
+        ),
+        "hart 1 timer should assert MTI and trigger exit request"
+    );
+    assert!(wk1.wait(), "hart 1 WFI waker should be woken by timer");
+    assert!(!sink0.level(7), "hart 0 MTI must stay low");
+    assert_eq!(exits0.load(Ordering::Acquire), 0);
+    wk0.stop();
+    assert!(!wk0.wait(), "hart 0 WFI waker must not be woken");
+}
+
+#[test]
+fn test_aclint_cancel_timers_clears_pending_timer_and_deadlines() {
+    let aclint = Aclint::new(2);
+    let sink1 = Arc::new(TestIrqSink::new(16));
+    let wk1 = Arc::new(WfiWaker::new());
+    let exits1 = Arc::new(AtomicUsize::new(0));
+
+    aclint.connect_mti(1, IrqLine::new(Arc::clone(&sink1) as _, 7));
+    aclint.connect_hart_wfi_waker(1, Arc::clone(&wk1));
+    let e1 = Arc::clone(&exits1);
+    aclint.connect_exit_request(
+        1,
+        Arc::new(move || {
+            e1.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+
+    let now = aclint.read(0xBFF8, 8);
+    aclint.write(0x4008, 8, now + 100_000);
+    aclint.cancel_timers();
+
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!sink1.level(7), "cancelled timer must not assert MTI");
+    assert_eq!(exits1.load(Ordering::Acquire), 0);
+    wk1.stop();
+    assert!(
+        !wk1.wait(),
+        "cancelled timer must clear deadline and not wake WFI"
+    );
 }

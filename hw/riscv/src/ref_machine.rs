@@ -141,13 +141,15 @@ pub const VIRTIO_SLOT_COUNT: usize = 8;
 ///   1 = SSI (supervisor software interrupt)
 ///   5 = STI (supervisor timer interrupt)
 ///   9 = SEI (supervisor external interrupt)
-/// IRQ sink that writes to a SharedMip (Arc<AtomicU64>).
-/// This is read by FullSystemCpu::pending_interrupt() in
-/// the exec loop, ensuring device IRQ delivery reaches
-/// the executing CPU without shared mutable CPU access.
+pub type CpuExitRequest = Arc<dyn Fn() + Send + Sync>;
+
+/// IRQ sink that writes to a per-hart SharedMip (Arc<AtomicU64>),
+/// triggers an optional exec-loop exit request to break goto_tb
+/// chains, and wakes the hart's WFI waker.
 pub struct RiscvCpuIrqSink {
     shared_mip: Arc<AtomicU64>,
     wfi_waker: Arc<WfiWaker>,
+    exit_request: Mutex<Option<CpuExitRequest>>,
 }
 
 impl RiscvCpuIrqSink {
@@ -155,7 +157,24 @@ impl RiscvCpuIrqSink {
         Self {
             shared_mip,
             wfi_waker,
+            exit_request: Mutex::new(None),
         }
+    }
+
+    pub fn with_exit_request(
+        shared_mip: Arc<AtomicU64>,
+        wfi_waker: Arc<WfiWaker>,
+        exit_request: CpuExitRequest,
+    ) -> Self {
+        Self {
+            shared_mip,
+            wfi_waker,
+            exit_request: Mutex::new(Some(exit_request)),
+        }
+    }
+
+    pub fn set_exit_request(&self, exit_request: Option<CpuExitRequest>) {
+        *self.exit_request.lock().unwrap() = exit_request;
     }
 }
 
@@ -164,6 +183,11 @@ impl IrqSink for RiscvCpuIrqSink {
         let bit = 1u64 << irq;
         if level {
             self.shared_mip.fetch_or(bit, Ordering::SeqCst);
+            // Break goto_tb chaining before waking WFI so a
+            // running hart observes the new pending IRQ.
+            if let Some(ref request) = *self.exit_request.lock().unwrap() {
+                request();
+            }
             // Wake halted CPU waiting in WFI.
             self.wfi_waker.wake();
         } else {
@@ -214,10 +238,12 @@ pub struct RefMachine {
     fdt_blob: Option<Vec<u8>>,
     // Per-hart RiscvCpu instances. None after take_cpu().
     pub(crate) cpus: Arc<Mutex<Vec<Option<RiscvCpu>>>>,
-    // Shared mip for device IRQ delivery to exec loop.
-    pub(crate) shared_mip: Arc<AtomicU64>,
-    // WFI waker: IRQ sinks call wake() to unblock halted CPU.
-    pub(crate) wfi_waker: Arc<WfiWaker>,
+    // Per-hart shared mip words for device IRQ delivery.
+    pub(crate) shared_mips: Vec<Arc<AtomicU64>>,
+    // Per-hart WFI wakers: IRQ sinks wake the target hart.
+    pub(crate) wfi_wakers: Vec<Arc<WfiWaker>>,
+    // Per-hart CPU IRQ sinks shared by PLIC and ACLINT.
+    cpu_irq_sinks: Vec<Arc<RiscvCpuIrqSink>>,
     // Stored boot options (bios / kernel paths).
     pub(crate) bios_path: Option<PathBuf>,
     pub(crate) bios_builtin: bool,
@@ -258,8 +284,9 @@ impl RefMachine {
             sifive_test: None,
             fdt_blob: None,
             cpus: Arc::new(Mutex::new(Vec::new())),
-            shared_mip: Arc::new(AtomicU64::new(0)),
-            wfi_waker: Arc::new(WfiWaker::new()),
+            shared_mips: Vec::new(),
+            wfi_wakers: Vec::new(),
+            cpu_irq_sinks: Vec::new(),
             bios_path: None,
             bios_builtin: false,
             kernel_path: None,
@@ -588,14 +615,48 @@ impl RefMachine {
         lock.get_mut(idx).and_then(|slot| slot.take())
     }
 
-    /// Shared mip for device IRQ delivery.
+    /// Shared mip for hart 0 device IRQ delivery.
     pub fn shared_mip(&self) -> Arc<AtomicU64> {
-        self.shared_mip.clone()
+        self.shared_mips
+            .first()
+            .expect("machine not initialized")
+            .clone()
     }
 
-    /// WFI waker shared with IRQ sinks.
+    /// Shared mip for a specific hart.
+    pub fn shared_mip_for_hart(&self, hart: usize) -> Option<Arc<AtomicU64>> {
+        self.shared_mips.get(hart).cloned()
+    }
+
+    /// WFI waker for hart 0.
     pub fn wfi_waker(&self) -> Arc<WfiWaker> {
-        self.wfi_waker.clone()
+        self.wfi_wakers
+            .first()
+            .expect("machine not initialized")
+            .clone()
+    }
+
+    /// WFI waker for a specific hart.
+    pub fn wfi_waker_for_hart(&self, hart: usize) -> Option<Arc<WfiWaker>> {
+        self.wfi_wakers.get(hart).cloned()
+    }
+
+    /// Attach a per-hart exec-loop exit-request callback so
+    /// PLIC and ACLINT interrupts break goto_tb chains.
+    pub fn connect_exit_request(&self, hart: u32, request: CpuExitRequest) {
+        if let Some(sink) = self.cpu_irq_sinks.get(hart as usize) {
+            sink.set_exit_request(Some(request));
+        }
+    }
+
+    /// Clear all per-hart exit-request callbacks on shutdown.
+    pub fn clear_exit_requests(&self) {
+        for sink in &self.cpu_irq_sinks {
+            sink.set_exit_request(None);
+        }
+        if let Some(ref aclint) = self.aclint {
+            aclint.clear_exit_requests();
+        }
     }
 
     /// Host pointer to the start of guest RAM.
@@ -899,13 +960,28 @@ impl Machine for RefMachine {
         self.initrd_path = opts.initrd.clone();
         self.kernel_cmdline = opts.append.clone();
 
-        // Create per-hart CPUs.
+        // Create per-hart CPUs and per-hart IRQ/WFI handles.
         {
-            let mut cpus = Vec::with_capacity(opts.cpu_count as usize);
-            for _ in 0..opts.cpu_count {
-                cpus.push(Some(RiscvCpu::new()));
+            let n = opts.cpu_count as usize;
+            let mut cpus = Vec::with_capacity(n);
+            for hart in 0..opts.cpu_count {
+                let mut cpu = RiscvCpu::new();
+                cpu.csr.hart_id = u64::from(hart);
+                cpus.push(Some(cpu));
             }
             self.cpus = Arc::new(Mutex::new(cpus));
+            self.shared_mips =
+                (0..n).map(|_| Arc::new(AtomicU64::new(0))).collect();
+            self.wfi_wakers =
+                (0..n).map(|_| Arc::new(WfiWaker::new())).collect();
+            self.cpu_irq_sinks = (0..n)
+                .map(|hart| {
+                    Arc::new(RiscvCpuIrqSink::new(
+                        Arc::clone(&self.shared_mips[hart]),
+                        Arc::clone(&self.wfi_wakers[hart]),
+                    ))
+                })
+                .collect();
         }
 
         let mut sysbus = SysBus::new("sysbus0");
@@ -1118,50 +1194,38 @@ impl Machine for RefMachine {
             REF_IRQMAP.uart0,
         ));
 
-        // All IRQ sinks write to shared_mip which is
-        // read by FullSystemCpu::pending_interrupt().
+        // Each hart's PLIC contexts and ACLINT lines route to
+        // that hart's own RiscvCpuIrqSink and WfiWaker.
         {
-            let mip = &self.shared_mip;
-            let wk = &self.wfi_waker;
             let p = self.plic.as_ref().unwrap();
             for hart in 0..opts.cpu_count as usize {
-                let mei_sink: Arc<dyn IrqSink> = Arc::new(
-                    RiscvCpuIrqSink::new(Arc::clone(mip), Arc::clone(wk)),
-                );
+                let sink: Arc<dyn IrqSink> =
+                    Arc::clone(&self.cpu_irq_sinks[hart]) as Arc<dyn IrqSink>;
                 p.connect_context_output(
                     (2 * hart) as u32,
-                    InterruptSource::new(Arc::clone(&mei_sink), IRQ_MEI),
-                );
-                let sei_sink: Arc<dyn IrqSink> = Arc::new(
-                    RiscvCpuIrqSink::new(Arc::clone(mip), Arc::clone(wk)),
+                    InterruptSource::new(Arc::clone(&sink), IRQ_MEI),
                 );
                 p.connect_context_output(
                     (2 * hart + 1) as u32,
-                    InterruptSource::new(Arc::clone(&sei_sink), IRQ_SEI),
+                    InterruptSource::new(sink, IRQ_SEI),
                 );
             }
         }
 
         {
-            let mip = &self.shared_mip;
-            let wk = &self.wfi_waker;
             let a = self.aclint.as_ref().unwrap();
-            a.connect_wfi_waker(Arc::clone(wk));
             for hart in 0..opts.cpu_count as usize {
-                let mti_sink = Arc::new(RiscvCpuIrqSink::new(
-                    Arc::clone(mip),
-                    Arc::clone(wk),
-                ));
-                let mti_line =
-                    IrqLine::new(mti_sink as Arc<dyn IrqSink>, IRQ_MTI);
-                a.connect_mti(hart as u32, mti_line);
-                let msi_sink = Arc::new(RiscvCpuIrqSink::new(
-                    Arc::clone(mip),
-                    Arc::clone(wk),
-                ));
-                let msi_line =
-                    IrqLine::new(msi_sink as Arc<dyn IrqSink>, IRQ_MSI);
-                a.connect_msi(hart as u32, msi_line);
+                a.connect_hart_wfi_waker(
+                    hart as u32,
+                    Arc::clone(&self.wfi_wakers[hart]),
+                );
+                let sink: Arc<dyn IrqSink> =
+                    Arc::clone(&self.cpu_irq_sinks[hart]) as Arc<dyn IrqSink>;
+                a.connect_mti(
+                    hart as u32,
+                    IrqLine::new(Arc::clone(&sink), IRQ_MTI),
+                );
+                a.connect_msi(hart as u32, IrqLine::new(sink, IRQ_MSI));
             }
         }
 
