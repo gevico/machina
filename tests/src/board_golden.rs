@@ -630,9 +630,9 @@ fn loongarch64_ref_efi_memmap() {
         memmap_addr,
         LOONGARCH_EFI_BOOT_MEMMAP_SIZE,
     );
-    let desc_size =
-        u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize;
     let map_size =
+        u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize;
+    let desc_size =
         u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
     assert_eq!(
         desc_size, LOONGARCH_EFI_MEMORY_DESC_SIZE,

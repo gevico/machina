@@ -1232,9 +1232,9 @@ fn cpu_reset_ctrl_releases_powered_off_loongarch_cluster() {
 }
 
 #[test]
-fn zephyr_project_overlays_and_local_dts_includes_work() {
+fn project_overlays_board_wins_over_app_and_local_dts_includes_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let proj = dir.path().join("zephyr_app");
+    let proj = dir.path().join("sample_app");
     fs::create_dir_all(proj.join("boards")).expect("mkdir boards");
     fs::create_dir_all(proj.join("dts/include")).expect("mkdir dts/include");
     fs::write(
@@ -1243,7 +1243,7 @@ fn zephyr_project_overlays_and_local_dts_includes_work() {
     )
     .expect("write header");
     fs::write(
-        proj.join("zephyr_app.dts"),
+        proj.join("sample_app.dts"),
         r#"/dts-v1/;
 #include <app_consts.h>
 / {
@@ -1274,29 +1274,134 @@ fn zephyr_project_overlays_and_local_dts_includes_work() {
     .expect("write dts");
     fs::write(
         proj.join("app.overlay"),
-        "/ { model = \"From App Overlay\"; };\n",
+        "/ { model = \"From App Overlay\"; app-only = <1>; };\n",
     )
     .expect("write app.overlay");
-    fs::write(
-        proj.join("boards/zephyr_app.overlay"),
-        "/ { model = \"From Board Overlay\"; };\n",
-    )
-    .expect("write board overlay");
 
-    let discovered = machina_platform::discover_project_overlays(
+    // 1. Without a matching `boards/<board>.overlay`, falls back to app.overlay.
+    let fallback = machina_platform::discover_project_overlays(
         &proj,
-        "zephyr_app",
+        "sample_app",
         None,
         None,
     );
-    assert_eq!(discovered.len(), 2);
-    assert!(discovered[0].ends_with("app.overlay"));
-    assert!(discovered[1].ends_with("zephyr_app.overlay"));
+    assert_eq!(fallback.len(), 1);
+    assert!(fallback[0].ends_with("app.overlay"));
+
+    // 2. When `boards/<board>.overlay` exists, it replaces `app.overlay`
+    // rather than stacking on top of it.
+    fs::write(
+        proj.join("boards/sample_app.overlay"),
+        "/ { model = \"From Board Overlay\"; };\n",
+    )
+    .expect("write board overlay");
+    let discovered = machina_platform::discover_project_overlays(
+        &proj,
+        "sample_app",
+        None,
+        None,
+    );
+    assert_eq!(discovered.len(), 1);
+    assert!(discovered[0].ends_with("sample_app.overlay"));
 
     let mut opts = MachineOptions::default();
     opts.overlays = discovered;
-    let rendered = dump_dts_from_dts(&proj.join("zephyr_app.dts"), None, &opts)
-        .expect("dump dts with local include + overlays");
+    let rendered = dump_dts_from_dts(&proj.join("sample_app.dts"), None, &opts)
+        .expect("dump dts with local include + board overlay");
     assert!(rendered.contains("From Board Overlay"), "{rendered}");
+    assert!(!rendered.contains("app-only"), "{rendered}");
     assert!(rendered.contains("0x1000000"), "{rendered}");
+
+    // 3. Explicit CLI `-dt-overlay` overrides the auto-discovered overlay.
+    let cli_overlay = write_file(
+        dir.path(),
+        "cli.overlay",
+        b"/ { model = \"From CLI Overlay\"; };\n",
+    );
+    ensure_machina_built();
+    let dump_out = run_cli_with_timeout(
+        &[
+            "-M",
+            proj.to_str().unwrap(),
+            "-dt-overlay",
+            cli_overlay.to_str().unwrap(),
+            "--dump-dts",
+        ],
+        Duration::from_secs(10),
+    );
+    assert!(dump_out.status.success());
+    let stdout = String::from_utf8_lossy(&dump_out.stdout);
+    assert!(stdout.contains("From CLI Overlay"), "{stdout}");
+    assert!(!stdout.contains("app-only"), "{stdout}");
+}
+
+#[test]
+fn cpu_reset_ctrl_enforces_32bit_mmio_bounds_and_reset() {
+    use machina_hw_core::dt::{CpuResetSlot, CpuResetTarget};
+    use machina_hw_misc::{CpuResetCtrl, CpuResetCtrlMmio};
+    use machina_memory::region::MmioOps;
+    use std::sync::Mutex;
+
+    struct DummyTarget {
+        on: AtomicBool,
+        last_entry: Mutex<Option<u64>>,
+    }
+    impl CpuResetTarget for DummyTarget {
+        fn power_on(&self, entry_pc: u64) {
+            *self.last_entry.lock().unwrap() = Some(entry_pc);
+            self.on.store(true, Ordering::SeqCst);
+        }
+        fn power_off(&self) {
+            self.on.store(false, Ordering::SeqCst);
+        }
+        fn is_powered_on(&self) -> bool {
+            self.on.load(Ordering::SeqCst)
+        }
+    }
+
+    let target = Arc::new(DummyTarget {
+        on: AtomicBool::new(false),
+        last_entry: Mutex::new(None),
+    });
+    let slot0 = Arc::new(CpuResetSlot::new());
+    slot0.attach(Arc::clone(&target) as Arc<dyn CpuResetTarget>);
+    // Slot 1 represents a disabled CPU (`None`).
+    let ctrl = CpuResetCtrl::new_named("rst", vec![Some(slot0), None]);
+    let mmio = CpuResetCtrlMmio(Arc::clone(&ctrl));
+
+    // Sub-word and unaligned writes must be ignored.
+    mmio.write(0x04, 4, 0x1234_5678);
+    mmio.write(0x08, 4, 0x0000_0001);
+    mmio.write(0x0c, 1, 1);
+    mmio.write(0x0d, 4, 1);
+    assert!(!target.is_powered_on());
+    assert_eq!(mmio.read(0x04, 1), 0);
+
+    // Aligned 32-bit write powers on with full 64-bit entry PC.
+    mmio.write(0x0c, 4, 1);
+    assert!(target.is_powered_on());
+    assert_eq!(
+        *target.last_entry.lock().unwrap(),
+        Some(0x0000_0001_1234_5678)
+    );
+    assert_eq!(mmio.read(0x0c, 4), 1);
+
+    // Power off via CTRL=0.
+    mmio.write(0x0c, 4, 0);
+    assert!(!target.is_powered_on());
+    assert_eq!(mmio.read(0x0c, 4), 0);
+
+    // Disabled slot (index 1) and out-of-range slot (index 9) are safe no-ops.
+    mmio.write(0x00, 4, 1);
+    mmio.write(0x0c, 4, 1);
+    assert_eq!(mmio.read(0x0c, 4), 0);
+    mmio.write(0x00, 4, 9);
+    mmio.write(0x04, 4, 0xdead_beef);
+    assert_eq!(mmio.read(0x04, 4), 0);
+
+    // Reset clears CPU_SEL and entry registers.
+    ctrl.reset_runtime();
+    assert_eq!(mmio.read(0x00, 4), 0);
+    assert_eq!(mmio.read(0x04, 4), 0);
+    assert_eq!(mmio.read(0x08, 4), 0);
 }

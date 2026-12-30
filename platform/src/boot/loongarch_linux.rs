@@ -52,6 +52,8 @@ const EFI_PAGE_SIZE: u64 = 4096;
 const BOOT_RNG_SEED_SIZE: usize = 32;
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
+const ELFDATA2LSB: u8 = 1;
+const EM_LOONGARCH: u16 = 258;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
@@ -244,6 +246,35 @@ fn ensure_ram_range(
     Ok(())
 }
 
+/// Verifies that `[guest_addr, guest_addr + len)` lies entirely within one
+/// usable (non-MMIO, non-reserved) low RAM window in `usable_ranges`.
+fn ensure_in_usable_ram(
+    guest_addr: u64,
+    len: u64,
+    usable_ranges: &[(u64, u64)],
+    label: &str,
+) -> Result<(), PlatformError> {
+    if len == 0 {
+        return Ok(());
+    }
+    let phys_start = boot_phys_addr(guest_addr);
+    let phys_end = phys_start.checked_add(len).ok_or_else(|| {
+        invalid_err(format!("LoongArch {label} range overflows address space"))
+    })?;
+    let covered = usable_ranges
+        .iter()
+        .any(|&(base, size)| phys_start >= base && phys_end <= base + size);
+    if !covered {
+        return Err(invalid_err(format!(
+            "LoongArch {label} range {guest_addr:#x}..{:#x} (phys \
+             {phys_start:#x}..{phys_end:#x}) overlaps reserved/MMIO or \
+             unmapped space",
+            guest_addr.saturating_add(len)
+        )));
+    }
+    Ok(())
+}
+
 /// Resolves a canonical LoongArch RAM address (`0x9000_0000_XXXX_XXXX`) to
 /// the address mapped in `address_space` (either direct high alias or low
 /// physical GPA from `/memory@0`).
@@ -380,11 +411,27 @@ fn analyze_elf_kernel(
             "LoongArch direct boot only supports ELF-64 kernels",
         ));
     }
+    if data[5] != ELFDATA2LSB {
+        return Err(load_err(
+            Some(path),
+            "LoongArch direct boot requires little-endian ELF64",
+        ));
+    }
     let e_type = read_u16(data, 16);
     if e_type != ET_EXEC && e_type != ET_DYN {
         return Err(load_err(
             Some(path),
             format!("unsupported ELF type {e_type}"),
+        ));
+    }
+    let e_machine = read_u16(data, 18);
+    if e_machine != EM_LOONGARCH {
+        return Err(load_err(
+            Some(path),
+            format!(
+                "ELF e_machine {e_machine} does not match EM_LOONGARCH \
+                 ({EM_LOONGARCH})"
+            ),
         ));
     }
     let is_dyn = e_type == ET_DYN;
@@ -404,7 +451,7 @@ fn analyze_elf_kernel(
             .checked_add(e_entry)
             .ok_or_else(|| load_err(Some(path), "ELF entry overflows"))?
     } else {
-        e_entry
+        normalize_ram_addr(e_entry, ram_size, "ELF entry")?
     };
     ensure_ram_range(entry, 1, ram_size, "ELF entry")?;
 
@@ -445,12 +492,15 @@ fn analyze_elf_kernel(
                 format!("ELF PT_LOAD segment {i} file data out of bounds"),
             ));
         }
+        if p_memsz == 0 {
+            continue;
+        }
         let load_addr = if is_dyn {
             VIRT_RAM_BASE.checked_add(p_vaddr).ok_or_else(|| {
                 load_err(Some(path), "ELF PT_LOAD address overflows")
             })?
         } else {
-            p_paddr
+            normalize_ram_addr(p_paddr, ram_size, "ELF PT_LOAD")?
         };
         ranges.push(GuestRange::in_ram(
             load_addr,
@@ -458,6 +508,18 @@ fn analyze_elf_kernel(
             ram_size,
             "ELF PT_LOAD",
         )?);
+    }
+    if ranges.is_empty() {
+        return Err(load_err(
+            Some(path),
+            "ELF contains no non-empty PT_LOAD segments",
+        ));
+    }
+    if !ranges.iter().any(|r| entry >= r.start && entry < r.end) {
+        return Err(load_err(
+            Some(path),
+            format!("ELF entry {entry:#x} is outside all PT_LOAD segments"),
+        ));
     }
     Ok(KernelLoadPlan {
         entry,
@@ -488,10 +550,13 @@ fn load_elf_into_ram(
         let p_paddr = read_u64(data, off + 24);
         let p_filesz = read_u64(data, off + 32) as usize;
         let p_memsz = read_u64(data, off + 40) as usize;
+        if p_memsz == 0 {
+            continue;
+        }
         let load_addr = if is_dyn {
             VIRT_RAM_BASE + p_vaddr
         } else {
-            p_paddr
+            normalize_ram_addr(p_paddr, ram_size, "ELF PT_LOAD")?
         };
         if p_filesz > 0 {
             write_ram_bytes(
@@ -690,9 +755,59 @@ fn encode_reg_u64_pairs(ranges: &[(u64, u64)]) -> Vec<u8> {
     out
 }
 
+/// Resolves `/chosen/stdout-path` (whether a 4-byte phandle cell, an alias
+/// with optional `:options` suffix, or an absolute path) into a canonical
+/// absolute node path string before `/aliases` is stripped.
+fn resolve_chosen_stdout_path(
+    guest: &mut DeviceTree,
+) -> Result<(), PlatformError> {
+    let Some(chosen) = guest.node_by_path("/chosen") else {
+        return Ok(());
+    };
+    let Ok(raw) = guest.property(chosen, "stdout-path").map(<[u8]>::to_vec)
+    else {
+        return Ok(());
+    };
+    let resolved = if raw.len() == 4
+        && raw.iter().any(|&b| b != 0)
+        && !raw.ends_with(&[0])
+    {
+        let phandle = u32::from_be_bytes(raw.try_into().unwrap());
+        guest
+            .node_by_phandle(phandle)
+            .and_then(|n| guest.path(n).ok())
+            .map(str::to_string)
+    } else if let Ok(s) = guest.get_str(chosen, "stdout-path") {
+        let (target, suffix) = match s.split_once(':') {
+            Some((t, rest)) => (t, Some(rest)),
+            None => (s, None),
+        };
+        if target.starts_with('/') {
+            None
+        } else {
+            guest
+                .node_by_path("/aliases")
+                .and_then(|aliases| guest.get_str(aliases, target).ok())
+                .map(|path| match suffix {
+                    Some(rest) => format!("{path}:{rest}"),
+                    None => path.to_string(),
+                })
+        }
+    } else {
+        None
+    };
+    if let Some(path) = resolved {
+        guest
+            .set_prop(chosen, "stdout-path", PropValue::Str(path))
+            .map_err(|e| dt_err("/chosen", e))?;
+    }
+    Ok(())
+}
+
 fn strip_disabled_and_host_only(
     guest: &mut DeviceTree,
 ) -> Result<(), PlatformError> {
+    resolve_chosen_stdout_path(guest)?;
     if let Some(syms) = guest.node_by_path("/__symbols__") {
         guest
             .remove_node(syms)
@@ -768,7 +883,7 @@ fn strip_disabled_and_host_only(
 fn build_guest_dtb(
     tree: &DeviceTree,
     external_dtb: Option<&Path>,
-    cmdline: &str,
+    cmdline: Option<&str>,
     usable_ranges: &[(u64, u64)],
     initrd: Option<(u64, u64)>,
 ) -> Result<Vec<u8>, PlatformError> {
@@ -805,9 +920,20 @@ fn build_guest_dtb(
     let chosen = guest
         .ensure_child(guest.root(), "chosen")
         .map_err(|e| dt_err("/chosen", e))?;
-    guest
-        .set_prop(chosen, "bootargs", PropValue::Str(cmdline.to_string()))
-        .map_err(|e| dt_err("/chosen", e))?;
+    // For an external `-dtb`, preserve any existing `bootargs` when `-append`
+    // was not explicitly supplied; for synthesized board trees, ensure
+    // `bootargs` exists (defaulting to `""`).
+    if let Some(cmd) = cmdline {
+        guest
+            .set_prop(chosen, "bootargs", PropValue::Str(cmd.to_string()))
+            .map_err(|e| dt_err("/chosen", e))?;
+    } else if external_dtb.is_none()
+        && guest.property(chosen, "bootargs").is_err()
+    {
+        guest
+            .set_prop(chosen, "bootargs", PropValue::Str(String::new()))
+            .map_err(|e| dt_err("/chosen", e))?;
+    }
     if guest.property(chosen, "rng-seed").is_err() {
         guest
             .set_prop(
@@ -861,9 +987,12 @@ fn build_boot_memmap(
 
     let map_size = descriptors.len() * EFI_MEMORY_DESC_SIZE;
     let mut memmap = vec![0u8; EFI_BOOT_MEMMAP_SIZE + map_size];
-    push_le_u64(&mut memmap, 0, EFI_MEMORY_DESC_SIZE as u64);
-    push_le_u64(&mut memmap, 8, map_size as u64);
+    // Linux `struct efi_boot_memmap` (LP64): map_size at 0, desc_size at 8,
+    // desc_ver at 16, map_key at 24, buff_size at 32.
+    push_le_u64(&mut memmap, 0, map_size as u64);
+    push_le_u64(&mut memmap, 8, EFI_MEMORY_DESC_SIZE as u64);
     push_le_u32(&mut memmap, 16, EFI_MEMORY_DESC_VERSION);
+    push_le_u64(&mut memmap, 32, map_size as u64);
 
     for (index, (base, size, ty)) in descriptors.into_iter().enumerate() {
         let desc = EFI_BOOT_MEMMAP_SIZE + index * EFI_MEMORY_DESC_SIZE;
@@ -909,6 +1038,12 @@ impl BootProtocol for LoongarchLinuxBoot {
         address_space: &AddressSpace,
         options: &BootOptions,
     ) -> Result<BootState, PlatformError> {
+        if tree.get_bool(options.boot_cpu.node, "machina,start-powered-off") {
+            return Err(invalid_err(format!(
+                "boot CPU {} has machina,start-powered-off set",
+                options.boot_cpu.path
+            )));
+        }
         let kernel_path = options
             .kernel
             .as_ref()
@@ -975,7 +1110,40 @@ impl BootProtocol for LoongarchLinuxBoot {
             ram_size,
             "boot data",
         )?;
+        ensure_in_usable_ram(
+            boot_base,
+            BOOT_PARAM_WINDOW_SIZE,
+            &usable_ranges,
+            "boot data",
+        )?;
+        if cpu_count > 1 {
+            let sec_range = GuestRange::in_ram(
+                SECONDARY_BOOT_ENTRY,
+                EFI_PAGE_SIZE,
+                ram_size,
+                "secondary boot",
+            )?;
+            for other in &plan.ranges {
+                if sec_range.overlaps(*other) {
+                    return Err(invalid_err(format!(
+                        "LoongArch secondary boot range {:#x}..{:#x} overlaps \
+                         {} range {:#x}..{:#x}",
+                        sec_range.start,
+                        sec_range.end,
+                        other.label,
+                        other.start,
+                        other.end
+                    )));
+                }
+            }
+        }
         for other in &plan.ranges {
+            ensure_in_usable_ram(
+                other.start,
+                other.end - other.start,
+                &usable_ranges,
+                other.label,
+            )?;
             if boot_window.overlaps(*other) {
                 return Err(invalid_err(format!(
                     "LoongArch boot data range {:#x}..{:#x} overlaps {} \
@@ -998,13 +1166,12 @@ impl BootProtocol for LoongarchLinuxBoot {
         }
 
         let mut initrd_reserved = plan.ranges.clone();
-        if cpu_count > 1 {
-            initrd_reserved.push(GuestRange::in_ram(
-                SECONDARY_BOOT_ENTRY,
-                EFI_PAGE_SIZE,
-                ram_size,
-                "secondary boot",
-            )?);
+        for &(res_base, res_size) in &reserved_ranges {
+            initrd_reserved.push(GuestRange {
+                start: VIRT_RAM_BASE + res_base,
+                end: VIRT_RAM_BASE + res_base + res_size,
+                label: "reserved/MMIO",
+            });
         }
         let initrd_plan = plan_initrd(
             options.initrd.as_deref(),
@@ -1012,6 +1179,14 @@ impl BootProtocol for LoongarchLinuxBoot {
             boot_base,
             &initrd_reserved,
         )?;
+        if let Some(ref plan) = initrd_plan {
+            ensure_in_usable_ram(
+                plan.range.start,
+                plan.range.end - plan.range.start,
+                &usable_ranges,
+                "initrd",
+            )?;
+        }
         let initrd_pair = initrd_plan
             .as_ref()
             .map(|p| (boot_phys_addr(p.range.start), p.len));
@@ -1019,7 +1194,7 @@ impl BootProtocol for LoongarchLinuxBoot {
         let fdt = build_guest_dtb(
             tree,
             options.dtb.as_deref(),
-            cmdline,
+            options.cmdline.as_deref(),
             &usable_ranges,
             initrd_pair,
         )?;

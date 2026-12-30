@@ -1,4 +1,4 @@
-//! Board and SoC catalog modelled on Zephyr's hardware model v2.
+//! Board, SoC, and snippet catalog with devicetree-driven machine assembly.
 
 mod boot;
 mod build;

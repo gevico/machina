@@ -773,6 +773,9 @@ fn la_every_property_matches_the_snapshot() {
             let s = snapshot.node_by_path(&path).expect("snapshot node");
 
             let mut skipped = vec![LA_RNG_SEED];
+            if path == "/chosen" {
+                skipped.push("machina,boot-protocol");
+            }
             if LA_CPU_LIST_NODES.contains(&path.as_str()) {
                 skipped.push(LA_CPUIC_CPUS);
             }

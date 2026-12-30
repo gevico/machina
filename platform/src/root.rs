@@ -461,7 +461,7 @@ fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
     }
 
     // 2. Flat project folders and top-level `.dts` files directly inside
-    // `<root>` (like Zephyr samples/projects bound via `--board-root`).
+    // `<root>` (bound via `--board-root`).
     let mut entries: Vec<PathBuf> = fs::read_dir(root)
         .map_err(|source| PlatformError::Io {
             path: root.to_path_buf(),

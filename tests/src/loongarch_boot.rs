@@ -223,8 +223,8 @@ fn read_efi_memmap(
     machine: &LoongArchVirtMachine,
     memmap_guest: u64,
 ) -> Vec<EfiMemDesc> {
-    let desc_size = read_guest_u64(machine, memmap_guest);
-    let map_size = read_guest_u64(machine, memmap_guest + 8);
+    let map_size = read_guest_u64(machine, memmap_guest);
+    let desc_size = read_guest_u64(machine, memmap_guest + 8);
     assert_eq!(desc_size, EFI_MEMORY_DESCRIPTOR_SIZE);
     assert_eq!(map_size % desc_size, 0);
     assert_eq!(read_guest_u32(machine, memmap_guest + 16), 1);

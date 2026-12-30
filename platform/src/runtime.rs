@@ -520,16 +520,16 @@ fn prepare_loongarch_cluster(
     let running_flag = stop_signal.running_flag();
     let mut mgr = CpuManager::with_stop_signal(stop_signal);
 
-    // Wire shared IOCSR bus when both IPI and EIOINTC controllers are
-    // present in the devicetree.
-    let iocsr_bus = match (
-        find_first_instance::<LoongArchIpiDt>(machine),
-        find_first_instance::<EiointcDt>(machine),
-    ) {
-        (Some(ipi), Some(eiointc)) => {
-            Some(VirtIocsrBus::new(ipi.ipi(), eiointc.eiointc()))
-        }
-        _ => None,
+    // Wire shared IOCSR bus when either IPI or EIOINTC (or both) is present
+    // in the devicetree so IPI-only multi-core boards can still route IOCSR
+    // mailboxes between cores.
+    let ipi = find_first_instance::<LoongArchIpiDt>(machine).map(|d| d.ipi());
+    let eiointc =
+        find_first_instance::<EiointcDt>(machine).map(|d| d.eiointc());
+    let iocsr_bus = if ipi.is_some() || eiointc.is_some() {
+        Some(VirtIocsrBus::from_optional(ipi, eiointc))
+    } else {
+        None
     };
 
     let mut irq_states: Vec<Arc<LoongArchCpuInterruptState>> =

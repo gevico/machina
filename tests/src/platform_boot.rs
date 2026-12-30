@@ -1344,8 +1344,13 @@ fn loongarch_linux_matches_wp6_golden_efi_memmap_and_handoff() {
     let dt_guid_addr = read_as_u64(&space1, cfg_tbl + 24 + 16);
     assert_eq!(dt_guid_addr, 0x3fe_2000);
 
-    let desc_size = read_as_u64(&space1, memmap_addr);
-    let map_size = read_as_u64(&space1, memmap_addr + 8);
+    let map_size = read_as_u64(&space1, memmap_addr);
+    let desc_size = read_as_u64(&space1, memmap_addr + 8);
+    let desc_ver = read_as_u32(&space1, memmap_addr + 16);
+    let buff_size = read_as_u64(&space1, memmap_addr + 32);
+    assert_eq!(desc_size, 40);
+    assert_eq!(desc_ver, 1);
+    assert_eq!(buff_size, map_size);
     let count = map_size / desc_size;
     let mut actual = String::new();
     for i in 0..count {
@@ -1444,5 +1449,184 @@ fn loongarch_linux_matches_wp6_golden_efi_memmap_and_handoff() {
         PlatformError::BootKernelMissing {
             protocol: "loongarch-linux"
         }
+    ));
+}
+
+#[test]
+fn loongarch_linux_validation_fw_cfg_and_auto_protocol_selection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. `loongarch64-ref.dts` selects `loongarch-linux` automatically via
+    // `build_machine` and populates `fw_cfg` (surviving `reset_and_reload`).
+    let kernel = dir.path().join("raw.bin");
+    std::fs::write(&kernel, 0x0340_0000u32.to_le_bytes()).unwrap();
+    let root = HwRoot::open(PLATFORM_DIR).unwrap();
+    let target = root.resolve_target("loongarch64-ref").unwrap();
+    let mut opts = machina_platform::MachineOptions::default();
+    opts.kernel = Some(kernel.clone());
+    opts.cmdline = Some(String::from("console=ttyS0"));
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &machina_platform::RuntimeBackends::new(),
+    )
+    .expect("build loongarch64-ref with auto loongarch-linux protocol");
+    assert_eq!(machine.boot().cpus[0].entry, 0x9000_0000_0020_0000);
+    assert_eq!(gpr_val(&machine.boot().cpus[0], 4), 1);
+
+    let fw_cfg = machine
+        .device::<machina_hw_firmware::dt::FwCfgDt>("/fw_cfg@1e020000")
+        .expect("fw_cfg device");
+    let check_fw_cfg = || {
+        use machina_hw_firmware::keys;
+        assert_eq!(
+            fw_cfg.device().get_entry(keys::NB_CPUS).unwrap().data.len(),
+            2
+        );
+        assert_eq!(
+            fw_cfg.device().get_entry(keys::KERNEL_DATA).unwrap().data,
+            0x0340_0000u32.to_le_bytes()
+        );
+        assert_eq!(
+            fw_cfg.device().get_entry(keys::CMDLINE_DATA).unwrap().data,
+            b"console=ttyS0\0"
+        );
+    };
+    check_fw_cfg();
+    machine.reset_and_reload(&opts).expect("reset_and_reload");
+    check_fw_cfg();
+
+    // 2. Oversized raw kernel hitting MMIO hole at 0x100_0000 is rejected.
+    let tree1 = compile_loongarch64_ref(1);
+    let space1 = loongarch_address_space(&tree1);
+    let big_kernel = dir.path().join("too_big.bin");
+    std::fs::write(&big_kernel, vec![0u8; 15 * 1024 * 1024]).unwrap();
+    let mut big_opts = BootOptions::new(select_boot_cpu(&tree1).unwrap());
+    big_opts.kernel = Some(big_kernel);
+    let err = LoongarchLinuxBoot
+        .boot(&tree1, &space1, &big_opts)
+        .unwrap_err();
+    assert!(
+        matches!(err, PlatformError::BootInvalidOptions { .. }),
+        "{err:?}"
+    );
+
+    // 3. ELF with wrong e_machine (RISC-V 243) is rejected.
+    let mut bad_elf = vec![0u8; 64 + 56 + 4];
+    bad_elf[0..4].copy_from_slice(b"\x7fELF");
+    bad_elf[4] = 2;
+    bad_elf[5] = 1;
+    bad_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    bad_elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+    bad_elf[24..32].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    bad_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    bad_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    bad_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    let bad_elf_path = dir.path().join("wrong_arch.elf");
+    std::fs::write(&bad_elf_path, &bad_elf).unwrap();
+    let mut bad_opts = BootOptions::new(select_boot_cpu(&tree1).unwrap());
+    bad_opts.kernel = Some(bad_elf_path);
+    assert!(matches!(
+        LoongarchLinuxBoot.boot(&tree1, &space1, &bad_opts),
+        Err(PlatformError::BootImageLoad { .. })
+    ));
+
+    // 4. `stdout-path = "serial0:115200n8"` resolves alias & preserves options,
+    // and `machina,start-powered-off` on boot CPU is rejected.
+    let alias_tree = compile_dts_source(
+        r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    aliases { serial0 = &uart0; };
+    chosen {
+        stdout-path = "serial0:115200n8";
+        machina,boot-protocol = "loongarch-linux";
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 { device_type = "cpu"; compatible = "loongarch,la464"; reg = <0>; };
+    };
+    memory@0 {
+        device_type = "memory";
+        reg = <0x0 0x0 0x0 0x4000000>;
+    };
+    uart0: serial@1fe001e0 {
+        compatible = "ns16550a";
+        reg = <0x0 0x1fe001e0 0x0 0x8>;
+    };
+};
+"#,
+    );
+    let alias_space = loongarch_address_space(&alias_tree);
+    let mut alias_opts =
+        BootOptions::new(select_boot_cpu(&alias_tree).unwrap());
+    alias_opts.kernel = Some(kernel.clone());
+    let alias_state = LoongarchLinuxBoot
+        .boot(&alias_tree, &alias_space, &alias_opts)
+        .unwrap();
+    let guest_dt =
+        DeviceTree::from_dtb(alias_state.guest_dtb.as_ref().unwrap()).unwrap();
+    let chosen = guest_dt.node_by_path("/chosen").unwrap();
+    assert_eq!(
+        guest_dt.get_str(chosen, "stdout-path").unwrap(),
+        "/serial@1fe001e0:115200n8"
+    );
+
+    // External `-dtb` preserves existing `bootargs` when `-append` is absent.
+    let ext_dt = compile_dts_source(
+        r#"/dts-v1/;
+/ {
+    chosen { bootargs = "keep-external-arg"; };
+};
+"#,
+    );
+    let ext_dtb = dir.path().join("ext.dtb");
+    std::fs::write(&ext_dtb, ext_dt.to_dtb()).unwrap();
+    let mut ext_opts = BootOptions::new(select_boot_cpu(&tree1).unwrap());
+    ext_opts.kernel = Some(kernel.clone());
+    ext_opts.dtb = Some(ext_dtb);
+    let ext_state =
+        LoongarchLinuxBoot.boot(&tree1, &space1, &ext_opts).unwrap();
+    let ext_guest =
+        DeviceTree::from_dtb(ext_state.guest_dtb.as_ref().unwrap()).unwrap();
+    let ext_chosen = ext_guest.node_by_path("/chosen").unwrap();
+    assert_eq!(
+        ext_guest.get_str(ext_chosen, "bootargs").unwrap(),
+        "keep-external-arg"
+    );
+
+    // Boot CPU with `machina,start-powered-off` is rejected.
+    let off_tree = compile_dts_source(
+        r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    chosen { machina,boot-protocol = "loongarch-linux"; };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "loongarch,la464";
+            reg = <0>;
+            machina,start-powered-off;
+        };
+    };
+    memory@0 {
+        device_type = "memory";
+        reg = <0x0 0x0 0x0 0x4000000>;
+    };
+};
+"#,
+    );
+    let off_space = loongarch_address_space(&off_tree);
+    let mut off_opts = BootOptions::new(select_boot_cpu(&off_tree).unwrap());
+    off_opts.kernel = Some(kernel);
+    assert!(matches!(
+        LoongarchLinuxBoot.boot(&off_tree, &off_space, &off_opts),
+        Err(PlatformError::BootInvalidOptions { .. })
     ));
 }

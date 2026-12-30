@@ -20,6 +20,8 @@ use machina_hw_core::dt::{
     DtBackends, DtBuild, DtDevice, DtInstance, IrqDomainMap, PowerHandle,
     PowerRequest,
 };
+use machina_hw_firmware::{dt::FwCfgDt, keys as fw_cfg_keys};
+use machina_hw_misc::dt::MemoryDt;
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
 use machina_system::StopSignal;
@@ -269,6 +271,7 @@ impl Machine {
         self.boot = prepare_boot_state(
             &self.tree,
             &self.address_space,
+            &self.instances,
             &self.cpus,
             options,
         )?;
@@ -549,7 +552,8 @@ fn build_machine_from_tree(
     }
 
     let cpus = enabled_cpus(&tree)?;
-    let boot = prepare_boot_state(&tree, &address_space, &cpus, options)?;
+    let boot =
+        prepare_boot_state(&tree, &address_space, &instances, &cpus, options)?;
 
     Ok(Machine {
         board,
@@ -568,9 +572,75 @@ fn build_machine_from_tree(
     })
 }
 
+fn populate_fw_cfg(
+    instances: &[DtInstance],
+    cpus: &[CpuRef],
+    options: &MachineOptions,
+) -> Result<(), PlatformError> {
+    let fw_cfg = instances.iter().find_map(|inst| {
+        let dev = Arc::clone(&inst.device);
+        let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+        any.downcast::<FwCfgDt>().ok()
+    });
+    let Some(fw_cfg_dt) = fw_cfg else {
+        return Ok(());
+    };
+    let fw_cfg = fw_cfg_dt.device();
+    let ram_total: u64 = instances
+        .iter()
+        .filter_map(|inst| {
+            let dev = Arc::clone(&inst.device);
+            let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+            any.downcast::<MemoryDt>().ok()
+        })
+        .filter(|m| m.is_writable())
+        .map(|m| m.ranges().iter().map(|(_, b)| b.size()).sum::<u64>())
+        .sum();
+    fw_cfg.add_i16(
+        fw_cfg_keys::NB_CPUS,
+        u16::try_from(cpus.len()).unwrap_or(u16::MAX),
+    );
+    fw_cfg.add_i64(fw_cfg_keys::RAM_SIZE, ram_total);
+
+    if let Some(ref kernel_path) = options.kernel {
+        let data =
+            std::fs::read(kernel_path).map_err(|source| PlatformError::Io {
+                path: kernel_path.clone(),
+                source,
+            })?;
+        if let Ok(len) = u32::try_from(data.len()) {
+            fw_cfg.add_i32(fw_cfg_keys::KERNEL_SIZE, len);
+            fw_cfg.add_bytes(fw_cfg_keys::KERNEL_DATA, data);
+        }
+    }
+    if let Some(ref cmdline) = options.cmdline {
+        if !cmdline.is_empty() {
+            let mut bytes = cmdline.as_bytes().to_vec();
+            bytes.push(0);
+            if let Ok(len) = u32::try_from(bytes.len()) {
+                fw_cfg.add_i32(fw_cfg_keys::CMDLINE_SIZE, len);
+                fw_cfg.add_bytes(fw_cfg_keys::CMDLINE_DATA, bytes);
+            }
+        }
+    }
+    if let Some(ref initrd_path) = options.initrd {
+        let data =
+            std::fs::read(initrd_path).map_err(|source| PlatformError::Io {
+                path: initrd_path.clone(),
+                source,
+            })?;
+        if let Ok(len) = u32::try_from(data.len()) {
+            fw_cfg.add_i32(fw_cfg_keys::INITRD_SIZE, len);
+            fw_cfg.add_bytes(fw_cfg_keys::INITRD_DATA, data);
+        }
+    }
+    Ok(())
+}
+
 fn prepare_boot_state(
     tree: &DeviceTree,
     address_space: &AddressSpace,
+    instances: &[DtInstance],
     cpus: &[CpuRef],
     options: &MachineOptions,
 ) -> Result<BootState, PlatformError> {
@@ -590,6 +660,7 @@ fn prepare_boot_state(
         boot_options.dtb.clone_from(&options.dtb);
         run_boot(tree, address_space, &boot_options)?
     };
+    populate_fw_cfg(instances, cpus, options)?;
     apply_loaders(&options.loaders, tree, address_space, &mut boot)
         .map_err(|source| PlatformError::Loader { source })?;
     // Honor `machina,start-powered-off` on any CPU not explicitly marked off.

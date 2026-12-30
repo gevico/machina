@@ -164,13 +164,15 @@ fn standalone_board_file(path: &Path) -> BoardFile {
     }
 }
 
-/// Discovers Zephyr-style project overlays inside `project_dir` in standard
-/// precedence order:
-/// 1. `app.overlay`
-/// 2. `boards/<board>.overlay`
-/// 3. `boards/<board>_<soc>.overlay` (when `soc` is provided)
-/// 4. `boards/<board>_<soc>_<variant>.overlay` (when both `soc` and
-///    `variant` are provided)
+/// Discovers project overlays inside `project_dir`:
+/// 1. Check board-specific overlays under `boards/` from most specific to
+///    least specific (`<board>_<soc>_<variant>.overlay`,
+///    `<board>_<soc>.overlay`, `<board>.overlay`). If a matching board
+///    overlay is found, return it and stop.
+/// 2. Otherwise fall back to `app.overlay` if present.
+///
+/// Explicit `-dt-overlay` arguments supplied on the command line are always
+/// appended after these auto-discovered overlays.
 #[must_use]
 pub fn discover_project_overlays(
     project_dir: &Path,
@@ -178,27 +180,26 @@ pub fn discover_project_overlays(
     soc: Option<&str>,
     variant: Option<&str>,
 ) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let app = project_dir.join("app.overlay");
-    if app.is_file() {
-        out.push(app);
-    }
     let boards_dir = project_dir.join("boards");
     let candidates: Vec<PathBuf> = [
-        Some(boards_dir.join(format!("{board}.overlay"))),
-        soc.map(|s| boards_dir.join(format!("{board}_{s}.overlay"))),
         soc.zip(variant)
             .map(|(s, v)| boards_dir.join(format!("{board}_{s}_{v}.overlay"))),
+        soc.map(|s| boards_dir.join(format!("{board}_{s}.overlay"))),
+        Some(boards_dir.join(format!("{board}.overlay"))),
     ]
     .into_iter()
     .flatten()
     .collect();
     for path in candidates {
         if path.is_file() {
-            out.push(path);
+            return vec![path];
         }
     }
-    out
+    let app = project_dir.join("app.overlay");
+    if app.is_file() {
+        return vec![app];
+    }
+    Vec::new()
 }
 
 /// Builds a devicetree directly from an arbitrary `.dts` file.
@@ -245,17 +246,17 @@ pub fn build_devicetree_from_dts(
     }
 
     let mut include_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(parent) = dts_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            include_dirs.push(parent.to_path_buf());
-            let local_dts = parent.join("dts");
-            if local_dts.is_dir() {
-                include_dirs.push(local_dts.clone());
-                let local_inc = local_dts.join("include");
-                if local_inc.is_dir() {
-                    include_dirs.push(local_inc);
-                }
-            }
+    let base_dir = match dts_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    include_dirs.push(base_dir.clone());
+    let local_dts = base_dir.join("dts");
+    if local_dts.is_dir() {
+        include_dirs.push(local_dts.clone());
+        let local_inc = local_dts.join("include");
+        if local_inc.is_dir() {
+            include_dirs.push(local_inc);
         }
     }
     if let Some(root) = root {
