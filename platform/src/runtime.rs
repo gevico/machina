@@ -16,12 +16,14 @@ use machina_accel::new_host_backend;
 use machina_accel::softmmu::SoftMmuConfig;
 use machina_dt::NodeId;
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET,
+    LoongArchCpu, LoongArchCpuInterruptState, GUEST_BASE_CPU_OFFSET,
+    NEG_ALIGN_CPU_OFFSET,
 };
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::csr::PrivLevel;
 use machina_hw_char::dt::Uart16550Dt;
 use machina_hw_core::dt::PowerRequest;
+use machina_hw_intc::aclint::Aclint;
 use machina_hw_intc::dt::ClintDt;
 use machina_hw_loongarch::dt::LoongArchCpuDt;
 use machina_hw_misc::dt::MemoryDt;
@@ -266,21 +268,36 @@ fn riscv_soft_mmu_config() -> SoftMmuConfig {
     }
 }
 
-fn apply_riscv_boot_state(cpu: &mut RiscvCpu, boot: &CpuBootState) {
+fn apply_riscv_boot_state(
+    cpu: &mut RiscvCpu,
+    boot: &CpuBootState,
+) -> Result<(), PlatformError> {
     cpu.pc = boot.entry;
-    match boot.privilege {
-        BootPrivilege::Reset => {}
-        BootPrivilege::Machine => cpu.set_priv(PrivLevel::Machine),
-        BootPrivilege::Supervisor => cpu.set_priv(PrivLevel::Supervisor),
-    }
+    // Initialize architectural CSRs in Machine mode before dropping to the
+    // target boot privilege level (e.g. Supervisor for builtin SBI).
+    cpu.set_priv(PrivLevel::Machine);
     for &(reg, val) in &boot.gprs {
         if reg > 0 && (reg as usize) < cpu.gpr.len() {
             cpu.gpr[reg as usize] = val;
         }
     }
     for &(addr, val) in &boot.csrs {
-        cpu.csr_write(addr as u16, val);
+        cpu.try_csr_write(addr as u16, val).map_err(|_| {
+            PlatformError::Runtime {
+                reason: format!(
+                    "illegal RISC-V CSR write {addr:#x} = {val:#x} during boot"
+                ),
+            }
+        })?;
     }
+    cpu.pmp.sync_from_csr(&cpu.csr.pmpcfg, &cpu.csr.pmpaddr);
+    match boot.privilege {
+        BootPrivilege::Reset | BootPrivilege::Machine => {
+            cpu.set_priv(PrivLevel::Machine);
+        }
+        BootPrivilege::Supervisor => cpu.set_priv(PrivLevel::Supervisor),
+    }
+    Ok(())
 }
 
 fn apply_loongarch_boot_state(cpu: &mut LoongArchCpu, boot: &CpuBootState) {
@@ -304,6 +321,31 @@ struct PreparedCluster {
     env: ExecEnv<machina_accel::HostBackend>,
 }
 
+/// RAII cleanup guard declared after `Vec<PreparedCluster>` so timers and
+/// device exit-request callbacks are unconditionally torn down before any
+/// cluster's `CpuManager` (and raw `neg_align` CPU pointers) is dropped.
+#[derive(Default)]
+struct ClusterCleanup {
+    riscv_harts: Vec<Arc<RiscvHartDt>>,
+    clints: Vec<Arc<Aclint>>,
+    loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
+}
+
+impl Drop for ClusterCleanup {
+    fn drop(&mut self) {
+        for clint in &self.clints {
+            clint.cancel_timers();
+            clint.clear_exit_requests();
+        }
+        for hart in &self.riscv_harts {
+            hart.set_exit_request(None);
+        }
+        for irq_state in &self.loongarch_irqs {
+            irq_state.set_exit_request(None);
+        }
+    }
+}
+
 fn prepare_riscv_cluster(
     machine: &Machine,
     members: Vec<(usize, ResolvedCpu)>,
@@ -311,7 +353,8 @@ fn prepare_riscv_cluster(
     boot_rom: Option<&(u64, Arc<RamBlock>)>,
     as_ptr: *const AddressSpace,
     consistency: PlatformConsistency,
-) -> PreparedCluster {
+    cleanup: &mut ClusterCleanup,
+) -> Result<PreparedCluster, PlatformError> {
     let mut backend = new_host_backend();
     backend.mmio = Some(riscv_soft_mmu_config());
     backend.neg_align_off = neg_align_offset();
@@ -335,7 +378,7 @@ fn prepare_riscv_cluster(
         let mut cpu = RiscvCpu::new_with_model(hart.model());
         cpu.csr.hart_id = u64::from(hart.hart_id());
         cpu.time_mmio_addr = mtime_addr;
-        apply_riscv_boot_state(&mut cpu, boot_cpu);
+        apply_riscv_boot_state(&mut cpu, boot_cpu)?;
 
         // SAFETY: `ram`, `boot_rom`, and `as_ptr` live inside `machine`
         // for the full duration of `Machine::run`.
@@ -364,6 +407,42 @@ fn prepare_riscv_cluster(
         harts.push(hart);
     }
 
+    if builtin_sbi {
+        let uart =
+            find_first_instance::<Uart16550Dt>(machine).ok_or_else(|| {
+                PlatformError::Runtime {
+                    reason: String::from(
+                        "builtin SBI requires a probed 16550 UART device",
+                    ),
+                }
+            })?;
+        let clint =
+            clint_dt.as_ref().ok_or_else(|| PlatformError::Runtime {
+                reason: String::from(
+                    "builtin SBI requires a probed CLINT/ACLINT device",
+                ),
+            })?;
+        let sbi_stop = Arc::clone(&stop_signal);
+        let power_slot = machine.power_request_slot();
+        let shutdown_cb: Arc<dyn Fn(u32) + Send + Sync> =
+            Arc::new(move |reset_type| {
+                let req = match reset_type {
+                    0 => PowerRequest::Shutdown,
+                    1 | 2 => PowerRequest::Reset,
+                    other => PowerRequest::Fail(other),
+                };
+                *power_slot.lock().expect("power_request lock") = Some(req);
+                sbi_stop.stop();
+            });
+        let sbi = Arc::new(SbiBackend::new(
+            Arc::clone(uart.device()),
+            Arc::clone(clint.device()),
+            shutdown_cb,
+        ));
+        let fw_fn: FirmwareCallFn = Arc::new(move |cpu| sbi.handle_call(cpu));
+        mgr.set_firmware_handler(fw_fn);
+    }
+
     // Attach per-hart exit requests after all `add_cpu` moves finish so
     // `neg_align` pointers remain stable for the lifetime of `mgr`.
     for (local_idx, hart) in harts.iter().enumerate() {
@@ -378,42 +457,15 @@ fn prepare_riscv_cluster(
         }
     }
 
-    if builtin_sbi {
-        if let (Some(uart), Some(clint)) = (
-            find_first_instance::<Uart16550Dt>(machine),
-            clint_dt.as_ref(),
-        ) {
-            let sbi_stop = Arc::clone(&stop_signal);
-            let shutdown_cb: Arc<dyn Fn(u32) + Send + Sync> =
-                Arc::new(move |_reset_type| {
-                    sbi_stop.stop();
-                });
-            let sbi = Arc::new(SbiBackend::new(
-                Arc::clone(uart.device()),
-                Arc::clone(clint.device()),
-                shutdown_cb,
-            ));
-            let fw_fn: FirmwareCallFn =
-                Arc::new(move |cpu| sbi.handle_call(cpu));
-            mgr.set_firmware_handler(fw_fn);
+    cleanup.riscv_harts.extend(harts);
+    if let Some(clint) = clint_dt {
+        let dev = Arc::clone(clint.device());
+        if !cleanup.clints.iter().any(|c| Arc::ptr_eq(c, &dev)) {
+            cleanup.clints.push(dev);
         }
     }
 
-    // Post-join cleanup: cancel ACLINT timer threads and drop hart exit
-    // callbacks before `CpuManager` drops its `FullSystemCpu` storage.
-    let cleanup_harts = harts;
-    let cleanup_clint = clint_dt.map(|c| Arc::clone(c.device()));
-    mgr.add_stop_hook(Box::new(move || {
-        if let Some(ref clint) = cleanup_clint {
-            clint.cancel_timers();
-            clint.clear_exit_requests();
-        }
-        for hart in &cleanup_harts {
-            hart.set_exit_request(None);
-        }
-    }));
-
-    PreparedCluster { mgr, env }
+    Ok(PreparedCluster { mgr, env })
 }
 
 fn prepare_loongarch_cluster(
@@ -422,6 +474,7 @@ fn prepare_loongarch_cluster(
     ram: &(u64, Arc<RamBlock>),
     as_ptr: *const AddressSpace,
     consistency: PlatformConsistency,
+    cleanup: &mut ClusterCleanup,
 ) -> PreparedCluster {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
@@ -435,6 +488,8 @@ fn prepare_loongarch_cluster(
     let running_flag = stop_signal.running_flag();
     let mut mgr = CpuManager::with_stop_signal(stop_signal);
 
+    let mut irq_states: Vec<Arc<LoongArchCpuInterruptState>> =
+        Vec::with_capacity(members.len());
     for (cpu_idx, resolved) in members {
         let ResolvedCpu::LoongArch(la_dt) = resolved else {
             unreachable!("LoongArch cluster contains only LoongArch CPUs");
@@ -444,24 +499,52 @@ fn prepare_loongarch_cluster(
         cpu.set_cpuid(u64::from(la_dt.cpu_id()));
         apply_loongarch_boot_state(&mut cpu, boot_cpu);
 
+        let interrupts = Arc::clone(la_dt.interrupt_state());
         // SAFETY: `ram` and `as_ptr` live inside `machine` for the full
         // duration of `Machine::run`.
         let mut fs_cpu = unsafe {
-            LoongArchFullSystemCpu::new(
+            LoongArchFullSystemCpu::new_with_interrupts(
                 cpu,
                 ram.1.as_ptr(),
                 ram.0,
                 ram.1.size(),
                 as_ptr as u64,
                 Arc::clone(&running_flag),
+                Arc::clone(&interrupts),
             )
         };
         fs_cpu.set_power_state(power_state_for(boot_cpu));
         fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
         mgr.add_loongarch_cpu(fs_cpu);
+        irq_states.push(interrupts);
     }
 
+    for (local_idx, irq_state) in irq_states.iter().enumerate() {
+        let exit_req = mgr.loongarch_cpu(local_idx).exit_request_handle();
+        irq_state.set_exit_request(Some(exit_req));
+    }
+    cleanup.loongarch_irqs.extend(irq_states);
+
     PreparedCluster { mgr, env }
+}
+
+fn exit_severity(reason: ExitReason) -> u8 {
+    match reason {
+        ExitReason::Halted => 0,
+        ExitReason::Exit(0) => 1,
+        ExitReason::Exit(_) => 3,
+        ExitReason::Ecall { .. } | ExitReason::BufferFull => 2,
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        String::from("unknown panic payload")
+    }
 }
 
 impl Machine {
@@ -473,13 +556,14 @@ impl Machine {
     /// parallel, sharing one [`PlatformConsistency`] and [`StopSignal`].
     /// When any cluster finishes or any power/finisher device signals
     /// shutdown/reset/fail, every sibling cluster is stopped and joined
-    /// before returning.
+    /// before timers and callbacks are torn down and CPU storage is dropped.
     ///
     /// # Errors
     ///
     /// Returns [`PlatformError::Runtime`] when the machine has no enabled
-    /// CPUs, has no powered-on CPU, has no writable memory region, or mixes
-    /// ISAs inside a single `cpu-map` cluster.
+    /// CPUs, has no powered-on CPU, has no writable memory region, mixes
+    /// ISAs inside a single `cpu-map` cluster, fails boot CSR setup, or a
+    /// cluster thread panics.
     pub fn run(&mut self) -> Result<MachineRunResult, PlatformError> {
         self.clear_power_request();
         let clusters = discover_clusters(self)?;
@@ -495,7 +579,11 @@ impl Machine {
         let as_ptr: *const AddressSpace = self.address_space();
         let consistency = PlatformConsistency::new();
 
+        // Declare `prepared` before `cleanup` so `cleanup` ALWAYS drops
+        // (canceling timers and clearing exit-request callbacks) before any
+        // `CpuManager` drops its `FullSystemCpu`/`LoongArchFullSystemCpu`.
         let mut prepared = Vec::with_capacity(clusters.len());
+        let mut cleanup = ClusterCleanup::default();
         for cluster in clusters {
             let item = match cluster.isa {
                 ClusterIsa::Riscv => prepare_riscv_cluster(
@@ -505,47 +593,65 @@ impl Machine {
                     boot_rom.as_ref(),
                     as_ptr,
                     consistency.clone(),
-                ),
+                    &mut cleanup,
+                )?,
                 ClusterIsa::LoongArch => prepare_loongarch_cluster(
                     self,
                     cluster.members,
                     &ram,
                     as_ptr,
                     consistency.clone(),
+                    &mut cleanup,
                 ),
             };
             prepared.push(item);
         }
 
         let stop_signal = Arc::clone(self.stop_signal());
-        let first_exit = std::sync::Mutex::new(None::<ExitReason>);
+        let mut exits: Vec<ExitReason> = Vec::with_capacity(prepared.len());
+        let mut panic_msg: Option<String> = None;
+
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(prepared.len());
-            for mut cluster in prepared {
+            for cluster in &mut prepared {
                 let stop = Arc::clone(&stop_signal);
-                let exit_slot = &first_exit;
                 handles.push(scope.spawn(move || {
                     let shared = cluster.env.shared.clone();
                     // SAFETY: `self` (holding `AddressSpace`, RAM, ROM, and
                     // all devices) outlives this scoped thread.
                     let exit = unsafe { cluster.mgr.run(&shared) };
-                    {
-                        let mut slot =
-                            exit_slot.lock().expect("first_exit lock");
-                        slot.get_or_insert(exit);
-                    }
                     // Any cluster finishing stops sibling clusters cleanly.
                     stop.stop();
+                    exit
                 }));
             }
             for handle in handles {
-                handle.join().expect("cluster thread panicked");
+                match handle.join() {
+                    Ok(exit) => exits.push(exit),
+                    Err(payload) => {
+                        stop_signal.stop();
+                        panic_msg.get_or_insert_with(|| {
+                            panic_payload_message(payload)
+                        });
+                    }
+                }
             }
         });
 
-        let exit = first_exit
-            .into_inner()
-            .expect("first_exit lock")
+        // Explicitly tear down timers and callbacks while every `CpuManager`
+        // in `prepared` is still alive.
+        drop(cleanup);
+        drop(prepared);
+
+        if let Some(msg) = panic_msg {
+            return Err(PlatformError::Runtime {
+                reason: format!("cluster execution thread panicked: {msg}"),
+            });
+        }
+
+        let exit = exits
+            .into_iter()
+            .max_by_key(|&reason| exit_severity(reason))
             .unwrap_or(ExitReason::Halted);
         Ok(MachineRunResult {
             exit,

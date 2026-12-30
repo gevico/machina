@@ -4,16 +4,76 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use machina_dt::DtsInput;
 use machina_hw_core::dt::PowerRequest;
 use machina_platform::{
-    build_machine_from_dtb, build_machine_from_dts, HwRoot, LoaderError,
-    LoaderSpec, MachineOptions, PlatformError, RuntimeBackends, SerialSpec,
+    build_machine_from_dtb, build_machine_from_dts, dump_dts_from_dtb,
+    dump_dts_from_dts, BiosMode, HwRoot, LoaderError, LoaderSpec, Machine,
+    MachineOptions, MachineRunResult, PlatformError, RuntimeBackends,
+    SerialSpec,
 };
 
 use crate::target_bin::{ensure_machina_built, machina_bin};
+
+/// Runs `machine.run()` with a hard watchdog timeout so buggy guest loops
+/// fail cleanly instead of hanging CI.
+fn run_with_timeout(
+    machine: &mut Machine,
+    timeout: Duration,
+) -> MachineRunResult {
+    let stop = Arc::clone(machine.stop_signal());
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let timed_out_bg = Arc::clone(&timed_out);
+    let watcher = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !done_bg.load(Ordering::Acquire) {
+            if start.elapsed() >= timeout {
+                timed_out_bg.store(true, Ordering::Release);
+                stop.stop();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let res = machine.run().expect("run machine");
+    done.store(true, Ordering::Release);
+    watcher.join().expect("watchdog join");
+    assert!(
+        !timed_out.load(Ordering::Acquire),
+        "machine execution exceeded timeout of {timeout:?}"
+    );
+    res
+}
+
+/// Runs the `machina` CLI binary with a hard timeout, killing the child if
+/// it fails to exit in time.
+fn run_cli_with_timeout(args: &[&str], timeout: Duration) -> Output {
+    let mut child = Command::new(machina_bin())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn machina");
+    let start = Instant::now();
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return child.wait_with_output().expect("collect output");
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("machina {args:?} timed out after {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Minimal valid ELF64 executable with a single PT_LOAD segment at `vaddr`.
 fn make_elf64(e_machine: u16, vaddr: u64, payload: &[u8]) -> Vec<u8> {
@@ -528,7 +588,7 @@ fn heterogeneous_dts_riscv_and_loongarch_share_sram() {
     let mut machine = build_machine_from_dts(&dts, None, &opts, &backends)
         .expect("build heterogeneous DTS machine");
     assert_eq!(machine.cpus().len(), 2);
-    let res = machine.run().expect("run heterogeneous DTS machine");
+    let res = run_with_timeout(&mut machine, Duration::from_secs(10));
     assert_eq!(res.power, Some(PowerRequest::Shutdown));
     drop(machine);
 
@@ -595,10 +655,8 @@ fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
     ensure_machina_built();
 
     // 1. `--list-compatibles`
-    let compat_out = Command::new(machina_bin())
-        .arg("--list-compatibles")
-        .output()
-        .expect("run --list-compatibles");
+    let compat_out =
+        run_cli_with_timeout(&["--list-compatibles"], Duration::from_secs(10));
     assert!(compat_out.status.success());
     let compat_stdout = String::from_utf8_lossy(&compat_out.stdout);
     assert!(compat_stdout.contains("ns16550a"), "{compat_stdout}");
@@ -614,19 +672,20 @@ fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
     let elf = make_elf64(243, 0x8000_0000, &code);
     let kernel = write_file(dir.path(), "prog.elf", &elf);
     let serial_out = dir.path().join("cli_uart.log");
+    let serial_arg = format!("file:{}", serial_out.display());
 
-    let run_out = Command::new(machina_bin())
-        .args([
+    let run_out = run_cli_with_timeout(
+        &[
             "-M",
             dts.to_str().unwrap(),
             "-kernel",
             kernel.to_str().unwrap(),
             "-serial",
-            &format!("file:{}", serial_out.display()),
+            &serial_arg,
             "-nographic",
-        ])
-        .output()
-        .expect("run machina -M custom.dts");
+        ],
+        Duration::from_secs(15),
+    );
     assert!(
         run_out.status.success(),
         "cli failed: stderr={}",
@@ -638,18 +697,19 @@ fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
     );
 
     // 3. `--board-root <dir> -M ?` lists the auto-discovered project
-    let list_out = Command::new(machina_bin())
-        .args(["--board-root", dir.path().to_str().unwrap(), "-M", "?"])
-        .output()
-        .expect("run -M ?");
+    let list_out = run_cli_with_timeout(
+        &["--board-root", dir.path().to_str().unwrap(), "-M", "?"],
+        Duration::from_secs(10),
+    );
     assert!(list_out.status.success());
     let list_stderr = String::from_utf8_lossy(&list_out.stderr);
     assert!(list_stderr.contains("my_demo"), "{list_stderr}");
 
     // 4. `--board-root <dir> -M my_demo` launches by project name
     let serial_out2 = dir.path().join("cli_uart2.log");
-    let root_run = Command::new(machina_bin())
-        .args([
+    let serial_arg2 = format!("file:{}", serial_out2.display());
+    let root_run = run_cli_with_timeout(
+        &[
             "--board-root",
             dir.path().to_str().unwrap(),
             "-M",
@@ -657,11 +717,11 @@ fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
             "-kernel",
             kernel.to_str().unwrap(),
             "-serial",
-            &format!("file:{}", serial_out2.display()),
+            &serial_arg2,
             "-nographic",
-        ])
-        .output()
-        .expect("run machina --board-root -M my_demo");
+        ],
+        Duration::from_secs(15),
+    );
     assert!(
         root_run.status.success(),
         "root run failed: stderr={}",
@@ -672,16 +732,17 @@ fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
         "CLI DTS OK!\n"
     );
 
-    // 5. `-M <project_dir> --dump-dts` auto-applies `app.overlay`
+    // 5. `-M <project_dir> --dump-dts` and `--board-root -M my_demo --dump-dts`
+    // both auto-apply `app.overlay`.
     fs::write(
         proj.join("app.overlay"),
         "/ { model = \"Applied App Overlay\"; };\n",
     )
     .expect("write app.overlay");
-    let dump_out = Command::new(machina_bin())
-        .args(["-M", proj.to_str().unwrap(), "--dump-dts"])
-        .output()
-        .expect("run --dump-dts");
+    let dump_out = run_cli_with_timeout(
+        &["-M", proj.to_str().unwrap(), "--dump-dts"],
+        Duration::from_secs(10),
+    );
     assert!(
         dump_out.status.success(),
         "dump-dts failed: stderr={}",
@@ -689,4 +750,295 @@ fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
     );
     let dump_stdout = String::from_utf8_lossy(&dump_out.stdout);
     assert!(dump_stdout.contains("Applied App Overlay"), "{dump_stdout}");
+
+    let dump_by_name = run_cli_with_timeout(
+        &[
+            "--board-root",
+            dir.path().to_str().unwrap(),
+            "-M",
+            "my_demo",
+            "--dump-dts",
+        ],
+        Duration::from_secs(10),
+    );
+    assert!(dump_by_name.status.success());
+    let dump_by_name_stdout = String::from_utf8_lossy(&dump_by_name.stdout);
+    assert!(
+        dump_by_name_stdout.contains("Applied App Overlay"),
+        "{dump_by_name_stdout}"
+    );
+}
+
+#[test]
+fn loongarch_executes_from_secondary_ram_range() {
+    const MULTI_RANGE_LA_DTS: &str = r#"/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "acme,multi-range-la64";
+
+    aliases { serial0 = &uart0; };
+    chosen { stdout-path = "serial0"; machina,boot-protocol = "elf"; };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "loongarch,la464";
+            reg = <0>;
+        };
+    };
+
+    /* Small low RAM + larger high RAM (so high RAM is largest_ram). */
+    memory@0 {
+        device_type = "memory";
+        reg = <0x0 0x00200000 0x0 0x00100000>,
+              <0x0 0x02000000 0x0 0x02000000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        uart0: serial@1fe001e0 {
+            compatible = "ns16550a";
+            reg = <0x0 0x1fe001e0 0x0 0x10>;
+        };
+
+        finisher: test@1fe00200 {
+            compatible = "machina,loongarch-test-finisher";
+            reg = <0x0 0x1fe00200 0x0 0x100>;
+        };
+    };
+};
+"#;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dts =
+        write_file(dir.path(), "multi_la.dts", MULTI_RANGE_LA_DTS.as_bytes());
+
+    let mut insns = Vec::new();
+    la_load_u32(&mut insns, 4, 0x1fe0_01e0);
+    for &b in b"LOW-RANGE\n" {
+        insns.push(la_ori(5, 0, u32::from(b)));
+        insns.push(la_st_b(5, 4, 0));
+    }
+    la_load_u32(&mut insns, 6, 0x1fe0_0200);
+    la_load_u32(&mut insns, 7, 0x5555);
+    insns.push(la_st_w(7, 6, 0));
+    insns.push(la_b(0));
+    // Place payload in the smaller 0x0020_0000 range, not the larger 0x0200_0000 range.
+    let raw = write_file(dir.path(), "low.bin", &insns_to_bytes(&insns));
+    let serial_out = dir.path().join("uart0.log");
+
+    let mut opts = MachineOptions::default();
+    opts.serials = vec![SerialSpec::File(serial_out.clone())];
+    opts.loaders = vec![LoaderSpec {
+        file: raw,
+        addr: Some(0x0020_0000),
+        cpu_num: Some(0),
+        force_raw: true,
+    }];
+
+    let backends = RuntimeBackends::new();
+    let mut machine = build_machine_from_dts(&dts, None, &opts, &backends)
+        .expect("build multi-range LoongArch machine");
+    let res = run_with_timeout(&mut machine, Duration::from_secs(10));
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    drop(machine);
+
+    assert_eq!(
+        fs::read_to_string(&serial_out).expect("uart0"),
+        "LOW-RANGE\n"
+    );
+}
+
+#[test]
+fn builtin_sbi_boots_supervisor_and_reports_cold_reboot() {
+    const RV_SBI_DTS: &str = r#"/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "acme,rv-sbi";
+
+    aliases { serial0 = &uart0; };
+    chosen {
+        stdout-path = "serial0";
+        machina,boot-protocol = "riscv-fw-dynamic";
+        machina,boot-rom = <&mrom0>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <10000000>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            riscv,isa = "rv64imafdc";
+            mmu-type = "riscv,sv39";
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x01000000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        mrom0: rom@1000 {
+            compatible = "machina,rom";
+            reg = <0x0 0x1000 0x0 0x1000>;
+        };
+
+        clint0: clint@2000000 {
+            compatible = "riscv,clint0";
+            reg = <0x0 0x2000000 0x0 0x10000>;
+            interrupts-extended = <&cpu0_intc 3 &cpu0_intc 7>;
+        };
+
+        uart0: serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x10000000 0x0 0x100>;
+        };
+    };
+};
+"#;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dts = write_file(dir.path(), "rv_sbi.dts", RV_SBI_DTS.as_bytes());
+    // Supervisor payload invoking SBI SRST cold reboot:
+    // a7 = 0x53525354 ("SRST"), a6 = 0, a0 = 1 (cold reboot), a1 = 0, ecall.
+    let mut insns = Vec::new();
+    // 0x53525354 = (0x53525 << 12) + 0x354
+    insns.push(rv_lui(17, 0x53525));
+    insns.push(rv_addi(17, 17, 0x354));
+    insns.push(rv_addi(16, 0, 0));
+    insns.push(rv_addi(10, 0, 1));
+    insns.push(rv_addi(11, 0, 0));
+    insns.push(0x0000_0073); // ecall
+    insns.push(rv_jal(0, 0));
+    let elf = make_elf64(243, 0x8020_0000, &insns_to_bytes(&insns));
+    let kernel = write_file(dir.path(), "sbi_reboot.elf", &elf);
+
+    let mut opts = MachineOptions::default();
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(kernel);
+    let backends = RuntimeBackends::new();
+    let mut machine = build_machine_from_dts(&dts, None, &opts, &backends)
+        .expect("build builtin SBI machine");
+    let res = run_with_timeout(&mut machine, Duration::from_secs(10));
+    assert_eq!(res.power, Some(PowerRequest::Reset));
+}
+
+#[test]
+fn loader_rejects_empty_raw_and_segmentless_elf() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dts = write_file(dir.path(), "custom_rv.dts", CUSTOM_RV_DTS.as_bytes());
+    let empty_raw = write_file(dir.path(), "empty.bin", &[]);
+    let mut opts = MachineOptions::default();
+    opts.loaders = vec![LoaderSpec {
+        file: empty_raw,
+        addr: Some(0x8000_0000),
+        cpu_num: Some(0),
+        force_raw: true,
+    }];
+    let backends = RuntimeBackends::new();
+    let err = build_machine_from_dts(&dts, None, &opts, &backends).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlatformError::Loader {
+                source: LoaderError::InvalidElf { .. }
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // ELF64 header with e_phnum = 0 (no PT_LOAD segments).
+    let mut segless = vec![0u8; 64];
+    segless[0..4].copy_from_slice(b"\x7fELF");
+    segless[4] = 2;
+    segless[5] = 1;
+    segless[6] = 1;
+    segless[16..18].copy_from_slice(&2u16.to_le_bytes());
+    segless[18..20].copy_from_slice(&243u16.to_le_bytes());
+    segless[20..24].copy_from_slice(&1u32.to_le_bytes());
+    segless[24..32].copy_from_slice(&0x8000_0000u64.to_le_bytes());
+    segless[52..54].copy_from_slice(&64u16.to_le_bytes());
+    let segless_path = write_file(dir.path(), "segless.elf", &segless);
+    opts.loaders = vec![LoaderSpec {
+        file: segless_path,
+        addr: None,
+        cpu_num: Some(0),
+        force_raw: false,
+    }];
+    let err = build_machine_from_dts(&dts, None, &opts, &backends).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PlatformError::Loader {
+                source: LoaderError::InvalidElf { .. }
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn intra_root_duplicate_board_names_and_unsupported_snippets_fail() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let proj = dir.path().join("dup_board");
+    fs::create_dir_all(&proj).expect("mkdir");
+    fs::write(proj.join("dup_board.dts"), CUSTOM_RV_DTS).expect("write nested");
+    fs::write(dir.path().join("dup_board.dts"), CUSTOM_RV_DTS)
+        .expect("write flat");
+
+    let root = HwRoot::open(dir.path()).expect("open root");
+    assert!(matches!(
+        root.list_boards(),
+        Err(PlatformError::DuplicateName { .. })
+    ));
+    assert!(matches!(
+        root.board("dup_board"),
+        Err(PlatformError::DuplicateName { .. })
+    ));
+
+    // Snippets without catalog root or on a prebuilt DTB must be rejected.
+    let dts = proj.join("dup_board.dts");
+    let dtb_bytes = machina_dt::compile(&DtsInput {
+        file: &dts,
+        fragments: &[],
+        include_dirs: &[proj.as_path()],
+        defines: &[],
+    })
+    .expect("compile dtb");
+    let dtb = write_file(dir.path(), "test.dtb", &dtb_bytes);
+
+    let mut opts = MachineOptions::default();
+    opts.snippets = vec![String::from("some-snippet")];
+    assert!(matches!(
+        dump_dts_from_dts(&dts, None, &opts),
+        Err(PlatformError::SnippetUnsupported { .. })
+    ));
+    assert!(matches!(
+        dump_dts_from_dtb(&dtb, &opts),
+        Err(PlatformError::SnippetUnsupported { .. })
+    ));
 }

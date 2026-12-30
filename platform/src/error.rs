@@ -151,6 +151,8 @@ pub enum PlatformError {
     /// A `.dts`/`.dtsi`/`.overlay` source overlay was supplied with a
     /// prebuilt `.dtb` input (only `.dtbo` overlays are valid for `.dtb`).
     DtbSourceOverlay { path: PathBuf },
+    /// A `-snippet` cannot be resolved or applied for the given target.
+    SnippetUnsupported { name: String, reason: &'static str },
     /// `-device loader` failed.
     Loader { source: crate::loader::LoaderError },
     /// Machine runtime assembly or execution failed.
@@ -367,6 +369,9 @@ impl fmt::Display for PlatformError {
                  (only .dtbo overlays are supported)",
                 path.display()
             ),
+            Self::SnippetUnsupported { name, reason } => {
+                write!(f, "snippet '{name}' cannot be applied: {reason}")
+            }
             Self::Loader { source } => write!(f, "{source}"),
             Self::Runtime { reason } => {
                 write!(f, "machine runtime: {reason}")

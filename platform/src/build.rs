@@ -187,6 +187,11 @@ pub fn build_devicetree_from_dts(
                 overlays.add(snippet.dir.join(file))?;
             }
         }
+    } else if let Some(name) = snippets.first() {
+        return Err(PlatformError::SnippetUnsupported {
+            name: (*name).to_string(),
+            reason: "no board catalog root was supplied to resolve snippets",
+        });
     }
     for path in extra_overlays {
         overlays.add(path.clone())?;
@@ -236,17 +241,26 @@ pub fn build_devicetree_from_dts(
 
 /// Builds a devicetree directly from a prebuilt `.dtb` file.
 ///
-/// Only `.dtbo` overlays may be applied to a `.dtb` input.
+/// Only `.dtbo` overlays may be applied to a `.dtb` input; `-snippet`
+/// selections are rejected because snippets may carry DTS source fragments.
 ///
 /// # Errors
 ///
-/// Returns [`PlatformError::DtbSourceOverlay`] if a DTS source overlay is
-/// supplied, or any I/O, DTB parsing, fixup or memory validation error.
+/// Returns [`PlatformError::SnippetUnsupported`] if any snippet is supplied,
+/// [`PlatformError::DtbSourceOverlay`] if a DTS source overlay is supplied,
+/// or any I/O, DTB parsing, fixup or memory validation error.
 pub fn build_devicetree_from_dtb(
     dtb_path: &Path,
+    snippets: &[&str],
     extra_overlays: &[PathBuf],
     fixups: &CliFixups,
 ) -> Result<DeviceTree, PlatformError> {
+    if let Some(name) = snippets.first() {
+        return Err(PlatformError::SnippetUnsupported {
+            name: (*name).to_string(),
+            reason: "snippets cannot be applied to a prebuilt .dtb input",
+        });
+    }
     let mut dtb = fs::read(dtb_path).map_err(|source| PlatformError::Io {
         path: dtb_path.to_path_buf(),
         source,

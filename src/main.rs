@@ -134,6 +134,7 @@ struct CliArgs {
     start_paused: bool,
     initrd: Option<PathBuf>,
     loaders: Vec<LoaderSpec>,
+    raw_loader_args: Vec<String>,
     platform_loaders: Vec<PlatformLoaderSpec>,
     board_roots: Vec<PathBuf>,
     overlays: Vec<PathBuf>,
@@ -170,6 +171,7 @@ impl Default for CliArgs {
             start_paused: false,
             initrd: None,
             loaders: Vec::new(),
+            raw_loader_args: Vec::new(),
             platform_loaders: Vec::new(),
             board_roots: Vec::new(),
             overlays: Vec::new(),
@@ -361,11 +363,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     let parsed = PlatformLoaderSpec::parse_device_arg(val)
                         .map_err(|e| e.to_string())?
                         .expect("loader prefix checked");
-                    if parsed.cpu_num.is_none() {
-                        if let Ok(legacy) = LoaderSpec::parse(val) {
-                            cli.loaders.push(legacy);
-                        }
-                    }
+                    cli.raw_loader_args.push(val.clone());
                     cli.platform_loaders.push(parsed);
                     i += 1;
                     continue;
@@ -1154,11 +1152,18 @@ fn resolve_dir_target(
     if dir.join("board.yml").is_file() {
         let mut root = HwRoot::open(dir).map_err(|e| e.to_string())?;
         for d in base_root.dirs().map_err(|e| e.to_string())? {
-            let _ = root.add_root(d);
+            root.add_root(d).map_err(|e| e.to_string())?;
         }
+        let target_canon =
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let boards = root.list_boards().map_err(|e| e.to_string())?;
-        let entry =
-            boards.into_iter().find(|b| b.dir == dir).ok_or_else(|| {
+        let entry = boards
+            .into_iter()
+            .find(|b| {
+                std::fs::canonicalize(&b.dir).unwrap_or_else(|_| b.dir.clone())
+                    == target_canon
+            })
+            .ok_or_else(|| {
                 format!("no board definition found in {}", dir.display())
             })?;
         let name = entry.file.board.name.clone();
@@ -1216,7 +1221,6 @@ fn should_use_platform_path(cli: &CliArgs) -> bool {
         || !cli.board_roots.is_empty()
         || !cli.overlays.is_empty()
         || !cli.snippets.is_empty()
-        || !cli.serials.is_empty()
         || cli.platform_loaders.iter().any(|l| l.cpu_num.is_some())
     {
         return true;
@@ -1277,10 +1281,43 @@ fn build_platform_options(
     })
 }
 
+fn check_platform_unsupported_flags(cli: &CliArgs) -> Result<(), String> {
+    if cli.start_paused {
+        return Err("-S is not yet supported on devicetree platform targets"
+            .to_string());
+    }
+    if cli.gdb.is_some() {
+        return Err(
+            "-gdb/-s is not yet supported on devicetree platform targets"
+                .to_string(),
+        );
+    }
+    if cli.monitor.is_some() {
+        return Err(
+            "-monitor is not yet supported on devicetree platform targets"
+                .to_string(),
+        );
+    }
+    #[cfg(unix)]
+    if cli.difftest {
+        return Err(
+            "--difftest is not yet supported on devicetree platform targets"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn run_platform_cli(
     cli: &CliArgs,
     netdev: Option<machina_core::machine::NetdevOpts>,
 ) -> i32 {
+    if !cli.dump_dts {
+        if let Err(e) = check_platform_unsupported_flags(cli) {
+            eprintln!("machina: {e}");
+            return 1;
+        }
+    }
     let root = match open_hw_root(&cli.board_roots) {
         Ok(r) => r,
         Err(e) => {
@@ -1307,11 +1344,18 @@ fn run_platform_cli(
         PlatformTarget::Dtb(path.to_path_buf())
     } else {
         match root.resolve_target(&cli.machine) {
-            Ok(resolved) => PlatformTarget::Catalog {
-                root,
-                target: Box::new(resolved),
-                auto_overlays: Vec::new(),
-            },
+            Ok(resolved) => {
+                let mut auto_overlays = Vec::new();
+                let app_overlay = resolved.board.dir.join("app.overlay");
+                if app_overlay.is_file() {
+                    auto_overlays.push(app_overlay);
+                }
+                PlatformTarget::Catalog {
+                    root,
+                    target: Box::new(resolved),
+                    auto_overlays,
+                }
+            }
             Err(err) => {
                 eprintln!("machina: unknown machine: {} ({err})", cli.machine);
                 return 1;
@@ -1376,31 +1420,35 @@ fn run_platform_cli(
     }
 
     let inc_root = open_hw_root(&cli.board_roots).ok();
+    let mut machine = match &target {
+        PlatformTarget::Dts { path, .. } => {
+            build_machine_from_dts(path, inc_root.as_ref(), &options, &backends)
+        }
+        PlatformTarget::Dtb(path) => {
+            build_machine_from_dtb(path, &options, &backends)
+        }
+        PlatformTarget::Catalog { root, target, .. } => {
+            build_machine(root, target, &options, &backends)
+        }
+    };
+    let machine = match &mut machine {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("machina: {e}");
+            return 1;
+        }
+    };
+
     loop {
-        let mut machine = match &target {
-            PlatformTarget::Dts { path, .. } => build_machine_from_dts(
-                path,
-                inc_root.as_ref(),
-                &options,
-                &backends,
-            ),
-            PlatformTarget::Dtb(path) => {
-                build_machine_from_dtb(path, &options, &backends)
-            }
-            PlatformTarget::Catalog { root, target, .. } => {
-                build_machine(root, target, &options, &backends)
-            }
-        };
-        let machine = match &mut machine {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("machina: {e}");
-                return 1;
-            }
-        };
         match machine.run() {
             Ok(res) => match res.power {
-                Some(PowerRequest::Reset) => continue,
+                Some(PowerRequest::Reset) => {
+                    if let Err(e) = machine.reset_and_reload(&options) {
+                        eprintln!("machina: reset failed: {e}");
+                        return 1;
+                    }
+                    continue;
+                }
                 Some(PowerRequest::Shutdown) => return 0,
                 Some(PowerRequest::Fail(code)) => {
                     return i32::try_from(code.clamp(1, 255)).unwrap_or(1);
@@ -1507,6 +1555,28 @@ fn main() {
         let code = run_platform_cli(&cli, netdev);
         machina_hw_core::chardev::restore_terminal();
         process::exit(code);
+    }
+
+    if !cli.serials.is_empty() {
+        eprintln!(
+            "machina: -serial is only supported on devicetree platform targets"
+        );
+        machina_hw_core::chardev::restore_terminal();
+        process::exit(1);
+    }
+
+    // Legacy paths do not support omitted-address ELF loaders or `cpu-num=`;
+    // validate every `-device loader` explicitly instead of silently dropping.
+    let mut cli = cli;
+    for raw in &cli.raw_loader_args {
+        match LoaderSpec::parse(raw) {
+            Ok(spec) => cli.loaders.push(spec),
+            Err(e) => {
+                eprintln!("machina: {e}");
+                machina_hw_core::chardev::restore_terminal();
+                process::exit(1);
+            }
+        }
     }
 
     if cli.machine == "loongarch64-ref"

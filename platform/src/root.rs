@@ -90,6 +90,11 @@ impl HwRoot {
 
     /// Append the directory `root` to the search list.
     ///
+    /// Duplicate canonical directory paths are ignored so passing the same
+    /// directory twice (for example via `MACHINA_BOARD_ROOT` and
+    /// `--board-root`, or `-M <dir> --board-root <dir>`) does not produce
+    /// spurious duplicate-board errors.
+    ///
     /// # Errors
     ///
     /// Returns an error when `root` is not a directory.
@@ -97,7 +102,25 @@ impl HwRoot {
         &mut self,
         root: impl Into<PathBuf>,
     ) -> Result<(), PlatformError> {
-        self.sources.push(dir_source(root.into())?);
+        let src = dir_source(root.into())?;
+        let new_canon = match &src {
+            Source::Dir(p) => fs::canonicalize(p).unwrap_or_else(|_| p.clone()),
+            Source::Embedded(_) => unreachable!(),
+        };
+        let already_present =
+            self.sources.iter().any(|existing| match existing {
+                Source::Dir(p) => {
+                    fs::canonicalize(p).unwrap_or_else(|_| p.clone())
+                        == new_canon
+                }
+                Source::Embedded(cell) => cell.get().is_some_and(|p| {
+                    fs::canonicalize(p).unwrap_or_else(|_| p.clone())
+                        == new_canon
+                }),
+            });
+        if !already_present {
+            self.sources.push(src);
+        }
         Ok(())
     }
 
@@ -246,7 +269,6 @@ impl HwRoot {
         let mut out = Vec::new();
         for root in self.dirs()? {
             let entries = load(root)?;
-            let mut defined = Vec::new();
             for entry in &entries {
                 for name in names(entry) {
                     if let Some(first) = seen.get(&name) {
@@ -257,10 +279,9 @@ impl HwRoot {
                             second: dir_of(entry).to_path_buf(),
                         });
                     }
-                    defined.push((name, dir_of(entry).to_path_buf()));
+                    seen.insert(name, dir_of(entry).to_path_buf());
                 }
             }
-            seen.extend(defined);
             out.extend(entries);
         }
         Ok(out)
@@ -398,14 +419,45 @@ fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
         BoardEntry { dir, file }
     })?;
 
+    // Track names already found within this root so intra-root collisions
+    // (such as `foo.dts` and `foo/foo.dts`) fail immediately instead of
+    // silently shadowing one entry.
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+    for entry in &out {
+        let name = entry.file.board.name.clone();
+        if let Some(first) = seen.insert(name.clone(), entry.dir.clone()) {
+            return Err(PlatformError::DuplicateName {
+                kind: "board",
+                name,
+                first,
+                second: entry.dir.clone(),
+            });
+        }
+    }
+    let mut push_unique = |entry: BoardEntry| -> Result<(), PlatformError> {
+        let name = entry.file.board.name.clone();
+        if let Some(first) = seen.insert(name.clone(), entry.dir.clone()) {
+            return Err(PlatformError::DuplicateName {
+                kind: "board",
+                name,
+                first,
+                second: entry.dir,
+            });
+        }
+        out.push(entry);
+        Ok(())
+    };
+
     // 1. `<root>/board.yml` (root itself is a single board project).
     let root_yml = root.join("board.yml");
+    let mut root_board_name: Option<String> = None;
     if root_yml.is_file() {
-        let file = load_yaml(&root_yml)?;
-        out.push(BoardEntry {
+        let file: BoardFile = load_yaml(&root_yml)?;
+        root_board_name = Some(file.board.name.clone());
+        push_unique(BoardEntry {
             dir: root.to_path_buf(),
             file,
-        });
+        })?;
     }
 
     // 2. Flat project folders and top-level `.dts` files directly inside
@@ -439,26 +491,23 @@ fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
             let yml = path.join("board.yml");
             if yml.is_file() {
                 let file = load_yaml(&yml)?;
-                out.push(BoardEntry { dir: path, file });
+                push_unique(BoardEntry { dir: path, file })?;
                 continue;
             }
             let dts = path.join(format!("{fname}.dts"));
             if dts.is_file() {
-                out.push(synthetic_dts_board(fname.to_string(), path));
+                push_unique(synthetic_dts_board(fname.to_string(), path))?;
             }
         } else if path.is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("dts")
         {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 // Skip if a `board.yml` at `<root>` already owns `<stem>.dts`.
-                if !out
-                    .iter()
-                    .any(|b| b.dir == root && b.file.board.name == stem)
-                {
-                    out.push(synthetic_dts_board(
+                if root_board_name.as_deref() != Some(stem) {
+                    push_unique(synthetic_dts_board(
                         stem.to_string(),
                         root.to_path_buf(),
-                    ));
+                    ))?;
                 }
             }
         }

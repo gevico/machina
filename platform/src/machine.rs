@@ -28,7 +28,7 @@ use machina_core::machine::NetdevOpts;
 
 use crate::boot::{
     enabled_cpus, run_boot, select_boot_cpu, BiosMode, BootOptions,
-    BootProtocolId, BootState, CpuRef,
+    BootProtocolId, BootState, CpuPower, CpuRef,
 };
 use crate::build::{
     build_devicetree, build_devicetree_from_dtb, build_devicetree_from_dts,
@@ -238,9 +238,41 @@ impl Machine {
         *self.power_request.lock().expect("power_request lock")
     }
 
+    /// Shareable handle to the machine's recorded power request slot.
+    pub(crate) fn power_request_slot(
+        &self,
+    ) -> Arc<Mutex<Option<PowerRequest>>> {
+        Arc::clone(&self.power_request)
+    }
+
     /// Clears the recorded power request (used before re-running after reset).
     pub(crate) fn clear_power_request(&self) {
         *self.power_request.lock().expect("power_request lock") = None;
+    }
+
+    /// Resets all probed devices, re-arms the stop signal, and reloads boot
+    /// images and `-device loader` payloads in place so serial backends and
+    /// reader threads remain attached across guest reboots.
+    ///
+    /// # Errors
+    ///
+    /// Returns boot protocol or loader errors if reloading fails.
+    pub fn reset_and_reload(
+        &mut self,
+        options: &MachineOptions,
+    ) -> Result<(), PlatformError> {
+        for inst in &self.instances {
+            inst.device.reset();
+        }
+        self.clear_power_request();
+        self.stop_signal.reset();
+        self.boot = prepare_boot_state(
+            &self.tree,
+            &self.address_space,
+            &self.cpus,
+            options,
+        )?;
+        Ok(())
     }
 
     /// The machine description as DTS text.
@@ -346,8 +378,11 @@ pub fn dump_dts_from_dtb(
     dtb_path: &Path,
     options: &MachineOptions,
 ) -> Result<String, PlatformError> {
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
     let tree = build_devicetree_from_dtb(
         dtb_path,
+        &snippets,
         &options.overlays,
         &options.fixups,
     )?;
@@ -514,24 +549,7 @@ fn build_machine_from_tree(
     }
 
     let cpus = enabled_cpus(&tree)?;
-    let protocol_id = BootProtocolId::from_tree(&tree)?;
-    let mut boot = if options.kernel.is_none()
-        && !options.loaders.is_empty()
-        && protocol_id == BootProtocolId::Elf
-    {
-        // Payloads are supplied solely through `-device loader`.
-        BootState::all_off(cpus.len())
-    } else {
-        let mut boot_options = BootOptions::new(select_boot_cpu(&tree)?);
-        boot_options.bios.clone_from(&options.bios);
-        boot_options.kernel.clone_from(&options.kernel);
-        boot_options.initrd.clone_from(&options.initrd);
-        boot_options.cmdline.clone_from(&options.cmdline);
-        boot_options.dtb.clone_from(&options.dtb);
-        run_boot(&tree, &address_space, &boot_options)?
-    };
-    apply_loaders(&options.loaders, &tree, &address_space, &mut boot)
-        .map_err(|source| PlatformError::Loader { source })?;
+    let boot = prepare_boot_state(&tree, &address_space, &cpus, options)?;
 
     Ok(Machine {
         board,
@@ -548,6 +566,39 @@ fn build_machine_from_tree(
         stop_signal,
         power_request,
     })
+}
+
+fn prepare_boot_state(
+    tree: &DeviceTree,
+    address_space: &AddressSpace,
+    cpus: &[CpuRef],
+    options: &MachineOptions,
+) -> Result<BootState, PlatformError> {
+    let protocol_id = BootProtocolId::from_tree(tree)?;
+    let mut boot = if options.kernel.is_none()
+        && !options.loaders.is_empty()
+        && protocol_id == BootProtocolId::Elf
+    {
+        // Payloads are supplied solely through `-device loader`.
+        BootState::all_off(cpus.len())
+    } else {
+        let mut boot_options = BootOptions::new(select_boot_cpu(tree)?);
+        boot_options.bios.clone_from(&options.bios);
+        boot_options.kernel.clone_from(&options.kernel);
+        boot_options.initrd.clone_from(&options.initrd);
+        boot_options.cmdline.clone_from(&options.cmdline);
+        boot_options.dtb.clone_from(&options.dtb);
+        run_boot(tree, address_space, &boot_options)?
+    };
+    apply_loaders(&options.loaders, tree, address_space, &mut boot)
+        .map_err(|source| PlatformError::Loader { source })?;
+    // Honor `machina,start-powered-off` on any CPU not explicitly marked off.
+    for (idx, cpu_ref) in cpus.iter().enumerate() {
+        if tree.get_bool(cpu_ref.node, "machina,start-powered-off") {
+            boot.cpus[idx].power = CpuPower::Off;
+        }
+    }
+    Ok(boot)
 }
 
 /// Builds the machine of a board target.
@@ -623,8 +674,11 @@ pub fn build_machine_from_dtb(
         .and_then(|s| s.to_str())
         .unwrap_or("custom")
         .to_string();
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
     let tree = build_devicetree_from_dtb(
         dtb_path,
+        &snippets,
         &options.overlays,
         &options.fixups,
     )?;

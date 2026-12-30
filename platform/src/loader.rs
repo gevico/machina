@@ -387,7 +387,17 @@ pub fn apply_loaders(
             };
             let segments =
                 loader::elf_load_ranges(&data, load_base).map_err(not_elf)?;
-            for (start, end) in segments.into_iter().filter(|(s, e)| s < e) {
+            let non_empty: Vec<(u64, u64)> =
+                segments.into_iter().filter(|(s, e)| s < e).collect();
+            if non_empty.is_empty() {
+                return Err(LoaderError::InvalidElf {
+                    file: spec.file.clone(),
+                    reason: String::from(
+                        "ELF contains no loadable PT_LOAD segments",
+                    ),
+                });
+            }
+            for &(start, end) in &non_empty {
                 if !ranges.iter().any(|&(lo, hi)| lo <= start && end <= hi) {
                     return Err(LoaderError::OutsideMemory {
                         file: spec.file.clone(),
@@ -398,12 +408,29 @@ pub fn apply_loaders(
             }
             let info = loader::load_elf(&data, load_base, address_space)
                 .map_err(not_elf)?;
+            if target_cpu.is_some()
+                && !ranges
+                    .iter()
+                    .any(|&(lo, hi)| lo <= info.entry.0 && info.entry.0 < hi)
+            {
+                return Err(LoaderError::OutsideMemory {
+                    file: spec.file.clone(),
+                    start: info.entry.0,
+                    end: info.entry.0.saturating_add(1),
+                });
+            }
             info.entry.0
         } else {
             let addr =
                 spec.addr.ok_or_else(|| LoaderError::MissingAddress {
                     file: spec.file.clone(),
                 })?;
+            if data.is_empty() {
+                return Err(LoaderError::InvalidElf {
+                    file: spec.file.clone(),
+                    reason: String::from("raw payload file is empty"),
+                });
+            }
             let end = addr.checked_add(data.len() as u64).ok_or_else(|| {
                 LoaderError::OutsideMemory {
                     file: spec.file.clone(),
@@ -411,9 +438,7 @@ pub fn apply_loaders(
                     end: u64::MAX,
                 }
             })?;
-            if !data.is_empty()
-                && !ranges.iter().any(|&(lo, hi)| lo <= addr && end <= hi)
-            {
+            if !ranges.iter().any(|&(lo, hi)| lo <= addr && end <= hi) {
                 return Err(LoaderError::OutsideMemory {
                     file: spec.file.clone(),
                     start: addr,
@@ -433,9 +458,11 @@ pub fn apply_loaders(
             boot.cpus[idx].entry = entry_pc;
             let start_off =
                 tree.get_bool(cpu_ref.node, "machina,start-powered-off");
-            if !start_off {
-                boot.cpus[idx].power = CpuPower::On;
-            }
+            boot.cpus[idx].power = if start_off {
+                CpuPower::Off
+            } else {
+                CpuPower::On
+            };
         }
     }
 
