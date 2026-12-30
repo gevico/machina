@@ -5,6 +5,8 @@ pub mod mmio;
 pub mod net;
 pub mod queue;
 
+use machina_memory::address_space::AddressSpace;
+
 use crate::queue::VirtQueue;
 
 /// Backend-agnostic VirtIO device interface.
@@ -27,6 +29,16 @@ pub trait VirtioDevice: Send {
         &mut self,
         _mmio: std::sync::Arc<std::sync::Mutex<crate::mmio::VirtioMmioState>>,
     ) {
+    }
+    /// Process pending requests in the given queue against a full
+    /// multi-range guest [`AddressSpace`].
+    fn handle_queue_space(
+        &mut self,
+        _idx: u32,
+        _queue: &mut VirtQueue,
+        _space: &AddressSpace,
+    ) -> u32 {
+        0
     }
     /// Process pending requests in the given queue.
     ///

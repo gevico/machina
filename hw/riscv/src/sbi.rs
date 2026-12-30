@@ -228,10 +228,9 @@ impl SbiBackend {
                 let Some(slot) = self.hart_slots.get(&target) else {
                     return (SBI_ERR_INVALID_PARAM, 0);
                 };
-                if slot.is_powered_on() {
+                if !slot.try_power_on_with_arg(args[1], args[2]) {
                     return (SBI_ERR_ALREADY_AVAILABLE, 0);
                 }
-                slot.power_on(args[1]);
                 (SBI_SUCCESS, 0)
             }
             FID_HART_STOP => {

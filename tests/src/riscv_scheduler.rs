@@ -308,6 +308,7 @@ fn test_cpu_power_state_wait_and_power_on_sets_entry_pc() {
         out,
         PowerWaitOutcome::Run {
             entry_pc: Some(0x8000_1234),
+            opaque: None,
         }
     );
     assert!(power.is_powered_on());
@@ -368,6 +369,7 @@ fn test_cpu_power_state_run_gate_pause_does_not_permanently_stop() {
         handle2.join().unwrap(),
         PowerWaitOutcome::Run {
             entry_pc: Some(0x8000_4000),
+            opaque: None,
         }
     );
 }

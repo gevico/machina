@@ -122,8 +122,10 @@ fn attach_optional_card(
     name: &str,
     bus: &SdBus,
 ) -> Result<Option<AttachedCard>, DtError> {
-    let Some(drive) = ctx.drive()? else {
-        return Ok(None);
+    let drive = match ctx.drive() {
+        Ok(Some(drive)) => drive,
+        Ok(None) | Err(DtError::MissingBackend { .. }) => return Ok(None),
+        Err(err) => return Err(err),
     };
     let media = BlockMedia::new(drive, SECTOR_SIZE)
         .map_err(|e| device_error(path.to_string(), e))?;
@@ -209,6 +211,7 @@ impl DtDevice for SdhciDt {
 
     fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         let path = ctx.path();
+        self.sdhci.set_dma_address_space(ctx.dma_address_space());
         let (sysbus, space) = ctx.bus_and_space();
         self.sdhci
             .realize_onto(sysbus, space)

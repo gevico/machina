@@ -155,44 +155,93 @@ fn assert_dt_matches_golden(name: &str, actual: &DeviceTree) {
             let av = actual.property(act_node, prop).unwrap();
             assert_eq!(av, ev, "property {path}/{prop} vs {name}");
         }
+
+        // Compare `interrupt-parent` by resolved target path (independent of
+        // assigned phandle numbers).
+        let exp_ip =
+            expected
+                .get_u32(exp_node, "interrupt-parent")
+                .ok()
+                .map(|ph| {
+                    expected
+                        .node_by_phandle(ph)
+                        .and_then(|n| expected.path(n).ok())
+                        .expect("expected interrupt-parent phandle")
+                });
+        let act_ip =
+            actual.get_u32(act_node, "interrupt-parent").ok().map(|ph| {
+                actual
+                    .node_by_phandle(ph)
+                    .and_then(|n| actual.path(n).ok())
+                    .expect("actual interrupt-parent phandle")
+            });
+        assert_eq!(
+            act_ip, exp_ip,
+            "resolved interrupt-parent mismatch at {path} vs {name}"
+        );
+
+        // Compare `interrupts-extended` by resolved `(target_path, cells)`.
+        let resolve_ie = |tree: &DeviceTree, node: NodeId| {
+            let Ok(cells) = tree.get_u32_list(node, "interrupts-extended")
+            else {
+                return None;
+            };
+            let mut entries = Vec::new();
+            let mut i = 0;
+            while i < cells.len() {
+                let target = tree
+                    .node_by_phandle(cells[i])
+                    .expect("interrupts-extended phandle");
+                let target_path = tree.path(target).unwrap().to_string();
+                let ncells = tree
+                    .get_u32(target, "#interrupt-cells")
+                    .unwrap_or(1) as usize;
+                let spec = cells[i + 1..i + 1 + ncells].to_vec();
+                entries.push((target_path, spec));
+                i += 1 + ncells;
+            }
+            Some(entries)
+        };
+        assert_eq!(
+            resolve_ie(actual, act_node),
+            resolve_ie(&expected, exp_node),
+            "resolved interrupts-extended mismatch at {path} vs {name}"
+        );
     }
 }
 
 fn riscv_boot_state_text(cpus: &[CpuBootState]) -> String {
     let mut out = String::new();
     for (i, cpu) in cpus.iter().enumerate() {
-        let priv_level = match cpu.privilege {
-            BootPrivilege::Reset | BootPrivilege::Machine => 3u64,
-            BootPrivilege::Supervisor => 1u64,
-        };
-        let reg = |n: u32| {
-            cpu.gprs
-                .iter()
-                .find(|&&(r, _)| r == n)
-                .map_or(0, |&(_, v)| v)
-        };
-        let csr = |a: u32| {
-            cpu.csrs
-                .iter()
-                .find(|&&(r, _)| r == a)
-                .map_or(0, |&(_, v)| v)
-        };
-        for (key, value) in [
-            ("pc", cpu.entry),
-            ("priv_level", priv_level),
-            ("a0", reg(10)),
-            ("a1", reg(11)),
-            ("pmpcfg0", csr(0x3a0)),
-            ("pmpaddr0", csr(0x3b0)),
-            (
-                "mstatus",
-                cpu.csrs
-                    .iter()
-                    .find(|&&(r, _)| r == 0x300)
-                    .map_or(0x2000, |&(_, v)| v),
+        let mut rv = machina_guest_riscv::riscv::cpu::RiscvCpu::new();
+        rv.pc = cpu.entry;
+        rv.set_priv(machina_guest_riscv::riscv::csr::PrivLevel::Machine);
+        for &(reg, val) in &cpu.gprs {
+            if reg > 0 && (reg as usize) < rv.gpr.len() {
+                rv.gpr[reg as usize] = val;
+            }
+        }
+        for &(addr, val) in &cpu.csrs {
+            rv.try_csr_write(addr as u16, val).unwrap();
+        }
+        match cpu.privilege {
+            BootPrivilege::Reset | BootPrivilege::Machine => {
+                rv.set_priv(machina_guest_riscv::riscv::csr::PrivLevel::Machine)
+            }
+            BootPrivilege::Supervisor => rv.set_priv(
+                machina_guest_riscv::riscv::csr::PrivLevel::Supervisor,
             ),
-            ("medeleg", csr(0x302)),
-            ("mideleg", csr(0x303)),
+        }
+        for (key, value) in [
+            ("pc", rv.pc),
+            ("priv_level", rv.priv_level as u64),
+            ("a0", rv.gpr[10]),
+            ("a1", rv.gpr[11]),
+            ("pmpcfg0", rv.csr.pmpcfg[0]),
+            ("pmpaddr0", rv.csr.pmpaddr[0]),
+            ("mstatus", rv.csr.mstatus),
+            ("medeleg", rv.csr.medeleg),
+            ("mideleg", rv.csr.mideleg),
         ] {
             out += &format!("cpu{i} {key}={value:#x}\n");
         }
@@ -340,11 +389,15 @@ fn riscv64_ref_memmap_and_boot_states_and_irq_paths_match_golden() {
 
     let plic = m.device::<PlicDt>("/soc/plic@c000000").expect("plic");
     let clint = m.device::<ClintDt>("/soc/clint@2000000").expect("clint");
+    let irq_of = |path: &str| -> u32 {
+        let node = m.tree().node_by_path(path).expect(path);
+        m.tree().get_u32(node, "interrupts").expect("interrupts")
+    };
     let devices = [
-        ("rtc", 11),
-        ("uart0", 10),
-        ("virtio_base", 1),
-        ("virtio_net", 12),
+        ("rtc", irq_of("/soc/rtc@101000")),
+        ("uart0", irq_of("/soc/serial@10000000")),
+        ("virtio_base", irq_of("/soc/virtio_mmio@10001000")),
+        ("virtio_net", irq_of("/soc/virtio_mmio@10002000")),
     ];
     assert_eq!(
         irq_paths_text(
@@ -479,19 +532,20 @@ fn loongarch64_ref_dtbs_handoff_and_efi_memmap_match_golden() {
     assert_dt_matches_golden("loongarch64-ref_smp4.dts", &dt4);
 
     let mut handoff = String::new();
-    for (i, cpu) in m4.boot().cpus.iter().enumerate() {
-        let reg = |n: u32| {
-            cpu.gprs
-                .iter()
-                .find(|&&(r, _)| r == n)
-                .map_or(0, |&(_, v)| v)
-        };
+    for i in 0..m4.cpus().len() {
+        let prepared = m4
+            .prepare_loongarch_cpu(
+                i,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )
+            .expect("prepare la cpu");
+        let la_cpu = &prepared.cpu().cpu;
         for (key, value) in [
-            ("pc", cpu.entry),
-            ("crmd", 0x8u64),
-            ("gpr4", reg(4)),
-            ("gpr5", reg(5)),
-            ("gpr6", reg(6)),
+            ("pc", la_cpu.pc()),
+            ("crmd", la_cpu.crmd()),
+            ("gpr4", la_cpu.read_gpr(4)),
+            ("gpr5", la_cpu.read_gpr(5)),
+            ("gpr6", la_cpu.read_gpr(6)),
         ] {
             handoff += &format!("cpu{i} {key}={value:#x}\n");
         }

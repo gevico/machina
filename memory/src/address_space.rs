@@ -326,6 +326,170 @@ impl AddressSpace {
         true
     }
 
+    /// Return a standalone `Arc<AddressSpace>` containing only the RAM and ROM
+    /// windows of this address space (no MMIO regions), sharing the exact same
+    /// backing `RamBlock` allocations.
+    ///
+    /// Because MMIO regions are excluded, DMA devices can hold the returned
+    /// `Arc<AddressSpace>` without creating reference cycles back into device
+    /// models.
+    pub fn dma_memory_space(&self) -> std::sync::Arc<AddressSpace> {
+        let mut root = MemoryRegion::container("dma", u64::MAX);
+        let fv = self.flat_view.read().unwrap();
+        for (idx, fr) in fv.ranges.iter().enumerate() {
+            let region = match &fr.kind {
+                FlatRangeKind::Ram { block } => {
+                    let base = MemoryRegion::ram_from_block(
+                        &format!("dma.ram{idx}"),
+                        block.size(),
+                        std::sync::Arc::clone(block),
+                    );
+                    if fr.offset_in_region == 0 && fr.size == block.size() {
+                        base
+                    } else {
+                        MemoryRegion::alias(
+                            &format!("dma.ram{idx}.slice"),
+                            base,
+                            fr.offset_in_region,
+                            fr.size,
+                        )
+                    }
+                }
+                FlatRangeKind::Rom { block } => {
+                    let base = MemoryRegion::rom_from_block(
+                        &format!("dma.rom{idx}"),
+                        block.size(),
+                        std::sync::Arc::clone(block),
+                    );
+                    if fr.offset_in_region == 0 && fr.size == block.size() {
+                        base
+                    } else {
+                        MemoryRegion::alias(
+                            &format!("dma.rom{idx}.slice"),
+                            base,
+                            fr.offset_in_region,
+                            fr.size,
+                        )
+                    }
+                }
+                FlatRangeKind::Io { .. } => continue,
+            };
+            root.add_subregion(region, fr.addr);
+        }
+        std::sync::Arc::new(AddressSpace::new(root))
+    }
+
+    /// Read a contiguous byte slice from RAM or ROM ranges starting at `addr`
+    /// using atomic byte loads so concurrent vCPUs do not trigger Rust data
+    /// races. Returns `false` if any byte lies outside RAM/ROM.
+    pub fn read_bytes(&self, addr: GPA, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        let fv = self.flat_view.read().unwrap();
+        let mut cur = addr.0;
+        let mut remaining = dst.len() as u64;
+        while remaining > 0 {
+            let Some(fr) = fv.lookup(GPA::new(cur)) else {
+                return false;
+            };
+            if !matches!(
+                fr.kind,
+                FlatRangeKind::Ram { .. } | FlatRangeKind::Rom { .. }
+            ) {
+                return false;
+            }
+            let avail = (fr.addr.0 + fr.size) - cur;
+            let step = remaining.min(avail);
+            let Some(next) = cur.checked_add(step) else {
+                return false;
+            };
+            cur = next;
+            remaining -= step;
+        }
+
+        let mut cur = addr.0;
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let fr = fv.lookup(GPA::new(cur)).expect("validated range");
+            let region_off = fr.offset_in_region + (cur - fr.addr.0);
+            let avail = ((fr.addr.0 + fr.size) - cur) as usize;
+            let step = (dst.len() - offset).min(avail);
+            let block = match &fr.kind {
+                FlatRangeKind::Ram { block } | FlatRangeKind::Rom { block } => {
+                    block
+                }
+                FlatRangeKind::Io { .. } => unreachable!("validated RAM/ROM"),
+            };
+            // SAFETY: Pass 1 verified `[cur, cur + step)` lies within `fr`, so
+            // `[region_off, region_off + step)` lies within `block`.
+            unsafe {
+                let src_ptr = block.as_ptr().add(region_off as usize);
+                for (i, slot) in
+                    dst[offset..offset + step].iter_mut().enumerate()
+                {
+                    *slot = (&*src_ptr.add(i).cast::<AtomicU8>())
+                        .load(Ordering::Relaxed);
+                }
+            }
+            cur += step as u64;
+            offset += step;
+        }
+        true
+    }
+
+    /// Write a contiguous byte slice into writable RAM ranges starting at
+    /// `addr` using atomic byte stores. Returns `false` without writing if any
+    /// byte lies outside writable RAM.
+    pub fn write_bytes(&self, addr: GPA, src: &[u8]) -> bool {
+        if src.is_empty() {
+            return true;
+        }
+        let fv = self.flat_view.read().unwrap();
+        let mut cur = addr.0;
+        let mut remaining = src.len() as u64;
+        while remaining > 0 {
+            let Some(fr) = fv.lookup(GPA::new(cur)) else {
+                return false;
+            };
+            if !matches!(fr.kind, FlatRangeKind::Ram { .. }) {
+                return false;
+            }
+            let avail = (fr.addr.0 + fr.size) - cur;
+            let step = remaining.min(avail);
+            let Some(next) = cur.checked_add(step) else {
+                return false;
+            };
+            cur = next;
+            remaining -= step;
+        }
+
+        let mut cur = addr.0;
+        let mut offset = 0usize;
+        while offset < src.len() {
+            let fr = fv.lookup(GPA::new(cur)).expect("validated range");
+            let region_off = fr.offset_in_region + (cur - fr.addr.0);
+            let avail = ((fr.addr.0 + fr.size) - cur) as usize;
+            let step = (src.len() - offset).min(avail);
+            let FlatRangeKind::Ram { block } = &fr.kind else {
+                unreachable!("validated RAM");
+            };
+            // SAFETY: Pass 1 verified `[cur, cur + step)` lies within `fr`, so
+            // `[region_off, region_off + step)` lies within `block`.
+            unsafe {
+                let dst_ptr = block.as_ptr().add(region_off as usize);
+                for (i, &byte) in src[offset..offset + step].iter().enumerate()
+                {
+                    (&*dst_ptr.add(i).cast::<AtomicU8>())
+                        .store(byte, Ordering::Relaxed);
+                }
+            }
+            cur += step as u64;
+            offset += step;
+        }
+        true
+    }
+
     // ----- convenience accessors -----
 
     pub fn read_u32(&self, addr: GPA) -> u32 {

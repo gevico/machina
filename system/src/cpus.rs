@@ -211,10 +211,14 @@ impl FullSystemCpu {
     }
 
     /// Configure HTIF tohost polling address (GPA).
-    /// The address must be within RAM.
+    /// The address must be 8-byte aligned and lie completely within RAM.
     pub fn set_htif_tohost(&mut self, gpa: u64) {
-        let off = gpa.wrapping_sub(self.cpu.ram_base);
-        if off < self.ram_size {
+        let Some(off) = gpa.checked_sub(self.cpu.ram_base) else {
+            return;
+        };
+        if off.is_multiple_of(8)
+            && off.checked_add(8).is_some_and(|end| end <= self.ram_size)
+        {
             self.htif_tohost_off = Some(off);
         }
     }
@@ -272,13 +276,43 @@ impl FullSystemCpu {
         Arc::clone(&self.power_state)
     }
 
-    /// Apply a fresh power-on entry PC before re-entering the exec loop.
-    pub(crate) fn apply_power_on_entry(&mut self, entry_pc: u64) {
+    /// Apply a fresh power-on entry PC (and optional SBI HSM opaque argument)
+    /// before re-entering the exec loop.
+    pub(crate) fn apply_power_on_entry(
+        &mut self,
+        entry_pc: u64,
+        opaque: Option<u64>,
+    ) {
         self.cpu.pc = entry_pc;
         self.cpu.halted.store(false, Ordering::Relaxed);
         self.cpu.mem_fault_cause = 0;
         self.cpu.mem_fault_tval = 0;
         self.cpu.fault_pc = 0;
+        if let Some(arg) = opaque {
+            // SBI HSM HART_START entry contract: S-mode, satp=0, sstatus.SIE=0,
+            // a0=hartid, a1=opaque, with open PMP and delegated traps in
+            // builtin SBI mode.
+            self.cpu.set_priv(PrivLevel::Machine);
+            self.cpu.csr.satp = 0;
+            self.cpu.csr.mstatus &= !(1u64 << 1);
+            if self.builtin_mode {
+                for (addr, val) in [
+                    (0x3A0u16, 0x1Fu64),
+                    (0x3B0u16, u64::MAX),
+                    (0x302u16, 0xB1FFu64),
+                    (0x303u16, 0x0222u64),
+                    (0x304u16, 1u64 << 7),
+                ] {
+                    let _ = self.cpu.try_csr_write(addr, val);
+                }
+                self.cpu
+                    .pmp
+                    .sync_from_csr(&self.cpu.csr.pmpcfg, &self.cpu.csr.pmpaddr);
+            }
+            self.cpu.gpr[10] = self.cpu.csr.hart_id;
+            self.cpu.gpr[11] = arg;
+            self.cpu.set_priv(PrivLevel::Supervisor);
+        }
         self.cpu.mmu.flush();
     }
 
@@ -864,15 +898,21 @@ impl GuestCpu for FullSystemCpu {
         }
         // Poll HTIF tohost for riscv-tests exit.
         if let Some(off) = self.htif_tohost_off {
-            let val = unsafe {
-                let p = self.ram_ptr.add(off as usize) as *const u64;
-                std::ptr::read_volatile(p)
-            };
-            if val != 0 {
-                self.htif_exit_code.store(val, Ordering::SeqCst);
-                self.stop_flag.store(false, Ordering::SeqCst);
-                self.wfi_waker.stop();
-                return true;
+            if off.is_multiple_of(8)
+                && off.checked_add(8).is_some_and(|end| end <= self.ram_size)
+            {
+                // SAFETY: `off` is 8-byte aligned and `[off, off + 8)` lies
+                // within the live guest RAM allocation pointed to by `ram_ptr`.
+                let val = unsafe {
+                    let p = self.ram_ptr.add(off as usize) as *const u64;
+                    std::ptr::read_volatile(p)
+                };
+                if val != 0 {
+                    self.htif_exit_code.store(val, Ordering::SeqCst);
+                    self.stop_flag.store(false, Ordering::SeqCst);
+                    self.wfi_waker.stop();
+                    return true;
+                }
             }
         }
         false

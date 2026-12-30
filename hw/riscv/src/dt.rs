@@ -138,6 +138,11 @@ impl DtDevice for RiscvHartDt {
     fn cpu_reset_slot(&self) -> Option<Arc<CpuResetSlot>> {
         Some(Arc::clone(&self.reset_slot))
     }
+
+    fn reset(&self) {
+        self.mip.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.wfi_waker.reset();
+    }
 }
 
 /// Maps a one-cell `interrupts` specifier to a bit of the hart mip word.

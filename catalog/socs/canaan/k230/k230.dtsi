@@ -350,6 +350,7 @@
 			reg = <0x0 0x91581000 0x0 0x1000>;
 			interrupt-parent = <&plic>;
 			interrupts = <K230_PLIC_IRQ_SD1>;
+			machina,drive = <0>;
 		};
 
 		qspi0: spi@91582000 {

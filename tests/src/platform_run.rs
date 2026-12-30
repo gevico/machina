@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use machina_core::address::GPA;
 use machina_dt::DtsInput;
 use machina_hw_core::dt::PowerRequest;
 use machina_platform::{
@@ -1819,10 +1820,17 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
     c0.push(rv_addi(16, 0, 0)); // a6 = 0 (HART_START)
     c0.push(rv_addi(10, 0, 1)); // a0 = hart 1
     c0.push(rv_lui(11, 0x100)); // a1 = 0x0010_0000
-    c0.push(rv_addi(12, 0, 0)); // a2 = opaque 0
+    c0.push(rv_lui(12, 0x12345)); // a2 = opaque 0x1234_5000
     c0.push(0x0000_0073); // ecall
-                          // Poll 0x0020_0000 for 0x4242_0000
+                          // Second HART_START while hart 1 is already started must return
+                          // SBI_ERR_ALREADY_AVAILABLE (-6); store return code at 0x0020_000c.
+    c0.push(rv_addi(10, 0, 1));
+    c0.push(rv_lui(11, 0x100));
+    c0.push(rv_lui(12, 0x99999));
+    c0.push(0x0000_0073); // ecall
     c0.push(rv_lui(5, 0x200));
+    c0.push(rv_sw(10, 5, 12));
+    // Poll 0x0020_0000 for 0x4242_0000
     c0.push(rv_lui(6, 0x42420));
     c0.push(rv_lw(7, 5, 0));
     c0.push(rv_bne(7, 6, -4));
@@ -1839,9 +1847,13 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
     let kernel = write_file(dir.path(), "k230_cpu0.elf", &c0_elf);
 
     // Big core (cpu1, loaded at 0x0010_0000, starts powered OFF until HSM):
+    // saves entry a0 (hartid) and a1 (opaque) at 0x0020_0004/0x0020_0008,
     // prints "K230-BIG\n" via SBI legacy console putchar, then writes
     // 0x4242_0000 to DDR 0x0020_0000.
     let mut c1 = Vec::new();
+    c1.push(rv_lui(5, 0x200));
+    c1.push(rv_sw(10, 5, 4));
+    c1.push(rv_sw(11, 5, 8));
     c1.push(rv_addi(17, 0, 1)); // a7 = 1 (LEGACY_CONSOLE_PUTCHAR)
     for &b in b"K230-BIG\n" {
         c1.push(rv_addi(10, 0, i32::from(b)));
@@ -1886,6 +1898,12 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
 
     let res = run_with_timeout(&mut machine, Duration::from_secs(15));
     assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    // Verify cpu1 received a0=1 (hartid), a1=0x1234_5000 (opaque), and the
+    // duplicate HART_START returned SBI_ERR_ALREADY_AVAILABLE (-6).
+    let space = machine.address_space();
+    assert_eq!(space.read_u32(GPA::new(0x0020_0004)), 1);
+    assert_eq!(space.read_u32(GPA::new(0x0020_0008)), 0x1234_5000);
+    assert_eq!(space.read_u32(GPA::new(0x0020_000c)) as i32, -6);
     drop(machine);
     assert_eq!(fs::read_to_string(&uart_log).unwrap(), "K230-BIG\n");
 
@@ -1905,4 +1923,249 @@ fn k230_smp2_enables_little_and_big_clusters_with_big_powered_off() {
         machina_platform::build_machine(&root, &target, &bad_opts, &backends),
         Err(PlatformError::BootInvalidOptions { .. })
     ));
+}
+
+#[test]
+fn reboot_rearms_wfi_waker_for_subsequent_wfi() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Program:
+    //   1. Call SBI set_timer(now + 10_000) via EID_TIME (0x5449_4D45)
+    //      using rdtime (csrr t0, 0xc01) + addi.
+    //   2. Enable STIE (bit 5) in sie (0x104) while sstatus.SIE=0.
+    //   3. Execute WFI — must block until timer fires, then resume!
+    //   4. Call SBI SRST shutdown (pass).
+    let mut insns = Vec::new();
+    insns.push(rv_csrr(10, 0xc01)); // a0 = time
+    insns.push(rv_lui(11, 0x10)); // 65536 ticks (~6.5 ms at 10 MHz)
+    insns.push(rv_add(10, 10, 11));
+    insns.push(rv_lui(17, 0x54495)); // a7 = 0x54494D45 (EID_TIME)
+    insns.push(rv_addi(17, 17, -700)); // 0x54495000 - 0x2bc = 0x54494d44
+    insns.push(rv_addi(17, 17, 1)); // 0x54494d45
+    insns.push(rv_addi(16, 0, 0)); // FID_SET_TIMER
+    insns.push(0x0000_0073); // ecall
+    insns.push(rv_addi(12, 0, 1 << 5)); // STIE
+    insns.push(rv_csrw(0x104, 12)); // csrw sie, t0
+    insns.push(0x1050_0073); // wfi
+                             // SBI SRST shutdown (0)
+    insns.push(rv_lui(17, 0x53525));
+    insns.push(rv_addi(17, 17, 0x354));
+    insns.push(rv_addi(16, 0, 0));
+    insns.push(rv_addi(10, 0, 0));
+    insns.push(rv_addi(11, 0, 0));
+    insns.push(0x0000_0073); // ecall
+    insns.push(rv_jal(0, 0));
+
+    let elf = make_elf64(243, 0x8000_0000, &insns_to_bytes(&insns));
+    let kernel = write_file(dir.path(), "wfi_reboot.elf", &elf);
+
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut opts = MachineOptions::default();
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(kernel);
+
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &RuntimeBackends::new(),
+    )
+    .expect("build machine");
+
+    // First run completes and stops WfiWaker.
+    let r1 = run_with_timeout(&mut machine, Duration::from_secs(10));
+    assert_eq!(r1.power, Some(PowerRequest::Shutdown));
+
+    // Reboot: reset_and_reload MUST re-arm WfiWaker so the second run's WFI
+    // waits for the timer and reaches SBI Shutdown instead of Halted!
+    machine.reset_and_reload(&opts).expect("reset_and_reload");
+    let r2 = run_with_timeout(&mut machine, Duration::from_secs(10));
+    assert_eq!(r2.power, Some(PowerRequest::Shutdown));
+}
+
+#[test]
+fn gdb_revokes_memory_access_and_unblocks_pause_on_stop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut insns = Vec::new();
+    insns.push(rv_lui(1, 0x00100)); // sifive,test0
+    insns.push(rv_lui(2, 0x5));
+    insns.push(rv_addi(2, 2, 0x555));
+    insns.push(rv_sw(2, 1, 0));
+    insns.push(rv_jal(0, 0));
+    let elf = make_elf64(243, 0x8000_0000, &insns_to_bytes(&insns));
+    let kernel = write_file(dir.path(), "gdb_revoke.elf", &elf);
+
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut opts = MachineOptions::default();
+    opts.bios = BiosMode::None;
+    opts.kernel = Some(kernel);
+
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &RuntimeBackends::new(),
+    )
+    .expect("build machine");
+    let gdb = Arc::new(machina_system::gdb::GdbState::new());
+    gdb.request_resume();
+    let mon = Arc::new(machina_core::monitor::MonitorState::new());
+    let hooks = machina_platform::RunHooks {
+        htif_tohost: Some(0x8000_0003), // unaligned: safely ignored
+        monitor_state: Some(Arc::clone(&mon)),
+        gdb_state: Some(Arc::clone(&gdb)),
+    };
+    let res = machine.run_with_hooks(&hooks).expect("run with hooks");
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+
+    // After run_with_hooks returns, GDB memory access MUST be revoked so no
+    // dangling pointer into Machine RAM/AddressSpace remains.
+    drop(machine);
+    assert_eq!(gdb.read_memory(0x8000_0000, 4), vec![0, 0, 0, 0]);
+    assert!(!gdb.write_memory(0x8000_0000, &[1, 2, 3, 4]));
+}
+
+#[test]
+fn k230_drive_inserts_sd1_card_and_wires_dma_spaces() {
+    use machina_hw_riscv::dt::K230PufsDt;
+    use machina_hw_sd::dt::SdhciDt;
+    use machina_hw_storage::FileBackend;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = write_file(dir.path(), "dummy.bin", &[0x6f, 0, 0, 0]);
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("k230").expect("k230");
+    let mut opts = MachineOptions::default();
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(kernel);
+    opts.fixups.drives.insert(0);
+
+    let mut disk_bytes = vec![0u8; 64 * 512];
+    disk_bytes[0..4].copy_from_slice(b"K230");
+    let disk_path = write_file(dir.path(), "k230_sd.img", &disk_bytes);
+    let mut backends = RuntimeBackends::new();
+    backends.drives.push(Arc::new(
+        FileBackend::open(&disk_path, false).expect("drive"),
+    ));
+
+    let machine =
+        machina_platform::build_machine(&root, &target, &opts, &backends)
+            .expect("build k230 with drive");
+
+    // sd1 must have an inserted SD card from `-drive`.
+    let sd1 = machine.device::<SdhciDt>("/soc/mmc@91581000").expect("sd1");
+    assert!(
+        sd1.bus().get_inserted(),
+        "k230 sd1 must receive -drive card"
+    );
+
+    // Verify PUFS DMA reads real guest RAM through its wired DMA space.
+    let pufs = machine
+        .device::<K230PufsDt>("/soc/pufs@91210000")
+        .expect("pufs");
+    let space = machine.address_space();
+    let msg = b"abc";
+    for (i, &b) in msg.iter().enumerate() {
+        space.write(GPA::new(0x0010_0000 + i as u64), 1, u64::from(b));
+    }
+    // Trigger SHA-256 over "abc" via PUFS DMA (base 0x9121_0000):
+    // DMA_DSC_CFG_0(0x34)=src, DMA_DSC_CFG_2(0x3c)=len,
+    // DMA_DSC_CFG_4(0x44)=HEAD|TAIL, HMAC_CFG(0x818)=0x03 (SHA-256),
+    // HMAC_PLEN(0x820)=0, DMA_START(0x20)=1, CRYPTO_DGST_OUT(0x1c0).
+    let _ = pufs;
+    space.write(GPA::new(0x9121_0034), 4, 0x0010_0000);
+    space.write(GPA::new(0x9121_003c), 4, 3);
+    space.write(GPA::new(0x9121_0044), 4, 0xc000_0000);
+    space.write(GPA::new(0x9121_0818), 4, 0x03);
+    space.write(GPA::new(0x9121_0820), 4, 0);
+    space.write(GPA::new(0x9121_0020), 4, 1);
+    let d0 = space.read(GPA::new(0x9121_01c0), 4) as u32;
+    assert_ne!(
+        d0, 0,
+        "PUFS DMA must read guest RAM and produce non-zero SHA-256 digest"
+    );
+}
+
+#[test]
+fn loongarch_virtio_blk_dma_works_in_low_ram_range() {
+    use machina_hw_storage::FileBackend;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel =
+        write_file(dir.path(), "dummy_la.bin", &[0x00, 0x00, 0x40, 0x03]);
+    let root = HwRoot::embedded();
+    let target = root
+        .resolve_target("loongarch64-ref")
+        .expect("loongarch64-ref");
+    let mut opts = MachineOptions::default();
+    opts.kernel = Some(kernel);
+    opts.fixups.drives.insert(0);
+
+    let mut disk = vec![0u8; 4096];
+    disk[0..8].copy_from_slice(b"LOONGDMA");
+    let disk_path = write_file(dir.path(), "la_disk.img", &disk);
+    let mut backends = RuntimeBackends::new();
+    backends.drives.push(Arc::new(
+        FileBackend::open(&disk_path, false).expect("drive"),
+    ));
+
+    let machine =
+        machina_platform::build_machine(&root, &target, &opts, &backends)
+            .expect("build loongarch64-ref with drive");
+    let space = machine.address_space();
+
+    // Place VirtIO rings and buffers in LoongArch's LOW RAM window
+    // (0x0020_0000..0x0100_0000), well below the largest RAM range at
+    // 0x0201_0000.
+    let vbase = 0x1000_8000u64;
+    let desc_pa = 0x0030_0000u64;
+    let avail_pa = 0x0030_1000u64;
+    let used_pa = 0x0030_2000u64;
+    let hdr_pa = 0x0030_3000u64;
+    let data_pa = 0x0030_4000u64;
+    let status_pa = 0x0030_5000u64;
+
+    // VirtIO-blk read request header: type=0 (IN), sector=0.
+    assert!(space.write_bytes(GPA::new(hdr_pa), &[0u8; 16]));
+    assert!(space.write_bytes(GPA::new(status_pa), &[0xffu8]));
+
+    // Build 3-descriptor chain: header (RO), data (WO, 512B), status (WO, 1B).
+    let write_desc = |idx: u64, addr: u64, len: u32, flags: u16, next: u16| {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&addr.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        raw[12..14].copy_from_slice(&flags.to_le_bytes());
+        raw[14..16].copy_from_slice(&next.to_le_bytes());
+        assert!(space.write_bytes(GPA::new(desc_pa + idx * 16), &raw));
+    };
+    write_desc(0, hdr_pa, 16, 1, 1); // NEXT
+    write_desc(1, data_pa, 512, 1 | 2, 2); // NEXT | WRITE
+    write_desc(2, status_pa, 1, 2, 0); // WRITE
+
+    // avail ring: flags=0, idx=1, ring[0]=0.
+    assert!(space.write_bytes(GPA::new(avail_pa + 2), &1u16.to_le_bytes()));
+    assert!(space.write_bytes(GPA::new(avail_pa + 4), &0u16.to_le_bytes()));
+    assert!(space.write_bytes(GPA::new(used_pa + 2), &0u16.to_le_bytes()));
+
+    // Configure VirtIO MMIO queue 0 and notify.
+    assert_eq!(space.read_u32(GPA::new(vbase)), 0x7472_6976);
+    space.write_u32(GPA::new(vbase + 0x070), 0x7); // ACK | DRIVER | DRIVER_OK
+    space.write_u32(GPA::new(vbase + 0x030), 0); // QUEUE_SEL
+    space.write_u32(GPA::new(vbase + 0x038), 16); // QUEUE_NUM
+    space.write_u32(GPA::new(vbase + 0x080), desc_pa as u32);
+    space.write_u32(GPA::new(vbase + 0x084), 0);
+    space.write_u32(GPA::new(vbase + 0x090), avail_pa as u32);
+    space.write_u32(GPA::new(vbase + 0x094), 0);
+    space.write_u32(GPA::new(vbase + 0x0a0), used_pa as u32);
+    space.write_u32(GPA::new(vbase + 0x0a4), 0);
+    space.write_u32(GPA::new(vbase + 0x044), 1); // QUEUE_READY
+    space.write_u32(GPA::new(vbase + 0x050), 0); // QUEUE_NOTIFY
+
+    let mut status = [0xffu8; 1];
+    assert!(space.read_bytes(GPA::new(status_pa), &mut status));
+    assert_eq!(status[0], 0, "virtio-blk status must be OK");
+    let mut readback = [0u8; 8];
+    assert!(space.read_bytes(GPA::new(data_pa), &mut readback));
+    assert_eq!(&readback, b"LOONGDMA");
 }

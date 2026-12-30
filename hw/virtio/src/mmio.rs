@@ -74,6 +74,8 @@ pub struct VirtioMmioState {
     ram_ptr: *mut u8,
     ram_base: u64,
     ram_size: u64,
+    /// Optional multi-range guest DMA memory space (all RAM/ROM windows).
+    dma_space: Option<Arc<AddressSpace>>,
 }
 
 // SAFETY: ram_ptr points to mmap'd memory that outlives
@@ -122,6 +124,10 @@ impl VirtioMmioState {
         (self.ram_ptr, self.ram_base, self.ram_size)
     }
 
+    pub fn dma_space(&self) -> Option<Arc<AddressSpace>> {
+        self.dma_space.clone()
+    }
+
     pub fn negotiated_features(&self) -> u64 {
         self.driver_features
     }
@@ -142,14 +148,20 @@ impl VirtioMmioState {
         if self.status & 0x4 == 0 {
             return;
         }
-        let n = unsafe {
-            self.device.handle_queue(
-                sel as u32,
-                q,
-                self.ram_ptr,
-                self.ram_base,
-                self.ram_size,
-            )
+        let n = if let Some(ref space) = self.dma_space {
+            self.device.handle_queue_space(sel as u32, q, space)
+        } else {
+            // SAFETY: `ram_ptr` was configured via `set_ram`/`new` for
+            // `[ram_base, ram_base + ram_size)`.
+            unsafe {
+                self.device.handle_queue(
+                    sel as u32,
+                    q,
+                    self.ram_ptr,
+                    self.ram_base,
+                    self.ram_size,
+                )
+            }
         };
         if n > 0 {
             self.interrupt_status |= 1;
@@ -221,6 +233,12 @@ impl VirtioMmio {
         state.ram_size = ram_size;
     }
 
+    /// Supplies a multi-range guest DMA [`AddressSpace`] covering every RAM
+    /// and ROM window of the machine (used on boards with split RAM ranges).
+    pub fn set_dma_address_space(&self, space: Arc<AddressSpace>) {
+        self.state.lock().unwrap().dma_space = Some(space);
+    }
+
     fn with_state(
         state: SysBusDeviceState,
         device: Box<dyn VirtioDevice>,
@@ -244,6 +262,7 @@ impl VirtioMmio {
             ram_ptr,
             ram_base,
             ram_size,
+            dma_space: None,
         }));
         mmio_state
             .lock()

@@ -188,9 +188,11 @@ impl DtDevice for VirtioMmioDt {
         let (ptr, base, size) = ctx.dma_view().ok_or_else(|| {
             device_error(path.clone(), "the machine has no RAM to share")
         })?;
+        let dma_space = ctx.dma_address_space();
         let (sysbus, space) = ctx.bus_and_space();
         let mut mmio = self.mmio.lock().unwrap();
         mmio.set_ram(ptr, base, size);
+        mmio.set_dma_address_space(dma_space);
         mmio.realize_onto(sysbus, space)
             .map_err(|e| bus_error(path, e))
     }

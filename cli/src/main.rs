@@ -822,9 +822,12 @@ fn run_platform_cli(
     cli: &CliArgs,
     netdev: Option<machina_core::machine::NetdevOpts>,
 ) -> i32 {
-    if cli.monitor.as_deref() == Some("stdio") && cli.nographic {
+    if cli.monitor.as_deref() == Some("stdio")
+        && (cli.nographic || cli.serials.iter().any(|s| s == "stdio"))
+    {
         eprintln!(
-            "machina: -monitor stdio and -nographic are mutually exclusive"
+            "machina: -monitor stdio cannot share stdin with -nographic or \
+             -serial stdio"
         );
         return 1;
     }
@@ -958,11 +961,18 @@ fn run_platform_cli(
         )),
     ));
 
+    let quit_stop_slot: Arc<
+        std::sync::Mutex<Option<Arc<machina_system::StopSignal>>>,
+    > = Arc::new(std::sync::Mutex::new(None));
     let mut backends = RuntimeBackends::new();
     if cli.monitor.is_some() || cli.nographic {
         let ms_quit = Arc::clone(&monitor_state);
+        let stop_slot = Arc::clone(&quit_stop_slot);
         backends.stdio_quit_cb = Some(Arc::new(move || {
             ms_quit.request_quit();
+            if let Some(ref sig) = *stop_slot.lock().expect("quit stop lock") {
+                sig.stop();
+            }
         }));
         backends.stdio_monitor_cb =
             Some(build_stdio_monitor_cb(Arc::clone(&monitor_svc)));
@@ -979,6 +989,7 @@ fn run_platform_cli(
             }
         }
     }
+    let has_netdev_arg = netdev.is_some();
     if let Some(nd) = netdev {
         backends.netdevs.push(nd);
     }
@@ -1002,6 +1013,16 @@ fn run_platform_cli(
             return 1;
         }
     };
+    *quit_stop_slot.lock().expect("quit stop lock") =
+        Some(Arc::clone(machine.stop_signal()));
+
+    if has_netdev_arg && !machine.has_enabled_property("machina,netdev") {
+        eprintln!(
+            "machina: {} has no enabled network device for -netdev",
+            machine.board()
+        );
+        return 1;
+    }
 
     if !machine.has_riscv_cpus() {
         if cli.start_paused || cli.gdb.is_some() {
@@ -1108,10 +1129,14 @@ fn run_platform_cli(
         }
     }
 
+    if cli.start_paused && cli.gdb.is_none() {
+        monitor_state.request_start_paused();
+    }
+
     let hooks = RunHooks {
         htif_tohost,
         monitor_state: (machine.has_riscv_cpus()
-            && (cli.monitor.is_some() || cli.nographic))
+            && (cli.monitor.is_some() || cli.nographic || cli.start_paused))
             .then_some(Arc::clone(&monitor_state)),
         gdb_state,
     };

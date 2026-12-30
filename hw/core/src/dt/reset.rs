@@ -15,6 +15,17 @@ pub trait CpuResetTarget: Send + Sync {
     /// Power the CPU on and begin execution at `entry_pc`.
     fn power_on(&self, entry_pc: u64);
 
+    /// Atomically transition a powered-off CPU to powered-on with an entry PC
+    /// and opaque argument (for SBI HSM `HART_START`). Returns `false` if the
+    /// CPU is already powered on.
+    fn try_power_on_with_arg(&self, entry_pc: u64, _opaque: u64) -> bool {
+        if self.is_powered_on() {
+            return false;
+        }
+        self.power_on(entry_pc);
+        true
+    }
+
     /// Park the CPU in powered-off wait state.
     fn power_off(&self);
 
@@ -57,6 +68,18 @@ impl CpuResetSlot {
         if let Some(target) = target {
             target.power_on(entry_pc);
         }
+    }
+
+    /// Atomically powers on a powered-off attached target with `(entry_pc,
+    /// opaque)`, returning `false` if detached or already powered on.
+    #[must_use]
+    pub fn try_power_on_with_arg(&self, entry_pc: u64, opaque: u64) -> bool {
+        let target = self
+            .target
+            .lock()
+            .expect("CpuResetSlot mutex poisoned")
+            .clone();
+        target.is_some_and(|t| t.try_power_on_with_arg(entry_pc, opaque))
     }
 
     /// Powers off the attached target, if attached.

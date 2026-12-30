@@ -367,7 +367,8 @@ fn the_elf_boot_protocol_loads_the_kernel_and_starts_the_boot_cpu() {
     let elf_overlay = dir.path().join("elf_boot.overlay");
     std::fs::write(
         &elf_overlay,
-        "/ {\n    chosen {\n        machina,boot-protocol = \"elf\";\n    };\n};\n",
+        "/ {\n    chosen {\n        \
+         machina,boot-protocol = \"elf\";\n    };\n};\n",
     )
     .expect("write elf overlay");
     let mut opts = options(&kernel);
@@ -490,7 +491,8 @@ fn a_machine_without_a_kernel_reports_the_missing_kernel() {
     let elf_overlay = dir.path().join("elf_boot.overlay");
     std::fs::write(
         &elf_overlay,
-        "/ {\n    chosen {\n        machina,boot-protocol = \"elf\";\n    };\n};\n",
+        "/ {\n    chosen {\n        \
+         machina,boot-protocol = \"elf\";\n    };\n};\n",
     )
     .expect("write elf overlay");
     let opts = MachineOptions {

@@ -104,11 +104,10 @@ fn task47_direct_boot_starts_kernel_entry_in_da_mode_for_cp1() {
 
     let machine = build_la(&opts);
     assert_eq!(machine.boot().cpus[0].entry, KERNEL_ENTRY_DEFAULT);
-    let (fs_cpu, _irqs, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
-            .unwrap()
-    };
+    let prepared = machine
+        .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
+        .unwrap();
+    let fs_cpu = prepared.cpu();
     assert_eq!(fs_cpu.cpu.pc(), KERNEL_ENTRY_DEFAULT);
     assert_eq!(fs_cpu.cpu.crmd() & CRMD_DA, CRMD_DA);
     assert_eq!(fs_cpu.cpu.crmd() & CRMD_IE, 0);
@@ -348,6 +347,7 @@ fn task47_long_kernel_tb_does_not_overflow_spill_area_for_cp3() {
         machine
             .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);

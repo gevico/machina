@@ -379,6 +379,17 @@ fn collect_backend_nodes(
     Ok(())
 }
 
+/// Removable-media controllers remain enabled even when no `-drive` image is
+/// inserted into their card slot.
+fn has_removable_drive_slot(tree: &DeviceTree, node: NodeId) -> bool {
+    tree.compatible(node).iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "snps,dwcmshc-sdhci" | "arm,pl181" | "mmc-spi-slot"
+        )
+    })
+}
+
 fn apply_backends(
     tree: &mut DeviceTree,
     fixups: &CliFixups,
@@ -391,6 +402,9 @@ fn apply_backends(
             [(DRIVE, &fixups.drives), (NETDEV, &fixups.netdevs)]
         {
             if tree.property(node, prop).is_err() {
+                continue;
+            }
+            if prop == DRIVE && has_removable_drive_slot(tree, node) {
                 continue;
             }
             let index = tree

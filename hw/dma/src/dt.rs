@@ -140,6 +140,7 @@ impl DtDevice for Pl080Dt {
 
     fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         let path = ctx.path();
+        self.dma.set_dma_address_space(ctx.dma_address_space());
         let (sysbus, space) = ctx.bus_and_space();
         self.dma
             .realize_onto(sysbus, space)
@@ -221,6 +222,7 @@ impl DtDevice for SifivePdmaDt {
 
     fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         let path = ctx.path();
+        self.dma.set_dma_address_space(ctx.dma_address_space());
         let (sysbus, space) = ctx.bus_and_space();
         self.dma
             .realize_onto(sysbus, space)

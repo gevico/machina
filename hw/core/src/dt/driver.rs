@@ -742,6 +742,13 @@ impl<'a> DtPostBuildCtx<'a> {
             .largest_ram()
             .map(|(ptr, base, size)| (ptr, base.0, size))
     }
+
+    /// Returns a cycle-free DMA `Arc<AddressSpace>` containing every mapped
+    /// RAM, SRAM, and ROM window of the machine.
+    #[must_use]
+    pub fn dma_address_space(&self) -> Arc<AddressSpace> {
+        self.address_space.dma_memory_space()
+    }
 }
 
 /// A device type that can be instantiated from a device tree node.

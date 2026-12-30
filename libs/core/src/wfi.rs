@@ -80,6 +80,19 @@ impl WfiWaker {
         self.cv.notify_all();
     }
 
+    /// Re-arm this waker across guest reboot/reset so subsequent WFI
+    /// instructions wait normally instead of returning stopped immediately.
+    pub fn reset(&self) {
+        let mut s = self
+            .state
+            .lock()
+            .expect("WFI state mutex poisoned in reset");
+        s.irq_pending = false;
+        s.stopped = false;
+        s.monitor_wake = false;
+        s.deadline = None;
+    }
+
     /// Wake waiting CPUs transiently (e.g. for `run_gate` pause or
     /// `power_off`) without latching `irq_pending` or permanently
     /// setting `stopped`.

@@ -10,8 +10,12 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerWaitOutcome {
     /// The vCPU is powered on and ready to run. When `entry_pc` is `Some(pc)`,
-    /// the vCPU must set its PC to `pc` before entering the execution loop.
-    Run { entry_pc: Option<u64> },
+    /// the vCPU must set its PC to `pc` before entering the execution loop;
+    /// `opaque` is `Some(arg)` for SBI HSM starts that reset S-mode state.
+    Run {
+        entry_pc: Option<u64>,
+        opaque: Option<u64>,
+    },
     /// A transient `run_gate` pause (e.g. for `BufferFull` TB flush) woke the
     /// waiting vCPU without stopping the machine.
     Paused,
@@ -23,6 +27,7 @@ struct PowerInner {
     powered_on: bool,
     stopped: bool,
     pending_entry_pc: Option<u64>,
+    pending_opaque: Option<u64>,
 }
 
 struct RuntimeWakeHook {
@@ -56,6 +61,7 @@ impl CpuPowerState {
                 powered_on,
                 stopped: false,
                 pending_entry_pc: None,
+                pending_opaque: None,
             }),
             cv: Condvar::new(),
             runtime_hook: Mutex::new(None),
@@ -108,11 +114,33 @@ impl CpuPowerState {
             let mut s = self.inner.lock().expect("CpuPowerState poisoned");
             s.powered_on = true;
             s.pending_entry_pc = Some(entry_pc);
+            s.pending_opaque = None;
             self.has_pending_entry.store(true, Ordering::SeqCst);
             self.powered_on_fast.store(true, Ordering::SeqCst);
             self.cv.notify_all();
         }
         self.notify_running_cpu();
+    }
+
+    /// Atomically transition a powered-off vCPU to powered-on with an SBI HSM
+    /// `(entry_pc, opaque)` pair. Returns `false` without mutating pending
+    /// state if the vCPU is already powered on.
+    #[must_use]
+    pub fn try_power_on_with_arg(&self, entry_pc: u64, opaque: u64) -> bool {
+        {
+            let mut s = self.inner.lock().expect("CpuPowerState poisoned");
+            if s.powered_on {
+                return false;
+            }
+            s.powered_on = true;
+            s.pending_entry_pc = Some(entry_pc);
+            s.pending_opaque = Some(opaque);
+            self.has_pending_entry.store(true, Ordering::SeqCst);
+            self.powered_on_fast.store(true, Ordering::SeqCst);
+            self.cv.notify_all();
+        }
+        self.notify_running_cpu();
+        true
     }
 
     /// Mark the vCPU powered off and request it to exit its run loop (or wake
@@ -122,6 +150,7 @@ impl CpuPowerState {
             let mut s = self.inner.lock().expect("CpuPowerState poisoned");
             s.powered_on = false;
             s.pending_entry_pc = None;
+            s.pending_opaque = None;
             self.powered_on_fast.store(false, Ordering::SeqCst);
             self.has_pending_entry.store(false, Ordering::SeqCst);
             self.cv.notify_all();
@@ -161,8 +190,9 @@ impl CpuPowerState {
             }
             if s.powered_on {
                 let entry_pc = s.pending_entry_pc.take();
+                let opaque = s.pending_opaque.take();
                 self.has_pending_entry.store(false, Ordering::SeqCst);
-                return PowerWaitOutcome::Run { entry_pc };
+                return PowerWaitOutcome::Run { entry_pc, opaque };
             }
             s = self.cv.wait(s).expect("CpuPowerState condvar wait failed");
         }

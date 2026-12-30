@@ -42,7 +42,9 @@ pub use root::{
     BoardEntry, HwRoot, ResolvedTarget, RootOrigin, SnippetEntry, SocEntry,
     BOARD_ROOT_ENV, DATADIR_ENV,
 };
-pub use runtime::{MachineRunResult, RunHooks};
+pub use runtime::{
+    DifftestRiscvCpu, MachineRunResult, PreparedLoongArchCpu, RunHooks,
+};
 pub use serial::{
     parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
 };

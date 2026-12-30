@@ -9,6 +9,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -45,7 +46,9 @@ use machina_system::loongarch_cpu::{
 };
 use machina_system::{CpuManager, CpuPowerState, FirmwareCallFn};
 
-use crate::boot::{BiosMode, BootPrivilege, CpuBootState, CpuPower};
+use crate::boot::{
+    select_boot_cpu, BiosMode, BootPrivilege, CpuBootState, CpuPower,
+};
 use crate::error::PlatformError;
 use crate::machine::Machine;
 
@@ -339,6 +342,10 @@ impl CpuResetTarget for PowerStateResetTarget {
         self.0.power_on(entry_pc);
     }
 
+    fn try_power_on_with_arg(&self, entry_pc: u64, opaque: u64) -> bool {
+        self.0.try_power_on_with_arg(entry_pc, opaque)
+    }
+
     fn power_off(&self) {
         self.0.power_off();
     }
@@ -366,13 +373,27 @@ struct ClusterCleanup {
     loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
     reset_slots: Vec<Arc<CpuResetSlot>>,
     monitor_state: Option<Arc<MonitorState>>,
+    gdb_state: Option<Arc<GdbState>>,
+    stop_signal: Option<Arc<machina_system::StopSignal>>,
+    debug_waiter_ids: Vec<u64>,
 }
 
 impl Drop for ClusterCleanup {
     fn drop(&mut self) {
+        if let Some(ref stop) = self.stop_signal {
+            stop.unregister_waiters(&self.debug_waiter_ids);
+        }
         if let Some(ref ms) = self.monitor_state {
-            // Invalidate the raw neg_align pointer before CpuManager drops.
-            ms.set_neg_align_ptr(0);
+            // Synchronously clear all raw neg_align pointers and waker refs
+            // before CpuManager drops its vCPUs.
+            ms.clear_runtime_hooks();
+        }
+        if let Some(ref gs) = self.gdb_state {
+            // Synchronously revoke guest RAM / AddressSpace access, waiting
+            // for any in-flight GDB read_memory/write_memory to finish before
+            // `Machine::run_with_hooks` returns.
+            gs.clear_mem_access();
+            gs.clear_stop_flag();
         }
         for slot in &self.reset_slots {
             slot.detach();
@@ -416,6 +437,33 @@ fn prepare_riscv_cluster(
     let clint_dt = find_first_instance::<ClintDt>(machine);
     let mtime_addr = clint_dt.as_ref().map_or(0, |c| c.mtime_addr());
     let builtin_sbi = matches!(machine.bios(), BiosMode::Builtin);
+
+    if attach_debug_hooks {
+        cleanup.stop_signal = Some(Arc::clone(&stop_signal));
+        if let Some(ref ms) = hooks.monitor_state {
+            ms.clear_runtime_hooks();
+            ms.set_stop_flag(Arc::clone(&running_flag));
+            let ms_wake = Arc::clone(ms);
+            let id = stop_signal
+                .register_waiter(Arc::new(move || ms_wake.notify_stop()));
+            cleanup.debug_waiter_ids.push(id);
+            cleanup.monitor_state = Some(Arc::clone(ms));
+        }
+        if let Some(ref gs) = hooks.gdb_state {
+            gs.set_stop_flag(Arc::clone(&running_flag));
+            gs.set_mem_access(
+                ram.1.as_ptr(),
+                ram.1.size(),
+                ram.0,
+                as_ptr as u64,
+            );
+            let gs_wake = Arc::clone(gs);
+            let id = stop_signal
+                .register_waiter(Arc::new(move || gs_wake.notify_stop()));
+            cleanup.debug_waiter_ids.push(id);
+            cleanup.gdb_state = Some(Arc::clone(gs));
+        }
+    }
 
     let mut harts: Vec<Arc<RiscvHartDt>> = Vec::with_capacity(members.len());
     for (cpu_idx, resolved) in members {
@@ -477,20 +525,13 @@ fn prepare_riscv_cluster(
             fs_cpu.set_htif_tohost(tohost_gpa);
             htif_exits.push(fs_cpu.htif_exit_code());
         }
-        if attach_debug_hooks && harts.is_empty() {
+        if attach_debug_hooks {
             if let Some(ref ms) = hooks.monitor_state {
-                ms.set_wfi_waker(Arc::clone(hart.wfi_waker()));
-                ms.set_stop_flag(Arc::clone(&running_flag));
+                ms.add_wfi_waker(Arc::clone(hart.wfi_waker()));
                 fs_cpu.set_monitor_state(Arc::clone(ms));
             }
             if let Some(ref gs) = hooks.gdb_state {
                 fs_cpu.set_gdb_state(Arc::clone(gs));
-                gs.set_mem_access(
-                    ram.1.as_ptr(),
-                    ram.1.size(),
-                    ram.0,
-                    as_ptr as u64,
-                );
             }
         }
         if builtin_sbi {
@@ -498,6 +539,11 @@ fn prepare_riscv_cluster(
         }
         mgr.add_cpu(fs_cpu);
         harts.push(hart);
+    }
+    if attach_debug_hooks {
+        if let Some(ref gs) = hooks.gdb_state {
+            gs.set_cpu_count(harts.len());
+        }
     }
 
     if builtin_sbi {
@@ -561,10 +607,9 @@ fn prepare_riscv_cluster(
                 .connect_hart_wfi_waker(hid, Arc::clone(hart.wfi_waker()));
             clint.device().connect_exit_request(hid, exit_req);
         }
-        if attach_debug_hooks && local_idx == 0 {
+        if attach_debug_hooks {
             if let Some(ref ms) = hooks.monitor_state {
-                ms.set_neg_align_ptr(mgr.cpu(0).neg_align_ptr());
-                cleanup.monitor_state = Some(Arc::clone(ms));
+                ms.add_neg_align_ptr(mgr.cpu(local_idx).neg_align_ptr());
             }
         }
     }
@@ -687,6 +732,96 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+/// Lifetime-bound handle owning a prepared RISC-V difftest CPU together with
+/// its [`ExecEnv`]. Field declaration order guarantees `cpu` drops before
+/// `env` so `code_pages_ptr` never dangles, and `'m` ties all guest-memory
+/// pointers to the borrowed [`Machine`].
+pub struct DifftestRiscvCpu<'m> {
+    cpu: FullSystemCpu,
+    env: ExecEnv<HostBackend>,
+    ram_base: u64,
+    _machine: PhantomData<&'m Machine>,
+}
+
+impl DifftestRiscvCpu<'_> {
+    /// Returns the guest RAM base address of the primary RAM window.
+    #[must_use]
+    pub fn ram_base(&self) -> u64 {
+        self.ram_base
+    }
+
+    /// Returns a reference to the prepared [`FullSystemCpu`].
+    #[must_use]
+    pub fn cpu(&self) -> &FullSystemCpu {
+        &self.cpu
+    }
+
+    /// Returns mutable access to `(shared_state, per_cpu_state, cpu)` while
+    /// keeping `env` alive for the lifetime of the borrow.
+    pub fn parts_mut(
+        &mut self,
+    ) -> (
+        Arc<machina_accel::exec::SharedState<HostBackend>>,
+        &mut machina_accel::exec::PerCpuState,
+        &mut FullSystemCpu,
+    ) {
+        (
+            self.env.shared.clone(),
+            &mut self.env.per_cpu,
+            &mut self.cpu,
+        )
+    }
+}
+
+/// Lifetime-bound handle owning a prepared LoongArch CPU together with its
+/// interrupt state and optional IOCSR bus. Field declaration order guarantees
+/// `cpu` drops before `_iocsr_bus`, and `'m` ties guest-memory pointers to
+/// the borrowed [`Machine`].
+pub struct PreparedLoongArchCpu<'m> {
+    cpu: LoongArchFullSystemCpu,
+    interrupts: Arc<LoongArchCpuInterruptState>,
+    _iocsr_bus: Option<Arc<VirtIocsrBus>>,
+    _machine: PhantomData<&'m Machine>,
+}
+
+impl PreparedLoongArchCpu<'_> {
+    /// Returns a reference to the prepared LoongArch CPU.
+    #[must_use]
+    pub fn cpu(&self) -> &LoongArchFullSystemCpu {
+        &self.cpu
+    }
+
+    /// Returns a mutable reference to the prepared LoongArch CPU.
+    pub fn cpu_mut(&mut self) -> &mut LoongArchFullSystemCpu {
+        &mut self.cpu
+    }
+
+    /// Returns a clone of the shared interrupt state.
+    #[must_use]
+    pub fn interrupts(&self) -> Arc<LoongArchCpuInterruptState> {
+        Arc::clone(&self.interrupts)
+    }
+
+    /// Unpacks the CPU and its supporting IOCSR bus for callers transferring
+    /// ownership into a [`CpuManager`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must drop the returned [`LoongArchFullSystemCpu`] before
+    /// dropping either the returned `Option<Arc<VirtIocsrBus>>` or the parent
+    /// [`Machine`], and must keep the parent [`Machine`] at a stable address.
+    #[allow(clippy::type_complexity)]
+    pub unsafe fn into_parts(
+        self,
+    ) -> (
+        LoongArchFullSystemCpu,
+        Arc<LoongArchCpuInterruptState>,
+        Option<Arc<VirtIocsrBus>>,
+    ) {
+        (self.cpu, self.interrupts, self._iocsr_bus)
+    }
+}
+
 impl Machine {
     /// Returns true if the machine has at least one enabled RISC-V hart.
     #[must_use]
@@ -711,25 +846,29 @@ impl Machine {
         discover_memory_windows(self).ok().map(|(ram, _)| ram)
     }
 
-    /// Prepares a single-CPU RISC-V [`ExecEnv`] and [`FullSystemCpu`] backed
-    /// by this machine for instruction-level difftest stepping.
+    /// Prepares a single-CPU RISC-V [`DifftestRiscvCpu`] backed by this
+    /// machine for instruction-level difftest stepping.
     ///
-    /// # Safety
-    ///
-    /// The returned [`FullSystemCpu`] holds raw pointers into `self`'s RAM,
-    /// boot ROM, and [`AddressSpace`]; `self` must stay pinned and outlive
-    /// the returned CPU.
+    /// Selects the configured boot CPU (`machina,boot-cpu` or first enabled
+    /// CPU) and bundles `ExecEnv` with `FullSystemCpu` so drop order and
+    /// borrow lifetime `'m` remain sound.
     ///
     /// # Errors
     ///
     /// Returns [`PlatformError::Runtime`] if the machine has no enabled
-    /// RISC-V hart, no writable RAM window, or fails boot CSR setup.
-    pub unsafe fn prepare_difftest_riscv_cpu(
+    /// RISC-V boot hart, no writable RAM window, or fails boot CSR setup.
+    pub fn prepare_difftest_riscv_cpu(
         &self,
         stop_flag: Arc<AtomicBool>,
-    ) -> Result<(ExecEnv<HostBackend>, FullSystemCpu, u64), PlatformError> {
+    ) -> Result<DifftestRiscvCpu<'_>, PlatformError> {
         let (ram, boot_rom) = discover_memory_windows(self)?;
-        let Some((cpu_idx, cpu_ref)) = self.cpus().iter().enumerate().next()
+        let boot_node = select_boot_cpu(self.tree()).ok().map(|c| c.node);
+        let Some((cpu_idx, cpu_ref)) = self
+            .cpus()
+            .iter()
+            .enumerate()
+            .find(|(_, c)| Some(c.node) == boot_node)
+            .or_else(|| self.cpus().iter().enumerate().next())
         else {
             return Err(PlatformError::Runtime {
                 reason: String::from("machine has no enabled CPUs"),
@@ -756,49 +895,46 @@ impl Machine {
         apply_riscv_boot_state(&mut cpu, &self.boot().cpus[cpu_idx])?;
 
         let as_ptr: *const AddressSpace = self.address_space();
-        let mut fs_cpu = FullSystemCpu::new(
-            cpu,
-            ram.1.as_ptr(),
-            ram.0,
-            ram.1.size(),
-            Arc::clone(hart.mip()),
-            Arc::clone(hart.wfi_waker()),
-            as_ptr,
-            stop_flag,
-        );
+        // SAFETY: `DifftestRiscvCpu<'_>` borrows `self` for its entire
+        // lifetime (keeping `ram`, `boot_rom`, and `as_ptr` live and pinned
+        // behind `&self`) and drops `cpu` before `env`.
+        let mut fs_cpu = unsafe {
+            FullSystemCpu::new(
+                cpu,
+                ram.1.as_ptr(),
+                ram.0,
+                ram.1.size(),
+                Arc::clone(hart.mip()),
+                Arc::clone(hart.wfi_waker()),
+                as_ptr,
+                stop_flag,
+            )
+        };
         if let Some((rom_base, rom_block)) = boot_rom {
             fs_cpu.set_mrom(rom_block.as_ptr(), rom_base, rom_block.size());
         }
         fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
         fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
-        Ok((env, fs_cpu, ram.0))
+        Ok(DifftestRiscvCpu {
+            cpu: fs_cpu,
+            env,
+            ram_base: ram.0,
+            _machine: PhantomData,
+        })
     }
 
-    /// Prepares a single LoongArch [`LoongArchFullSystemCpu`] backed by this
+    /// Prepares a single LoongArch [`PreparedLoongArchCpu`] backed by this
     /// machine for step-level scheduler and checkpoint tests.
-    ///
-    /// # Safety
-    ///
-    /// The returned CPU holds raw pointers into `self`'s RAM and
-    /// [`AddressSpace`]; `self` must outlive the returned CPU and IOCSR bus.
     ///
     /// # Errors
     ///
     /// Returns [`PlatformError::Runtime`] if `cpu_index` is out of range,
     /// not a LoongArch CPU, or the machine has no writable RAM window.
-    #[allow(clippy::type_complexity)]
-    pub unsafe fn prepare_loongarch_cpu(
+    pub fn prepare_loongarch_cpu(
         &self,
         cpu_index: usize,
         stop_flag: Arc<AtomicBool>,
-    ) -> Result<
-        (
-            LoongArchFullSystemCpu,
-            Arc<LoongArchCpuInterruptState>,
-            Option<Arc<VirtIocsrBus>>,
-        ),
-        PlatformError,
-    > {
+    ) -> Result<PreparedLoongArchCpu<'_>, PlatformError> {
         let (ram, _) = discover_memory_windows(self)?;
         let Some(cpu_ref) = self.cpus().get(cpu_index) else {
             return Err(PlatformError::Runtime {
@@ -828,16 +964,26 @@ impl Machine {
             bus.install_on(&mut cpu);
         }
         let as_ptr: *const AddressSpace = self.address_space();
-        let fs_cpu = LoongArchFullSystemCpu::new_with_interrupts(
-            cpu,
-            ram.1.as_ptr(),
-            ram.0,
-            ram.1.size(),
-            as_ptr as u64,
-            stop_flag,
-            Arc::clone(&interrupts),
-        );
-        Ok((fs_cpu, interrupts, iocsr_bus))
+        // SAFETY: `PreparedLoongArchCpu<'_>` borrows `self` for its entire
+        // lifetime (keeping `ram` and `as_ptr` live) and drops `cpu` before
+        // `_iocsr_bus`.
+        let fs_cpu = unsafe {
+            LoongArchFullSystemCpu::new_with_interrupts(
+                cpu,
+                ram.1.as_ptr(),
+                ram.0,
+                ram.1.size(),
+                as_ptr as u64,
+                stop_flag,
+                Arc::clone(&interrupts),
+            )
+        };
+        Ok(PreparedLoongArchCpu {
+            cpu: fs_cpu,
+            interrupts,
+            _iocsr_bus: iocsr_bus,
+            _machine: PhantomData,
+        })
     }
 
     /// Executes all enabled CPU clusters of this machine until a guest
@@ -891,12 +1037,22 @@ impl Machine {
         let mut prepared = Vec::with_capacity(clusters.len());
         let mut cleanup = ClusterCleanup::default();
         let mut htif_exits: Vec<Arc<AtomicU64>> = Vec::new();
-        let mut attached_riscv_debug = false;
-        for cluster in clusters {
+        let boot_node = select_boot_cpu(self.tree()).ok().map(|c| c.node);
+        let debug_cluster_idx = clusters
+            .iter()
+            .position(|c| {
+                c.isa == ClusterIsa::Riscv
+                    && c.members.iter().any(|(idx, _)| {
+                        Some(self.cpus()[*idx].node) == boot_node
+                    })
+            })
+            .or_else(|| {
+                clusters.iter().position(|c| c.isa == ClusterIsa::Riscv)
+            });
+        for (cluster_idx, cluster) in clusters.into_iter().enumerate() {
             let item = match cluster.isa {
                 ClusterIsa::Riscv => {
-                    let attach = !attached_riscv_debug;
-                    attached_riscv_debug = true;
+                    let attach = Some(cluster_idx) == debug_cluster_idx;
                     prepare_riscv_cluster(
                         self,
                         cluster.members,

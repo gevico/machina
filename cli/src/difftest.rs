@@ -23,25 +23,24 @@ const GDB_PORT: u16 = 1234;
 /// Run difftest: launch QEMU, connect, compare instruction-by-instruction.
 pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
     let stop_flag = machine.stop_signal().running_flag();
-    // SAFETY: `machine` lives for the entire duration of `run_difftest`.
-    let (env, mut fs_cpu, ram_base) = unsafe {
+    let mut prepared =
         match machine.prepare_difftest_riscv_cpu(Arc::clone(&stop_flag)) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("difftest: init failed: {e}");
                 std::process::exit(1);
             }
-        }
-    };
-    let shared = env.shared.clone();
-    let mut per_cpu = env.per_cpu;
+        };
+    let ram_base = prepared.ram_base();
+    let (shared, per_cpu, fs_cpu) = prepared.parts_mut();
 
     // Capture DUT initial PC.
     let init_pc = fs_cpu.get_pc();
     eprintln!("difftest: DUT initial PC = {:#x}", init_pc);
 
-    // Launch QEMU as subprocess.
-    let mut qemu = launch_qemu(opts, ram_mib);
+    // Launch QEMU as subprocess, keeping any materialized firmware temp file
+    // alive until QEMU exits.
+    let (mut qemu, _fw_temp) = launch_qemu(machine, opts, ram_mib);
     eprintln!("difftest: QEMU launched, pid={}", qemu.id());
 
     // Connect GDB client.
@@ -60,7 +59,7 @@ pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
     // their own MROM until PC reaches RAM (kernel entry).
     // Then sync REF to DUT state.
     eprintln!("difftest: running DUT through MROM...");
-    skip_mrom(&shared, &mut per_cpu, &mut fs_cpu, ram_base);
+    skip_mrom(&shared, per_cpu, fs_cpu, ram_base);
     let kernel_pc = fs_cpu.get_pc();
     eprintln!("difftest: DUT at kernel entry pc={:#x}", kernel_pc);
 
@@ -80,13 +79,12 @@ pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
     }
 
     // Sync DUT registers to QEMU at kernel entry.
-    sync_regs_to_ref(&fs_cpu, &mut gdb);
+    sync_regs_to_ref(fs_cpu, &mut gdb);
     eprintln!("difftest: synced at kernel entry");
 
     // Run difftest comparison loop (`stop_flag` is wired to the machine's
     // `PowerHandle` so SiFive Test shutdown ends the loop cleanly).
-    let result =
-        difftest_loop(&shared, &mut per_cpu, &mut fs_cpu, &mut gdb, &stop_flag);
+    let result = difftest_loop(&shared, per_cpu, fs_cpu, &mut gdb, &stop_flag);
 
     // Check QEMU exit status to distinguish clean
     // shutdown from crash.
@@ -140,22 +138,47 @@ enum DifftestResult {
 }
 
 /// Launch QEMU with GDB stub enabled, stopped at start.
-fn launch_qemu(opts: &MachineOptions, ram_mib: u64) -> Child {
+fn launch_qemu(
+    machine: &Machine,
+    opts: &MachineOptions,
+    ram_mib: u64,
+) -> (Child, Option<tempfile::NamedTempFile>) {
     let mut cmd = Command::new("qemu-system-riscv64");
     cmd.arg("-machine").arg("virt");
     cmd.arg("-nographic");
     cmd.arg("-m").arg(format!("{}M", ram_mib));
     cmd.arg("-smp").arg("1");
 
+    let mut fw_temp: Option<tempfile::NamedTempFile> = None;
     match &opts.bios {
         BiosMode::File(path) => {
             cmd.arg("-bios").arg(path);
         }
         BiosMode::Default => {
-            if let Some(ref p) = machina_hw_riscv::boot::find_firmware(
-                machina_hw_riscv::boot::FW_FILENAME,
-            ) {
+            let fw_name = machine
+                .tree()
+                .node_by_path("/chosen")
+                .and_then(|c| {
+                    machine.tree().get_str(c, "machina,firmware").ok()
+                })
+                .unwrap_or(machina_hw_riscv::boot::FW_FILENAME);
+            if let Some(p) = machina_hw_riscv::boot::find_firmware(fw_name) {
                 cmd.arg("-bios").arg(p);
+            } else if let Some(bytes) =
+                machina_hw_riscv::boot::embedded_firmware(fw_name)
+            {
+                use std::io::Write;
+                let mut tmp =
+                    tempfile::NamedTempFile::new().unwrap_or_else(|e| {
+                        eprintln!("difftest: temp firmware file: {e}");
+                        std::process::exit(1);
+                    });
+                if let Err(e) = tmp.write_all(bytes) {
+                    eprintln!("difftest: write temp firmware: {e}");
+                    std::process::exit(1);
+                }
+                cmd.arg("-bios").arg(tmp.path());
+                fw_temp = Some(tmp);
             } else {
                 cmd.arg("-bios").arg("none");
             }
@@ -174,10 +197,11 @@ fn launch_qemu(opts: &MachineOptions, ram_mib: u64) -> Child {
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::inherit());
 
-    cmd.spawn().unwrap_or_else(|e| {
+    let child = cmd.spawn().unwrap_or_else(|e| {
         eprintln!("difftest: failed to launch QEMU: {}", e);
         std::process::exit(1);
-    })
+    });
+    (child, fw_temp)
 }
 
 /// Copy DUT gpr[0..31] + pc to REF via GDB G command.

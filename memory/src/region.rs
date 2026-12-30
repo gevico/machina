@@ -102,6 +102,30 @@ impl MemoryRegion {
         (region, block)
     }
 
+    /// Create a RAM-backed region sharing an existing `RamBlock`.
+    pub fn ram_from_block(name: &str, size: u64, block: Arc<RamBlock>) -> Self {
+        Self {
+            name: name.to_string(),
+            size,
+            region_type: RegionType::Ram { block },
+            priority: 0,
+            subregions: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    /// Create a read-only ROM region sharing an existing `RamBlock`.
+    pub fn rom_from_block(name: &str, size: u64, block: Arc<RamBlock>) -> Self {
+        Self {
+            name: name.to_string(),
+            size,
+            region_type: RegionType::Rom { block },
+            priority: 0,
+            subregions: Vec::new(),
+            enabled: true,
+        }
+    }
+
     /// Create an MMIO region backed by device callbacks.
     pub fn io(name: &str, size: u64, ops: Arc<dyn MmioOps>) -> Self {
         Self {

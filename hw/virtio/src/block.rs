@@ -5,7 +5,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use machina_core::address::GPA;
 use machina_hw_core::block::BlockBackend;
+use machina_memory::address_space::AddressSpace;
 use memmap2::MmapMut;
 
 use crate::queue::{Desc, VirtQueue, MAX_QUEUE_SIZE, VRING_DESC_F_WRITE};
@@ -280,6 +282,112 @@ impl VirtioBlk {
         }
         VIRTIO_BLK_S_OK
     }
+
+    fn process_request_space(
+        &mut self,
+        chain: &[Desc],
+        space: &AddressSpace,
+    ) -> u32 {
+        if chain.len() < 2 {
+            return 0;
+        }
+        let hdr = &chain[0];
+        if hdr.len < 16 {
+            return 0;
+        }
+        let mut hdr_bytes = [0u8; 16];
+        if !space.read_bytes(GPA::new(hdr.addr), &mut hdr_bytes) {
+            return 0;
+        }
+        let req_type = u32::from_le_bytes(hdr_bytes[0..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(hdr_bytes[8..16].try_into().unwrap());
+
+        let status_desc = &chain[chain.len() - 1];
+        let mut total_written = 0u32;
+        let status = match req_type {
+            VIRTIO_BLK_T_IN => self.do_read_space(
+                sector,
+                &chain[1..chain.len() - 1],
+                space,
+                &mut total_written,
+            ),
+            VIRTIO_BLK_T_OUT => {
+                self.do_write_space(sector, &chain[1..chain.len() - 1], space)
+            }
+            _ => VIRTIO_BLK_S_UNSUPP,
+        };
+
+        if status_desc.flags & VRING_DESC_F_WRITE != 0
+            && space.write_bytes(GPA::new(status_desc.addr), &[status])
+        {
+            total_written += 1;
+        }
+        total_written
+    }
+
+    fn do_read_space(
+        &self,
+        sector: u64,
+        data_descs: &[Desc],
+        space: &AddressSpace,
+        total_written: &mut u32,
+    ) -> u8 {
+        let Some(mut disk_off) = sector.checked_mul(SECTOR_SIZE) else {
+            return VIRTIO_BLK_S_IOERR;
+        };
+        let disk_cap = self.capacity * SECTOR_SIZE;
+        let mut buf = Vec::new();
+        for desc in data_descs {
+            if desc.flags & VRING_DESC_F_WRITE == 0 {
+                continue;
+            }
+            let len = u64::from(desc.len);
+            if disk_off.checked_add(len).is_none_or(|end| end > disk_cap) {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            buf.resize(desc.len as usize, 0);
+            if !self.storage.read_at(disk_off, &mut buf) {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            if !space.write_bytes(GPA::new(desc.addr), &buf) {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            disk_off += len;
+            *total_written += desc.len;
+        }
+        VIRTIO_BLK_S_OK
+    }
+
+    fn do_write_space(
+        &mut self,
+        sector: u64,
+        data_descs: &[Desc],
+        space: &AddressSpace,
+    ) -> u8 {
+        let Some(mut disk_off) = sector.checked_mul(SECTOR_SIZE) else {
+            return VIRTIO_BLK_S_IOERR;
+        };
+        let disk_cap = self.capacity * SECTOR_SIZE;
+        let mut buf = Vec::new();
+        for desc in data_descs {
+            if desc.flags & VRING_DESC_F_WRITE != 0 {
+                continue;
+            }
+            let len = u64::from(desc.len);
+            if disk_off.checked_add(len).is_none_or(|end| end > disk_cap) {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            buf.resize(desc.len as usize, 0);
+            if !space.read_bytes(GPA::new(desc.addr), &mut buf) {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            if !self.storage.write_at(disk_off, &buf) {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            disk_off += len;
+        }
+        VIRTIO_BLK_S_OK
+    }
 }
 
 const VIRTIO_DEVICE_BLK: u32 = 2;
@@ -321,6 +429,38 @@ impl VirtioDevice for VirtioBlk {
             }
             _ => 0,
         }
+    }
+
+    fn handle_queue_space(
+        &mut self,
+        _idx: u32,
+        queue: &mut VirtQueue,
+        space: &AddressSpace,
+    ) -> u32 {
+        let avail_idx = queue.read_avail_idx_space(space);
+        let mut processed = 0u32;
+        let Some(mut used_idx) = queue.read_used_idx_space(space) else {
+            return 0;
+        };
+
+        while queue.last_avail_idx != avail_idx {
+            let desc_head =
+                queue.read_avail_ring_space(queue.last_avail_idx, space);
+            let chain = queue.walk_chain_space(desc_head, space);
+            let written = self.process_request_space(&chain, space);
+            queue.write_used_space(
+                used_idx,
+                u32::from(desc_head),
+                written,
+                space,
+            );
+            used_idx = used_idx.wrapping_add(1);
+            queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
+            processed += 1;
+        }
+
+        queue.write_used_idx_space(used_idx, space);
+        processed
     }
 
     unsafe fn handle_queue(

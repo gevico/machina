@@ -5,6 +5,9 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use machina_core::address::GPA;
+use machina_memory::address_space::AddressSpace;
+
 use crate::mmio::VirtioMmioState;
 use crate::queue::{VirtQueue, VRING_DESC_F_WRITE};
 use crate::VirtioDevice;
@@ -343,6 +346,19 @@ impl VirtioDevice for VirtioNet {
         self.start_rx_worker(mmio);
     }
 
+    fn handle_queue_space(
+        &mut self,
+        idx: u32,
+        queue: &mut VirtQueue,
+        space: &AddressSpace,
+    ) -> u32 {
+        match idx {
+            0 => 0,
+            1 => self.tx_process_space(queue, space),
+            _ => 0,
+        }
+    }
+
     /// Process a virtqueue notification.
     ///
     /// # Safety
@@ -466,6 +482,41 @@ impl VirtioNet {
         }
         processed
     }
+
+    fn tx_process_space(
+        &mut self,
+        queue: &mut VirtQueue,
+        space: &AddressSpace,
+    ) -> u32 {
+        let avail_idx = queue.read_avail_idx_space(space);
+        let mut processed = 0u32;
+        let Some(mut used_idx) = queue.read_used_idx_space(space) else {
+            return 0;
+        };
+        let hdr_size = self.hdr_size();
+        let mut scratch = Vec::new();
+        while queue.last_avail_idx != avail_idx {
+            let desc_head =
+                queue.read_avail_ring_space(queue.last_avail_idx, space);
+            let chain = queue.walk_chain_space(desc_head, space);
+            let mut pkt = Vec::new();
+            for desc in &chain {
+                scratch.resize(desc.len as usize, 0);
+                if space.read_bytes(GPA::new(desc.addr), &mut scratch) {
+                    pkt.extend_from_slice(&scratch);
+                }
+            }
+            if pkt.len() > hdr_size {
+                let _ = self.backend.write_packet(&pkt[hdr_size..]);
+            }
+            queue.write_used_space(used_idx, u32::from(desc_head), 0, space);
+            used_idx = used_idx.wrapping_add(1);
+            queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
+            processed += 1;
+        }
+        queue.write_used_idx_space(used_idx, space);
+        processed
+    }
 }
 
 // ── RX worker lifecycle ──────────────────────────────
@@ -559,6 +610,7 @@ fn rx_worker_loop(
         if !state.is_driver_ok() {
             continue;
         }
+        let dma_space = state.dma_space();
         let (ram, ram_base, ram_size) = state.ram_info();
         let feats = state.negotiated_features();
         let hdr_size = if feats & VIRTIO_NET_F_MRG_RXBUF != 0 {
@@ -571,10 +623,14 @@ fn rx_worker_loop(
             _ => continue,
         };
         let total_len = hdr_size + packet.len();
-        let used = unsafe {
-            fill_rx_queue_raw(
-                hdr_size, queue, ram, ram_base, ram_size, packet, total_len,
-            )
+        let used = if let Some(ref space) = dma_space {
+            fill_rx_queue_space(hdr_size, queue, space, packet, total_len)
+        } else {
+            unsafe {
+                fill_rx_queue_raw(
+                    hdr_size, queue, ram, ram_base, ram_size, packet, total_len,
+                )
+            }
         };
         state.inject_rx(0, used);
     }
@@ -612,6 +668,57 @@ pub unsafe fn fill_rx_queue(
             hdr_size, queue, ram, ram_base, ram_size, packet, total_len,
         )
     }
+}
+
+/// Inner RX fill logic backed by a multi-range guest [`AddressSpace`].
+fn fill_rx_queue_space(
+    hdr_size: usize,
+    queue: &mut VirtQueue,
+    space: &AddressSpace,
+    packet: &[u8],
+    total_len: usize,
+) -> u32 {
+    let avail_idx = queue.read_avail_idx_space(space);
+    if queue.last_avail_idx == avail_idx {
+        return 0;
+    }
+    let Some(mut used_idx) = queue.read_used_idx_space(space) else {
+        return 0;
+    };
+
+    let mut frame = vec![0u8; total_len];
+    if hdr_size == VIRTIO_NET_HDR_SIZE_MRG {
+        frame[10..12].copy_from_slice(&1u16.to_le_bytes());
+    }
+    frame[hdr_size..].copy_from_slice(packet);
+
+    let desc_head = queue.read_avail_ring_space(queue.last_avail_idx, space);
+    let chain = queue.walk_chain_space(desc_head, space);
+
+    let mut remaining = &frame[..];
+    for desc in &chain {
+        if remaining.is_empty() {
+            break;
+        }
+        if desc.flags & VRING_DESC_F_WRITE == 0 {
+            continue;
+        }
+        let copy_len = remaining.len().min(desc.len as usize);
+        if space.write_bytes(GPA::new(desc.addr), &remaining[..copy_len]) {
+            remaining = &remaining[copy_len..];
+        }
+    }
+
+    let written = if !remaining.is_empty() {
+        0u32
+    } else {
+        total_len as u32
+    };
+    queue.write_used_space(used_idx, u32::from(desc_head), written, space);
+    used_idx = used_idx.wrapping_add(1);
+    queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
+    queue.write_used_idx_space(used_idx, space);
+    1
 }
 
 /// Inner RX fill logic, parameterised by header size so

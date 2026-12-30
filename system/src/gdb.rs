@@ -6,8 +6,8 @@
 // cross-thread CPU state access.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 /// CPU run state from the GDB stub's perspective.
@@ -69,6 +69,14 @@ impl Default for GdbCpuSnapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GdbMemAccess {
+    ram_ptr: usize,
+    ram_base: u64,
+    ram_end: u64,
+    as_ptr: usize,
+}
+
 /// Shared GDB debug state between the server and exec loop.
 pub struct GdbState {
     inner: Mutex<GdbInner>,
@@ -85,16 +93,12 @@ pub struct GdbState {
     snapshot_valid: AtomicBool,
     /// Number of vCPUs.
     cpu_count: AtomicUsize,
-    /// Host pointer to guest RAM for memory access.
-    ram_ptr: AtomicU64,
-    /// Guest RAM size in bytes.
-    ram_size: AtomicU64,
-    /// Guest RAM base address.
-    ram_base: AtomicU64,
-    /// Guest RAM end (base + size).
-    ram_end: AtomicU64,
-    /// Host pointer to AddressSpace for MMIO.
-    as_ptr: AtomicU64,
+    /// Live guest RAM / AddressSpace access guarded by a read-write lock so
+    /// `clear_mem_access()` synchronously waits for any in-flight GDB memory
+    /// read/write before `Machine` memory is moved or dropped.
+    mem_access: RwLock<Option<GdbMemAccess>>,
+    /// Global stop flag shared with `CpuManager` / `StopSignal`.
+    stop_flag: Mutex<Option<Arc<AtomicBool>>>,
     /// Watchpoint count for fast bail-out in helpers.
     watchpoint_count: AtomicUsize,
     /// Physical memory mode (bypass MMU for GDB mem).
@@ -140,14 +144,38 @@ impl GdbState {
             snapshots: Mutex::new(vec![GdbCpuSnapshot::default()]),
             snapshot_valid: AtomicBool::new(false),
             cpu_count: AtomicUsize::new(1),
-            ram_ptr: AtomicU64::new(0),
-            ram_size: AtomicU64::new(0),
-            ram_base: AtomicU64::new(0),
-            ram_end: AtomicU64::new(0),
-            as_ptr: AtomicU64::new(0),
+            mem_access: RwLock::new(None),
+            stop_flag: Mutex::new(None),
             watchpoint_count: AtomicUsize::new(0),
             phy_mem_mode: AtomicBool::new(false),
         }
+    }
+
+    /// Attach the global running flag so pause/step waits exit cleanly on
+    /// guest shutdown, reset, or cross-cluster stop.
+    pub fn set_stop_flag(&self, flag: Arc<AtomicBool>) {
+        *self.stop_flag.lock().unwrap() = Some(flag);
+    }
+
+    /// Clear the global running flag reference on teardown.
+    pub fn clear_stop_flag(&self) {
+        *self.stop_flag.lock().unwrap() = None;
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_flag
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|f| !f.load(Ordering::Acquire))
+    }
+
+    /// Wake any thread blocked in `check_and_wait`, `complete_step`, or
+    /// `wait_for_pause` when a global stop is requested.
+    pub fn notify_stop(&self) {
+        let _inner = self.inner.lock().unwrap();
+        self.resume_cv.notify_all();
+        self.pause_cv.notify_all();
     }
 
     /// Set the number of vCPUs.
@@ -212,7 +240,8 @@ impl GdbState {
     // -- Memory access configuration --
 
     /// Set the host RAM pointer and size for memory R/W.
-    /// Called once during machine setup.
+    /// Must be paired with [`Self::clear_mem_access`] before the backing
+    /// guest memory or `AddressSpace` is moved or dropped.
     pub fn set_mem_access(
         &self,
         ram_ptr: *const u8,
@@ -220,41 +249,59 @@ impl GdbState {
         ram_base: u64,
         as_ptr: u64,
     ) {
-        self.ram_ptr.store(ram_ptr as u64, Ordering::SeqCst);
-        self.ram_size.store(ram_size, Ordering::SeqCst);
-        self.ram_base.store(ram_base, Ordering::SeqCst);
-        self.ram_end
-            .store(ram_base.saturating_add(ram_size), Ordering::SeqCst);
-        self.as_ptr.store(as_ptr, Ordering::SeqCst);
+        let mut guard = self.mem_access.write().unwrap();
+        *guard = if ram_ptr.is_null() && as_ptr == 0 {
+            None
+        } else {
+            Some(GdbMemAccess {
+                ram_ptr: ram_ptr as usize,
+                ram_base,
+                ram_end: ram_base.saturating_add(ram_size),
+                as_ptr: as_ptr as usize,
+            })
+        };
+    }
+
+    /// Synchronously revoke guest RAM and `AddressSpace` access, waiting for
+    /// any in-flight GDB `read_memory`/`write_memory` call to complete.
+    pub fn clear_mem_access(&self) {
+        let mut guard = self.mem_access.write().unwrap();
+        *guard = None;
     }
 
     /// Read guest memory at physical address.
     pub fn read_memory(&self, addr: u64, len: usize) -> Vec<u8> {
-        let ram_ptr = self.ram_ptr.load(Ordering::SeqCst);
-        let ram_base = self.ram_base.load(Ordering::SeqCst);
-        let ram_end = self.ram_end.load(Ordering::SeqCst);
-        let as_ptr = self.as_ptr.load(Ordering::SeqCst);
-        if ram_ptr == 0 || len == 0 {
+        let guard = self.mem_access.read().unwrap();
+        let Some(mem) = *guard else {
             return vec![0; len];
+        };
+        if len == 0 {
+            return Vec::new();
         }
-        if addr >= ram_base
+        if mem.ram_ptr != 0
+            && addr >= mem.ram_base
             && addr
                 .checked_add(len as u64)
-                .is_some_and(|end| end <= ram_end)
+                .is_some_and(|end| end <= mem.ram_end)
         {
-            let off = (addr - ram_base) as usize;
-            let ptr = unsafe { (ram_ptr as *const u8).add(off) };
+            let off = (addr - mem.ram_base) as usize;
             let mut buf = vec![0u8; len];
+            // SAFETY: `mem_access` read lock guarantees `ram_ptr` remains
+            // valid for `[ram_base, ram_end)` until `clear_mem_access()`
+            // acquires the write lock, and bounds were checked above.
             unsafe {
+                let ptr = (mem.ram_ptr as *const u8).add(off);
                 std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), len);
             }
             buf
-        } else if as_ptr != 0 {
+        } else if mem.as_ptr != 0 {
             // MMIO: fall back to AddressSpace.
             let mut buf = vec![0u8; len];
             use machina_core::address::GPA;
             use machina_memory::address_space::AddressSpace;
-            let as_ = unsafe { &*(as_ptr as *const AddressSpace) };
+            // SAFETY: `mem_access` read lock guarantees `as_ptr` stays live
+            // until `clear_mem_access()` acquires the write lock.
+            let as_ = unsafe { &*(mem.as_ptr as *const AddressSpace) };
             for (i, byte) in buf.iter_mut().enumerate() {
                 if let Some(pa) = addr.checked_add(i as u64) {
                     *byte = as_.read(GPA::new(pa), 1) as u8;
@@ -268,28 +315,34 @@ impl GdbState {
 
     /// Write guest memory at physical address.
     pub fn write_memory(&self, addr: u64, data: &[u8]) -> bool {
-        let ram_ptr = self.ram_ptr.load(Ordering::SeqCst);
-        let ram_base = self.ram_base.load(Ordering::SeqCst);
-        let ram_end = self.ram_end.load(Ordering::SeqCst);
-        let as_ptr = self.as_ptr.load(Ordering::SeqCst);
-        if ram_ptr == 0 || data.is_empty() {
+        let guard = self.mem_access.read().unwrap();
+        let Some(mem) = *guard else {
+            return false;
+        };
+        if data.is_empty() {
             return false;
         }
-        if addr >= ram_base
+        if mem.ram_ptr != 0
+            && addr >= mem.ram_base
             && addr
                 .checked_add(data.len() as u64)
-                .is_some_and(|end| end <= ram_end)
+                .is_some_and(|end| end <= mem.ram_end)
         {
-            let off = (addr - ram_base) as usize;
-            let ptr = unsafe { (ram_ptr as *mut u8).add(off) };
+            let off = (addr - mem.ram_base) as usize;
+            // SAFETY: `mem_access` read lock guarantees `ram_ptr` remains
+            // valid for `[ram_base, ram_end)` until `clear_mem_access()`
+            // acquires the write lock, and bounds were checked above.
             unsafe {
+                let ptr = (mem.ram_ptr as *mut u8).add(off);
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             }
             true
-        } else if as_ptr != 0 {
+        } else if mem.as_ptr != 0 {
             use machina_core::address::GPA;
             use machina_memory::address_space::AddressSpace;
-            let as_ = unsafe { &*(as_ptr as *const AddressSpace) };
+            // SAFETY: `mem_access` read lock guarantees `as_ptr` stays live
+            // until `clear_mem_access()` acquires the write lock.
+            let as_ = unsafe { &*(mem.as_ptr as *const AddressSpace) };
             for (i, &byte) in data.iter().enumerate() {
                 let Some(pa) = addr.checked_add(i as u64) else {
                     return false;
@@ -620,8 +673,11 @@ impl GdbState {
 
     /// Called by the exec loop to check if it should
     /// pause. If PauseRequested/Paused, parks and
-    /// blocks until resumed. Returns true if quit.
+    /// blocks until resumed or globally stopped. Returns true if stopped.
     pub fn check_and_wait(&self) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
         let mut inner = self.inner.lock().unwrap();
         if inner.detached {
             return false;
@@ -630,10 +686,10 @@ impl GdbState {
             GdbRunState::PauseRequested | GdbRunState::Paused => {
                 inner.state = GdbRunState::Paused;
                 self.pause_cv.notify_all();
-                while inner.state == GdbRunState::Paused {
+                while inner.state == GdbRunState::Paused && !self.is_stopped() {
                     inner = self.resume_cv.wait(inner).unwrap();
                 }
-                false
+                self.is_stopped()
             }
             _ => false,
         }
@@ -642,11 +698,14 @@ impl GdbState {
     /// Called by the exec loop after executing one TB in
     /// stepping mode. Transitions Stepping -> Paused.
     pub fn complete_step(&self) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
         let mut inner = self.inner.lock().unwrap();
         if inner.state == GdbRunState::Stepping {
             inner.state = GdbRunState::Paused;
             self.pause_cv.notify_all();
-            while inner.state == GdbRunState::Paused {
+            while inner.state == GdbRunState::Paused && !self.is_stopped() {
                 inner = self.resume_cv.wait(inner).unwrap();
             }
             return true;

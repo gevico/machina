@@ -33,6 +33,7 @@ machina-hw-storage = { workspace = true }
 machina-platform = { workspace = true }
 machina-gdbstub = { workspace = true }
 machina-util = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

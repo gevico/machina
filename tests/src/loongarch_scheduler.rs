@@ -89,6 +89,7 @@ fn task45_loongarch_virt_cpu_runs_under_cpu_manager() {
         machine
             .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);
@@ -118,11 +119,10 @@ fn task83_runtime_cpu_owns_jit_state_and_receives_async_uart_irq() {
         .device::<LoongArchCpuDt>("/cpus/cpu@0")
         .expect("cpu0 dt");
     let board_cpu = cpu_dt.cpu();
-    let (mut runtime_cpu, _irqs, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
-            .unwrap()
-    };
+    let mut prepared = machine
+        .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
+        .unwrap();
+    let runtime_cpu = prepared.cpu_mut();
     let runtime_env = runtime_cpu.env_ptr();
     let board_env = {
         let mut board_cpu = board_cpu.lock().unwrap();
@@ -141,11 +141,16 @@ fn task83_runtime_cpu_owns_jit_state_and_receives_async_uart_irq() {
     // Route and unmask UART0 (PCH-PIC IRQ 2 -> EIOINTC vector 2 -> core 0
     // HWI1) since interrupt controllers reset masked.
     let space = machine.address_space();
-    space.write(GPA::new(0x1000_0000 + 0x200 + 2), 1, 2); // PCH_HTMSI_VEC[2] = 2
-    space.write(GPA::new(0x1000_0000 + 0x020), 8, 0); // PCH_INT_MASK = 0
-    space.write(GPA::new(VIRT_EIOINTC_BASE + 0x0c0), 1, 1 << 1); // EIO_IPMAP[0] = HWI1
-    space.write(GPA::new(VIRT_EIOINTC_BASE + 0x800 + 2), 1, 1 << 0); // COREMAP[2] = core 0
-    space.write(GPA::new(VIRT_EIOINTC_BASE + 0x200), 4, 1 << 2); // EIO_ENABLE |= 1<<2
+    // PCH_HTMSI_VEC[2] = 2
+    space.write(GPA::new(0x1000_0000 + 0x200 + 2), 1, 2);
+    // PCH_INT_MASK = 0
+    space.write(GPA::new(0x1000_0000 + 0x020), 8, 0);
+    // EIO_IPMAP[0] = HWI1
+    space.write(GPA::new(VIRT_EIOINTC_BASE + 0x0c0), 1, 1 << 1);
+    // COREMAP[2] = core 0
+    space.write(GPA::new(VIRT_EIOINTC_BASE + 0x800 + 2), 1, 1 << 0);
+    // EIO_ENABLE |= 1<<2
+    space.write(GPA::new(VIRT_EIOINTC_BASE + 0x200), 4, 1 << 2);
 
     space.write(GPA::new(VIRT_UART_BASE + 1), 1, 1);
     let uart = machine
@@ -170,11 +175,10 @@ fn task88_runtime_cpu_uses_low_physical_ram_for_direct_map_alias() {
     let (ram_base, ram_block) =
         machine.primary_ram_window().expect("ram window");
 
-    let (mut runtime_cpu, _irqs, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
-            .unwrap()
-    };
+    let mut prepared = machine
+        .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
+        .unwrap();
+    let runtime_cpu = prepared.cpu_mut();
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     assert_eq!(runtime_cpu.cpu.ram_base_val(), ram_base);
@@ -209,11 +213,10 @@ fn task85_runtime_low_mmio_dispatches_before_low_ram_fast_path() {
     opts.kernel = Some(kernel.path().to_path_buf());
     let machine = build_la(&opts);
 
-    let (mut runtime_cpu, _irqs, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
-            .unwrap()
-    };
+    let mut prepared = machine
+        .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
+        .unwrap();
+    let runtime_cpu = prepared.cpu_mut();
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     let ipi_enable_pa = VIRT_IPI_BASE + 0x004;
@@ -250,11 +253,10 @@ fn task96_runtime_low_mmio_read_does_not_populate_ram_fast_tlb() {
     opts.kernel = Some(kernel.path().to_path_buf());
     let machine = build_la(&opts);
 
-    let (mut runtime_cpu, _irqs, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
-            .unwrap()
-    };
+    let mut prepared = machine
+        .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
+        .unwrap();
+    let runtime_cpu = prepared.cpu_mut();
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     let ipi_enable_pa = VIRT_IPI_BASE + 0x004;
@@ -286,11 +288,13 @@ fn task97_cpu_manager_runs_secondary_loongarch_cpus() {
         machine
             .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     let (cpu1, wake_secondary, _bus1) = unsafe {
         machine
             .prepare_loongarch_cpu(1, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     manager.add_loongarch_cpu(cpu0);
     manager.add_loongarch_cpu(cpu1);
@@ -342,11 +346,13 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
         machine
             .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     let (cpu1, _irq1, _bus1) = unsafe {
         machine
             .prepare_loongarch_cpu(1, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     manager.add_loongarch_cpu(cpu0);
     manager.add_loongarch_cpu(cpu1);
@@ -393,6 +399,7 @@ fn task84_loongarch_idle_waits_for_async_irq_instead_of_exiting_vm() {
         machine
             .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
             .unwrap()
+            .into_parts()
     };
     let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);

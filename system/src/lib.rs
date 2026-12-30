@@ -102,9 +102,11 @@ impl ManagedCpu {
         }
     }
 
-    fn apply_power_on_entry(&mut self, entry_pc: u64) {
+    fn apply_power_on_entry(&mut self, entry_pc: u64, opaque: Option<u64>) {
         match self {
-            ManagedCpu::Riscv(cpu) => cpu.apply_power_on_entry(entry_pc),
+            ManagedCpu::Riscv(cpu) => {
+                cpu.apply_power_on_entry(entry_pc, opaque);
+            }
             ManagedCpu::LoongArch(cpu) => cpu.apply_power_on_entry(entry_pc),
         }
     }
@@ -533,9 +535,9 @@ impl CpuManager {
                 stop_signal.running_flag_ref(),
                 Some(run_gate),
             ) {
-                PowerWaitOutcome::Run { entry_pc } => {
+                PowerWaitOutcome::Run { entry_pc, opaque } => {
                     if let Some(pc) = entry_pc {
-                        cpu.apply_power_on_entry(pc);
+                        cpu.apply_power_on_entry(pc, opaque);
                         per_cpu.jump_cache.invalidate();
                     }
                 }

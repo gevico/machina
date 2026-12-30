@@ -307,6 +307,21 @@ impl Machine {
         total
     }
 
+    /// Returns whether any enabled node in the devicetree carries `prop`.
+    #[must_use]
+    pub fn has_enabled_property(&self, prop: &str) -> bool {
+        fn walk(tree: &DeviceTree, node: NodeId, prop: &str) -> bool {
+            if tree.is_enabled(node) && tree.property(node, prop).is_ok() {
+                return true;
+            }
+            let Ok(children) = tree.children(node) else {
+                return false;
+            };
+            children.iter().any(|&c| walk(tree, c, prop))
+        }
+        walk(&self.tree, self.tree.root(), prop)
+    }
+
     /// Returns the resolved boot protocol identifier declared by this
     /// machine's devicetree.
     ///
