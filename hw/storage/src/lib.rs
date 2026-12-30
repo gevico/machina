@@ -6,6 +6,8 @@
 //! semantics. Used by block devices (SD card model, pflash, m25p80,
 //! virtio-blk, etc.) to decouple storage I/O from device logic.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;

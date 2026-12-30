@@ -5,6 +5,8 @@
 //! data items. IO and DMA access follow the fw_cfg ABI (selector/data
 //! register pair and big-endian DMA descriptor protocol).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

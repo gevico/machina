@@ -1,5 +1,7 @@
 //! Devicetree compilation, parsing and manipulation for Machina.
 
+#![forbid(unsafe_code)]
+
 mod address;
 mod compile;
 mod edit;

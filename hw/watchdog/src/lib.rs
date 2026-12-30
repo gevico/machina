@@ -1,5 +1,7 @@
 //! Watchdog devices.
 
+#![forbid(unsafe_code)]
+
 pub mod dt;
 pub mod k230;
 

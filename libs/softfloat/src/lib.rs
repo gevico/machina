@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // machina-softfloat: Pure software IEEE 754 floating-point library.
 
+#![forbid(unsafe_code)]
 #![no_std]
 
 pub mod env;

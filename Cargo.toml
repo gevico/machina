@@ -1,27 +1,23 @@
-[workspace.package]
-version = "0.1.2"
-edition = "2021"
-license = "MIT"
-repository = "https://github.com/gevico/machina"
-authors = ["Chao Liu <chao.liu.zevorn@gmail.com>"]
-
 [workspace]
+resolver = "2"
+default-members = ["cli"]
 members = [
-    "core",
+    "cli",
     "accel",
     "accel/macros",
     "guest/riscv",
     "guest/loongarch",
-    "decode",
-    "disas",
-    "tests",
-    "tools/irdump",
-    "tools/irbackend",
-    "util",
     "memory",
+    "system",
+    "platform",
     "monitor",
     "gdbstub",
-    "system",
+    "libs/core",
+    "libs/util",
+    "libs/decode",
+    "libs/disas",
+    "libs/softfloat",
+    "libs/dt",
     "hw/core",
     "hw/core/macros",
     "hw/intc",
@@ -41,113 +37,80 @@ members = [
     "hw/misc",
     "hw/gpio",
     "hw/rtc",
-    "tests/mtest",
+    "tools/irdump",
+    "tools/irbackend",
     "tools/oracle",
     "tools/difftest",
-    "softfloat",
-    "dt",
-    "platform",
+    "tests",
+    "tests/mtest",
 ]
-resolver = "2"
+
+[workspace.package]
+version = "0.1.2"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/gevico/machina"
+authors = ["Chao Liu <chao.liu.zevorn@gmail.com>"]
 
 [workspace.dependencies]
 # Internal crates — version required for crates.io publish
-machina-softfloat   = { version = "0.1.2", path = "softfloat" }
-machina-core        = { version = "0.1.2", path = "core" }
-machina-decode      = { version = "0.1.2", path = "decode" }
-machina-disas       = { version = "0.1.2", path = "disas" }
-machina-util        = { version = "0.1.2", path = "util" }
-machina-difftest    = { version = "0.1.2", path = "tools/difftest" }
-machina-memory      = { version = "0.1.2", path = "memory" }
-machina-hw-core     = { version = "0.1.2", path = "hw/core" }
-machina-hw-core-macros = { version = "0.1.2", path = "hw/core/macros" }
-machina-monitor     = { version = "0.1.2", path = "monitor" }
-machina-accel       = { version = "0.1.2", path = "accel" }
+machina-core            = { version = "0.1.2", path = "libs/core" }
+machina-util            = { version = "0.1.2", path = "libs/util" }
+machina-decode          = { version = "0.1.2", path = "libs/decode" }
+machina-disas           = { version = "0.1.2", path = "libs/disas" }
+machina-softfloat       = { version = "0.1.2", path = "libs/softfloat" }
+machina-dt              = { version = "0.1.2", path = "libs/dt" }
+machina-memory          = { version = "0.1.2", path = "memory" }
+machina-accel           = { version = "0.1.2", path = "accel" }
 machina-accel-macros    = { version = "0.1.2", path = "accel/macros" }
-machina-guest-riscv = { version = "0.1.2", path = "guest/riscv" }
+machina-guest-riscv     = { version = "0.1.2", path = "guest/riscv" }
 machina-guest-loongarch = { version = "0.1.2", path = "guest/loongarch" }
-machina-hw-char     = { version = "0.1.2", path = "hw/char" }
-machina-hw-intc     = { version = "0.1.2", path = "hw/intc" }
-machina-hw-virtio   = { version = "0.1.2", path = "hw/virtio" }
-machina-system      = { version = "0.1.2", path = "system" }
-machina-gdbstub     = { version = "0.1.2", path = "gdbstub" }
-machina-hw-riscv    = { version = "0.1.2", path = "hw/riscv" }
-machina-hw-loongarch = { version = "0.1.2", path = "hw/loongarch" }
-machina-hw-ssi      = { version = "0.1.2", path = "hw/ssi" }
-machina-hw-i2c      = { version = "0.1.2", path = "hw/i2c" }
-machina-hw-sd       = { version = "0.1.2", path = "hw/sd" }
-machina-hw-timer    = { version = "0.1.2", path = "hw/timer" }
-machina-hw-firmware = { version = "0.1.2", path = "hw/firmware" }
-machina-hw-storage  = { version = "0.1.2", path = "hw/storage" }
-machina-hw-dma      = { version = "0.1.2", path = "hw/dma" }
-machina-hw-sensor   = { version = "0.1.2", path = "hw/sensor" }
-machina-hw-watchdog = { version = "0.1.2", path = "hw/watchdog" }
-machina-hw-misc     = { version = "0.1.2", path = "hw/misc" }
-machina-hw-gpio     = { version = "0.1.2", path = "hw/gpio" }
-machina-hw-rtc      = { version = "0.1.2", path = "hw/rtc" }
-machina-dt          = { version = "0.1.2", path = "dt" }
-machina-platform    = { version = "0.1.2", path = "platform" }
-machina-oracle      = { version = "0.1.2", path = "tools/oracle" }
-machina-tests       = { version = "0.1.2", path = "tests" }
-machina-mtest       = { version = "0.1.2", path = "tests/mtest" }
-machina-irdump      = { version = "0.1.2", path = "tools/irdump" }
-machina-irbackend   = { version = "0.1.2", path = "tools/irbackend" }
+machina-system          = { version = "0.1.2", path = "system" }
+machina-platform        = { version = "0.1.2", path = "platform" }
+machina-monitor         = { version = "0.1.2", path = "monitor" }
+machina-gdbstub         = { version = "0.1.2", path = "gdbstub" }
+machina-hw-core         = { version = "0.1.2", path = "hw/core" }
+machina-hw-core-macros  = { version = "0.1.2", path = "hw/core/macros" }
+machina-hw-char         = { version = "0.1.2", path = "hw/char" }
+machina-hw-intc         = { version = "0.1.2", path = "hw/intc" }
+machina-hw-virtio       = { version = "0.1.2", path = "hw/virtio" }
+machina-hw-riscv        = { version = "0.1.2", path = "hw/riscv" }
+machina-hw-loongarch    = { version = "0.1.2", path = "hw/loongarch" }
+machina-hw-ssi          = { version = "0.1.2", path = "hw/ssi" }
+machina-hw-i2c          = { version = "0.1.2", path = "hw/i2c" }
+machina-hw-sd           = { version = "0.1.2", path = "hw/sd" }
+machina-hw-timer        = { version = "0.1.2", path = "hw/timer" }
+machina-hw-firmware     = { version = "0.1.2", path = "hw/firmware" }
+machina-hw-storage      = { version = "0.1.2", path = "hw/storage" }
+machina-hw-dma          = { version = "0.1.2", path = "hw/dma" }
+machina-hw-sensor       = { version = "0.1.2", path = "hw/sensor" }
+machina-hw-watchdog     = { version = "0.1.2", path = "hw/watchdog" }
+machina-hw-misc         = { version = "0.1.2", path = "hw/misc" }
+machina-hw-gpio         = { version = "0.1.2", path = "hw/gpio" }
+machina-hw-rtc          = { version = "0.1.2", path = "hw/rtc" }
+machina-difftest        = { version = "0.1.2", path = "tools/difftest" }
+machina-oracle          = { version = "0.1.2", path = "tools/oracle" }
+machina-irdump          = { version = "0.1.2", path = "tools/irdump" }
+machina-irbackend       = { version = "0.1.2", path = "tools/irbackend" }
+machina-tests           = { version = "0.1.2", path = "tests" }
+machina-mtest           = { version = "0.1.2", path = "tests/mtest" }
 
 # External dependencies
-libc        = "0.2"
-memmap2     = "0.9"
-serde_json  = "1"
-tempfile    = "3"
-parking_lot = "0.12"
-sbi-spec    = { version = "0.0.8", features = ["legacy"] }
-flate2      = "1"
-sha2        = "0.10"
-proc-macro2 = "1"
-quote       = "1"
-syn         = "2"
-serde       = { version = "1", features = ["derive"] }
+libc          = "0.2"
+memmap2       = "0.9"
+serde_json    = "1"
+tempfile      = "3"
+parking_lot   = "0.12"
+sbi-spec      = { version = "0.0.8", features = ["legacy"] }
+flate2        = "1"
+sha2          = "0.10"
+proc-macro2   = "1"
+quote         = "1"
+syn           = "2"
+serde         = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
-include_dir = "0.7"
-dirs = "7"
-
-[package]
-name = "machina-emu"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-authors.workspace = true
-description = "CLI entry point for the Machina RISC-V full-system emulator"
-
-[[bin]]
-name = "machina"
-path = "src/main.rs"
-
-[features]
-default = ["embed-firmware"]
-embed-firmware = ["machina-hw-riscv/embed-firmware"]
-
-[dependencies]
-machina-core     = { workspace = true }
-machina-accel    = { workspace = true }
-machina-memory   = { workspace = true }
-machina-hw-riscv = { workspace = true }
-machina-hw-loongarch = { workspace = true }
-machina-guest-riscv = { workspace = true }
-machina-guest-loongarch = { workspace = true }
-machina-hw-char  = { workspace = true }
-machina-hw-intc  = { workspace = true }
-machina-system   = { workspace = true }
-machina-difftest = { workspace = true }
-machina-monitor  = { workspace = true }
-machina-hw-core  = { workspace = true }
-machina-hw-storage = { workspace = true }
-machina-platform = { workspace = true }
-machina-gdbstub  = { workspace = true }
-machina-util     = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+include_dir   = "0.7"
+dirs          = "7"
 
 [profile.release]
 debug = 1
@@ -156,6 +119,3 @@ debug = 1
 all      = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery  = { level = "warn", priority = -1 }
-
-[lints]
-workspace = true

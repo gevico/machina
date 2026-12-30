@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cmgcr;
 pub mod cpc;
 pub mod cpu_reset_ctrl;

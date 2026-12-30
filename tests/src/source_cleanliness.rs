@@ -62,7 +62,7 @@ const DEVICE_SOURCE_FILES: &[&str] = &[
 ];
 
 const MOM_CORE_FILES: &[&str] = &[
-    "core/src/mobject.rs",
+    "libs/core/src/mobject.rs",
     "hw/core/src/bus.rs",
     "hw/core/src/mdev.rs",
     "hw/core/src/reset.rs",

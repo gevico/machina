@@ -1,5 +1,7 @@
 //! DMA controller devices.
 
+#![forbid(unsafe_code)]
+
 pub mod dt;
 mod pl080;
 mod sifive_pdma;

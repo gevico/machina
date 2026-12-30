@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod boot;
 pub mod dt;
 mod dt_k230;
