@@ -95,6 +95,7 @@ struct ShiftCpuState {
 #[test]
 fn test_shift_out_rcx_count_non_rcx() {
     let mut backend = new_host_backend();
+    backend.set_guest_base_offset(0);
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -102,8 +103,7 @@ fn test_shift_out_rcx_count_non_rcx() {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let env =
-        ctx.new_fixed(Type::I64, machina_accel::x86_64::Reg::Rbp as u8, "env");
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
 
     let c1 = ctx.new_const(Type::I64, 1);
     let cval = ctx.new_const(Type::I64, 0x10);

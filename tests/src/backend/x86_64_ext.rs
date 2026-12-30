@@ -1223,6 +1223,7 @@ fn codegen_sextract_i32_byte_sil_emits_rex() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn codegen_deposit_global_dst_aliases_val_and_base() {
     // Directly alias a global destination with input 0 or input 1
     // so the optimizer cannot copy-propagate the alias away.

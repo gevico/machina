@@ -37,7 +37,7 @@ fn task81_translator_loop_registers_foundation_globals_before_locals() {
     assert_eq!(ctx.env, TempIdx(0));
     assert_eq!(ir.temp(ctx.env).kind, TempKind::Fixed);
     assert_eq!(ir.temp(ctx.env).name, Some("env"));
-    assert_eq!(ir.temp(ctx.env).reg, Some(5));
+    assert_eq!(ir.temp(ctx.env).reg, Some(ir.env_reg()));
 
     for i in 0..NUM_GPRS {
         let tmp = ctx.gpr[i];

@@ -308,7 +308,7 @@ fn test_exec_loop_sum() {
 /// re-enters; the final result must match the guest semantics.
 #[test]
 fn test_exec_loop_buffer_full_flush() {
-    const N: usize = 400;
+    const N: usize = 1200;
     let mut insns = vec![addi(1, 1, 1); N];
     insns.push(ecall());
 

@@ -380,13 +380,29 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
 
     let mut machine = LoongArchVirtMachine::new();
     machine.init(&opts).unwrap();
+    // Write a sled of 256 distinct 1-instruction B +4 TBs looping back to
+    // VIRT_RAM_BASE so even 16 KiB-page hosts overflow the small code buffer
+    // repeatedly without parking in IDLE.
+    const SLED_LEN: usize = 256;
+    let enc_b = |imm26: i32| -> u32 {
+        let u = imm26 as u32;
+        (0b010100u32 << 26) | ((u & 0xFFFF) << 10) | ((u >> 16) & 0x3FF)
+    };
+    for i in 0..SLED_LEN {
+        machine.address_space().write(
+            GPA::new(VIRT_RAM_BASE + (i as u64) * 4),
+            4,
+            u64::from(enc_b(1)),
+        );
+    }
     machine.address_space().write(
-        GPA::new(VIRT_RAM_BASE),
+        GPA::new(VIRT_RAM_BASE + (SLED_LEN as u64) * 4),
         4,
-        u64::from(code15_insn(IDLE_OP, 0)),
+        u64::from(enc_b(-(SLED_LEN as i32))),
     );
 
     let mut manager = CpuManager::new();
+    let stop_signal = manager.stop_signal();
     let stop_flag = manager.running_flag();
     for (cpu_state, interrupts) in machine.take_runtime_cpu_states().unwrap() {
         let cpu = unsafe {
@@ -417,7 +433,7 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
     });
 
     assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-    stop_flag.store(false, Ordering::SeqCst);
+    stop_signal.stop();
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         ExitReason::Halted

@@ -741,7 +741,7 @@ fn test_riscv_cpu_manager_buffer_full_barrier_with_wfi_and_powered_off_harts() {
     const HART0_DONE_OFF: u64 = 0xA000;
     const WFI_FLAG_OFF: u64 = 0xA008;
     const HART2_DONE_OFF: u64 = 0xA010;
-    const NUM_TBS: usize = 96;
+    const NUM_TBS: usize = 256;
 
     let (as_box, ram) = build_riscv_address_space(None);
     let as_ptr = as_box.as_ref() as *const AddressSpace;

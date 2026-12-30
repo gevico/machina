@@ -45,9 +45,8 @@ impl RiscvCpuStateMem {
 pub(super) fn setup_riscv_globals(
     ctx: &mut Context,
 ) -> (TempIdx, [TempIdx; 32], TempIdx) {
-    // env pointer is a fixed temp in RBP
-    let env =
-        ctx.new_fixed(Type::I64, machina_accel::x86_64::Reg::Rbp as u8, "env");
+    // env pointer is a fixed temp in the backend's env register.
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
 
     // x0-x31 as globals backed by RiscvCpuState.regs
     let mut reg_temps = [TempIdx(0); 32];
@@ -76,6 +75,7 @@ where
     F: FnOnce(&mut Context, TempIdx, [TempIdx; 32], TempIdx),
 {
     let mut backend = new_host_backend();
+    backend.set_guest_base_offset(0);
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);

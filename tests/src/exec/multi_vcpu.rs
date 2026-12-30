@@ -325,7 +325,7 @@ fn test_concurrent_chain_and_invalidate() {
 
     const VCPUS: usize = 4;
     const INVALIDATORS: usize = 2;
-    const ITERATIONS: u64 = 10_000_000;
+    const ITERATIONS: u64 = 25_000_000;
     // Every invalidation can cost one new TB; stay far below the
     // TB store capacity.
     const MAX_ROUNDS: usize = 8000;
@@ -398,7 +398,7 @@ fn test_concurrent_chain_and_invalidate() {
                     }
                 }
                 rounds += 1;
-                thread::sleep(Duration::from_micros(50));
+                thread::yield_now();
             }
         }));
     }
@@ -419,6 +419,11 @@ fn test_concurrent_chain_and_invalidate() {
 
     // The threads really interleaved: blocks were invalidated and
     // chained again many times over.
-    assert!(invalidations.load(Ordering::Relaxed) > 100);
-    assert!(patched.load(Ordering::Relaxed) > 100);
+    let inv = invalidations.load(Ordering::Relaxed);
+    let pat = patched.load(Ordering::Relaxed);
+    assert!(
+        inv > 100,
+        "expected >100 invalidations, got inv={inv}, pat={pat}"
+    );
+    assert!(pat > 100, "expected >100 patches, got inv={inv}, pat={pat}");
 }
