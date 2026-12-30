@@ -1,7 +1,5 @@
 use std::process::Command;
 
-use machina_hw_loongarch::virt_machine::VIRT_CPU_COUNT_MAX;
-
 use crate::target_bin::{ensure_machina_built, machina_bin};
 
 #[test]
@@ -29,9 +27,8 @@ fn smp_zero_is_rejected() {
 fn loongarch_smp_above_machine_limit_is_rejected() {
     ensure_machina_built();
 
-    let too_many_cpus = (VIRT_CPU_COUNT_MAX + 1).to_string();
     let output = Command::new(machina_bin())
-        .args(["-M", "loongarch64-ref", "-smp", &too_many_cpus])
+        .args(["-M", "loongarch64-ref", "-smp", "5"])
         .output()
         .expect("failed to spawn machina");
 
@@ -42,9 +39,7 @@ fn loongarch_smp_above_machine_limit_is_rejected() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(&format!(
-            "loongarch64-ref supports at most {VIRT_CPU_COUNT_MAX} CPUs"
-        )),
+        stderr.contains("the devicetree describes only 4 cpus"),
         "expected LoongArch CPU-count limit in stderr; got: {stderr}",
     );
 }

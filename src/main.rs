@@ -6,46 +6,24 @@ mod difftest;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use machina_accel::exec::{ExecEnv, ExitReason};
-use machina_accel::new_host_backend;
-use machina_accel::softmmu::SoftMmuConfig;
+use machina_accel::exec::ExitReason;
 #[cfg(target_os = "linux")]
 use machina_core::machine::NetdevOpts;
-use machina_core::machine::{LoaderSpec, Machine, MachineOpts};
-use machina_core::wfi::WfiWaker;
-use machina_guest_loongarch::loongarch::cpu::{
-    GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET,
-};
-use machina_guest_riscv::riscv::cpu::RiscvCpu;
-use machina_hw_char::uart::Uart16550;
 use machina_hw_core::dt::PowerRequest;
-use machina_hw_intc::aclint::Aclint;
-use machina_hw_loongarch::virt_machine::LoongArchVirtMachine;
-use machina_hw_riscv::k230::{K230Machine, K230MemMap, K230_MEMMAP};
-use machina_hw_riscv::ref_machine::{
-    RefMachine, RefMemMap, MROM_BASE, MROM_SIZE, RAM_BASE, REF_MEMMAP,
-};
-use machina_hw_riscv::sbi::SbiBackend;
-use machina_hw_riscv::sifive_test::ShutdownReason;
 use machina_hw_storage::FileBackend;
 use machina_platform::{
     build_machine, build_machine_from_dtb, build_machine_from_dts,
     discover_project_overlays, dump_dts, dump_dts_from_dtb, dump_dts_from_dts,
     list_compatibles, parse_serial_specs, BiosMode, CliFixups, HwRoot,
-    LoaderSpec as PlatformLoaderSpec, MachineOptions, RuntimeBackends,
+    LoaderSpec as PlatformLoaderSpec, MachineOptions, RunHooks,
+    RuntimeBackends,
 };
 #[cfg(unix)]
 use machina_system::cpus::LAST_TB_PC;
-use machina_system::cpus::{
-    machina_mem_read, machina_mem_write, FullSystemCpu,
-};
-use machina_system::loongarch_cpu::{
-    loongarch_soft_mmu_config, LoongArchFullSystemCpu,
-};
-use machina_system::{CpuManager, FirmwareCallFn};
 
 fn usage() {
     eprintln!("Usage: machina [options]");
@@ -133,8 +111,6 @@ struct CliArgs {
     gdb: Option<String>,
     start_paused: bool,
     initrd: Option<PathBuf>,
-    loaders: Vec<LoaderSpec>,
-    raw_loader_args: Vec<String>,
     platform_loaders: Vec<PlatformLoaderSpec>,
     board_roots: Vec<PathBuf>,
     overlays: Vec<PathBuf>,
@@ -170,8 +146,6 @@ impl Default for CliArgs {
             gdb: None,
             start_paused: false,
             initrd: None,
-            loaders: Vec::new(),
-            raw_loader_args: Vec::new(),
             platform_loaders: Vec::new(),
             board_roots: Vec::new(),
             overlays: Vec::new(),
@@ -363,7 +337,6 @@ fn parse_args() -> Result<CliArgs, String> {
                     let parsed = PlatformLoaderSpec::parse_device_arg(val)
                         .map_err(|e| e.to_string())?
                         .expect("loader prefix checked");
-                    cli.raw_loader_args.push(val.clone());
                     cli.platform_loaders.push(parsed);
                     i += 1;
                     continue;
@@ -481,196 +454,6 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(cli)
 }
 
-// parse_netdev_opts moved to NetdevOpts::parse() in
-// core/src/machine.rs for testability.
-
-trait RiscvRuntimeMachine: Machine {
-    fn take_cpu(&self, idx: usize) -> Option<RiscvCpu>;
-    fn ram_base(&self) -> u64;
-    fn time_mmio_addr(&self) -> u64;
-    fn ram_ptr(&self) -> *const u8;
-    fn bootrom_ptr(&self) -> *const u8;
-    fn bootrom_base(&self) -> u64;
-    fn bootrom_size(&self) -> u64;
-    fn address_space(&self) -> &machina_memory::address_space::AddressSpace;
-    fn shared_mip(&self) -> Arc<AtomicU64>;
-    fn wfi_waker(&self) -> Arc<WfiWaker>;
-    fn connect_timer_exit_request(
-        &self,
-        hart: u32,
-        request: Arc<dyn Fn() + Send + Sync>,
-    );
-    fn cancel_timers(&self);
-    fn uart_for_sbi(&self) -> Option<Arc<Uart16550>>;
-    fn aclint_for_sbi(&self) -> Option<Arc<Aclint>>;
-    fn install_shutdown_handler(
-        &self,
-        _handler: Box<dyn Fn(ShutdownReason) + Send + Sync>,
-    ) {
-    }
-    fn set_quit_cb_if_supported(&mut self, _cb: Arc<dyn Fn() + Send + Sync>) {}
-    fn set_monitor_cb_if_supported(
-        &mut self,
-        _cb: Arc<std::sync::Mutex<dyn FnMut(u8) + Send>>,
-    ) {
-    }
-}
-
-impl RiscvRuntimeMachine for RefMachine {
-    fn take_cpu(&self, idx: usize) -> Option<RiscvCpu> {
-        self.take_cpu(idx)
-    }
-
-    fn ram_base(&self) -> u64 {
-        RAM_BASE
-    }
-
-    fn time_mmio_addr(&self) -> u64 {
-        REF_MEMMAP[RefMemMap::Aclint as usize].base + 0xBFF8
-    }
-
-    fn ram_ptr(&self) -> *const u8 {
-        self.ram_ptr()
-    }
-
-    fn bootrom_ptr(&self) -> *const u8 {
-        self.mrom_block().as_ptr() as *const u8
-    }
-
-    fn bootrom_base(&self) -> u64 {
-        MROM_BASE
-    }
-
-    fn bootrom_size(&self) -> u64 {
-        MROM_SIZE
-    }
-
-    fn address_space(&self) -> &machina_memory::address_space::AddressSpace {
-        self.address_space()
-    }
-
-    fn shared_mip(&self) -> Arc<AtomicU64> {
-        self.shared_mip()
-    }
-
-    fn wfi_waker(&self) -> Arc<WfiWaker> {
-        self.wfi_waker()
-    }
-
-    fn connect_timer_exit_request(
-        &self,
-        hart: u32,
-        request: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.connect_exit_request(hart, request);
-    }
-
-    fn cancel_timers(&self) {
-        self.aclint().cancel_timers();
-        self.clear_exit_requests();
-    }
-
-    fn uart_for_sbi(&self) -> Option<Arc<Uart16550>> {
-        Some(self.uart().clone())
-    }
-
-    fn aclint_for_sbi(&self) -> Option<Arc<Aclint>> {
-        Some(self.aclint().clone())
-    }
-
-    fn install_shutdown_handler(
-        &self,
-        handler: Box<dyn Fn(ShutdownReason) + Send + Sync>,
-    ) {
-        self.sifive_test().set_shutdown_handler(handler);
-    }
-
-    fn set_quit_cb_if_supported(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
-        self.set_quit_cb(cb);
-    }
-
-    fn set_monitor_cb_if_supported(
-        &mut self,
-        cb: Arc<std::sync::Mutex<dyn FnMut(u8) + Send>>,
-    ) {
-        self.set_monitor_cb(cb);
-    }
-}
-
-impl RiscvRuntimeMachine for K230Machine {
-    fn take_cpu(&self, idx: usize) -> Option<RiscvCpu> {
-        self.take_cpu(idx)
-    }
-
-    fn ram_base(&self) -> u64 {
-        K230_MEMMAP[K230MemMap::Ddr as usize].base
-    }
-
-    fn time_mmio_addr(&self) -> u64 {
-        K230_MEMMAP[K230MemMap::Clint as usize].base + 0xBFF8
-    }
-
-    fn ram_ptr(&self) -> *const u8 {
-        self.ram_ptr()
-    }
-
-    fn bootrom_ptr(&self) -> *const u8 {
-        self.bootrom_block().as_ptr() as *const u8
-    }
-
-    fn bootrom_base(&self) -> u64 {
-        K230_MEMMAP[K230MemMap::Bootrom as usize].base
-    }
-
-    fn bootrom_size(&self) -> u64 {
-        K230_MEMMAP[K230MemMap::Bootrom as usize].size
-    }
-
-    fn address_space(&self) -> &machina_memory::address_space::AddressSpace {
-        self.address_space()
-    }
-
-    fn shared_mip(&self) -> Arc<AtomicU64> {
-        self.shared_mip()
-    }
-
-    fn wfi_waker(&self) -> Arc<WfiWaker> {
-        self.wfi_waker()
-    }
-
-    fn connect_timer_exit_request(
-        &self,
-        hart: u32,
-        request: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.connect_exit_request(hart, request);
-    }
-
-    fn cancel_timers(&self) {
-        self.aclint().cancel_timers();
-        self.clear_exit_requests();
-    }
-
-    fn uart_for_sbi(&self) -> Option<Arc<Uart16550>> {
-        self.uart(0).cloned()
-    }
-
-    fn aclint_for_sbi(&self) -> Option<Arc<Aclint>> {
-        Some(self.aclint().clone())
-    }
-
-    fn set_quit_cb_if_supported(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
-        self.set_quit_cb(cb);
-    }
-
-    fn set_monitor_cb_if_supported(
-        &mut self,
-        cb: Arc<std::sync::Mutex<dyn FnMut(u8) + Send>>,
-    ) {
-        self.set_monitor_cb(cb);
-    }
-}
-
 /// Install a SIGSEGV handler that prints the last TB PC
 /// and host register state before exiting.
 /// On Windows there is no SIGSEGV; this is a no-op.
@@ -783,340 +566,6 @@ extern "C" fn crash_handler(
     std::process::exit(139);
 }
 
-/// Run one machine cycle: init, boot, execute.
-/// Returns the ShutdownReason if SiFive Test or HTIF
-/// triggered, or None if execution ended without either.
-fn run_machine_cycle(
-    machine_name: &str,
-    opts: &MachineOpts,
-    ram_size: u64,
-    monitor_state: Option<Arc<machina_core::monitor::MonitorState>>,
-    monitor_svc: Arc<
-        std::sync::Mutex<machina_monitor::service::MonitorService>,
-    >,
-    htif_tohost: Option<u64>,
-    gdb_state: Option<Arc<machina_system::gdb::GdbState>>,
-) -> Option<ShutdownReason> {
-    let mut machine: Box<dyn RiscvRuntimeMachine> = match machine_name {
-        "riscv64-ref" => Box::new(RefMachine::new()),
-        "k230" => Box::new(K230Machine::new()),
-        other => {
-            return Some(ShutdownReason::Fail(
-                u32::try_from(other.len()).unwrap_or(u32::MAX),
-            ));
-        }
-    };
-
-    // Set Ctrl+A X quit callback + Ctrl+A C monitor mux.
-    if let Some(ref ms) = monitor_state {
-        let ms_quit = Arc::clone(ms);
-        machine.set_quit_cb_if_supported(Arc::new(move || {
-            ms_quit.request_quit();
-        }));
-
-        // Ctrl+A C: route input bytes to HMP console.
-        // Buffer bytes into lines, dispatch via HMP.
-        let mon_svc = Arc::clone(&monitor_svc);
-        let line_buf = Arc::new(std::sync::Mutex::new(String::new()));
-        let mon_cb: Arc<std::sync::Mutex<dyn FnMut(u8) + Send>> =
-            Arc::new(std::sync::Mutex::new(move |byte: u8| {
-                use std::io::Write;
-                let ch = byte as char;
-                let mut buf = line_buf.lock().unwrap();
-                if ch == '\r' || ch == '\n' {
-                    let line = buf.clone();
-                    buf.clear();
-                    // quit handled
-                    if let Some(output) =
-                        machina_monitor::hmp::handle_line(&line, &mon_svc)
-                    {
-                        let mut out = std::io::stderr().lock();
-                        let _ = write!(out, "\r{}", output);
-                        let _ = write!(out, "{}", machina_monitor::hmp::PROMPT);
-                        let _ = out.flush();
-                    }
-                } else if byte == 0x7f || byte == 0x08 {
-                    // Backspace.
-                    buf.pop();
-                    eprint!("\x08 \x08");
-                } else {
-                    buf.push(ch);
-                    eprint!("{}", ch);
-                }
-            }));
-        machine.set_monitor_cb_if_supported(mon_cb);
-    }
-
-    if let Err(e) = machine.init(opts) {
-        machina_hw_core::chardev::restore_terminal();
-        eprintln!("machina: init failed: {}", e);
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    if let Err(e) = machine.boot() {
-        eprintln!("machina: boot failed: {}", e);
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    // JIT backend with SoftMMU/TLB config.
-    let mut backend = new_host_backend();
-    #[allow(unused_imports)]
-    use machina_system::cpus::fault_pc_offset;
-    use machina_system::cpus::{
-        fault_cause_offset, tlb_offsets, tlb_ptr_offset, TLB_SIZE,
-    };
-    backend.mmio = Some(SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-    });
-    backend.neg_align_off = machina_system::cpus::neg_align_offset();
-    let env = ExecEnv::new(backend);
-    let shared = env.shared.clone();
-
-    let shared_mip = machine.shared_mip();
-    let cpu0 = machine.take_cpu(0).expect("cpu0 must exist after boot");
-
-    let ram_ptr = machine.ram_ptr();
-    let wfi_waker = machine.wfi_waker();
-    let as_ptr = machine.address_space()
-        as *const machina_memory::address_space::AddressSpace;
-
-    let mut cpu_mgr = CpuManager::new();
-    cpu_mgr.set_wfi_waker(wfi_waker.clone());
-
-    let stop_flag = cpu_mgr.running_flag();
-    let ram_base = machine.ram_base();
-    let mut fs_cpu = unsafe {
-        FullSystemCpu::new(
-            cpu0,
-            ram_ptr,
-            ram_base,
-            ram_size,
-            shared_mip,
-            wfi_waker.clone(),
-            as_ptr,
-            Arc::clone(&stop_flag),
-        )
-    };
-    fs_cpu.cpu.time_mmio_addr = machine.time_mmio_addr();
-    fs_cpu.set_mrom(
-        machine.bootrom_ptr(),
-        machine.bootrom_base(),
-        machine.bootrom_size(),
-    );
-    // Configure HTIF tohost polling if provided.
-    if let Some(tohost_gpa) = htif_tohost {
-        fs_cpu.set_htif_tohost(tohost_gpa);
-    }
-    // Set platform code-page bitmap and shared atomic lock.
-    fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
-    fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
-    let htif_exit = fs_cpu.htif_exit_code();
-    if let Some(ref ms) = monitor_state {
-        ms.set_wfi_waker(wfi_waker.clone());
-        ms.set_stop_flag(Arc::clone(&stop_flag));
-        fs_cpu.set_monitor_state(Arc::clone(ms));
-    }
-    if let Some(ref gs) = gdb_state {
-        fs_cpu.set_gdb_state(Arc::clone(gs));
-        gs.set_mem_access(ram_ptr, ram_size, ram_base, as_ptr as u64);
-    }
-    cpu_mgr.add_cpu(fs_cpu);
-    // Connect ACLINT timer exit request after add_cpu,
-    // because the move changes the RiscvCpu field address
-    // used by the exec-loop break handle.
-    {
-        let ptr = cpu_mgr.cpu(0).neg_align_ptr();
-        let exit_request = cpu_mgr.cpu(0).exit_request_handle();
-        machine.connect_timer_exit_request(0, exit_request);
-        // Also give the pointer to MonitorState so
-        // request_quit can break goto_tb chains.
-        if let Some(ref ms) = monitor_state {
-            ms.set_neg_align_ptr(ptr);
-        }
-    }
-
-    // Shared shutdown reason slot (used by both SBI
-    // and SiFive Test).
-    let shutdown_reason: Arc<std::sync::Mutex<Option<ShutdownReason>>> =
-        Arc::new(std::sync::Mutex::new(None));
-
-    // Wire builtin SBI backend (-bios builtin).
-    if opts.bios_builtin {
-        let uart = machine
-            .uart_for_sbi()
-            .expect("RISC-V builtin SBI requires a UART");
-        let aclint = machine
-            .aclint_for_sbi()
-            .expect("RISC-V builtin SBI requires ACLINT");
-        let sbi_stop = Arc::clone(&stop_flag);
-        let sbi_wk = machine.wfi_waker();
-        let sbi_reason = Arc::clone(&shutdown_reason);
-        let shutdown_cb: Arc<dyn Fn(u32) + Send + Sync> =
-            Arc::new(move |reset_type| {
-                let reason = match reset_type {
-                    1 | 2 => ShutdownReason::Reset,
-                    _ => ShutdownReason::Pass,
-                };
-                *sbi_reason.lock().unwrap() = Some(reason);
-                sbi_stop.store(false, Ordering::SeqCst);
-                sbi_wk.stop();
-            });
-        let backend = Arc::new(SbiBackend::new(uart, aclint, shutdown_cb));
-        let fw_fn: FirmwareCallFn =
-            Arc::new(move |cpu| backend.handle_call(cpu));
-        cpu_mgr.set_firmware_handler(fw_fn);
-        cpu_mgr.cpu_mut(0).builtin_mode = true;
-    }
-
-    // Wire SiFive Test to execution control.
-    {
-        let reason_slot = Arc::clone(&shutdown_reason);
-        let flag = Arc::clone(&stop_flag);
-        let wk = wfi_waker;
-        machine.install_shutdown_handler(Box::new(move |reason| {
-            *reason_slot.lock().unwrap() = Some(reason);
-            flag.store(false, Ordering::SeqCst);
-            wk.stop();
-        }));
-    }
-
-    let _exit = unsafe { cpu_mgr.run(&shared) };
-
-    // Cancel all pending ACLINT timer threads immediately
-    // so they do not write through the neg_align pointer
-    // after cpu_mgr is dropped at function return.
-    // Any sleeping timer thread that wakes up after this
-    // point will see a bumped cancel generation and exit
-    // without touching the CPU's neg_align field.
-    machine.cancel_timers();
-
-    // Invalidate the CPU pointer in MonitorState so
-    // a late quit does not dereference freed memory.
-    if let Some(ref ms) = monitor_state {
-        ms.set_neg_align_ptr(0);
-    }
-
-    // Check SiFive Test first.
-    let result = shutdown_reason.lock().unwrap().take();
-    if result.is_some() {
-        return result;
-    }
-    // Check HTIF tohost exit code.
-    let code = htif_exit.load(Ordering::SeqCst);
-    if code != 0 {
-        if code == 1 {
-            return Some(ShutdownReason::Pass);
-        } else {
-            return Some(ShutdownReason::Fail(code as u32));
-        }
-    }
-    None
-}
-
-fn run_loongarch_machine_cycle(
-    opts: &MachineOpts,
-    ram_size: u64,
-) -> Option<ShutdownReason> {
-    let mut machine = LoongArchVirtMachine::new();
-    if let Err(e) = machine.init(opts) {
-        machina_hw_core::chardev::restore_terminal();
-        eprintln!("machina: init failed: {}", e);
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-    if let Err(e) = machine.boot() {
-        eprintln!("machina: boot failed: {}", e);
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    let mut backend = new_host_backend();
-    backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
-    backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
-    let env = ExecEnv::new(backend);
-    let shared = env.shared.clone();
-
-    let mut cpu_mgr = CpuManager::new();
-    let stop_flag = cpu_mgr.running_flag();
-
-    // Wire the test-finisher device to execution control: a guest MMIO
-    // write records the pass/fail result and stops the CPU loop.
-    let finish_result: Arc<std::sync::Mutex<Option<bool>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    {
-        let slot = Arc::clone(&finish_result);
-        let flag = Arc::clone(&stop_flag);
-        machine.install_finish_handler(Box::new(move |pass| {
-            *slot.lock().unwrap() = Some(pass);
-            flag.store(false, Ordering::SeqCst);
-        }));
-    }
-
-    let cpu_states = match machine.take_runtime_cpu_states() {
-        Ok(parts) => parts,
-        Err(e) => {
-            eprintln!("machina: runtime CPU setup failed: {}", e);
-            machina_hw_core::chardev::restore_terminal();
-            process::exit(1);
-        }
-    };
-    for (cpu_state, interrupts) in cpu_states {
-        let mut cpu = unsafe {
-            // The guest-visible LoongArch RAM window starts at physical 0.
-            // VIRT_RAM_BASE is the high direct-map boot alias; DA/MMU
-            // translation canonicalizes it back to low physical RAM here.
-            LoongArchFullSystemCpu::new_with_interrupts(
-                cpu_state,
-                machine.ram_block().as_ptr(),
-                0,
-                ram_size,
-                machine.address_space() as *const _ as u64,
-                Arc::clone(&stop_flag),
-                interrupts,
-            )
-        };
-        cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
-        cpu_mgr.add_loongarch_cpu(cpu);
-    }
-
-    let exit = unsafe { cpu_mgr.run(&shared) };
-    if let Some(pass) = finish_result.lock().unwrap().take() {
-        return if pass {
-            Some(ShutdownReason::Pass)
-        } else {
-            Some(ShutdownReason::Fail(1))
-        };
-    }
-    loongarch_shutdown_reason(exit)
-}
-
-fn loongarch_shutdown_reason(exit: ExitReason) -> Option<ShutdownReason> {
-    match exit {
-        ExitReason::Halted => None,
-        ExitReason::Exit(code) => Some(ShutdownReason::Fail(
-            u32::try_from(code).unwrap_or(u32::MAX),
-        )),
-        ExitReason::Ecall { priv_level } => {
-            Some(ShutdownReason::Fail(0xec00 | u32::from(priv_level)))
-        }
-        ExitReason::BufferFull => Some(ShutdownReason::Fail(0xffff_fffe)),
-    }
-}
-
 fn open_hw_root(extra_roots: &[PathBuf]) -> Result<HwRoot, String> {
     let mut root = HwRoot::embedded();
     root.add_roots_from_env().map_err(|e| e.to_string())?;
@@ -1223,30 +672,6 @@ fn resolve_dir_target(
     }
 }
 
-fn is_legacy_machine_name(name: &str) -> bool {
-    matches!(name, "riscv64-ref" | "k230" | "loongarch64-ref")
-}
-
-fn should_use_platform_path(cli: &CliArgs) -> bool {
-    if cli.dump_dts
-        || !cli.board_roots.is_empty()
-        || !cli.overlays.is_empty()
-        || !cli.snippets.is_empty()
-        || cli.platform_loaders.iter().any(|l| l.cpu_num.is_some())
-    {
-        return true;
-    }
-    let path = Path::new(&cli.machine);
-    if cli.machine.ends_with(".dts")
-        || cli.machine.ends_with(".dtb")
-        || path.is_file()
-        || path.is_dir()
-    {
-        return true;
-    }
-    !is_legacy_machine_name(&cli.machine)
-}
-
 fn build_platform_options(
     cli: &CliArgs,
     auto_overlays: &[PathBuf],
@@ -1292,43 +717,76 @@ fn build_platform_options(
     })
 }
 
-fn check_platform_unsupported_flags(cli: &CliArgs) -> Result<(), String> {
-    if cli.start_paused {
-        return Err("-S is not yet supported on devicetree platform targets"
-            .to_string());
+fn build_stdio_monitor_cb(
+    monitor_svc: Arc<
+        std::sync::Mutex<machina_monitor::service::MonitorService>,
+    >,
+) -> machina_hw_core::chardev::ByteCb {
+    let line_buf = Arc::new(std::sync::Mutex::new(String::new()));
+    Arc::new(std::sync::Mutex::new(move |byte: u8| {
+        use std::io::Write;
+        let ch = byte as char;
+        let mut buf = line_buf.lock().expect("monitor line buffer lock");
+        if ch == '\r' || ch == '\n' {
+            let line = buf.clone();
+            buf.clear();
+            if let Some(output) =
+                machina_monitor::hmp::handle_line(&line, &monitor_svc)
+            {
+                let mut out = std::io::stderr().lock();
+                let _ = write!(out, "\r{}", output);
+                let _ = write!(out, "{}", machina_monitor::hmp::PROMPT);
+                let _ = out.flush();
+            }
+        } else if byte == 0x7f || byte == 0x08 {
+            buf.pop();
+            eprint!("\x08 \x08");
+        } else {
+            buf.push(ch);
+            eprint!("{}", ch);
+        }
+    }))
+}
+
+fn find_htif_tohost(
+    cli: &CliArgs,
+    options: &MachineOptions,
+    machine: &machina_platform::Machine,
+) -> Option<u64> {
+    if !machine.has_riscv_cpus() {
+        return None;
     }
-    if cli.gdb.is_some() {
-        return Err(
-            "-gdb/-s is not yet supported on devicetree platform targets"
-                .to_string(),
-        );
-    }
-    if cli.monitor.is_some() {
-        return Err(
-            "-monitor is not yet supported on devicetree platform targets"
-                .to_string(),
-        );
-    }
-    #[cfg(unix)]
-    if cli.difftest {
-        return Err(
-            "--difftest is not yet supported on devicetree platform targets"
-                .to_string(),
-        );
-    }
-    Ok(())
+    let kernel_path = cli.kernel.as_ref()?;
+    let data = std::fs::read(kernel_path).ok()?;
+    let addr = machina_hw_core::loader::elf_find_symbol(&data, "tohost")?;
+    let bias = if machina_hw_core::loader::elf_is_dyn(&data) {
+        let ram_base = machine
+            .primary_ram_window()
+            .map_or(0x8000_0000, |(base, _)| base);
+        let has_fw =
+            !matches!(options.bios, BiosMode::Builtin | BiosMode::None);
+        if has_fw {
+            ram_base + machina_hw_riscv::boot::KERNEL_OFFSET
+        } else {
+            ram_base
+        }
+    } else {
+        0
+    };
+    Some(addr + bias)
 }
 
 fn run_platform_cli(
     cli: &CliArgs,
     netdev: Option<machina_core::machine::NetdevOpts>,
 ) -> i32 {
-    if !cli.dump_dts {
-        if let Err(e) = check_platform_unsupported_flags(cli) {
-            eprintln!("machina: {e}");
-            return 1;
-        }
+    if cli.monitor.as_deref() == Some("stdio") && cli.nographic {
+        eprintln!(
+            "machina: -monitor stdio and -nographic are mutually exclusive"
+        );
+        return 1;
     }
+
     let root = match open_hw_root(&cli.board_roots) {
         Ok(r) => r,
         Err(e) => {
@@ -1414,7 +872,58 @@ fn run_platform_cli(
         };
     }
 
+    // Issue #50: surface a clear error when riscv64-ref is launched with no
+    // -kernel and no firmware that might supply its own payload.
+    if cli.machine == "riscv64-ref"
+        && cli.kernel.is_none()
+        && cli.platform_loaders.is_empty()
+        && !matches!(options.bios, BiosMode::File(_))
+    {
+        eprintln!(
+            "machina: no kernel specified.\n\
+             Please use -kernel <path/to/kernel.elf> to provide a guest \
+             payload.\nWithout -kernel, machina would sit inside SBI \
+             firmware with nothing to run."
+        );
+        return 1;
+    }
+
+    #[cfg(unix)]
+    if cli.difftest && matches!(options.bios, BiosMode::Builtin) {
+        eprintln!("machina: --difftest is incompatible with -bios builtin");
+        return 1;
+    }
+
+    // Reject unsupported debug/monitor flags before boot-protocol image
+    // loading so `-M loongarch64-ref -S` / `-monitor` reports the feature
+    // error even when `-kernel` is omitted.
+    if cli.machine == "loongarch64-ref" {
+        if cli.start_paused || cli.gdb.is_some() {
+            eprintln!("machina: loongarch64-ref does not support -S or -gdb");
+            return 1;
+        }
+        if cli.monitor.is_some() {
+            eprintln!("machina: loongarch64-ref does not support -monitor");
+            return 1;
+        }
+    }
+
+    let monitor_state = Arc::new(machina_core::monitor::MonitorState::new());
+    let monitor_svc = Arc::new(std::sync::Mutex::new(
+        machina_monitor::service::MonitorService::new(Arc::clone(
+            &monitor_state,
+        )),
+    ));
+
     let mut backends = RuntimeBackends::new();
+    if cli.monitor.is_some() || cli.nographic {
+        let ms_quit = Arc::clone(&monitor_state);
+        backends.stdio_quit_cb = Some(Arc::new(move || {
+            ms_quit.request_quit();
+        }));
+        backends.stdio_monitor_cb =
+            Some(build_stdio_monitor_cb(Arc::clone(&monitor_svc)));
+    }
     if let Some(ref drive_path) = cli.drive {
         match FileBackend::open(drive_path, false) {
             Ok(fb) => backends.drives.push(Arc::new(fb)),
@@ -1451,18 +960,136 @@ fn run_platform_cli(
         }
     };
 
+    if !machine.has_riscv_cpus() {
+        if cli.start_paused || cli.gdb.is_some() {
+            eprintln!(
+                "machina: {} does not support -S or -gdb",
+                machine.board()
+            );
+            return 1;
+        }
+        if cli.monitor.is_some() {
+            eprintln!("machina: {} does not support -monitor", machine.board());
+            return 1;
+        }
+    }
+
+    let ram_size = machine.total_ram_size();
+    let ram_mib = ram_size / (1024 * 1024);
+    monitor_svc
+        .lock()
+        .expect("monitor mutex poisoned")
+        .set_ram_size(ram_size);
+
+    let htif_tohost = find_htif_tohost(cli, &options, machine);
+    eprintln!("machina: {}, {} MiB RAM", machine.board(), ram_mib);
+    if let Some(addr) = htif_tohost {
+        eprintln!("machina: HTIF tohost at {:#x}", addr);
+    }
+
+    #[cfg(unix)]
+    if cli.difftest {
+        if !machine.has_riscv_cpus()
+            || machine.boot_protocol_id().ok()
+                != Some(machina_platform::BootProtocolId::RiscvFwDynamic)
+        {
+            eprintln!(
+                "machina: --difftest is only supported on RISC-V \
+                 riscv-fw-dynamic machines"
+            );
+            return 1;
+        }
+        difftest::run_difftest(machine, &options, ram_mib);
+        return 0;
+    }
+
+    if let Some(ref mon) = cli.monitor {
+        let svc = Arc::clone(&monitor_svc);
+        if let Some(addr) = mon.strip_prefix("tcp:") {
+            let listener = match std::net::TcpListener::bind(addr) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("machina: monitor tcp: {}", e);
+                    return 1;
+                }
+            };
+            let svc2 = Arc::clone(&svc);
+            std::thread::spawn(move || {
+                machina_monitor::mmp::run_tcp(listener, svc2);
+            });
+            eprintln!("machina: monitor on tcp:{}", addr);
+        } else if mon == "stdio" {
+            let svc2 = Arc::clone(&svc);
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                let mut r = std::io::BufReader::new(stdin.lock());
+                let mut w = stdout.lock();
+                machina_monitor::hmp::run_interactive(&mut r, &mut w, svc2);
+            });
+            eprintln!("machina: monitor on stdio");
+        }
+    }
+
+    let gdb_state: Option<Arc<machina_system::gdb::GdbState>> =
+        if cli.gdb.is_some() {
+            let gs = Arc::new(machina_system::gdb::GdbState::new());
+            if cli.start_paused {
+                gs.set_connected(true);
+            }
+            Some(gs)
+        } else {
+            None
+        };
+
+    if let Some(ref gdb_dev) = cli.gdb {
+        if let Some(addr) = gdb_dev.strip_prefix("tcp:") {
+            let gs = gdb_state.as_ref().expect("gdb_state present").clone();
+            let addr = addr.to_string();
+            std::thread::spawn(move || {
+                let listener = std::net::TcpListener::bind(&addr)
+                    .unwrap_or_else(|e| {
+                        eprintln!("machina: gdb bind: {}", e);
+                        process::exit(1);
+                    });
+                eprintln!("machina: gdbstub waiting on {}", addr);
+                let (stream, _) = listener.accept().expect("gdb accept");
+                eprintln!("machina: gdb client connected");
+                gs.set_connected(true);
+                if let Err(e) = machina_system::gdb::serve(stream, &gs) {
+                    eprintln!("machina: gdb error: {}", e);
+                }
+                gs.set_connected(false);
+            });
+            eprintln!("machina: gdb on {}", gdb_dev);
+        }
+    }
+
+    let hooks = RunHooks {
+        htif_tohost,
+        monitor_state: (machine.has_riscv_cpus()
+            && (cli.monitor.is_some() || cli.nographic))
+            .then_some(Arc::clone(&monitor_state)),
+        gdb_state,
+    };
+
     loop {
-        match machine.run() {
+        match machine.run_with_hooks(&hooks) {
             Ok(res) => match res.power {
                 Some(PowerRequest::Reset) => {
+                    eprintln!("machina: reset, rebooting...");
                     if let Err(e) = machine.reset_and_reload(&options) {
                         eprintln!("machina: reset failed: {e}");
                         return 1;
                     }
                     continue;
                 }
-                Some(PowerRequest::Shutdown) => return 0,
+                Some(PowerRequest::Shutdown) => {
+                    eprintln!("machina: shutdown (pass)");
+                    return 0;
+                }
                 Some(PowerRequest::Fail(code)) => {
+                    eprintln!("machina: fail (code {:#x})", code);
                     return i32::try_from(code.clamp(1, 255)).unwrap_or(1);
                 }
                 None => match res.exit {
@@ -1526,8 +1153,6 @@ fn main() {
         }
     }
 
-    // Parse netdev options early if provided so both legacy and platform
-    // paths share the same validation.
     #[cfg(target_os = "linux")]
     if cli.device_net_raw.is_some() && cli.netdev_raw.is_none() {
         eprintln!(
@@ -1554,299 +1179,17 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let netdev: Option<machina_core::machine::NetdevOpts> = None;
 
-    if should_use_platform_path(&cli) {
-        if let Some(ref trace_path) = cli.trace {
-            if let Err(e) = machina_util::trace::init_trace(
-                trace_path.to_str().unwrap_or(""),
-            ) {
-                eprintln!("machina: failed to init trace: {}", e);
-                machina_hw_core::chardev::restore_terminal();
-                process::exit(1);
-            }
-        }
-        let code = run_platform_cli(&cli, netdev);
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(code);
-    }
-
-    if !cli.serials.is_empty() {
-        eprintln!(
-            "machina: -serial is only supported on devicetree platform targets"
-        );
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    // Legacy paths do not support omitted-address ELF loaders or `cpu-num=`;
-    // validate every `-device loader` explicitly instead of silently dropping.
-    let mut cli = cli;
-    for raw in &cli.raw_loader_args {
-        match LoaderSpec::parse(raw) {
-            Ok(spec) => cli.loaders.push(spec),
-            Err(e) => {
-                eprintln!("machina: {e}");
-                machina_hw_core::chardev::restore_terminal();
-                process::exit(1);
-            }
-        }
-    }
-
-    if cli.machine == "loongarch64-ref"
-        && (cli.start_paused || cli.gdb.is_some())
-    {
-        eprintln!("machina: loongarch64-ref does not support -S or -gdb");
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-    if cli.machine == "loongarch64-ref" && cli.monitor.is_some() {
-        eprintln!("machina: loongarch64-ref does not support -monitor");
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    // Issue #50: surface a clear error when riscv64-ref is launched
-    // with no -kernel and no firmware that might supply its own
-    // payload, instead of silently sitting inside the bundled SBI
-    // firmware with nothing to run.
-    if cli.machine == "riscv64-ref"
-        && cli.kernel.is_none()
-        && cli.loaders.is_empty()
-    {
-        let bios_external = cli
-            .bios
-            .as_ref()
-            .is_some_and(|p| p.to_str() != Some("none"));
-        if !bios_external {
-            eprintln!(
-                "machina: no kernel specified.\n\
-                 Please use -kernel <path/to/kernel.elf> to provide a guest \
-                 payload.\nWithout -kernel, machina would sit inside SBI \
-                 firmware with nothing to run."
-            );
-            machina_hw_core::chardev::restore_terminal();
-            process::exit(1);
-        }
-    }
-
     if let Some(ref trace_path) = cli.trace {
         if let Err(e) =
             machina_util::trace::init_trace(trace_path.to_str().unwrap_or(""))
         {
             eprintln!("machina: --trace: {}", e);
-            std::process::exit(1);
-        }
-    }
-
-    let ram_mib = if cli.machine == "k230" && !cli.ram_mib_explicit {
-        K230_MEMMAP[K230MemMap::Ddr as usize].size / 1024 / 1024
-    } else {
-        cli.ram_mib
-    };
-    let ram_size = ram_mib * 1024 * 1024;
-    let bios_builtin = cli.bios_builtin;
-    let opts = MachineOpts {
-        ram_size,
-        cpu_count: cli.cpu_count,
-        kernel: cli.kernel.clone(),
-        dtb: cli.dtb.clone(),
-        bios: cli.bios.clone(),
-        bios_builtin,
-        append: cli.append.clone(),
-        nographic: cli.nographic,
-        drive: cli.drive.clone(),
-        initrd: cli.initrd.clone(),
-        loaders: cli.loaders.clone(),
-        netdev,
-    };
-
-    // Check -monitor stdio + -nographic conflict.
-    if cli.monitor.as_deref() == Some("stdio") && cli.nographic {
-        machina_hw_core::chardev::restore_terminal();
-        eprintln!(
-            "machina: -monitor stdio and -nographic \
-             are mutually exclusive"
-        );
-        machina_hw_core::chardev::restore_terminal();
-        process::exit(1);
-    }
-
-    // Find HTIF tohost symbol from kernel ELF.
-    let htif_tohost: Option<u64> = if cli.machine == "riscv64-ref" {
-        cli.kernel.as_ref().and_then(|p| {
-            let data = std::fs::read(p).ok()?;
-            let addr =
-                machina_hw_core::loader::elf_find_symbol(&data, "tohost")?;
-            let bias = if machina_hw_core::loader::elf_is_dyn(&data) {
-                use machina_hw_riscv::boot::KERNEL_OFFSET;
-                let bios_none = cli
-                    .bios
-                    .as_ref()
-                    .is_some_and(|p| p.to_str() == Some("none"));
-                let has_fw = !cli.bios_builtin && !bios_none;
-                if has_fw {
-                    machina_hw_riscv::ref_machine::RAM_BASE + KERNEL_OFFSET
-                } else {
-                    machina_hw_riscv::ref_machine::RAM_BASE
-                }
-            } else {
-                0
-            };
-            Some(addr + bias)
-        })
-    } else {
-        None
-    };
-
-    eprintln!("machina: {}, {} MiB RAM", cli.machine, ram_mib,);
-    if let Some(addr) = htif_tohost {
-        eprintln!("machina: HTIF tohost at {:#x}", addr);
-    }
-
-    #[cfg(unix)]
-    if cli.difftest {
-        if cli.machine != "riscv64-ref" {
-            eprintln!("machina: --difftest is only supported by riscv64-ref");
             machina_hw_core::chardev::restore_terminal();
             process::exit(1);
         }
-        if bios_builtin {
-            eprintln!(
-                "machina: --difftest is incompatible \
-                 with -bios builtin"
-            );
-            machina_hw_core::chardev::restore_terminal();
-            process::exit(1);
-        }
-        difftest::run_difftest(&opts, ram_mib);
-        return;
     }
 
-    // Create shared monitor state and service.
-    let monitor_state = Arc::new(machina_core::monitor::MonitorState::new());
-    let monitor_svc = Arc::new(std::sync::Mutex::new(
-        machina_monitor::service::MonitorService::new(Arc::clone(
-            &monitor_state,
-        )),
-    ));
-    monitor_svc
-        .lock()
-        .expect("monitor mutex poisoned")
-        .set_ram_size(ram_size);
-
-    // Start monitor transport thread (if configured).
-    if let Some(ref mon) = cli.monitor {
-        let svc = Arc::clone(&monitor_svc);
-        if let Some(addr) = mon.strip_prefix("tcp:") {
-            let listener =
-                std::net::TcpListener::bind(addr).unwrap_or_else(|e| {
-                    eprintln!("machina: monitor tcp: {}", e);
-                    machina_hw_core::chardev::restore_terminal();
-                    process::exit(1);
-                });
-            let svc2 = Arc::clone(&svc);
-            std::thread::spawn(move || {
-                machina_monitor::mmp::run_tcp(listener, svc2);
-            });
-            eprintln!("machina: monitor on tcp:{}", addr);
-        } else if mon == "stdio" {
-            let svc2 = Arc::clone(&svc);
-            std::thread::spawn(move || {
-                let stdin = std::io::stdin();
-                let stdout = std::io::stdout();
-                let mut r = std::io::BufReader::new(stdin.lock());
-                let mut w = stdout.lock();
-                machina_monitor::hmp::run_interactive(&mut r, &mut w, svc2);
-            });
-            eprintln!("machina: monitor on stdio");
-        }
-    }
-
-    // GDB stub setup.
-    let gdb_state: Option<Arc<machina_system::gdb::GdbState>> =
-        if cli.gdb.is_some() {
-            let gs = Arc::new(machina_system::gdb::GdbState::new());
-            if cli.start_paused {
-                gs.set_connected(true);
-            }
-            Some(gs)
-        } else {
-            None
-        };
-
-    // GDB accept+server thread.
-    if let Some(ref gdb_dev) = cli.gdb {
-        if let Some(addr) = gdb_dev.strip_prefix("tcp:") {
-            let gs = gdb_state.as_ref().unwrap().clone();
-            let addr = addr.to_string();
-            std::thread::spawn(move || {
-                let listener = std::net::TcpListener::bind(&addr)
-                    .unwrap_or_else(|e| {
-                        eprintln!("machina: gdb bind: {}", e);
-                        process::exit(1);
-                    });
-                eprintln!("machina: gdbstub waiting on {}", addr);
-                let (stream, _) = listener.accept().unwrap();
-                eprintln!("machina: gdb client connected");
-                // The server runs a simplified RSP loop.
-                // It communicates with the exec loop via
-                // GdbState (pause/resume/breakpoints).
-                // Register access is done while CPU is
-                // paused via a shared snapshot.
-                gs.set_connected(true);
-                if let Err(e) = machina_system::gdb::serve(stream, &gs) {
-                    eprintln!("machina: gdb error: {}", e);
-                }
-                gs.set_connected(false);
-            });
-            eprintln!("machina: gdb on {}", gdb_dev);
-        }
-    }
-
-    // Outer loop: supports machine reset via SiFive Test.
-    loop {
-        eprintln!("machina: entering execution loop");
-        let reason = if cli.machine == "loongarch64-ref" {
-            run_loongarch_machine_cycle(&opts, ram_size)
-        } else {
-            let ms = if cli.monitor.is_some() || cli.nographic {
-                Some(Arc::clone(&monitor_state))
-            } else {
-                None
-            };
-            let gs = gdb_state.as_ref().map(Arc::clone);
-            run_machine_cycle(
-                &cli.machine,
-                &opts,
-                ram_size,
-                ms,
-                Arc::clone(&monitor_svc),
-                htif_tohost,
-                gs,
-            )
-        };
-
-        match reason {
-            Some(ShutdownReason::Pass) => {
-                machina_hw_core::chardev::restore_terminal();
-                eprintln!("machina: shutdown (pass)");
-                machina_hw_core::chardev::restore_terminal();
-                process::exit(0);
-            }
-            Some(ShutdownReason::Reset) => {
-                eprintln!("machina: reset, rebooting...");
-            }
-            Some(ShutdownReason::Fail(code)) => {
-                machina_hw_core::chardev::restore_terminal();
-                eprintln!("machina: fail (code {:#x})", code);
-                machina_hw_core::chardev::restore_terminal();
-                process::exit(1);
-            }
-            None => {
-                machina_hw_core::chardev::restore_terminal();
-                eprintln!("machina: execution exited");
-                machina_hw_core::chardev::restore_terminal();
-                process::exit(0);
-            }
-        }
-    }
+    let code = run_platform_cli(&cli, netdev);
+    machina_hw_core::chardev::restore_terminal();
+    process::exit(code);
 }

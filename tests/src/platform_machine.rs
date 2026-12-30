@@ -363,7 +363,16 @@ fn ram_accepts_a_write_and_read_at_the_base_of_the_memory_node() {
 #[test]
 fn the_elf_boot_protocol_loads_the_kernel_and_starts_the_boot_cpu() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let machine = default_machine(dir.path());
+    let kernel = write_elf(dir.path(), RAM_BASE);
+    let elf_overlay = dir.path().join("elf_boot.overlay");
+    std::fs::write(
+        &elf_overlay,
+        "/ {\n    chosen {\n        machina,boot-protocol = \"elf\";\n    };\n};\n",
+    )
+    .expect("write elf overlay");
+    let mut opts = options(&kernel);
+    opts.overlays.push(elf_overlay);
+    let machine = build_with(&opts).expect("build elf machine");
     assert_eq!(
         machine.address_space().read_u32(GPA::new(RAM_BASE)),
         0x0000_006f
@@ -477,7 +486,18 @@ fn a_driver_failure_names_the_board_and_the_node() {
 
 #[test]
 fn a_machine_without_a_kernel_reports_the_missing_kernel() {
-    let err = build_with(&MachineOptions::default()).unwrap_err();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let elf_overlay = dir.path().join("elf_boot.overlay");
+    std::fs::write(
+        &elf_overlay,
+        "/ {\n    chosen {\n        machina,boot-protocol = \"elf\";\n    };\n};\n",
+    )
+    .expect("write elf overlay");
+    let opts = MachineOptions {
+        overlays: vec![elf_overlay],
+        ..MachineOptions::default()
+    };
+    let err = build_with(&opts).unwrap_err();
     assert!(
         matches!(err, PlatformError::BootKernelMissing { protocol: "elf" }),
         "{err}"
@@ -508,10 +528,11 @@ fn dump_dts_applies_the_fixups() {
     let plain = dump_dts(&root, &target, &options(&kernel)).expect("plain dts");
     let two =
         dump_dts(&root, &target, &smp2_options(&kernel)).expect("smp2 dts");
-    // Every hart stays in the dump; -smp disables the ones past N.
+    // Every hart stays in the dump; -smp disables the ones past N, and the
+    // two optional virtio_mmio slots stay disabled without -drive/-netdev.
     let disabled = |text: &str| text.matches("status = \"disabled\"").count();
-    assert_eq!(disabled(&plain), 7, "{plain}");
-    assert_eq!(disabled(&two), 6, "{two}");
+    assert_eq!(disabled(&plain), 9, "{plain}");
+    assert_eq!(disabled(&two), 8, "{two}");
 }
 
 #[test]

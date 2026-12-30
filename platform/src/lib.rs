@@ -41,7 +41,7 @@ pub use registry::{driver_registry, list_compatibles, CompatibleEntry};
 pub use root::{
     BoardEntry, HwRoot, ResolvedTarget, SnippetEntry, SocEntry, BOARD_ROOT_ENV,
 };
-pub use runtime::MachineRunResult;
+pub use runtime::{MachineRunResult, RunHooks};
 pub use serial::{
     parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
 };

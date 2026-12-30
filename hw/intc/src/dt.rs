@@ -75,8 +75,16 @@ const MAX_CONTEXTS: u32 = 15872;
 
 struct PlicDriver;
 
-struct PlicDt {
+pub struct PlicDt {
     plic: Arc<Plic>,
+}
+
+impl PlicDt {
+    /// Returns the underlying PLIC device instance.
+    #[must_use]
+    pub fn device(&self) -> &Arc<Plic> {
+        &self.plic
+    }
 }
 
 /// Maps a one-cell `interrupts` specifier to a PLIC source.

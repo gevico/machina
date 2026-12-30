@@ -176,6 +176,11 @@
 		#size-cells = <2>;
 		ranges;
 
+		mrom: rom@1000 {
+			compatible = "machina,rom";
+			reg = <0x0 0x00001000 0x0 0xf000>;
+		};
+
 		rtc: rtc@101000 {
 			compatible = "google,goldfish-rtc";
 			reg = <0x0 0x00101000 0x0 0x1000>;
@@ -239,6 +244,22 @@
 			clock-frequency = <3686400>;
 			interrupt-parent = <&plic>;
 			interrupts = <REF_RV64_PLIC_IRQ_UART0>;
+		};
+
+		virtio_blk: virtio_mmio@10001000 {
+			compatible = "virtio,mmio";
+			reg = <0x0 0x10001000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <REF_RV64_PLIC_IRQ_VIRTIO_BLK>;
+			machina,drive = <0>;
+		};
+
+		virtio_net: virtio_mmio@10002000 {
+			compatible = "virtio,mmio";
+			reg = <0x0 0x10002000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <REF_RV64_PLIC_IRQ_VIRTIO_NET>;
+			machina,netdev = <0>;
 		};
 
 		fw_cfg: fw_cfg@10100000 {

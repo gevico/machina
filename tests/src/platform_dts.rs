@@ -33,16 +33,17 @@ const RV_HART_WIRED: [&str; 2] = ["/soc/clint@2000000", "/soc/plic@c000000"];
 /// Nodes added by `dtc -@`; they carry no hardware.
 const SYMBOL_NODES: [&str; 1] = ["/__symbols__"];
 
-/// Nodes the board source adds so `-serial` can address its UART. The
-/// generator snapshot has no such node.
-const BOARD_ONLY_NODES: [&str; 1] = ["/aliases"];
+/// Nodes the board source adds that are host-only and absent from the
+/// guest DTB snapshot (`/aliases` for `-serial`, `/soc/rom@1000` for MROM).
+const BOARD_ONLY_NODES: [&str; 2] = ["/aliases", "/soc/rom@1000"];
 
 /// Properties whose value dtc assigns, so the two trees may differ.
 const DTC_ASSIGNED: [&str; 2] = ["phandle", "linux,phandle"];
 
 /// Properties the board source adds on top of the generator snapshot. They
-/// steer command-line fixups and carry no hardware.
-const BOARD_ONLY: [&str; 1] = ["machina,resizable"];
+/// steer command-line fixups or host-side boot selection and carry no
+/// guest hardware.
+const BOARD_ONLY: [&str; 2] = ["machina,resizable", "machina,boot-protocol"];
 
 /// Properties that hold phandle numbers. dtc numbers the two trees
 /// differently (the PLIC and the hart interrupt controller swap), so these
@@ -122,6 +123,7 @@ fn rv_comparable_paths(tree: &DeviceTree, smp: u32) -> Vec<String> {
                 && !disabled
                     .iter()
                     .any(|d| p == d || p.starts_with(&format!("{d}/")))
+                && !p.starts_with("/soc/virtio_mmio@")
         })
         .collect()
 }
@@ -303,17 +305,24 @@ fn aliases_exist_only_in_the_board_tree() {
 
 #[test]
 fn board_only_properties_sit_on_the_memory_node() {
-    // Deliberate difference: the board source marks the memory node
-    // resizable for `-m`. The generator snapshot has no such property, so
-    // the property comparison excludes it after this explicit check.
+    // Deliberate differences: the board source marks the memory node
+    // resizable for `-m` and declares `machina,boot-protocol` on `/chosen`.
+    // The generator snapshot has neither host-only property.
     let board = board_tree(1);
     let snapshot = snapshot_tree(1);
-    let path = "/memory@80000000";
-    let b = board.node_by_path(path).expect("board memory");
-    let s = snapshot.node_by_path(path).expect("snapshot memory");
-    for name in BOARD_ONLY {
-        assert!(board.property(b, name).is_ok(), "{name} on board");
-        assert!(snapshot.property(s, name).is_err(), "{name} in snapshot");
+    let expected_sites = [
+        ("/memory@80000000", "machina,resizable"),
+        ("/chosen", "machina,boot-protocol"),
+    ];
+    assert_eq!(expected_sites.len(), BOARD_ONLY.len());
+    for (path, name) in expected_sites {
+        let b = board.node_by_path(path).expect("board node");
+        let s = snapshot.node_by_path(path).expect("snapshot node");
+        assert!(board.property(b, name).is_ok(), "{name} on board {path}");
+        assert!(
+            snapshot.property(s, name).is_err(),
+            "{name} in snapshot {path}"
+        );
     }
 }
 
@@ -562,7 +571,12 @@ fn la_comparable_paths(tree: &DeviceTree, smp: u32) -> Vec<String> {
     let disabled = la_disabled_cpus(smp);
     node_paths(tree)
         .into_iter()
-        .filter(|p| !p.starts_with(LA_CPU_MAP) && !disabled.contains(p))
+        .filter(|p| {
+            !p.starts_with(LA_CPU_MAP)
+                && !disabled.contains(p)
+                && p != "/test@1fe08000"
+                && !p.starts_with("/virtio_mmio@")
+        })
         .collect()
 }
 
@@ -677,11 +691,18 @@ fn la_board_only_nodes_and_properties_are_asserted() {
     let target = board.get_str(aliases, "serial0").expect("serial0 alias");
     assert_eq!(target, "/serial@1fe001e0");
 
-    let b = board.node_by_path("/memory@0").expect("board memory");
-    let s = snapshot.node_by_path("/memory@0").expect("snapshot memory");
-    for name in BOARD_ONLY {
-        assert!(board.property(b, name).is_ok(), "{name} on board");
-        assert!(snapshot.property(s, name).is_err(), "{name} in snapshot");
+    let expected_sites = [
+        ("/memory@0", "machina,resizable"),
+        ("/chosen", "machina,boot-protocol"),
+    ];
+    for (path, name) in expected_sites {
+        let b = board.node_by_path(path).expect("board node");
+        let s = snapshot.node_by_path(path).expect("snapshot node");
+        assert!(board.property(b, name).is_ok(), "{name} on board {path}");
+        assert!(
+            snapshot.property(s, name).is_err(),
+            "{name} in snapshot {path}"
+        );
     }
 }
 

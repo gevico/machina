@@ -2,95 +2,39 @@
 // vs QEMU (REF) via GDB Remote Serial Protocol.
 
 use std::io;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use machina_accel::exec::ExecEnv;
 use machina_accel::ir::opcode::Opcode;
 use machina_accel::ir::tb::{
     decode_tb_exit, EXCP_ECALL, EXCP_FENCE_I, EXCP_MRET, EXCP_PRIV_CSR,
     EXCP_SFENCE_VMA, EXCP_SRET, EXCP_WFI, TB_EXIT_NOCHAIN,
 };
-use machina_accel::new_host_backend;
-use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
-use machina_core::machine::{Machine, MachineOpts};
 use machina_difftest::gdb::{GdbClient, RegState};
-use machina_hw_riscv::ref_machine::RefMachine;
-use machina_hw_riscv::sifive_test::ShutdownReason;
-use machina_memory::address_space::AddressSpace;
-use machina_system::cpus::{
-    fault_cause_offset, fault_pc_offset, machina_mem_read, machina_mem_write,
-    tlb_offsets, tlb_ptr_offset, FullSystemCpu, TLB_SIZE,
-};
+use machina_platform::{BiosMode, Machine, MachineOptions};
+use machina_system::cpus::FullSystemCpu;
 
 const GDB_PORT: u16 = 1234;
 
-/// Run difftest: launch QEMU, connect, compare
-/// instruction-by-instruction.
-pub fn run_difftest(opts: &MachineOpts, ram_mib: u64) {
-    let ram_size = ram_mib * 1024 * 1024;
-
-    // Initialize DUT (Machina).
-    let mut machine = RefMachine::new();
-    if let Err(e) = machine.init(opts) {
-        eprintln!("difftest: init failed: {}", e);
-        std::process::exit(1);
-    }
-    if let Err(e) = machine.boot() {
-        eprintln!("difftest: boot failed: {}", e);
-        std::process::exit(1);
-    }
-
-    // Build JIT backend.
-    let mut backend = new_host_backend();
-    backend.mmio = Some(SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-    });
-    backend.neg_align_off = machina_system::cpus::neg_align_offset();
-    let env = ExecEnv::new(backend);
+/// Run difftest: launch QEMU, connect, compare instruction-by-instruction.
+pub fn run_difftest(machine: &Machine, opts: &MachineOptions, ram_mib: u64) {
+    let stop_flag = machine.stop_signal().running_flag();
+    // SAFETY: `machine` lives for the entire duration of `run_difftest`.
+    let (env, mut fs_cpu, ram_base) = unsafe {
+        match machine.prepare_difftest_riscv_cpu(Arc::clone(&stop_flag)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("difftest: init failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
     let shared = env.shared.clone();
     let mut per_cpu = env.per_cpu;
-
-    let shared_mip = machine.shared_mip();
-    let cpu0 = machine.take_cpu(0).expect("cpu0 must exist");
-    let ram_ptr = machine.ram_ptr();
-    let wfi_waker = machine.wfi_waker();
-    let as_ptr = machine.address_space() as *const AddressSpace;
-
-    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let mut fs_cpu = unsafe {
-        FullSystemCpu::new(
-            cpu0,
-            ram_ptr,
-            machina_hw_riscv::ref_machine::RAM_BASE,
-            ram_size,
-            shared_mip,
-            wfi_waker.clone(),
-            as_ptr,
-            Arc::clone(&stop_flag),
-        )
-    };
-    {
-        use machina_hw_riscv::ref_machine::{MROM_BASE, MROM_SIZE};
-        let mrom_ptr = machine.mrom_block().as_ptr() as *const u8;
-        fs_cpu.set_mrom(mrom_ptr, MROM_BASE, MROM_SIZE);
-    }
-    fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
-    fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
 
     // Capture DUT initial PC.
     let init_pc = fs_cpu.get_pc();
@@ -116,7 +60,7 @@ pub fn run_difftest(opts: &MachineOpts, ram_mib: u64) {
     // their own MROM until PC reaches RAM (kernel entry).
     // Then sync REF to DUT state.
     eprintln!("difftest: running DUT through MROM...");
-    skip_mrom(&shared, &mut per_cpu, &mut fs_cpu);
+    skip_mrom(&shared, &mut per_cpu, &mut fs_cpu, ram_base);
     let kernel_pc = fs_cpu.get_pc();
     eprintln!("difftest: DUT at kernel entry pc={:#x}", kernel_pc);
 
@@ -139,23 +83,8 @@ pub fn run_difftest(opts: &MachineOpts, ram_mib: u64) {
     sync_regs_to_ref(&fs_cpu, &mut gdb);
     eprintln!("difftest: synced at kernel entry");
 
-    // Wire shutdown handler.
-    let shutdown_reason: Arc<std::sync::Mutex<Option<ShutdownReason>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    {
-        let reason_slot = Arc::clone(&shutdown_reason);
-        let flag = Arc::clone(&stop_flag);
-        let wk = wfi_waker;
-        machine
-            .sifive_test()
-            .set_shutdown_handler(Box::new(move |reason| {
-                *reason_slot.lock().unwrap() = Some(reason);
-                flag.store(false, Ordering::SeqCst);
-                wk.stop();
-            }));
-    }
-
-    // Run difftest comparison loop.
+    // Run difftest comparison loop (`stop_flag` is wired to the machine's
+    // `PowerHandle` so SiFive Test shutdown ends the loop cleanly).
     let result =
         difftest_loop(&shared, &mut per_cpu, &mut fs_cpu, &mut gdb, &stop_flag);
 
@@ -211,20 +140,32 @@ enum DifftestResult {
 }
 
 /// Launch QEMU with GDB stub enabled, stopped at start.
-fn launch_qemu(opts: &MachineOpts, ram_mib: u64) -> Child {
+fn launch_qemu(opts: &MachineOptions, ram_mib: u64) -> Child {
     let mut cmd = Command::new("qemu-system-riscv64");
     cmd.arg("-machine").arg("virt");
     cmd.arg("-nographic");
     cmd.arg("-m").arg(format!("{}M", ram_mib));
     cmd.arg("-smp").arg("1");
 
-    if let Some(ref bios) = opts.bios {
-        cmd.arg("-bios").arg(bios);
-    } else {
-        cmd.arg("-bios").arg("none");
+    match &opts.bios {
+        BiosMode::File(path) => {
+            cmd.arg("-bios").arg(path);
+        }
+        BiosMode::Default => {
+            if let Some(ref p) = machina_hw_riscv::boot::find_firmware(
+                machina_hw_riscv::boot::FW_FILENAME,
+            ) {
+                cmd.arg("-bios").arg(p);
+            } else {
+                cmd.arg("-bios").arg("none");
+            }
+        }
+        BiosMode::None | BiosMode::Builtin => {
+            cmd.arg("-bios").arg("none");
+        }
     }
     if let Some(ref kernel) = opts.kernel {
-        cmd.arg("-kernel").arg(kernel);
+        cmd.arg("-kernel").arg(Path::new(kernel));
     }
 
     cmd.arg("-gdb").arg(format!("tcp::{}", GDB_PORT));
@@ -257,9 +198,10 @@ fn skip_mrom<B: HostCodeGen>(
     shared: &machina_accel::exec::SharedState<B>,
     per_cpu: &mut machina_accel::exec::PerCpuState,
     cpu: &mut FullSystemCpu,
+    ram_base: u64,
 ) {
     for _ in 0..10000 {
-        if cpu.get_pc() >= machina_hw_riscv::ref_machine::RAM_BASE {
+        if cpu.get_pc() >= ram_base {
             return;
         }
         if cpu.pending_interrupt() {

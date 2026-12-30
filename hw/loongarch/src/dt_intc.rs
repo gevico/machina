@@ -26,7 +26,7 @@ use machina_memory::region::{MemoryRegion, MmioOps};
 use crate::dt::{
     core_count, enabled_of, listed_cpus, CpuSlots, LoongArchCpuIcDt,
 };
-use crate::virt_machine::{
+use crate::interrupt::{
     LoongArchCpuIpiSink, LOONGARCH_PCH_MSI_IRQ_BASE, LOONGARCH_PCH_MSI_IRQ_NUM,
 };
 

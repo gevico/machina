@@ -140,10 +140,14 @@ fn smp_equal_to_cpu_count_changes_nothing() {
     apply(&mut tree, &default_rule_board(), &fixups).expect("apply smp");
     assert!(tree.to_dtb() == before, "smp == cpu count edited the tree");
 
-    // riscv64-ref scales its eight harts: -smp 8 keeps them all.
+    // riscv64-ref scales its eight harts: -smp 8 keeps them all when its
+    // optional virtio backends are also supplied.
     let mut tree = riscv64_ref();
     let before = tree.to_dtb();
-    apply(&mut tree, &board(), &smp(8)).expect("apply smp");
+    let mut rv_all = smp(8);
+    rv_all.drives.insert(0);
+    rv_all.netdevs.insert(0);
+    apply(&mut tree, &board(), &rv_all).expect("apply smp");
     assert!(tree.to_dtb() == before, "smp == cpu count edited the tree");
 }
 

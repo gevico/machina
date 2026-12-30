@@ -12,10 +12,42 @@ use machina_dt::compile;
 use machina_dt::DeviceTree;
 use machina_dt::DtsInput;
 use machina_dt::NodeId;
-use machina_hw_riscv::k230_dtb::{
-    test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations, FdtReservation,
-};
+use machina_hw_core::fdt::FdtBuilder;
 use machina_memory::region::MemoryRegion;
+
+struct FdtReservation {
+    address: u64,
+    size: u64,
+}
+
+fn test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations(
+    bootargs: &str,
+    reservations: &[FdtReservation],
+) -> Vec<u8> {
+    let mut fdt = FdtBuilder::new();
+    for reservation in reservations {
+        fdt.reserve_memory(reservation.address, reservation.size);
+    }
+    fdt.begin_node("");
+    fdt.property_u32("#address-cells", 2);
+    fdt.property_u32("#size-cells", 2);
+    fdt.begin_node("chosen");
+    fdt.property_string("bootargs", bootargs);
+    fdt.end_node();
+    fdt.begin_node("soc");
+    fdt.property_u32("#address-cells", 2);
+    fdt.property_u32("#size-cells", 2);
+    fdt.property_bytes("ranges", &[]);
+    fdt.begin_node("sdhci0@91580000");
+    fdt.property_string("status", "okay");
+    fdt.end_node();
+    fdt.begin_node("sdhci1@91581000");
+    fdt.property_string("status", "okay");
+    fdt.end_node();
+    fdt.end_node();
+    fdt.end_node();
+    fdt.finish()
+}
 use machina_memory::AddressSpace;
 use machina_platform::apply;
 use machina_platform::boot_protocol;

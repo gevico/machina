@@ -2,47 +2,66 @@
 mod tests {
     use std::io::Read;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use flate2::read::GzDecoder;
-    use machina_core::machine::{LoaderSpec, Machine, MachineOpts};
+    use machina_core::address::GPA;
+    use machina_dt::DeviceTree;
     use machina_guest_riscv::riscv::cpu::RiscvCpu;
     use machina_guest_riscv::riscv::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
-    use machina_hw_riscv::k230::K230Machine;
-    use machina_hw_riscv::k230_boot::K230_BOOTROM_BASE;
+    use machina_hw_core::fdt::FdtBuilder;
+    use machina_hw_storage::FileBackend;
+    use machina_platform::{
+        build_machine, BiosMode, HwRoot, LoaderSpec, Machine, MachineOptions,
+        RuntimeBackends,
+    };
 
-    #[test]
-    fn loader_spec_parses_qemu_loader_syntax() {
-        let spec = LoaderSpec::parse(
-            "loader,file=/tmp/fw.uImage,addr=0x0c100000,force-raw=on",
-        )
-        .unwrap();
-        assert_eq!(spec.file.to_str(), Some("/tmp/fw.uImage"));
-        assert_eq!(spec.addr, 0x0c10_0000);
-        assert!(spec.force_raw);
+    const K230_BOOTROM_BASE: u64 = 0x9120_0000;
+
+    fn build_k230(
+        opts: &MachineOptions,
+        backends: &RuntimeBackends,
+    ) -> Result<Machine, machina_platform::PlatformError> {
+        let root = HwRoot::embedded();
+        let target = root.resolve_target("k230").expect("k230 target");
+        build_machine(&root, &target, opts, backends)
     }
 
-    #[test]
-    fn loader_spec_rejects_missing_file() {
-        let err =
-            LoaderSpec::parse("loader,addr=0x1000,force-raw=on").unwrap_err();
-        assert!(err.contains("missing file="));
+    fn read_mem(machine: &Machine, addr: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                machine.address_space().read(GPA::new(addr + i as u64), 1) as u8
+            })
+            .collect()
     }
 
-    fn k230_opts() -> MachineOpts {
-        MachineOpts {
-            ram_size: 0x8000_0000,
-            cpu_count: 1,
-            kernel: None,
-            bios: Some("none".into()),
-            bios_builtin: false,
-            append: None,
-            nographic: true,
-            drive: None,
-            initrd: None,
-            dtb: None,
-            loaders: Vec::new(),
-            netdev: None,
-        }
+    fn reg_val(machine: &Machine, cpu: usize, reg: u32) -> u64 {
+        machine.boot().cpus[cpu]
+            .gprs
+            .iter()
+            .find(|&&(r, _)| r == reg)
+            .map_or(0, |&(_, v)| v)
+    }
+
+    fn fixture_dtb_with_memory_region(base: u64, size: u64) -> Vec<u8> {
+        let mut fdt = FdtBuilder::new();
+        fdt.begin_node("");
+        fdt.property_u32("#address-cells", 2);
+        fdt.property_u32("#size-cells", 2);
+        fdt.begin_node("chosen");
+        fdt.property_string("bootargs", "");
+        fdt.end_node();
+        fdt.begin_node(&format!("memory@{base:x}"));
+        fdt.property_string("device_type", "memory");
+        let mut reg = Vec::with_capacity(16);
+        reg.extend_from_slice(&((base >> 32) as u32).to_be_bytes());
+        reg.extend_from_slice(&(base as u32).to_be_bytes());
+        reg.extend_from_slice(&((size >> 32) as u32).to_be_bytes());
+        reg.extend_from_slice(&(size as u32).to_be_bytes());
+        fdt.property_bytes("reg", &reg);
+        fdt.end_node();
+        fdt.end_node();
+        fdt.finish()
     }
 
     fn repo_root() -> PathBuf {
@@ -69,24 +88,20 @@ mod tests {
 
     fn file_contains(path: &Path, needle: &[u8]) -> bool {
         assert!(!needle.is_empty());
-
         let mut file = std::fs::File::open(path).unwrap();
         let mut tail = Vec::new();
         let mut buf = [0u8; 64 * 1024];
-
         loop {
             let len = file.read(&mut buf).unwrap();
             if len == 0 {
                 return false;
             }
-
             let mut window = Vec::with_capacity(tail.len() + len);
             window.extend_from_slice(&tail);
             window.extend_from_slice(&buf[..len]);
             if window.windows(needle.len()).any(|entry| entry == needle) {
                 return true;
             }
-
             let keep = needle.len().saturating_sub(1).min(window.len());
             tail.clear();
             tail.extend_from_slice(&window[window.len() - keep..]);
@@ -110,6 +125,7 @@ mod tests {
         elf[5] = 1;
         elf[6] = 1;
         elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
         elf[20..24].copy_from_slice(&1u32.to_le_bytes());
         elf[24..32].copy_from_slice(&entry.to_le_bytes());
         elf[32..40].copy_from_slice(&64u64.to_le_bytes());
@@ -125,8 +141,29 @@ mod tests {
         elf[ph + 24..ph + 32].copy_from_slice(&p_paddr.to_le_bytes());
         elf[ph + 32..ph + 40].copy_from_slice(&p_filesz.to_le_bytes());
         elf[ph + 40..ph + 48].copy_from_slice(&p_memsz.to_le_bytes());
-        elf.extend(std::iter::repeat(0x13).take(p_filesz as usize));
+        elf.extend(std::iter::repeat_n(0x13u8, p_filesz as usize));
         elf
+    }
+
+    #[test]
+    fn loader_spec_parses_device_loader_syntax() {
+        let spec = LoaderSpec::parse_device_arg(
+            "loader,file=/nonexistent/fw.uImage,addr=0x0c100000,force-raw=on",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(spec.file.to_str(), Some("/nonexistent/fw.uImage"));
+        assert_eq!(spec.addr, Some(0x0c10_0000));
+        assert!(spec.force_raw);
+    }
+
+    #[test]
+    fn loader_spec_rejects_missing_file() {
+        let err =
+            LoaderSpec::parse_device_arg("loader,addr=0x1000,force-raw=on")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("file="), "{err}");
     }
 
     #[test]
@@ -135,15 +172,13 @@ mod tests {
         let initrd = dir.path().join("rootfs.cpio.gz");
         std::fs::write(&initrd, b"initrd").unwrap();
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            initrd: Some(initrd),
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-
-        let err = machine.boot().unwrap_err().to_string();
-        assert!(err.contains("-initrd requires -dtb for the k230 machine"));
+        let mut opts = MachineOptions::default();
+        opts.bios = BiosMode::None;
+        opts.initrd = Some(initrd);
+        let err = build_k230(&opts, &RuntimeBackends::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("-initrd requires -dtb"), "{err}");
     }
 
     #[test]
@@ -158,53 +193,49 @@ mod tests {
         assert!(initrd.is_file(), "missing {}", initrd.display());
 
         let dtb_blob = std::fs::read(&dtb).unwrap();
-        let linux_mem =
-            machina_hw_riscv::k230_dtb::dtb_first_memory_region(&dtb_blob)
-                .unwrap()
-                .unwrap();
+        let parsed = DeviceTree::from_dtb(&dtb_blob).unwrap();
+        let mem_node = parsed
+            .children(parsed.root())
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|&n| {
+                parsed
+                    .name(n)
+                    .is_ok_and(|name| name.split('@').next() == Some("memory"))
+            })
+            .expect("memory node in k230.dtb");
+        let linux_mem = parsed.reg(mem_node).unwrap()[0];
         let kernel_size = std::fs::metadata(&image).unwrap().len();
         let initrd_base = align_up_4k(
             linux_mem
-                .base
+                .addr
                 .checked_add((linux_mem.size / 2).min(512 * 1024 * 1024))
                 .unwrap()
-                .max(linux_mem.base + kernel_size)
-                .max(linux_mem.base),
+                .max(linux_mem.addr + kernel_size),
         );
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            kernel: Some(image.clone()),
-            dtb: Some(dtb),
-            initrd: Some(initrd.clone()),
-            bios: None,
-            bios_builtin: true,
-            append: Some(
-                "console=ttyS0,115200 earlycon=sbi cma=0 norandmaps".into(),
-            ),
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-        machine.boot().unwrap();
+        let mut opts = MachineOptions::default();
+        opts.kernel = Some(image.clone());
+        opts.dtb = Some(dtb);
+        opts.initrd = Some(initrd.clone());
+        opts.bios = BiosMode::Builtin;
+        opts.cmdline =
+            Some("console=ttyS0,115200 earlycon=sbi cma=0 norandmaps".into());
 
-        let cpus = machine.cpus_lock();
-        let cpu = cpus[0].as_ref().unwrap();
-        assert_eq!(cpu.pc, linux_mem.base);
-        assert_eq!(cpu.gpr[10], 0);
-        let fdt_addr = cpu.gpr[11];
+        let machine = build_k230(&opts, &RuntimeBackends::new()).unwrap();
+        assert_eq!(machine.boot().cpus[0].entry, linux_mem.addr);
+        assert_eq!(reg_val(&machine, 0, 10), 0);
+        let fdt_addr = reg_val(&machine, 0, 11);
         assert_ne!(fdt_addr, 0);
-        drop(cpus);
 
         assert_eq!(
-            machine.read_ram_bytes(linux_mem.base, 4).unwrap(),
+            read_mem(&machine, linux_mem.addr, 4),
             read_prefix(&image, 4)
         );
+        assert_eq!(read_mem(&machine, initrd_base, 4), read_prefix(&initrd, 4));
         assert_eq!(
-            machine.read_ram_bytes(initrd_base, 4).unwrap(),
-            read_prefix(&initrd, 4)
-        );
-        assert_eq!(
-            machine.read_ram_bytes(fdt_addr, 4).unwrap(),
+            read_mem(&machine, fdt_addr, 4),
             vec![0xd0, 0x0d, 0xfe, 0xed]
         );
     }
@@ -227,28 +258,23 @@ mod tests {
             "K230 SD image must carry the SDK autoboot command"
         );
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            bios: Some(uboot),
-            drive: Some(sd),
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-        machine.boot().unwrap();
+        let mut opts = MachineOptions::default();
+        opts.bios = BiosMode::File(uboot);
+        let mut backends = RuntimeBackends::new();
+        backends
+            .drives
+            .push(Arc::new(FileBackend::open(&sd, false).unwrap()));
 
-        let cpus = machine.cpus_lock();
-        let cpu = cpus[0].as_ref().unwrap();
-        assert_eq!(cpu.pc, K230_BOOTROM_BASE);
+        let machine = build_k230(&opts, &backends).unwrap();
+        assert_eq!(machine.boot().cpus[0].entry, K230_BOOTROM_BASE);
     }
 
     #[test]
     fn k230_linux_handoff_keeps_locked_sdk_pmp_windows() {
         let mut cpu = RiscvCpu::new();
-
         cpu.csr_write(CSR_PMPADDR0, 0x2448_4dff);
         cpu.csr_write(CSR_PMPADDR0 + 1, 0x2448_51ff);
         cpu.csr_write(CSR_PMPCFG0, 0x9999);
-
         cpu.csr_write(CSR_PMPADDR0, 0x003f_ffff_ffff_ffff);
 
         assert_eq!(cpu.csr_read(CSR_PMPADDR0), 0x2448_4dff);
@@ -273,37 +299,25 @@ mod tests {
         std::fs::write(&initrd, &initrd_blob).unwrap();
         std::fs::write(
             &dtb,
-            machina_hw_riscv::k230_dtb::test_fixture_dtb_with_memory_region(
-                mem_base, mem_size,
-            ),
+            fixture_dtb_with_memory_region(mem_base, mem_size),
         )
         .unwrap();
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            kernel: Some(image),
-            dtb: Some(dtb),
-            initrd: Some(initrd),
-            bios: None,
-            bios_builtin: true,
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-        machine.boot().unwrap();
+        let mut opts = MachineOptions::default();
+        opts.kernel = Some(image);
+        opts.dtb = Some(dtb);
+        opts.initrd = Some(initrd);
+        opts.bios = BiosMode::Builtin;
 
-        let cpus = machine.cpus_lock();
-        let fdt_addr = cpus[0].as_ref().unwrap().gpr[11];
-        drop(cpus);
+        let machine = build_k230(&opts, &RuntimeBackends::new()).unwrap();
+        let fdt_addr = reg_val(&machine, 0, 11);
 
         assert!(fdt_addr < initrd_start);
         assert_eq!(
-            machine.read_ram_bytes(fdt_addr, 4).unwrap(),
+            read_mem(&machine, fdt_addr, 4),
             vec![0xd0, 0x0d, 0xfe, 0xed]
         );
-        assert_eq!(
-            machine.read_ram_bytes(mem_size - 4, 4).unwrap(),
-            initrd_tail
-        );
+        assert_eq!(read_mem(&machine, mem_size - 4, 4), initrd_tail);
     }
 
     #[test]
@@ -325,111 +339,20 @@ mod tests {
         std::fs::write(&initrd, initrd_blob).unwrap();
         std::fs::write(
             &dtb,
-            machina_hw_riscv::k230_dtb::test_fixture_dtb_with_memory_region(
-                mem_base, mem_size,
-            ),
+            fixture_dtb_with_memory_region(mem_base, mem_size),
         )
         .unwrap();
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            kernel: Some(image),
-            dtb: Some(dtb),
-            initrd: Some(initrd),
-            bios: None,
-            bios_builtin: true,
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-        machine.boot().unwrap();
+        let mut opts = MachineOptions::default();
+        opts.kernel = Some(image);
+        opts.dtb = Some(dtb);
+        opts.initrd = Some(initrd);
+        opts.bios = BiosMode::Builtin;
 
+        let machine = build_k230(&opts, &RuntimeBackends::new()).unwrap();
         assert_eq!(
-            machine
-                .read_ram_bytes(initrd_base, initrd_blob.len())
-                .unwrap(),
+            read_mem(&machine, initrd_base, initrd_blob.len()),
             initrd_blob
-        );
-    }
-
-    #[test]
-    fn k230_dtb_fixup_preserves_sdk_sdhci_nodes() {
-        let mut blob =
-            machina_hw_riscv::k230_dtb::test_fixture_dtb_with_sdhci_nodes();
-        blob = machina_hw_riscv::k230_dtb::fixup_k230_dtb(
-            &blob,
-            Some((0x0a10_0000, 0x0a20_0000)),
-            Some("console=ttyS0,115200 earlycon=sbi cma=0"),
-        )
-        .unwrap();
-
-        assert_eq!(
-            machina_hw_riscv::k230_dtb::dtb_node_status(
-                &blob,
-                "/soc/sdhci0@91580000"
-            )
-            .unwrap(),
-            Some("okay".to_string()),
-        );
-        assert_eq!(
-            machina_hw_riscv::k230_dtb::dtb_node_status(
-                &blob,
-                "/soc/sdhci1@91581000"
-            )
-            .unwrap(),
-            Some("okay".to_string()),
-        );
-        assert!(blob
-            .windows(b"console=ttyS0,115200 earlycon=sbi cma=0".len())
-            .any(|w| w == b"console=ttyS0,115200 earlycon=sbi cma=0"));
-    }
-
-    #[test]
-    fn k230_dtb_fixup_preserves_bootargs_without_append() {
-        let bootargs = "console=ttyS0 root=/dev/mmcblk0p2";
-        let mut blob =
-            machina_hw_riscv::k230_dtb::test_fixture_dtb_with_sdhci_nodes_and_bootargs(
-                bootargs,
-            );
-        blob = machina_hw_riscv::k230_dtb::fixup_k230_dtb(
-            &blob,
-            Some((0x0a10_0000, 0x0a20_0000)),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            machina_hw_riscv::k230_dtb::dtb_chosen_bootargs(&blob).unwrap(),
-            Some(bootargs.to_string()),
-        );
-    }
-
-    #[test]
-    fn k230_dtb_fixup_preserves_reservation_map() {
-        let reservations = [
-            machina_hw_riscv::k230_dtb::FdtReservation {
-                address: 0x8000_0000,
-                size: 0x20_0000,
-            },
-            machina_hw_riscv::k230_dtb::FdtReservation {
-                address: 0x0a10_0000,
-                size: 0x1000,
-            },
-        ];
-        let mut blob =
-            machina_hw_riscv::k230_dtb::test_fixture_dtb_with_sdhci_nodes_bootargs_and_reservations(
-                "console=ttyS0",
-                &reservations,
-            );
-        blob = machina_hw_riscv::k230_dtb::fixup_k230_dtb(
-            &blob,
-            Some((0x0a10_0000, 0x0a20_0000)),
-            Some("console=ttyS0,115200 earlycon=sbi cma=0"),
-        )
-        .unwrap();
-
-        assert_eq!(
-            machina_hw_riscv::k230_dtb::dtb_mem_reservations(&blob).unwrap(),
-            reservations,
         );
     }
 
@@ -445,49 +368,50 @@ mod tests {
         std::fs::write(&initrd, [0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
         std::fs::write(&dtb, [0xde, 0xad, 0xbe, 0xef]).unwrap();
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            loaders: vec![
-                LoaderSpec {
-                    file: fw,
-                    addr: 0x0c10_0000,
-                    force_raw: true,
-                },
-                LoaderSpec {
-                    file: image,
-                    addr: 0x0820_0000,
-                    force_raw: true,
-                },
-                LoaderSpec {
-                    file: initrd,
-                    addr: 0x0a10_0000,
-                    force_raw: true,
-                },
-                LoaderSpec {
-                    file: dtb,
-                    addr: 0x0a00_0000,
-                    force_raw: true,
-                },
-            ],
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-        machine.boot().unwrap();
+        let mut opts = MachineOptions::default();
+        opts.bios = BiosMode::None;
+        opts.loaders = vec![
+            LoaderSpec {
+                file: fw,
+                addr: Some(0x0c10_0000),
+                cpu_num: None,
+                force_raw: true,
+            },
+            LoaderSpec {
+                file: image,
+                addr: Some(0x0820_0000),
+                cpu_num: None,
+                force_raw: true,
+            },
+            LoaderSpec {
+                file: initrd,
+                addr: Some(0x0a10_0000),
+                cpu_num: None,
+                force_raw: true,
+            },
+            LoaderSpec {
+                file: dtb,
+                addr: Some(0x0a00_0000),
+                cpu_num: None,
+                force_raw: true,
+            },
+        ];
 
+        let machine = build_k230(&opts, &RuntimeBackends::new()).unwrap();
         assert_eq!(
-            machine.read_ram_bytes(0x0c10_0000, 4).unwrap(),
+            read_mem(&machine, 0x0c10_0000, 4),
             vec![0x11, 0x22, 0x33, 0x44]
         );
         assert_eq!(
-            machine.read_ram_bytes(0x0820_0000, 4).unwrap(),
+            read_mem(&machine, 0x0820_0000, 4),
             vec![0x55, 0x66, 0x77, 0x88]
         );
         assert_eq!(
-            machine.read_ram_bytes(0x0a10_0000, 4).unwrap(),
+            read_mem(&machine, 0x0a10_0000, 4),
             vec![0xaa, 0xbb, 0xcc, 0xdd]
         );
         assert_eq!(
-            machine.read_ram_bytes(0x0a00_0000, 4).unwrap(),
+            read_mem(&machine, 0x0a00_0000, 4),
             vec![0xde, 0xad, 0xbe, 0xef]
         );
     }
@@ -498,19 +422,18 @@ mod tests {
         let fw = dir.path().join("fw.uImage");
         std::fs::write(&fw, [0x11, 0x22, 0x33, 0x44]).unwrap();
 
-        let mut machine = K230Machine::new();
-        let opts = MachineOpts {
-            loaders: vec![LoaderSpec {
-                file: fw,
-                addr: u64::MAX - 1,
-                force_raw: true,
-            }],
-            ..k230_opts()
-        };
-        machine.init(&opts).unwrap();
-
-        let err = machine.boot().unwrap_err().to_string();
-        assert!(err.contains("k230 loader range end overflows u64"));
+        let mut opts = MachineOptions::default();
+        opts.bios = BiosMode::None;
+        opts.loaders = vec![LoaderSpec {
+            file: fw,
+            addr: Some(u64::MAX - 1),
+            cpu_num: None,
+            force_raw: true,
+        }];
+        let err = build_k230(&opts, &RuntimeBackends::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflow") || err.contains("outside"), "{err}");
     }
 
     fn qemu_system_riscv64() -> Option<String> {

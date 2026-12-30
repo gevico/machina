@@ -25,7 +25,6 @@ const DEVICE_SOURCE_FILES: &[&str] = &[
     "hw/intc/src/pch_msi.rs",
     "hw/intc/src/pch_pic.rs",
     "hw/intc/src/plic.rs",
-    "hw/loongarch/src/boot.rs",
     "hw/misc/src/cmgcr.rs",
     "hw/misc/src/cpc.rs",
     "hw/misc/src/led.rs",
@@ -201,27 +200,24 @@ fn mom_core_does_not_use_unsafe_or_qemu_c_qom_terms() {
 }
 
 #[test]
-fn ref_machine_mom_object_infos_use_object_tree_snapshot() {
+fn platform_machine_object_infos_collect_probed_instances() {
     let repo = repo_root();
     let content =
-        std::fs::read_to_string(repo.join("hw/riscv/src/ref_machine.rs"))
-            .unwrap();
+        std::fs::read_to_string(repo.join("platform/src/machine.rs")).unwrap();
     let start = content
-        .find("fn mom_object_infos")
-        .expect("RefMachine has mom_object_infos");
+        .find("pub fn object_infos")
+        .expect("Machine has object_infos");
     let rest = &content[start..];
-    let end = rest
-        .find("\n    fn object_matches")
-        .expect("mom_object_infos is followed by object_matches");
+    let end = rest.find("\n    ///").unwrap_or(rest.len());
     let body = &rest[..end];
 
     assert!(
-        body.contains("self.mom_tree.infos()"),
-        "RefMachine mom_object_infos must be generated from MObjectTree snapshot"
+        body.contains("self.instances"),
+        "Machine::object_infos must iterate probed devicetree instances"
     );
     assert!(
-        !body.contains("if let Some("),
-        "RefMachine mom_object_infos must not hand-collect each optional device"
+        !repo.join("hw/riscv/src/ref_machine.rs").exists(),
+        "legacy RefMachine source must remain removed"
     );
 }
 

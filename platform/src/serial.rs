@@ -7,12 +7,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use machina_dt::DeviceTree;
 use machina_dt::NodeId;
 use machina_hw_core::chardev::{
-    CharFrontend, Chardev, ChardevResolveError, ChardevResolver, FileChardev,
-    NullChardev, PipeChardev, StdioChardev,
+    ByteCb, CharFrontend, Chardev, ChardevResolveError, ChardevResolver,
+    FileChardev, NullChardev, PipeChardev, StdioChardev,
 };
 
 use crate::error::PlatformError;
@@ -63,9 +64,22 @@ impl FromStr for SerialSpec {
 }
 
 impl SerialSpec {
-    fn open(&self) -> std::io::Result<Box<dyn Chardev>> {
+    fn open(
+        &self,
+        quit_cb: Option<&Arc<dyn Fn() + Send + Sync>>,
+        monitor_cb: Option<&ByteCb>,
+    ) -> std::io::Result<Box<dyn Chardev>> {
         Ok(match self {
-            Self::Stdio => Box::new(StdioChardev::new()),
+            Self::Stdio => {
+                let mut stdio = StdioChardev::new();
+                if let Some(cb) = quit_cb {
+                    stdio.set_quit_cb(Arc::clone(cb));
+                }
+                if let Some(cb) = monitor_cb {
+                    stdio.set_monitor_cb(Arc::clone(cb));
+                }
+                Box::new(stdio)
+            }
             Self::Null => Box::new(NullChardev),
             Self::File(path) => Box::new(FileChardev::create(path)?),
             Self::Pipe(path) => Box::new(PipeChardev::open(path)?),
@@ -87,9 +101,23 @@ enum Slot {
 pub struct SerialBackends {
     assigned: Vec<(String, SerialSpec)>,
     slots: std::sync::Mutex<BTreeMap<String, Slot>>,
+    quit_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    monitor_cb: Option<ByteCb>,
 }
 
 impl SerialBackends {
+    /// Attaches optional Ctrl+A X quit and Ctrl+A C monitor callbacks used
+    /// when a `SerialSpec::Stdio` backend is opened.
+    #[must_use]
+    pub fn with_stdio_hooks(
+        mut self,
+        quit_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+        monitor_cb: Option<ByteCb>,
+    ) -> Self {
+        self.quit_cb = quit_cb;
+        self.monitor_cb = monitor_cb;
+        self
+    }
     /// Node path and backend of every serial alias, in alias order.
     #[must_use]
     pub fn assignments(&self) -> &[(String, SerialSpec)] {
@@ -142,7 +170,8 @@ impl ChardevResolver for SerialBackends {
             }
             Slot::Pending => {
                 let spec = self.backend(key).expect("assigned node");
-                match spec.open() {
+                match spec.open(self.quit_cb.as_ref(), self.monitor_cb.as_ref())
+                {
                     Ok(backend) => Ok(CharFrontend::new(backend)),
                     Err(err) => {
                         *slot = Slot::Pending;
@@ -294,5 +323,7 @@ pub fn resolve_serials(
     Ok(SerialBackends {
         assigned,
         slots: std::sync::Mutex::new(slots),
+        quit_cb: None,
+        monitor_cb: None,
     })
 }

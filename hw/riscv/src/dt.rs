@@ -17,7 +17,7 @@ use machina_memory::region::MemoryRegion;
 
 use crate::dt_k230;
 pub use crate::dt_k230::{K230GzipDmaDt, K230KpuDt, K230PufsDt};
-use crate::ref_machine::{CpuExitRequest, RiscvCpuIrqSink};
+use crate::irq::{CpuExitRequest, RiscvCpuIrqSink};
 use crate::sifive_test::{ShutdownReason, SifiveTest};
 
 static BINDING: DtBinding = DtBinding {

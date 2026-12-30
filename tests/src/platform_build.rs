@@ -25,8 +25,8 @@ const SERIAL_OFF: &str = concat!(
 );
 
 /// Nodes the board source adds on top of the generator snapshot.
-const BOARD_ONLY_NODES: [&str; 3] =
-    ["/__symbols__", "/aliases", "/cpus/cpu-map"];
+const BOARD_ONLY_NODES: [&str; 4] =
+    ["/__symbols__", "/aliases", "/cpus/cpu-map", "/soc/rom@1000"];
 
 const UART: &str = "/soc/serial@10000000";
 

@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use flate2::write::GzEncoder;
@@ -11,7 +11,6 @@ use machina_accel::exec::{cpu_exec_loop_env, ExecEnv, ExitReason};
 use machina_accel::ir::tb::EXCP_LOONGARCH_WFI;
 use machina_accel::{new_host_backend, ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
-use machina_core::machine::{Machine, MachineOpts};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET,
 };
@@ -19,16 +18,16 @@ use machina_guest_loongarch::loongarch::csr::{
     CRMD_DA, CRMD_IE, CSR_CRMD, CSR_ECFG, CSR_EENTRY, CSR_ESTAT, CSR_TCFG,
     CSR_TICLR,
 };
-use machina_hw_core::chardev::{CharFrontend, Chardev};
-use machina_hw_loongarch::boot::KERNEL_ENTRY_DEFAULT;
-use machina_hw_loongarch::virt_machine::{
-    LoongArchVirtMachine, VIRT_UART_BASE,
+use machina_platform::{
+    build_machine, HwRoot, Machine, MachineOptions, RuntimeBackends, SerialSpec,
 };
 use machina_system::loongarch_cpu::{
     loongarch_soft_mmu_config, LoongArchFullSystemCpu,
 };
 use machina_system::CpuManager;
 
+const KERNEL_ENTRY_DEFAULT: u64 = 0x9000_0000_0020_0000;
+const VIRT_UART_BASE: u64 = 0x1FE0_01E0;
 const IDLE_OP: u32 = 0b00000110010010001;
 const OP_ADDI_D: u32 = 0b0000001011;
 const OP_LD_D: u32 = 0b0010100011;
@@ -37,39 +36,11 @@ const TASK48_CP4_BOOT_TIMEOUT: &str = "20s";
 const TASK48_CP5_BOOT_TIMEOUT: &str = "120s";
 const TASK48_CP6_BOOT_TIMEOUT: &str = "120s";
 
-struct CaptureChardev {
-    bytes: Arc<Mutex<Vec<u8>>>,
-}
-
-impl Chardev for CaptureChardev {
-    fn read(&mut self) -> Option<u8> {
-        None
-    }
-
-    fn write(&mut self, data: u8) {
-        self.bytes.lock().unwrap().push(data);
-    }
-
-    fn can_read(&self) -> bool {
-        false
-    }
-}
-
-fn default_opts() -> MachineOpts {
-    MachineOpts {
-        ram_size: 64 * 1024 * 1024,
-        cpu_count: 1,
-        kernel: None,
-        bios: None,
-        bios_builtin: false,
-        append: None,
-        nographic: false,
-        drive: None,
-        initrd: None,
-        dtb: None,
-        loaders: Vec::new(),
-        netdev: None,
-    }
+fn build_la(opts: &MachineOptions) -> Machine {
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("loongarch64-ref").expect("target");
+    build_machine(&root, &target, opts, &RuntimeBackends::new())
+        .expect("build loongarch64-ref")
 }
 
 fn write_raw_kernel(insns: &[u32]) -> tempfile::NamedTempFile {
@@ -128,18 +99,19 @@ fn build_efi_zboot_image(payload: &[u8]) -> Vec<u8> {
 #[test]
 fn task47_direct_boot_starts_kernel_entry_in_da_mode_for_cp1() {
     let kernel = write_raw_kernel(&[IDLE_OP]);
-    let mut opts = default_opts();
+    let mut opts = MachineOptions::default();
     opts.kernel = Some(kernel.path().to_path_buf());
 
-    let mut machine = LoongArchVirtMachine::new();
-    machine.init(&opts).unwrap();
-    machine.boot().unwrap();
-
-    let cpu = machine.cpu();
-    let cpu = cpu.lock().unwrap();
-    assert_eq!(cpu.pc(), KERNEL_ENTRY_DEFAULT);
-    assert_eq!(cpu.crmd() & CRMD_DA, CRMD_DA);
-    assert_eq!(cpu.crmd() & CRMD_IE, 0);
+    let machine = build_la(&opts);
+    assert_eq!(machine.boot().cpus[0].entry, KERNEL_ENTRY_DEFAULT);
+    let (fs_cpu, _irqs, _bus) = unsafe {
+        machine
+            .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
+            .unwrap()
+    };
+    assert_eq!(fs_cpu.cpu.pc(), KERNEL_ENTRY_DEFAULT);
+    assert_eq!(fs_cpu.cpu.crmd() & CRMD_DA, CRMD_DA);
+    assert_eq!(fs_cpu.cpu.crmd() & CRMD_IE, 0);
 }
 
 #[test]
@@ -152,32 +124,24 @@ fn task47_direct_boot_accepts_efi_zboot_linux_image_for_cp1() {
     let zboot = build_efi_zboot_image(&linux_image);
     let kernel = write_image(&zboot);
 
-    let mut opts = default_opts();
+    let mut opts = MachineOptions::default();
     opts.kernel = Some(kernel.path().to_path_buf());
 
-    let mut machine = LoongArchVirtMachine::new();
-    machine.init(&opts).unwrap();
-    machine.boot().unwrap();
-
-    let cpu = machine.cpu();
-    let cpu = cpu.lock().unwrap();
-    assert_eq!(cpu.pc(), entry);
-    drop(cpu);
-
-    let loaded = machine.address_space().read(GPA::new(entry), 4);
+    let machine = build_la(&opts);
+    assert_eq!(machine.boot().cpus[0].entry, entry);
+    let loaded = machine.address_space().read(GPA::new(load_offset + 64), 4);
     assert_eq!(loaded as u32, IDLE_OP);
 }
 
 #[test]
 fn task47_loongarch_virt_uart_can_capture_console_output() {
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let mut machine = LoongArchVirtMachine::new();
-    machine
-        .set_uart_chardev(CharFrontend::new(Box::new(CaptureChardev {
-            bytes: Arc::clone(&output),
-        })))
-        .unwrap();
-    machine.init(&default_opts()).unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("la_uart.log");
+    let kernel = write_raw_kernel(&[IDLE_OP]);
+    let mut opts = MachineOptions::default();
+    opts.kernel = Some(kernel.path().to_path_buf());
+    opts.serials = vec![SerialSpec::File(log.clone())];
+    let machine = build_la(&opts);
 
     machine
         .address_space()
@@ -187,8 +151,9 @@ fn task47_loongarch_virt_uart_can_capture_console_output() {
         1,
         u64::from(b'\n'),
     );
+    drop(machine);
 
-    assert_eq!(&*output.lock().unwrap(), b"L\n");
+    assert_eq!(std::fs::read(&log).unwrap(), b"L\n");
 }
 
 #[test]
@@ -365,12 +330,10 @@ fn task47_long_kernel_tb_does_not_overflow_spill_area_for_cp3() {
     let mut insns = vec![r2_si12(OP_LD_D, 0, 0, 1); 600];
     insns.push(code15_insn(IDLE_OP, 0));
     let kernel = write_raw_kernel(&insns);
-    let mut opts = default_opts();
+    let mut opts = MachineOptions::default();
     opts.kernel = Some(kernel.path().to_path_buf());
 
-    let mut machine = LoongArchVirtMachine::new();
-    machine.init(&opts).unwrap();
-    machine.boot().unwrap();
+    let machine = build_la(&opts);
 
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
@@ -381,19 +344,12 @@ fn task47_long_kernel_tb_does_not_overflow_spill_area_for_cp3() {
 
     let mut manager = CpuManager::new();
     let stop_flag = manager.running_flag();
-    let (cpu_state, interrupts) = machine.take_runtime_cpu_state().unwrap();
-    let wake_interrupts = Arc::clone(&interrupts);
-    let cpu = unsafe {
-        LoongArchFullSystemCpu::new_with_interrupts(
-            cpu_state,
-            machine.ram_block().as_ptr(),
-            0,
-            opts.ram_size,
-            machine.address_space() as *const _ as u64,
-            Arc::clone(&stop_flag),
-            interrupts,
-        )
+    let (cpu, interrupts, _bus) = unsafe {
+        machine
+            .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
+            .unwrap()
     };
+    let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);
 
     let (tx, rx) = mpsc::channel();

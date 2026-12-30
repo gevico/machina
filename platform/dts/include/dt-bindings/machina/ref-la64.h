@@ -8,6 +8,7 @@
 
 /* PCH-PIC source numbers wired on the ref-la64 SoC. */
 #define REF_LA64_PCH_PIC_IRQ_UART0	2
+#define REF_LA64_PCH_PIC_IRQ_VIRTIO_BLK	3
 #define REF_LA64_PCH_PIC_IRQ_RTC	6
 
 /* Interrupt trigger type of the PCH-PIC sources: level, active high. */

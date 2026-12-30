@@ -1583,6 +1583,7 @@ fn riscv64_ref_smp4_ipi_atomic_sync_and_wfi_wakeup() {
     let root = HwRoot::embedded();
     let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
     let mut opts = MachineOptions::default();
+    opts.bios = BiosMode::None;
     opts.fixups.smp = Some(4);
     opts.serials = vec![SerialSpec::File(uart_log.clone())];
     opts.loaders = (0..4)

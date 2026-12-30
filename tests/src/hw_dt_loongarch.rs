@@ -37,6 +37,7 @@ use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 use machina_platform::{
     build_machine, driver_registry, CliFixups, HwRoot, Machine, MachineOptions,
+    RuntimeBackends,
 };
 
 const HWI1: u64 = 1 << 3;
@@ -104,7 +105,7 @@ fn registry() -> DriverRegistry {
 
 fn probe<'t>(tree: &'t DeviceTree) -> Result<DtBuild<'t>, DtError> {
     let mut sysbus = SysBus::new("sysbus0");
-    DtBuild::probe_all(tree, &registry(), &mut sysbus, &NoBackends)
+    DtBuild::probe_all(tree, &registry(), &mut sysbus, &RuntimeBackends::new())
 }
 
 /// Returns the device probed for `path` as its concrete type.
@@ -272,8 +273,13 @@ fn board_tree() -> DeviceTree {
 /// Probes, connects and realizes the machine the tree describes.
 fn assemble<'t>(tree: &'t DeviceTree) -> (DtBuild<'t>, SysBus, AddressSpace) {
     let mut sysbus = SysBus::new("sysbus0");
-    let build = DtBuild::probe_all(tree, &registry(), &mut sysbus, &NoBackends)
-        .expect("probe");
+    let build = DtBuild::probe_all(
+        tree,
+        &registry(),
+        &mut sysbus,
+        &RuntimeBackends::new(),
+    )
+    .expect("probe");
     build.connect_all(&mut sysbus).expect("connect");
     let mut space =
         AddressSpace::new(MemoryRegion::container("root", 0x1_0000_0000));
@@ -809,7 +815,7 @@ fn build_loongarch_machine(dir: &Path, smp: Option<u32>) -> Machine {
         kernel: Some(kernel),
         ..MachineOptions::default()
     };
-    build_machine(&root, &target, &options, &NoBackends)
+    build_machine(&root, &target, &options, &RuntimeBackends::new())
         .expect("build loongarch64-ref")
 }
 
@@ -986,6 +992,9 @@ fn loongarch64_ref_catalog_binds_every_peripheral_and_matches_snapshot() {
                 expected_windows.push((reg.addr, reg.size));
             }
         }
+        // Host-only test finisher at 0x1fe0_8000 is stripped from Linux
+        // guest DTB snapshots, so include its window alongside snapshot nodes.
+        expected_windows.push((0x1fe0_8000, 0x8));
         expected_windows.sort();
 
         let mut actual_windows: Vec<(u64, u64)> = machine

@@ -116,14 +116,32 @@ impl<'t> DtBuild<'t> {
         sysbus: &mut SysBus,
         address_space: &mut AddressSpace,
     ) -> Result<(), DtError> {
-        for instance in &self.instances {
-            let mut ctx = DtPostBuildCtx::new(
-                self.tree,
-                instance.node,
-                sysbus,
-                address_space,
-            );
-            instance.device.post_build(&mut ctx)?;
+        let is_memory_node = |node: NodeId| {
+            self.tree
+                .get_str(node, "device_type")
+                .is_ok_and(|t| t == "memory")
+                || self
+                    .tree
+                    .compatible(node)
+                    .iter()
+                    .any(|c| c == "mmio-sram" || c == "machina,rom")
+        };
+        // Map memory/SRAM/ROM windows first so DMA-capable devices (such as
+        // virtio-mmio) always observe guest RAM via `ctx.dma_view()` even when
+        // `/memory` appears after `/soc` in the devicetree.
+        for pass in [true, false] {
+            for instance in &self.instances {
+                if is_memory_node(instance.node) != pass {
+                    continue;
+                }
+                let mut ctx = DtPostBuildCtx::new(
+                    self.tree,
+                    instance.node,
+                    sysbus,
+                    address_space,
+                );
+                instance.device.post_build(&mut ctx)?;
+            }
         }
         Ok(())
     }

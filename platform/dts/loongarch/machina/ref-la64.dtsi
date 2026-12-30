@@ -108,6 +108,14 @@
 		interrupts = <REF_LA64_PCH_PIC_IRQ_RTC REF_LA64_IRQ_LEVEL_HIGH>;
 	};
 
+	virtio_blk: virtio_mmio@10008000 {
+		compatible = "virtio,mmio";
+		reg = <0x0 0x10008000 0x0 0x1000>;
+		interrupt-parent = <&pch_pic>;
+		interrupts = <REF_LA64_PCH_PIC_IRQ_VIRTIO_BLK REF_LA64_IRQ_LEVEL_HIGH>;
+		machina,drive = <0>;
+	};
+
 	uart0: serial@1fe001e0 {
 		compatible = "ns16550a";
 		reg = <0x0 0x1fe001e0 0x0 0x8>;
@@ -127,5 +135,10 @@
 		reg = <0x0 0x1c000000 0x0 0x1000000>,
 		      <0x0 0x1d000000 0x0 0x1000000>;
 		bank-width = <4>;
+	};
+
+	test_finisher: test@1fe08000 {
+		compatible = "machina,loongarch-test-finisher";
+		reg = <0x0 0x1fe08000 0x0 0x8>;
 	};
 };

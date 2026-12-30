@@ -14,8 +14,9 @@ use machina_core::mobject::MObjectInfo;
 use machina_dt::{DeviceTree, NodeId};
 use machina_hw_core::block::BlockBackend;
 use machina_hw_core::bus::SysBus;
-use machina_hw_core::chardev::ChardevResolver;
-use machina_hw_core::chardev::{CharFrontend, ChardevResolveError};
+use machina_hw_core::chardev::{
+    ByteCb, CharFrontend, ChardevResolveError, ChardevResolver,
+};
 use machina_hw_core::dt::{
     DtBackends, DtBuild, DtDevice, DtInstance, IrqDomainMap, PowerHandle,
     PowerRequest,
@@ -286,6 +287,36 @@ impl Machine {
     pub fn dts(&self) -> Result<String, PlatformError> {
         tree_to_dts(&self.tree)
     }
+
+    /// Total writable RAM size (excluding ROM) in bytes across all probed
+    /// `MemoryDt` regions.
+    #[must_use]
+    pub fn total_ram_size(&self) -> u64 {
+        let mut total = 0u64;
+        for inst in &self.instances {
+            let dev = Arc::clone(&inst.device);
+            let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+            if let Ok(mem) = any.downcast::<MemoryDt>() {
+                if mem.is_writable() {
+                    for (_, block) in mem.ranges() {
+                        total = total.saturating_add(block.size());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Returns the resolved boot protocol identifier declared by this
+    /// machine's devicetree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `/chosen/machina,boot-protocol` names an unknown
+    /// protocol.
+    pub fn boot_protocol_id(&self) -> Result<BootProtocolId, PlatformError> {
+        BootProtocolId::from_tree(&self.tree)
+    }
 }
 
 /// Renders a tree as DTS text.
@@ -436,13 +467,17 @@ impl DtBackends for MachineBackends<'_> {
 }
 
 /// Default [`DtBackends`] for running a [`Machine`] with optional drives,
-/// netdevs, and an enabled guest power/finisher handle.
+/// netdevs, stdio escape callbacks, and an enabled guest power/finisher handle.
 #[derive(Default)]
 pub struct RuntimeBackends {
     /// Block backends indexed by `machina,drive = <N>`.
     pub drives: Vec<Arc<dyn BlockBackend>>,
     /// Network options indexed by `machina,netdev = <N>`.
     pub netdevs: Vec<NetdevOpts>,
+    /// Optional Ctrl+A X quit callback installed on stdio serial consoles.
+    pub stdio_quit_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional Ctrl+A C monitor byte callback installed on stdio consoles.
+    pub stdio_monitor_cb: Option<ByteCb>,
 }
 
 impl RuntimeBackends {
@@ -469,6 +504,14 @@ impl DtBackends for RuntimeBackends {
     fn power(&self) -> Option<PowerHandle> {
         Some(Arc::new(|_req| {}))
     }
+
+    fn stdio_quit_cb(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.stdio_quit_cb.as_ref().map(Arc::clone)
+    }
+
+    fn stdio_monitor_cb(&self) -> Option<ByteCb> {
+        self.stdio_monitor_cb.as_ref().map(Arc::clone)
+    }
 }
 
 fn driver_error<'a>(
@@ -491,7 +534,11 @@ fn build_machine_from_tree(
 ) -> Result<Machine, PlatformError> {
     let registry = driver_registry()
         .map_err(|source| PlatformError::Registry { source })?;
-    let serials = resolve_serials(&tree, &options.serials, options.nographic)?;
+    let serials = resolve_serials(&tree, &options.serials, options.nographic)?
+        .with_stdio_hooks(
+            backends.stdio_quit_cb(),
+            backends.stdio_monitor_cb(),
+        );
     let stop_signal = Arc::new(StopSignal::new());
     let power_request: Arc<Mutex<Option<PowerRequest>>> =
         Arc::new(Mutex::new(None));

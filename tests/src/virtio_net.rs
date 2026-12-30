@@ -316,13 +316,25 @@ fn test_net_reset_contention_via_shared_state() {
 
 #[test]
 fn test_net_irq_distinct_from_blk() {
-    use machina_hw_riscv::ref_machine::REF_IRQMAP;
+    use machina_platform::{build_devicetree, CliFixups, HwRoot};
 
-    assert_ne!(
-        REF_IRQMAP.virtio_net, REF_IRQMAP.virtio_base,
-        "net IRQ must differ from block IRQ"
-    );
-    assert_eq!(REF_IRQMAP.virtio_net, 12);
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut fixups = CliFixups::default();
+    fixups.drives.insert(0);
+    fixups.netdevs.insert(0);
+    let tree =
+        build_devicetree(&root, &target, &[], &[], &fixups).expect("build dt");
+    let blk = tree
+        .node_by_path("/soc/virtio_mmio@10001000")
+        .expect("virtio blk node");
+    let net = tree
+        .node_by_path("/soc/virtio_mmio@10002000")
+        .expect("virtio net node");
+    let blk_irq = tree.interrupts(blk).expect("blk irq")[0].cells[0];
+    let net_irq = tree.interrupts(net).expect("net irq")[0].cells[0];
+    assert_ne!(net_irq, blk_irq, "net IRQ must differ from block IRQ");
+    assert_eq!(net_irq, 12);
 }
 
 // ── AC-2: descriptor-backed TX test ──────────────────

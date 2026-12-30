@@ -12,9 +12,9 @@
 //!   write 0x3333 -> FAIL  (machina exits non-zero)
 //!   read          -> 0    (no side effects)
 //!
-//! The machine installs the actual termination callback at run time
-//! (see `LoongArchVirtMachine::install_finish_handler`), so this device
-//! stays free of any execution-loop dependency.
+//! The devicetree driver connects the termination callback to the machine's
+//! `PowerHandle` at probe time, so this device stays free of any
+//! execution-loop dependency.
 
 use std::sync::{Arc, Mutex};
 

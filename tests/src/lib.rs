@@ -113,8 +113,6 @@ mod hw_k230_gzip_dma;
 #[cfg(test)]
 mod hw_k230_kpu;
 #[cfg(test)]
-mod hw_k230_machine;
-#[cfg(test)]
 mod hw_k230_pufs;
 #[cfg(test)]
 mod hw_k230_wdt;
@@ -134,8 +132,6 @@ mod hw_pflash;
 mod hw_plic;
 #[cfg(test)]
 mod hw_qdev;
-#[cfg(test)]
-mod hw_ref_machine;
 #[cfg(test)]
 mod hw_rtc;
 #[cfg(test)]
@@ -160,8 +156,6 @@ mod integration;
 mod jit_abi;
 #[cfg(test)]
 mod loongarch_atomic;
-#[cfg(test)]
-mod loongarch_boot;
 #[cfg(test)]
 mod loongarch_boot_checkpoint;
 #[cfg(test)]
@@ -194,8 +188,6 @@ mod loongarch_scheduler;
 mod loongarch_system;
 #[cfg(test)]
 mod loongarch_translator;
-#[cfg(test)]
-mod loongarch_virt_board;
 #[cfg(test)]
 mod memory_region;
 #[cfg(test)]

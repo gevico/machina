@@ -5,7 +5,7 @@ use std::sync::Arc;
 use machina_core::machine::NetdevOpts;
 
 use crate::block::BlockBackend;
-use crate::chardev::CharFrontend;
+use crate::chardev::{ByteCb, CharFrontend};
 
 /// A request from the guest to change the power state of the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,17 @@ pub trait DtBackends: Send + Sync {
 
     /// Returns the handle used to request a guest power state change.
     fn power(&self) -> Option<PowerHandle>;
+
+    /// Optional callback invoked when the user presses Ctrl+A X on stdio.
+    fn stdio_quit_cb(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+
+    /// Optional byte callback invoked when the user toggles Ctrl+A C monitor
+    /// mode on stdio.
+    fn stdio_monitor_cb(&self) -> Option<ByteCb> {
+        None
+    }
 }
 
 /// An embedder with no host-side resources at all.

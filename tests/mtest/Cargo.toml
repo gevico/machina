@@ -6,11 +6,14 @@ publish = false
 
 [dependencies]
 machina-core = { workspace = true }
+machina-dt = { workspace = true }
 machina-guest-riscv = { workspace = true }
+machina-hw-core = { workspace = true }
+machina-hw-storage = { workspace = true }
 machina-hw-watchdog = { workspace = true }
-machina-hw-riscv = { workspace = true }
 machina-memory = { workspace = true }
 machina-oracle = { workspace = true }
+machina-platform = { workspace = true }
 tempfile = { workspace = true }
 flate2 = { workspace = true }
 
