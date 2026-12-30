@@ -668,7 +668,7 @@ unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
     // at a valid ucontext_t whose mcontext is populated by the
     // kernel for the faulting frame.
     let mctx = &*(*ctx).uc_mcontext;
-    (mctx.__ss.__pc as u64, mctx.__ss.__fp as u64)
+    (mctx.__ss.__pc, mctx.__ss.__fp)
 }
 
 #[cfg(all(
