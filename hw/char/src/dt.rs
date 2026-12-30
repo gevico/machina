@@ -68,8 +68,17 @@ const REG_COUNT: u64 = 8;
 
 struct Uart16550Driver;
 
-struct Uart16550Dt {
+/// An NS16550A / DW-APB UART instance probed from a devicetree node.
+pub struct Uart16550Dt {
     uart: Arc<Uart16550>,
+}
+
+impl Uart16550Dt {
+    /// Returns the underlying UART device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<Uart16550> {
+        &self.uart
+    }
 }
 
 fn bus_error(path: String, err: impl std::fmt::Display) -> DtError {

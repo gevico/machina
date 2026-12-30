@@ -88,10 +88,14 @@ struct MemoryDriver {
 pub struct MemoryDt {
     /// Name of the node the regions were instantiated from.
     name: String,
+    /// Whether guest writes are accepted (`true` for RAM/SRAM, `false` for ROM).
+    writable: bool,
     /// Regions waiting to be added to the address space.
     pending: Mutex<Vec<(MemoryRegion, GPA)>>,
     /// Backing storage of every entry, in `reg` order.
     blocks: Vec<Arc<RamBlock>>,
+    /// `(base, block)` pairs in `reg` order for runtime RAM discovery.
+    ranges: Vec<(u64, Arc<RamBlock>)>,
 }
 
 impl MemoryDt {
@@ -100,6 +104,18 @@ impl MemoryDt {
     #[must_use]
     pub fn blocks(&self) -> &[Arc<RamBlock>] {
         &self.blocks
+    }
+
+    /// Returns whether this memory node accepts guest writes (RAM/SRAM).
+    #[must_use]
+    pub const fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Returns `(guest_base, block)` pairs for every `reg` entry, in order.
+    #[must_use]
+    pub fn ranges(&self) -> &[(u64, Arc<RamBlock>)] {
+        &self.ranges
     }
 }
 
@@ -120,6 +136,7 @@ impl DtDriver for MemoryDriver {
         }
         let mut pending = Vec::with_capacity(count);
         let mut blocks = Vec::with_capacity(count);
+        let mut ranges = Vec::with_capacity(count);
         for index in 0..count {
             let (base, size) = ctx.mmio(index)?;
             if size == 0 {
@@ -136,14 +153,17 @@ impl DtDriver for MemoryDriver {
                 Access::ReadOnly => MemoryRegion::rom(&region_name, size),
             };
             pending.push((region, GPA::new(base)));
+            ranges.push((base, Arc::clone(&block)));
             blocks.push(block);
         }
         Ok(DtInstance {
             node: ctx.node,
             device: Arc::new(MemoryDt {
                 name,
+                writable: matches!(self.access, Access::ReadWrite),
                 pending: Mutex::new(pending),
                 blocks,
+                ranges,
             }),
         })
     }

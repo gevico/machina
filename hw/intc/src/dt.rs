@@ -292,8 +292,30 @@ const IRQ_MTI: u32 = 7;
 
 struct ClintDriver;
 
-struct ClintDt {
+/// A CLINT/ACLINT instance probed from a devicetree node.
+pub struct ClintDt {
     clint: Arc<Aclint>,
+    base: u64,
+}
+
+impl ClintDt {
+    /// Returns the underlying ACLINT device.
+    #[must_use]
+    pub fn device(&self) -> &Arc<Aclint> {
+        &self.clint
+    }
+
+    /// Returns the guest physical base address of the CLINT window.
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Returns the guest physical address of the `mtime` register.
+    #[must_use]
+    pub const fn mtime_addr(&self) -> u64 {
+        self.base + MTIME_OFFSET
+    }
 }
 
 fn clint_error(path: &str, reason: String) -> DtError {
@@ -362,7 +384,7 @@ impl DtDriver for ClintDriver {
 
         Ok(DtInstance {
             node: ctx.node,
-            device: Arc::new(ClintDt { clint }),
+            device: Arc::new(ClintDt { clint, base }),
         })
     }
 }
