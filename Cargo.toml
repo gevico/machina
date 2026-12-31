@@ -94,8 +94,6 @@ machina-hw-gpio         = { version = "0.1.2", path = "hw/gpio" }
 machina-hw-rtc          = { version = "0.1.2", path = "hw/rtc" }
 machina-difftest        = { version = "0.1.2", path = "tools/difftest" }
 machina-oracle          = { version = "0.1.2", path = "tools/oracle" }
-machina-irdump          = { version = "0.1.2", path = "tools/irdump" }
-machina-irbackend       = { version = "0.1.2", path = "tools/irbackend" }
 machina-tests           = { version = "0.1.2", path = "tests" }
 machina-mtest           = { version = "0.1.2", path = "tests/mtest" }
 
