@@ -24,8 +24,9 @@ const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
-// Feature bit.
+// Feature bits.
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+pub const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_TOPOLOGY: u64 = 1 << 10;
@@ -59,6 +60,7 @@ impl Storage {
 pub struct VirtioBlk {
     storage: Storage,
     capacity: u64,
+    readonly: bool,
 }
 
 impl VirtioBlk {
@@ -80,6 +82,7 @@ impl VirtioBlk {
         Ok(Self {
             capacity: len as u64 / SECTOR_SIZE,
             storage: Storage::Mmap(mmap),
+            readonly: false,
         })
     }
 
@@ -92,9 +95,11 @@ impl VirtioBlk {
                 format!("disk size {len} not aligned to {SECTOR_SIZE}"),
             ));
         }
+        let readonly = backend.readonly();
         Ok(Self {
             capacity: len / SECTOR_SIZE,
             storage: Storage::Backend(backend),
+            readonly,
         })
     }
 
@@ -131,6 +136,7 @@ impl VirtioBlk {
                 space,
                 &mut total_written,
             ),
+            VIRTIO_BLK_T_OUT if self.readonly => VIRTIO_BLK_S_IOERR,
             VIRTIO_BLK_T_OUT => {
                 self.do_write_space(sector, &chain[1..chain.len() - 1], space)
             }
@@ -250,10 +256,14 @@ impl VirtioDevice for VirtioBlk {
     }
 
     fn features(&self) -> u64 {
-        VIRTIO_F_VERSION_1
+        let mut feats = VIRTIO_F_VERSION_1
             | VIRTIO_BLK_F_SEG_MAX
             | VIRTIO_BLK_F_BLK_SIZE
-            | VIRTIO_BLK_F_TOPOLOGY
+            | VIRTIO_BLK_F_TOPOLOGY;
+        if self.readonly {
+            feats |= VIRTIO_BLK_F_RO;
+        }
+        feats
     }
 
     fn ack_features(&mut self, _features: u64) {}
