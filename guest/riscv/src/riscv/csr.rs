@@ -759,8 +759,8 @@ impl CsrFile {
                     return Some(Err(CAUSE_ILLEGAL_INSN));
                 }
                 let mut ovf = 0u64;
-                for i in 0..29 {
-                    if (self.mhpmevent[i] & (1u64 << 63)) != 0 {
+                for (i, &ev) in self.mhpmevent.iter().enumerate() {
+                    if (ev & (1u64 << 63)) != 0 {
                         ovf |= 1u64 << (i + 3);
                     }
                 }

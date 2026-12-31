@@ -595,6 +595,34 @@ impl Mmu {
         mem_read: &impl Fn(u64) -> u64,
         mem_write: &mut impl FnMut(u64, u64),
     ) -> Result<u64, Exception> {
+        self.translate_cbo_mgmt_cas(
+            gva,
+            priv_level,
+            mstatus,
+            access_size,
+            pmp,
+            mem_read,
+            &mut |pa, _old, new| {
+                mem_write(pa, new);
+                true
+            },
+        )
+    }
+
+    /// Translate and permission-check a cache management operation using an
+    /// atomic compare-and-swap callback for hardware `PTE_A` updates, retrying
+    /// the page table walk if a concurrent writer modifies the leaf PTE first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_cbo_mgmt_cas(
+        &mut self,
+        gva: u64,
+        priv_level: PrivLevel,
+        mstatus: u64,
+        access_size: u64,
+        pmp: Option<&Pmp>,
+        mem_read: &impl Fn(u64) -> u64,
+        mem_cas: &mut impl FnMut(u64, u64, u64) -> bool,
+    ) -> Result<u64, Exception> {
         let mode = self.satp_mode();
         if mode == SATP_MODE_BARE || priv_level == PrivLevel::Machine {
             if let Some(p) = pmp {
@@ -630,41 +658,46 @@ impl Mmu {
             return Err(Exception::StorePageFault);
         }
 
-        let (ppn, perm, pg_size, pte_addr, pte) = self.walk_page_table(
-            gva,
-            AccessType::Write,
-            pmp,
-            priv_level,
-            mem_read,
-        )?;
+        let (ppn, pg_size) = loop {
+            let (ppn, perm, pg_size, pte_addr, pte) = self.walk_page_table(
+                gva,
+                AccessType::Write,
+                pmp,
+                priv_level,
+                mem_read,
+            )?;
 
-        // Check Read OR Write permission on the PTE (never Write-only fault
-        // masking an AccessFault, and never set PTE_D).
-        let read_ok = self
-            .check_perm(perm, AccessType::Read, priv_level, mstatus)
-            .is_ok();
-        let write_ok = self
-            .check_perm(perm, AccessType::Write, priv_level, mstatus)
-            .is_ok();
-        if !read_ok && !write_ok {
-            return Err(Exception::StorePageFault);
-        }
-
-        if (pte & (PTE_A as u64)) == 0 {
-            if !self.hw_ad_update {
+            // Check Read OR Write permission on the PTE (never Write-only fault
+            // masking an AccessFault, and never set PTE_D).
+            let read_ok = self
+                .check_perm(perm, AccessType::Read, priv_level, mstatus)
+                .is_ok();
+            let write_ok = self
+                .check_perm(perm, AccessType::Write, priv_level, mstatus)
+                .is_ok();
+            if !read_ok && !write_ok {
                 return Err(Exception::StorePageFault);
             }
-            if let Some(p) = pmp {
-                p.check_access(
-                    pte_addr,
-                    PTE_SIZE,
-                    AccessType::Write,
-                    priv_level,
-                )
-                .map_err(|_| Exception::StoreAccessFault)?;
+
+            if (pte & (PTE_A as u64)) == 0 {
+                if !self.hw_ad_update {
+                    return Err(Exception::StorePageFault);
+                }
+                if let Some(p) = pmp {
+                    p.check_access(
+                        pte_addr,
+                        PTE_SIZE,
+                        AccessType::Write,
+                        priv_level,
+                    )
+                    .map_err(|_| Exception::StoreAccessFault)?;
+                }
+                if !mem_cas(pte_addr, pte, pte | (PTE_A as u64)) {
+                    continue;
+                }
             }
-            mem_write(pte_addr, pte | (PTE_A as u64));
-        }
+            break (ppn, pg_size);
+        };
 
         let offset = gva & (pg_size - 1);
         let pa = (ppn << 12) | offset;

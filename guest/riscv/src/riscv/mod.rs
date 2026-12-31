@@ -147,8 +147,8 @@ impl RiscvDisasContext {
     /// by full-system translation).
     pub fn bind_existing_globals(&mut self, has_fault_pc: bool) {
         self.env = TempIdx(0);
-        for i in 0..NUM_GPRS {
-            self.gpr[i] = TempIdx(1 + i as u32);
+        for (i, slot) in self.gpr.iter_mut().enumerate() {
+            *slot = TempIdx(1 + i as u32);
         }
         let base_misc = 1 + NUM_GPRS as u32;
         self.pc = TempIdx(base_misc);
@@ -160,8 +160,8 @@ impl RiscvDisasContext {
         } else {
             base_misc + 3
         };
-        for i in 0..NUM_GPRS {
-            self.fpr[i] = TempIdx(fpr_base + i as u32);
+        for (i, slot) in self.fpr.iter_mut().enumerate() {
+            *slot = TempIdx(fpr_base + i as u32);
         }
     }
 
@@ -196,9 +196,8 @@ impl TranslatorOps for RiscvTranslator {
         ctx.env = ir.new_fixed(Type::I64, ir.env_reg(), "env");
 
         // Register guest GPRs as globals at known offsets.
-        for i in 0..NUM_GPRS {
-            ctx.gpr[i] =
-                ir.new_global(Type::I64, ctx.env, gpr_offset(i), "gpr");
+        for (i, slot) in ctx.gpr.iter_mut().enumerate() {
+            *slot = ir.new_global(Type::I64, ctx.env, gpr_offset(i), "gpr");
         }
 
         // Register guest PC as a global.
@@ -212,9 +211,8 @@ impl TranslatorOps for RiscvTranslator {
 
         // Register guest FPRs after legacy globals so existing callers that
         // reuse `(env, gpr[0..32], pc, load_res, load_val)` keep stable IDs.
-        for i in 0..NUM_GPRS {
-            ctx.fpr[i] =
-                ir.new_global(Type::I64, ctx.env, fpr_offset(i), "fpr");
+        for (i, slot) in ctx.fpr.iter_mut().enumerate() {
+            *slot = ir.new_global(Type::I64, ctx.env, fpr_offset(i), "fpr");
         }
     }
 
