@@ -1251,3 +1251,80 @@ fn test_pmp_fast_bypass_flag() {
     pmp.set_mseccfg(MSECCFG_MMWP);
     assert!(pmp.is_enforced());
 }
+
+#[test]
+fn test_fence_i_ignores_reserved_fields() {
+    use machina_accel::ir::tb::EXCP_RISCV_FENCE_I;
+
+    // `li a4, 0x77; .word 0xffff970f` (fence.i with non-zero imm, rs1, rd).
+    let code = [0x0770_0713u32, 0xffff_970fu32];
+    let mut raw = Vec::new();
+    for insn in code {
+        raw.extend_from_slice(&insn.to_le_bytes());
+    }
+
+    let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
+    let cfg = cpu.profile().cfg;
+    let ret = run_bytes(&mut cpu, cfg, &raw);
+    assert_eq!(ret as u64, EXCP_RISCV_FENCE_I);
+    assert_eq!(cpu.gpr[14], 0x77);
+    assert_eq!(cpu.pc, 8);
+}
+
+#[test]
+fn test_cbo_mgmt_cas_retries_without_clobbering_concurrent_dirty_bit() {
+    use std::cell::Cell;
+
+    const PTE_V: u64 = 1 << 0;
+    const PTE_R: u64 = 1 << 1;
+    const PTE_W: u64 = 1 << 2;
+    const PTE_A: u64 = 1 << 6;
+    const PTE_D: u64 = 1 << 7;
+
+    let mut mmu = Mmu::new();
+    mmu.set_hw_ad_update(true);
+    // Sv39 root page table at physical address 0x1000.
+    mmu.set_satp((8u64 << 60) | (0x1000u64 >> 12));
+    // Leaf 1 GiB gigapage mapping VA 0x0 -> PA 0x0 with V|R|W (A=0, D=0).
+    let leaf_pte = Cell::new(PTE_V | PTE_R | PTE_W);
+    let cas_attempts = Cell::new(0u32);
+
+    let pa = mmu
+        .translate_cbo_mgmt_cas(
+            0x80,
+            PrivLevel::Supervisor,
+            0,
+            64,
+            None,
+            &|addr| {
+                assert_eq!(addr, 0x1000);
+                leaf_pte.get()
+            },
+            &mut |addr, old, new| {
+                assert_eq!(addr, 0x1000);
+                let n = cas_attempts.get() + 1;
+                cas_attempts.set(n);
+                if n == 1 {
+                    // Simulate another hart setting PTE_D concurrently.
+                    leaf_pte.set(leaf_pte.get() | PTE_D);
+                    return false;
+                }
+                if leaf_pte.get() == old {
+                    leaf_pte.set(new);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        .expect("translate_cbo_mgmt_cas succeeds after CAS retry");
+
+    assert_eq!(pa, 0x80);
+    assert_eq!(cas_attempts.get(), 2);
+    assert_ne!(leaf_pte.get() & PTE_A, 0, "PTE_A must be set");
+    assert_ne!(
+        leaf_pte.get() & PTE_D,
+        0,
+        "concurrent PTE_D must be preserved"
+    );
+}

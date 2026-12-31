@@ -1,7 +1,6 @@
 //! Tests for building a board devicetree from the catalog.
 
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use machina_dt::compile;
@@ -88,12 +87,25 @@ fn uart_status(tree: &DeviceTree) -> Option<String> {
     tree.get_str(uart, "status").ok().map(str::to_owned)
 }
 
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create catalog subdir");
+    for entry in fs::read_dir(src).expect("read catalog subdir") {
+        let entry = entry.expect("catalog entry");
+        let ty = entry.file_type().expect("entry file type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst_path);
+        } else {
+            fs::copy(entry.path(), &dst_path).expect("copy catalog file");
+        }
+    }
+}
+
 /// A catalog whose `snippets/` is private to the test and whose boards,
-/// SoCs and dts directories are the real ones.
+/// SoCs and dts directories are copied from the real ones.
 fn temp_catalog(dir: &Path) -> HwRoot {
     for sub in ["boards", "socs", "include"] {
-        symlink(Path::new(PLATFORM).join(sub), dir.join(sub))
-            .expect("link catalog directory");
+        copy_dir_all(&Path::new(PLATFORM).join(sub), &dir.join(sub));
     }
     fs::create_dir(dir.join("snippets")).expect("create snippets");
     HwRoot::open(dir).expect("open temp catalog")
