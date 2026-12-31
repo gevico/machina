@@ -1078,12 +1078,14 @@ impl Machine {
                 .iter()
                 .map(|&idx| prepared[idx].env.shared.clone())
                 .collect();
+            // All full-system guest stores to translated code pages already
+            // invalidate the affected page via `CodePageRegistry`. Bumping
+            // the invalidation epoch flushes every vCPU's inline jump cache
+            // without wiping unrelated compiled TBs across the machine.
             let tb_flush_cb: Arc<dyn Fn() + Send + Sync> =
                 Arc::new(move || {
                     for shared in &flush_envs {
-                        shared
-                            .tb_store
-                            .invalidate_all(shared.code_buf(), &shared.backend);
+                        shared.bump_invalidate_epoch();
                     }
                 });
             let sbi = Arc::new(
