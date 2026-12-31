@@ -222,6 +222,7 @@ pub struct FullSystemCpu {
     atomic_lock: Option<SharedAtomicLock>,
     code_pages_registry: Option<Arc<CodePageRegistry>>,
     last_res_epoch: u64,
+    inline_jmp_cache_key: (u64, usize, u64, u32, u64, u64),
     peer_waker_registered: bool,
     peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
     timebase_hz: u64,
@@ -274,6 +275,7 @@ impl FullSystemCpu {
             atomic_lock: None,
             code_pages_registry: None,
             last_res_epoch: 0,
+            inline_jmp_cache_key: (0, usize::MAX, u64::MAX, u32::MAX, 0, 0),
             peer_waker_registered: false,
             peer_waker_handle: None,
             timebase_hz: 10_000_000,
@@ -504,17 +506,45 @@ impl FullSystemCpu {
             .map_or(0, |as_| as_.read(GPA::new(addr), 8))
     }
 
+    /// Return the currently active RAM block, preferring `cpu.ram_window` so
+    /// direct `cpu.set_ram(...)` calls stay synchronized with fetch and MMIO.
+    #[inline]
+    fn active_ram_block(&self) -> &Arc<RamBlock> {
+        self.cpu
+            .ram_window
+            .as_ref()
+            .map_or(&self.ram_block, |(b, _)| b)
+    }
+
+    /// Replace the backing guest RAM window, flushing TLB addends, cached
+    /// translation blocks overlapping the old or new RAM window, and both
+    /// local and shared LR/SC reservations.
+    pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let old_base = self.cpu.ram_base;
+        let old_end = self.cpu.ram_end;
+        let new_end = base.saturating_add(block.size());
+        self.ram_block = Arc::clone(&block);
+        self.cpu.set_ram(block, base);
+        self.cpu.tb_flush_pending = true;
+        self.clear_cpu_reservation();
+        if let Some(ref reg) = self.code_pages_registry {
+            reg.invalidate_phys_range(old_base, old_end);
+            reg.invalidate_phys_range(base, new_end);
+        }
+    }
+
     /// Resolve a physical address to `(block, block_offset, base_gpa, size)`
     /// for instruction fetch.
     fn resolve_fetch_region(
         &self,
         pa: u64,
     ) -> Option<(Arc<RamBlock>, u64, u64, u64)> {
-        let ram_size = self.ram_block.size();
+        let ram_block = self.active_ram_block();
+        let ram_size = ram_block.size();
         let ram_off = pa.wrapping_sub(self.cpu.ram_base);
         if ram_off < ram_size {
             return Some((
-                Arc::clone(&self.ram_block),
+                Arc::clone(ram_block),
                 0,
                 self.cpu.ram_base,
                 ram_size,
@@ -567,8 +597,9 @@ impl FullSystemCpu {
         } else {
             // Sv39+: translate via MMU using disjoint field borrows.
             use machina_guest_riscv::riscv::mmu::AccessType;
+            let ram = Arc::clone(self.active_ram_block());
             let mem = PhysMemCtx {
-                ram: &self.ram_block,
+                ram: &ram,
                 ram_base: self.cpu.ram_base,
                 ram_end: self.cpu.ram_end,
                 address_space: self.address_space.as_deref(),
@@ -813,6 +844,9 @@ impl GuestCpu for FullSystemCpu {
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
         LAST_TB_PC.store(pc, Ordering::Relaxed);
+        if self.cpu.load_res == u64::MAX {
+            self.clear_cpu_reservation();
+        }
         self.sync_reservation_tlb();
 
         // Clear fault_pc so fetch faults don't inherit
@@ -1208,6 +1242,36 @@ impl GuestCpu for FullSystemCpu {
         }
     }
 
+    fn sync_reservation_tlb(&mut self) {
+        FullSystemCpu::sync_reservation_tlb(self);
+    }
+
+    fn ram_identity(&self) -> (u64, u64) {
+        (self.active_ram_block().version(), self.cpu.ram_base)
+    }
+
+    fn sync_inline_jmp_cache(
+        &mut self,
+        engine_id: u64,
+        tb_gen: usize,
+        invalidate_epoch: u64,
+        tb_flags: u32,
+    ) {
+        let (ram_id, ram_base) = self.ram_identity();
+        let key = (
+            engine_id,
+            tb_gen,
+            invalidate_epoch,
+            tb_flags,
+            ram_id,
+            ram_base,
+        );
+        if self.inline_jmp_cache_key != key {
+            self.invalidate_inline_jmp_cache();
+            self.inline_jmp_cache_key = key;
+        }
+    }
+
     fn should_exit(&self) -> bool {
         if self.should_exit_control() {
             return true;
@@ -1215,7 +1279,7 @@ impl GuestCpu for FullSystemCpu {
         // Poll HTIF tohost for riscv-tests exit.
         if let Some(off) = self.htif_tohost_off {
             if off.is_multiple_of(8) {
-                if let Some(val) = self.ram_block.read_atomic(off, 8) {
+                if let Some(val) = self.active_ram_block().read_atomic(off, 8) {
                     if val != 0 {
                         self.htif_exit_code.store(val, Ordering::SeqCst);
                         self.stop_flag.store(false, Ordering::SeqCst);
@@ -1425,6 +1489,7 @@ impl GuestCpu for FullSystemCpu {
             entry.host_ptr = 0;
             entry.guest_pc = u64::MAX;
         }
+        self.inline_jmp_cache_key = (0, usize::MAX, u64::MAX, u32::MAX, 0, 0);
     }
 
     fn handle_priv_csr(&mut self) -> bool {
@@ -1696,9 +1761,6 @@ impl PhysMemCtx<'_> {
             .atomic_lock
             .filter(|l| l.has_active_reservations())
             .and_then(|l| l.lock_if_not_held());
-        if let Some(l) = self.atomic_lock {
-            l.invalidate_range(pa, size as usize);
-        }
         if pa >= self.ram_base
             && pa
                 .checked_add(u64::from(size))
@@ -1715,6 +1777,12 @@ impl PhysMemCtx<'_> {
         } else if let Some(as_) = self.address_space {
             as_.write(GPA::new(pa), size, val);
             self.record_code_page_write(pa, dirty);
+        }
+        // Invalidate overlapping reservations AFTER committing the write while
+        // still holding `_guard`, so `active_reservations` never drops to 0
+        // before an SC store finishes writing RAM.
+        if let Some(l) = self.atomic_lock {
+            l.invalidate_range(pa, size as usize);
         }
     }
 
@@ -1877,8 +1945,9 @@ impl PhysMemCtx<'_> {
 
 /// JIT slow path: guest load (TLB miss or MMIO).
 pub fn machina_mem_read(fs: &mut FullSystemCpu, gva: u64, size: u32) -> u64 {
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -1910,8 +1979,9 @@ pub fn machina_mem_write(
     val: u64,
     size: u32,
 ) {
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -1965,8 +2035,9 @@ pub fn machina_lr_op(fs: &mut FullSystemCpu, gva: u64, size: u64) -> u64 {
 }
 
 fn lr_op(fs: &mut FullSystemCpu, gva: u64, size: u64) -> HelperResult {
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -2039,8 +2110,9 @@ fn sc_op(
     val: u64,
     size: u64,
 ) -> HelperResult {
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -2086,7 +2158,8 @@ fn sc_op(
     {
         let _guard = mem.atomic_lock.and_then(|l| l.lock_if_not_held());
         if let Some(lock) = mem.atomic_lock {
-            if !lock.consume_reservation(fs.owner_id, pa) {
+            if !lock.has_reservation(fs.owner_id, pa) {
+                lock.clear_reservation(fs.owner_id);
                 fs.cpu.load_res = u64::MAX;
                 return Ok(1);
             }
@@ -2097,11 +2170,17 @@ fn sc_op(
             mem.read_phys_sized(pa, 8)
         };
         if current != fs.cpu.load_val {
+            if let Some(lock) = mem.atomic_lock {
+                lock.clear_reservation(fs.owner_id);
+            }
             fs.cpu.load_res = u64::MAX;
             return Ok(1);
         }
 
         mem.write_phys_sized(pa, val, size as u32, &mut fs.cpu.dirty_pages);
+        if let Some(lock) = mem.atomic_lock {
+            lock.clear_reservation(fs.owner_id);
+        }
     }
     fs.cpu.load_res = u64::MAX;
     Ok(0)
@@ -2146,8 +2225,9 @@ fn amo_op(
         return Err((Exception::StoreMisaligned, gva));
     }
 
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -2337,8 +2417,9 @@ fn amocas_op(
     if gva & (u64::from(size) - 1) != 0 {
         return Err((Exception::StoreMisaligned, gva));
     }
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -2462,8 +2543,9 @@ fn cbo_op(fs: &mut FullSystemCpu, gva: u64, kind: u64) -> HelperResult {
         return Err((Exception::IllegalInstruction, 0));
     }
 
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
@@ -2579,8 +2661,9 @@ pub fn machina_rvv_mem(fs: &mut FullSystemCpu, insn: u64) -> u64 {
         return 2;
     };
 
+    let ram = Arc::clone(fs.active_ram_block());
     let mem = PhysMemCtx {
-        ram: &fs.ram_block,
+        ram: &ram,
         ram_base: fs.cpu.ram_base,
         ram_end: fs.cpu.ram_end,
         address_space: fs.address_space.as_deref(),
