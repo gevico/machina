@@ -174,12 +174,13 @@ impl PchPic {
         // ISR acceptance, not ongoing output. Masking does not
         // retroactively drop active IRQs.
         let active = regs.intisr;
-        for irq in 0..self.irq_num {
+        for (irq, &vec) in
+            regs.htmsi_vector.iter().enumerate().take(self.irq_num)
+        {
             if active & (1u64 << irq) == 0 {
                 continue;
             }
-            let output = regs.htmsi_vector[irq] as usize;
-            levels[output] = true;
+            levels[vec as usize] = true;
         }
         let outputs = self.outputs.lock();
         for (output, line) in outputs.iter().enumerate() {
