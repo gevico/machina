@@ -94,8 +94,6 @@ machina-hw-gpio         = { version = "0.1.2", path = "hw/gpio" }
 machina-hw-rtc          = { version = "0.1.2", path = "hw/rtc" }
 machina-difftest        = { version = "0.1.2", path = "tools/difftest" }
 machina-oracle          = { version = "0.1.2", path = "tools/oracle" }
-machina-tests           = { version = "0.1.2", path = "tests" }
-machina-mtest           = { version = "0.1.2", path = "tests/mtest" }
 
 # External dependencies
 libc          = "0.2"
