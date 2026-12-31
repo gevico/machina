@@ -6,6 +6,7 @@ pub mod device_cell;
 pub mod machine;
 pub mod mobject;
 pub mod monitor;
+pub mod rfence;
 pub mod wfi;
 
 pub use address::{GPA, GVA, HVA};
