@@ -25,6 +25,7 @@ struct TestCpu {
     cpu: RiscvCpu,
     code: Vec<u8>,
     executed_tbs: u64,
+    last_phys_pc: u64,
 }
 
 impl TestCpu {
@@ -35,6 +36,7 @@ impl TestCpu {
             cpu: RiscvCpu::new(),
             code,
             executed_tbs: 0,
+            last_phys_pc: 0,
         }
     }
 }
@@ -54,11 +56,16 @@ impl GuestCpu for TestCpu {
         0
     }
 
+    fn last_phys_pc(&self) -> u64 {
+        self.last_phys_pc
+    }
+
     fn translate_pc(&self, pc: u64) -> u64 {
         pc
     }
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
+        self.last_phys_pc = pc;
         let code = GuestCodeView::from_bytes(0, &self.code);
         let avail = (self.code.len() as u64 - pc) / 4;
         let limit = max_insns.min(avail as u32);

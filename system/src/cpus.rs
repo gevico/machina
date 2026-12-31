@@ -51,14 +51,26 @@ fn effective_data_priv(priv_level: PrivLevel, mstatus: u64) -> PrivLevel {
     priv_level
 }
 
-fn should_flush_data_tlb_on_status_write(csr_addr: u16) -> bool {
+/// `mstatus` bits that can affect address translation or page permissions:
+/// `MPP` (12:11), `MPRV` (17), `SUM` (18), `MXR` (19).
+const MSTATUS_TLB_MASK: u64 =
+    (3u64 << 11) | (1u64 << 17) | (1u64 << 18) | (1u64 << 19);
+
+fn should_flush_data_tlb_on_status_write(
+    csr_addr: u16,
+    old_mstatus: u64,
+    new_mstatus: u64,
+) -> bool {
     use machina_guest_riscv::riscv::csr::{
         CSR_MENVCFG, CSR_MSECCFG, CSR_MSTATUS, CSR_SSTATUS,
     };
-    matches!(
-        csr_addr,
-        CSR_MSTATUS | CSR_SSTATUS | CSR_MENVCFG | CSR_MSECCFG
-    )
+    match csr_addr {
+        CSR_MSTATUS | CSR_SSTATUS => {
+            ((old_mstatus ^ new_mstatus) & MSTATUS_TLB_MASK) != 0
+        }
+        CSR_MENVCFG | CSR_MSECCFG => true,
+        _ => false,
+    }
 }
 
 fn writes_instret_counter(csr_addr: u16, funct3: u32, rs1_idx: usize) -> bool {
@@ -326,6 +338,7 @@ impl FullSystemCpu {
     /// Register this CPU's exit-request callback with the shared atomic lock
     /// so sibling-hart LR reservations break direct `goto_tb` chains and flush
     /// writable TLB tags.
+    #[inline]
     pub fn register_atomic_peer_waker(&mut self) {
         if self.peer_waker_registered {
             return;
@@ -450,7 +463,9 @@ impl FullSystemCpu {
         }
         let mut mip = self.cpu.csr.mip | dev_mip;
         if self.cpu.csr.sstc_active(self.cpu.profile()) {
-            if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+            if self.cpu.csr.stimecmp != u64::MAX
+                && self.read_time_mmio() >= self.cpu.csr.stimecmp
+            {
                 mip |= 1u64 << 5;
             } else {
                 mip &= !(1u64 << 5);
@@ -514,6 +529,9 @@ impl FullSystemCpu {
             }
             if ops.fence_i || ops.sfence_vma {
                 self.invalidate_inline_jmp_cache();
+                self.cpu.jmp_cache_flush_pending = true;
+            }
+            if ops.fence_i && self.code_pages_registry.is_none() {
                 self.cpu.tb_flush_pending = true;
             }
         });
@@ -902,13 +920,11 @@ impl GuestCpu for FullSystemCpu {
             // BARE mode: no address space tagging.
             return priv_bits | state_bits;
         }
-        // Sv39+: include page-table root PPN hash to
-        // distinguish TBs from different address spaces.
-        // This avoids global TB invalidation on satp
-        // writes / sfence.vma (matches QEMU behavior).
-        let ppn = satp as u32;
-        let ppn_hash = (ppn ^ (ppn >> 16)) & 0xFFFF;
-        priv_bits | (satp_mode << 2) | (ppn_hash << 6) | state_bits
+        // Sv39+: omit satp.PPN from tb_flags so kernel text and shared
+        // mappings share compiled TBs across processes (matching QEMU TCG).
+        // Physical address identity is verified via tb.phys_pc / phys_pc2
+        // on lookup, and goto_tb only chains within the same 4 KiB page.
+        priv_bits | (satp_mode << 2) | state_bits
     }
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
@@ -1044,6 +1060,7 @@ impl GuestCpu for FullSystemCpu {
         );
         if ir.nb_globals() == 0 {
             let mut d = RiscvDisasContext::new(pc, code_view, cfg);
+            d.csr_helper = machina_csr_op_addr();
             d.lr_helper = machina_lr_op_addr();
             d.sc_helper = machina_sc_op_addr();
             d.amo_helper = machina_amo_op_addr();
@@ -1055,6 +1072,7 @@ impl GuestCpu for FullSystemCpu {
             } else {
                 0
             };
+            d.tb_priv = self.cpu.priv_level as u8;
             d.tb_fs = tb_fs;
             d.tb_vs = tb_vs;
             d.tb_frm = tb_frm;
@@ -1125,6 +1143,7 @@ impl GuestCpu for FullSystemCpu {
             (d.base.pc_next - d.base.pc_first) as u32
         } else {
             let mut d = RiscvDisasContext::new(pc, code_view, cfg);
+            d.csr_helper = machina_csr_op_addr();
             d.lr_helper = machina_lr_op_addr();
             d.sc_helper = machina_sc_op_addr();
             d.amo_helper = machina_amo_op_addr();
@@ -1136,6 +1155,7 @@ impl GuestCpu for FullSystemCpu {
             } else {
                 0
             };
+            d.tb_priv = self.cpu.priv_level as u8;
             d.tb_fs = tb_fs;
             d.tb_vs = tb_vs;
             d.tb_frm = tb_frm;
@@ -1367,8 +1387,14 @@ impl GuestCpu for FullSystemCpu {
                         self.cpu.mmu.flush();
                         self.invalidate_inline_jmp_cache();
                         let ops = rf.enter_active();
-                        if ops.sfence_vma || ops.fence_i {
+                        if ops.sfence_vma {
                             self.cpu.mmu.flush();
+                        }
+                        if ops.sfence_vma || ops.fence_i {
+                            self.invalidate_inline_jmp_cache();
+                            self.cpu.jmp_cache_flush_pending = true;
+                        }
+                        if ops.fence_i && self.code_pages_registry.is_none() {
                             self.cpu.tb_flush_pending = true;
                         }
                     }
@@ -1388,30 +1414,38 @@ impl GuestCpu for FullSystemCpu {
             }
         }
         if let Some(ref ms) = self.monitor_state {
-            // Save CPU snapshot before parking.
-            if ms.is_pause_requested() {
-                ms.store_snapshot(machina_core::monitor::CpuSnapshot {
-                    gpr: self.cpu.gpr,
-                    pc: self.cpu.pc,
-                    priv_level: self.cpu.priv_level as u8,
-                    halted: self.cpu.halted.load(Ordering::Relaxed),
-                });
-                if let Some(ref rf) = self.rfence_slot {
-                    rf.leave_active();
-                }
-                let quit = ms.check_pause();
-                if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone) {
-                    self.cpu.mmu.flush();
-                    self.invalidate_inline_jmp_cache();
-                    let ops = rf.enter_active();
-                    if ops.sfence_vma || ops.fence_i {
-                        self.cpu.mmu.flush();
-                        self.cpu.tb_flush_pending = true;
-                    }
-                }
-                return quit;
+            // Fast path: when neither pause nor quit is pending, skip all
+            // monitor locks (`should_exit()` already checked `stop_flag`).
+            if !ms.is_pause_requested() {
+                return ms.is_quit_requested();
             }
-            return ms.check_pause();
+            // Save CPU snapshot before parking.
+            ms.store_snapshot(machina_core::monitor::CpuSnapshot {
+                gpr: self.cpu.gpr,
+                pc: self.cpu.pc,
+                priv_level: self.cpu.priv_level as u8,
+                halted: self.cpu.halted.load(Ordering::Relaxed),
+            });
+            if let Some(ref rf) = self.rfence_slot {
+                rf.leave_active();
+            }
+            let quit = ms.check_pause();
+            if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone) {
+                self.cpu.mmu.flush();
+                self.invalidate_inline_jmp_cache();
+                let ops = rf.enter_active();
+                if ops.sfence_vma {
+                    self.cpu.mmu.flush();
+                }
+                if ops.sfence_vma || ops.fence_i {
+                    self.invalidate_inline_jmp_cache();
+                    self.cpu.jmp_cache_flush_pending = true;
+                }
+                if ops.fence_i && self.code_pages_registry.is_none() {
+                    self.cpu.tb_flush_pending = true;
+                }
+            }
+            return quit;
         }
         false
     }
@@ -1468,6 +1502,12 @@ impl GuestCpu for FullSystemCpu {
         pending
     }
 
+    fn take_jump_cache_flush_pending(&mut self) -> bool {
+        let pending = self.cpu.jmp_cache_flush_pending;
+        self.cpu.jmp_cache_flush_pending = false;
+        pending
+    }
+
     fn last_phys_pc(&self) -> u64 {
         self.cpu.last_phys_pc
     }
@@ -1491,13 +1531,35 @@ impl GuestCpu for FullSystemCpu {
         if let Some(pa) = self.cpu.mmu.tlb_lookup_code_phys(vpc) {
             return pa;
         }
-        // TLB miss — return MAX to skip phys_pc check;
-        // gen_code will do the full page walk.
         u64::MAX
+    }
+
+    fn translate_pc_fill(&mut self, vpc: u64) -> u64 {
+        let fast = GuestCpu::translate_pc(self, vpc);
+        if fast != u64::MAX {
+            return fast;
+        }
+        // Code TLB miss under paging: walk the page table and populate the
+        // code TLB without latching a fault so tb_find can hit existing TBs
+        // in TbStore instead of re-translating on every sfence.vma/TLB miss.
+        let saved_cause = self.cpu.mem_fault_cause;
+        let saved_tval = self.cpu.mem_fault_tval;
+        let saved_pc = self.cpu.fault_pc;
+        let pa = FullSystemCpu::translate_pc(self, vpc);
+        if pa == u64::MAX {
+            self.cpu.mem_fault_cause = saved_cause;
+            self.cpu.mem_fault_tval = saved_tval;
+            self.cpu.fault_pc = saved_pc;
+        }
+        pa
     }
 
     fn take_dirty_pages(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.cpu.dirty_pages)
+    }
+
+    fn tracks_code_page_writes(&self) -> bool {
+        self.code_pages_registry.is_some()
     }
 
     fn wait_for_interrupt(&self) -> bool {
@@ -1669,6 +1731,7 @@ impl GuestCpu for FullSystemCpu {
             _ => return false,
         };
 
+        let old_mstatus = self.cpu.csr.mstatus;
         if do_write {
             let profile = *self.cpu.profile();
             if self
@@ -1684,7 +1747,7 @@ impl GuestCpu for FullSystemCpu {
             }
         }
 
-        if do_write {
+        if do_write && machina_util::trace::trace_enabled() {
             machina_util::trace::trace_csr(
                 &format!("0x{:03x}", csr_addr),
                 new_val,
@@ -1729,7 +1792,13 @@ impl GuestCpu for FullSystemCpu {
                 // for unsupported modes (e.g. Sv48/Sv57).
                 self.cpu.mmu.set_satp(self.cpu.csr.satp);
                 self.cpu.mmu.flush();
-            } else if should_flush_data_tlb_on_status_write(csr_addr) {
+                self.invalidate_inline_jmp_cache();
+                self.cpu.jmp_cache_flush_pending = true;
+            } else if should_flush_data_tlb_on_status_write(
+                csr_addr,
+                old_mstatus,
+                self.cpu.csr.mstatus,
+            ) {
                 self.cpu.mmu.flush();
             }
         }
@@ -2911,6 +2980,16 @@ fn csr_op(
         return Err((Exception::IllegalInstruction, 0));
     }
 
+    if matches!(
+        csr_addr,
+        machina_guest_riscv::riscv::csr::CSR_MIP
+            | machina_guest_riscv::riscv::csr::CSR_SIP
+            | machina_guest_riscv::riscv::csr::CSR_MTOPI
+            | machina_guest_riscv::riscv::csr::CSR_STOPI
+    ) {
+        fs.sync_shared_mip_into_csr();
+    }
+
     let read_time = |fs: &FullSystemCpu| -> u64 { fs.read_time_mmio() };
 
     let old = match csr_addr {
@@ -2932,6 +3011,7 @@ fn csr_op(
         _ => return Ok(old),
     };
 
+    let old_mstatus = fs.cpu.csr.mstatus;
     if do_write {
         if fs
             .cpu
@@ -2940,6 +3020,12 @@ fn csr_op(
             .is_err()
         {
             return Err((Exception::IllegalInstruction, 0));
+        }
+        if machina_util::trace::trace_enabled() {
+            machina_util::trace::trace_csr(
+                &format!("0x{:03x}", csr_addr),
+                new_val,
+            );
         }
         let is_pmp = (CSR_PMPCFG0..=CSR_PMPCFG0 + 3).contains(&csr_addr)
             || (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_COUNT as u16)
@@ -2967,8 +3053,13 @@ fn csr_op(
         if csr_addr == CSR_SATP {
             fs.cpu.mmu.set_satp(fs.cpu.csr.satp);
             fs.cpu.mmu.flush();
-            fs.cpu.tb_flush_pending = true;
-        } else if should_flush_data_tlb_on_status_write(csr_addr) {
+            fs.invalidate_inline_jmp_cache();
+            fs.cpu.jmp_cache_flush_pending = true;
+        } else if should_flush_data_tlb_on_status_write(
+            csr_addr,
+            old_mstatus,
+            fs.cpu.csr.mstatus,
+        ) {
             fs.cpu.mmu.flush();
         }
     }

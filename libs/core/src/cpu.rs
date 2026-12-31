@@ -10,6 +10,7 @@ pub enum ArchExitAction {
     Ecall { priv_level: u8 },
     Exit(usize),
     FlushAllTb,
+    FlushJumpCache,
     FlushDirtyTbPages(Vec<u64>),
     FlushPendingTb,
     FlushPendingTbInstretDiscarded,
@@ -169,8 +170,14 @@ pub trait GuestCpu {
     fn on_tb_executed(&mut self, _guest_size: u32, _guest_insns: u16) {}
 
     /// Returns true if all TBs should be invalidated
-    /// (e.g. after satp write). Clears the flag.
+    /// (e.g. after PMP / RAM rebind). Clears the flag.
     fn take_tb_flush_pending(&mut self) -> bool {
+        false
+    }
+
+    /// Returns true if per-CPU jump caches and dispatch hints must be cleared
+    /// without wiping `TbStore` (e.g. after `satp` write or remote SFENCE).
+    fn take_jump_cache_flush_pending(&mut self) -> bool {
         false
     }
 
@@ -196,10 +203,24 @@ pub trait GuestCpu {
         u64::MAX
     }
 
+    /// Translate a virtual PC to a physical PC, walking the guest page table
+    /// and populating the code TLB on miss without latching a fault.
+    fn translate_pc_fill(&mut self, vpc: u64) -> u64 {
+        self.translate_pc(vpc)
+    }
+
     /// Take the set of dirty physical pages (for
     /// fence.i page-granularity TB invalidation).
     fn take_dirty_pages(&mut self) -> Vec<u64> {
         Vec::new()
+    }
+
+    /// Whether self-modifying writes to translated code pages are tracked
+    /// automatically via SoftMMU write protection (`CodePageRegistry` +
+    /// `take_dirty_pages`). When true, `fence.i` with an empty dirty list is
+    /// already coherent and does not need a global TB invalidation.
+    fn tracks_code_page_writes(&self) -> bool {
+        false
     }
 
     /// Wait for an interrupt to arrive (WFI semantics).

@@ -244,20 +244,82 @@ impl RiscvDisasContext {
         let taken = ir.new_label();
         ir.gen_brcond(Type::I64, src1, src2, cond, taken);
 
-        // Not taken: PC = next insn, chain slot 0.
+        // Not taken: PC = next insn, chain slot 0 (or inline cache cross-page).
         let next_pc = self.base.pc_next + self.cur_insn_len as u64;
         let c = ir.new_const(Type::I64, next_pc);
         ir.gen_mov(Type::I64, self.pc, c);
-        ir.gen_goto_tb(0);
-        ir.gen_exit_tb(TB_EXIT_IDX0);
+        if (next_pc >> 12) == (self.base.pc_first >> 12) {
+            ir.gen_goto_tb(0);
+            ir.gen_exit_tb(TB_EXIT_IDX0);
+        } else {
+            self.gen_const_jmp_cache_exit(ir, next_pc);
+        }
 
-        // Taken: PC = branch target, chain slot 1.
+        // Taken: PC = branch target, chain slot 1 (or inline cache cross-page).
         ir.gen_set_label(taken);
         let c = ir.new_const(Type::I64, target);
         ir.gen_mov(Type::I64, self.pc, c);
-        ir.gen_goto_tb(1);
-        ir.gen_exit_tb(TB_EXIT_IDX1);
+        if (target >> 12) == (self.base.pc_first >> 12) {
+            ir.gen_goto_tb(1);
+            ir.gen_exit_tb(TB_EXIT_IDX1);
+        } else {
+            self.gen_const_jmp_cache_exit(ir, target);
+        }
 
         self.base.is_jmp = DisasJumpType::NoReturn;
+    }
+
+    /// Emit an inline per-CPU jump-cache probe for a constant cross-page
+    /// target PC, falling back to `TB_EXIT_NOCHAIN` on miss or pending exit.
+    pub(super) fn gen_const_jmp_cache_exit(
+        &self,
+        ir: &mut Context,
+        target: u64,
+    ) {
+        use super::super::cpu::{
+            EXIT_FLAG_PTR_OFFSET, JIT_EXTRA_BYTES_OFFSET,
+            JIT_EXTRA_INSNS_OFFSET, JMP_CACHE_MASK,
+        };
+        use machina_accel::ir::tb::TB_EXIT_NOCHAIN;
+        if self.jmp_cache_offset != 0 && !ir.contains_atomic {
+            let miss_lbl = ir.new_label();
+            let zero = ir.new_const(Type::I64, 0);
+            let flag_ptr = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, flag_ptr, self.env, EXIT_FLAG_PTR_OFFSET);
+            ir.gen_brcond(Type::I64, flag_ptr, zero, Cond::Eq, miss_lbl);
+            let na = ir.new_temp(Type::I64);
+            ir.gen_ld32s(Type::I64, na, flag_ptr, 0);
+            ir.gen_brcond(Type::I64, na, zero, Cond::Lt, miss_lbl);
+
+            let slot_off = self.jmp_cache_offset
+                + ((((target >> 1) & JMP_CACHE_MASK) as i64) << 4);
+            let cached_pc = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, cached_pc, self.env, slot_off);
+            let target_c = ir.new_const(Type::I64, target);
+            ir.gen_brcond(Type::I64, cached_pc, target_c, Cond::Ne, miss_lbl);
+
+            let host_ptr = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, host_ptr, self.env, slot_off + 8);
+            ir.gen_brcond(Type::I64, host_ptr, zero, Cond::Eq, miss_lbl);
+
+            let n_insns = ir.new_const(Type::I64, self.base.num_insns as u64);
+            let acc_i = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, acc_i, self.env, JIT_EXTRA_INSNS_OFFSET);
+            ir.gen_add(Type::I64, acc_i, acc_i, n_insns);
+            ir.gen_st(Type::I64, acc_i, self.env, JIT_EXTRA_INSNS_OFFSET);
+
+            let n_bytes = (self.base.pc_next + self.cur_insn_len as u64)
+                .wrapping_sub(self.base.pc_first)
+                .max(1);
+            let n_bytes_c = ir.new_const(Type::I64, n_bytes);
+            let acc_b = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, acc_b, self.env, JIT_EXTRA_BYTES_OFFSET);
+            ir.gen_add(Type::I64, acc_b, acc_b, n_bytes_c);
+            ir.gen_st(Type::I64, acc_b, self.env, JIT_EXTRA_BYTES_OFFSET);
+
+            ir.gen_goto_ptr(host_ptr);
+            ir.gen_set_label(miss_lbl);
+        }
+        ir.gen_exit_tb(TB_EXIT_NOCHAIN);
     }
 }

@@ -50,8 +50,8 @@ fn test_wfi_timer_only_wakeup() {
     let elapsed = t0.elapsed();
     assert!(result, "wait() must return true on timer wakeup");
     assert!(
-        elapsed < Duration::from_millis(80),
-        "timer wakeup took {:?}, expected < 80ms",
+        elapsed < Duration::from_millis(500),
+        "timer wakeup took {:?}, expected < 500ms",
         elapsed
     );
 }

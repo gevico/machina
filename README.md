@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/gevico/machina/actions/workflows/check.yml"><img src="https://github.com/gevico/machina/actions/workflows/check.yml/badge.svg" alt="Check"></a>
   <a href="https://github.com/gevico/machina/actions/workflows/machina-tests.yml"><img src="https://github.com/gevico/machina/actions/workflows/machina-tests.yml/badge.svg" alt="Tests"></a>
+  <a href="https://github.com/gevico/machina/actions/workflows/macos-arm64.yml"><img src="https://github.com/gevico/machina/actions/workflows/macos-arm64.yml/badge.svg" alt="macOS arm64"></a>
   <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/Hosts-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Hosts">
   <img src="https://img.shields.io/badge/Guests-RISC--V%2064%20%7C%20LoongArch64-teal" alt="Guests">
@@ -14,30 +15,28 @@
 </p>
 
 <p align="center">
-  A fast, devicetree-driven full-system emulator in Rust for RISC-V, LoongArch64, and heterogeneous multi-core machines.
+  A fast, devicetree driven full system emulator in Rust for RISC-V, LoongArch64, and heterogeneous multicore machines.
 </p>
 
-## Highlights
+## Demos
 
-- **Fast native JIT**: AArch64 and x86_64 host backends averaging **3.8x** faster than QEMU 11.1 TCG on Apple Silicon.
-- **Broad ISA support**: RISC-V RVA22/RVA23 (`V` / RVV 1.0, scalar crypto, bitmanip, AIA, Sstc, Smepmp, T-Head C908) and LoongArch64.
-- **Devicetree-composed machines**: Built-in `riscv64-ref`, `k230`, `loongarch64-ref`, and `hetero-demo` (RISC-V + LoongArch), plus external `-B` board directories and DTS overlays.
-- **Debugging built in**: GDB remote stub with Python helpers, QMP/HMP monitor, and QEMU instruction-level difftest.
+### Benchmark Suite vs. QEMU 11.1.1 TCG
 
-## Performance
+Live sequential benchmarks on Apple Silicon (`aarch64-apple-darwin`, **3.35x** geomean speedup across CoreMark 1.0, Dhrystone 2.1, RVV 1.0 SAXPY, FP64 FMA, and memory stream):
 
-Release build vs. QEMU 11.1.1 TCG on Apple Silicon (`aarch64-apple-darwin`):
+<p align="center">
+  <img src="docs/assets/demo-bench.gif" alt="Machina vs QEMU 11.1.1 TCG live benchmark suite" width="860">
+</p>
 
-| Workload | Machina (ms) | QEMU TCG (ms) | Speedup |
-|---|---:|---:|---:|
-| `mem_stream_10x` | 135.2 | 278.5 | **2.06x** |
-| `fp64_fma` | 176.6 | 739.0 | **4.19x** |
-| `jalr_dispatch_3x` | 108.6 | 648.0 | **5.97x** |
-| `rvv_saxpy_6x` | 169.2 | 664.9 | **3.93x** |
-| `int_mixed_call` | 95.8 | 382.0 | **3.99x** |
-| **Geomean** | — | — | **3.81x** |
+### CoreMark 1.0 Live Run (Machina vs. QEMU TCG)
 
-## Quick Start
+Synchronized 1.0x real time recording running the same GCC 16.1.0 RISC-V binary (90,000 iterations, validated checksums: **7,959** in **11.35s** vs. **2,465** in **36.53s**, **3.22x**):
+
+<p align="center">
+  <img src="docs/assets/demo-coremark.gif" alt="CoreMark 1.0 live comparison between Machina and QEMU TCG" width="900">
+</p>
+
+## Build & Run
 
 ### Build
 
@@ -50,42 +49,36 @@ just release
 ### Run
 
 ```bash
-# List available boards
+# List built-in boards
 ./target/release/machina --list-boards
 
-# Boot a RISC-V kernel with built-in SBI
-./target/release/machina -M riscv64-ref -cpu rva23 -smp 2 -m 256 -nographic \
-  -bios builtin -kernel path/to/Image
+# Boot Linux with the bundled kernel and initramfs
+./target/release/machina -M riscv64-ref -cpu c908 -m 512 -nographic \
+  -bios builtin \
+  -kernel tests/images/k230-linux/Image \
+  -initrd tests/images/k230-linux/rootfs.cpio.gz \
+  -append "earlycon=ns16550a,mmio,0x10000000 console=ttyS0 root=/dev/ram rdinit=/bin/sh"
 
-# Boot a bare-metal binary
-./target/release/machina -M riscv64-ref -nographic -bios none -kernel path/to/app.bin
+# Run a bare-metal binary
+./target/release/machina -M riscv64-ref -nographic -bios none -kernel app.bin
 
 # Load an external devicetree board project
 ./target/release/machina -B ./my-boards -M my-board -nographic -bios none -kernel app.bin
 
-# Boot a heterogeneous RISC-V + LoongArch machine
+# Boot a heterogeneous RISC-V + LoongArch64 machine
 ./target/release/machina -M hetero-demo -smp 2 -nographic -bios none \
-  -device loader,file=rv.bin,addr=0x80000000,cpu-num=0,force-raw=on \
-  -device loader,file=la.bin,addr=0x90000000,cpu-num=1,force-raw=on
+  -device loader,file=rv.elf,cpu-num=0 \
+  -device loader,file=la.elf,cpu-num=1
 
 # Wait for GDB on tcp::1234 (connect with `just gdb-guest 1234 app.elf`)
 ./target/release/machina -M riscv64-ref -nographic -bios none -kernel app.elf -s -S
 ```
 
-### Console Shortcuts (`-nographic`)
+Press `Ctrl+A` then `X` to exit `-nographic` mode (`Ctrl+A` then `H` for help).
 
-Press and release `Ctrl+A`, then press:
+## Contributing
 
-| Key | Action |
-|---|---|
-| `X` | Exit emulator |
-| `C` | Toggle monitor console |
-| `H` | Show help |
-
-## Documentation & Contributing
-
-- **[Documentation Index](docs/README.md)** — guides, hardware model, and GDB debugging ([EN](docs/en/debugging-with-gdb.md) / [ZH](docs/zh/debugging-with-gdb.md))
-- **[Contributing Guide](CONTRIBUTING.md)** — coding standards, Rust rules, and commit conventions
+To contribute, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

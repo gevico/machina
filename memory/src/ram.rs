@@ -237,7 +237,7 @@ impl RamBlock {
                 self.store_word(
                     word_off,
                     u64::from_le_bytes(raw),
-                    Ordering::Release,
+                    Ordering::Relaxed,
                 );
             } else {
                 let mut bits = 0u64;
@@ -249,6 +249,7 @@ impl RamBlock {
             }
             pos += chunk;
         }
+        std::sync::atomic::fence(Ordering::Release);
         true
     }
 

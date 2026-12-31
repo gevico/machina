@@ -3,8 +3,8 @@
 //! Provides the register sets, frame and env-register setup,
 //! and `HostCodeGen` implementation for AArch64 hosts.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use crate::aarch64::constraints::{
     self, ALLOCATABLE_REGS, CALLER_SAVED, CALL_ARG_REGS_NUM, RESERVED_REGS,
@@ -931,27 +931,49 @@ pub struct Aarch64CodeGen {
     pub instret_insns_offset: i32,
     /// Byte offset of guest `jit_extra_bytes` accumulator from env (X19).
     pub instret_bytes_offset: i32,
-    /// Per-TB `goto_tb` patch/reset offsets recorded during
-    /// translation for slots 0 and 1.
-    goto_tb_info: Mutex<[Option<(usize, usize)>; 2]>,
     /// Current guest PC from the latest `Opcode::InsnStart` during
     /// translation, emitted lazily into `fault_pc` on slow paths only.
     cur_insn_pc: AtomicU64,
-    /// Dirty globals `(ty, host_reg, env_offset)` to flush lazily on the
-    /// slow path of the next `QemuLd`/`QemuSt`.
-    lazy_sync: Mutex<Vec<(Type, u8, i64)>>,
-    /// Deferred out-of-line SoftMMU slow-path jobs for the current TB.
-    slow_paths: Mutex<Vec<SoftMmuSlowPath>>,
-    /// Deferred out-of-line FP underflow boundary stubs for the current TB.
-    fp_underflow_paths: Mutex<Vec<FpUnderflowPath>>,
-    /// Deferred out-of-line `VecFp128` underflow stubs for the current TB.
-    vec_fp_slow_paths: Mutex<Vec<VecFpSlowPath>>,
-    /// Loop-scoped SoftMMU register TLB cache `(read_pair, write_pair)`.
-    loop_tlb_cache: Mutex<LoopTlbCache>,
-    /// Active pinned self-loop iteration state `(iter_reg, icount, tb_size)`.
-    loop_iter_state: Mutex<Option<(u8, u32, u32)>>,
-    /// Intra-BB shift tracking for AArch64 shifted-register ALU fusion.
-    recent_shifts: Mutex<[ShiftTrack; 32]>,
+}
+
+/// Thread-local per-TB codegen scratchpad.
+///
+/// All `HostCodeGen` emit methods run synchronously on a single thread while
+/// translating one TB (serialized by `SharedState::translate_lock` in the
+/// engine). Keeping ephemeral scratch state in thread-local storage avoids
+/// locking `Mutex`es on every emitted AArch64 instruction while keeping
+/// `Aarch64CodeGen: Sync` with zero `unsafe`.
+struct Aarch64Scratch {
+    goto_tb_info: [Option<(usize, usize)>; 2],
+    lazy_sync: Vec<(Type, u8, i64)>,
+    slow_paths: Vec<SoftMmuSlowPath>,
+    fp_underflow_paths: Vec<FpUnderflowPath>,
+    vec_fp_slow_paths: Vec<VecFpSlowPath>,
+    loop_tlb_cache: LoopTlbCache,
+    loop_iter_state: Option<(u8, u32, u32)>,
+    recent_shifts: [ShiftTrack; 32],
+    shift_valid_mask: u32,
+}
+
+impl Aarch64Scratch {
+    const fn new() -> Self {
+        Self {
+            goto_tb_info: [None, None],
+            lazy_sync: Vec::new(),
+            slow_paths: Vec::new(),
+            fp_underflow_paths: Vec::new(),
+            vec_fp_slow_paths: Vec::new(),
+            loop_tlb_cache: (None, None),
+            loop_iter_state: None,
+            recent_shifts: [None; 32],
+            shift_valid_mask: 0,
+        }
+    }
+}
+
+thread_local! {
+    static AARCH64_SCRATCH: RefCell<Aarch64Scratch> =
+        const { RefCell::new(Aarch64Scratch::new()) };
 }
 
 impl Aarch64CodeGen {
@@ -968,15 +990,7 @@ impl Aarch64CodeGen {
             fflags_offset: 544,
             instret_insns_offset: 0,
             instret_bytes_offset: 0,
-            goto_tb_info: Mutex::new([None, None]),
             cur_insn_pc: AtomicU64::new(0),
-            lazy_sync: Mutex::new(Vec::new()),
-            slow_paths: Mutex::new(Vec::new()),
-            fp_underflow_paths: Mutex::new(Vec::new()),
-            vec_fp_slow_paths: Mutex::new(Vec::new()),
-            loop_tlb_cache: Mutex::new((None, None)),
-            loop_iter_state: Mutex::new(None),
-            recent_shifts: Mutex::new([None; 32]),
         }
     }
 
@@ -992,24 +1006,50 @@ impl Aarch64CodeGen {
             i32::try_from(bytes_off).expect("instret bytes offset fits in i32");
     }
 
+    #[inline]
     fn clear_shift_track(&self) {
-        *self.recent_shifts.lock().unwrap() = [None; 32];
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let mut mask = s.shift_valid_mask;
+            if mask == 0 {
+                return;
+            }
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                s.recent_shifts[idx] = None;
+                mask &= mask - 1;
+            }
+            s.shift_valid_mask = 0;
+        });
     }
 
+    #[inline]
     fn invalidate_shift_reg(&self, reg: u8) {
-        let mut tbl = self.recent_shifts.lock().unwrap();
-        if (reg as usize) < tbl.len() {
-            tbl[reg as usize] = None;
-        }
-        for slot in tbl.iter_mut() {
-            if let Some((src, _, _, _)) = *slot {
-                if src == reg {
-                    *slot = None;
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let mut mask = s.shift_valid_mask;
+            if mask == 0 {
+                return;
+            }
+            if (reg as usize) < 32 && (mask & (1u32 << reg)) != 0 {
+                s.recent_shifts[reg as usize] = None;
+                s.shift_valid_mask &= !(1u32 << reg);
+                mask = s.shift_valid_mask;
+            }
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some((src, _, _, _)) = s.recent_shifts[idx] {
+                    if src == reg {
+                        s.recent_shifts[idx] = None;
+                        s.shift_valid_mask &= !(1u32 << idx);
+                    }
                 }
             }
-        }
+        });
     }
 
+    #[inline]
     fn record_shift(
         &self,
         dst: u8,
@@ -1020,11 +1060,15 @@ impl Aarch64CodeGen {
     ) {
         self.invalidate_shift_reg(dst);
         if dst != src && (dst as usize) < 32 {
-            self.recent_shifts.lock().unwrap()[dst as usize] =
-                Some((src, sf, kind, amount));
+            AARCH64_SCRATCH.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.recent_shifts[dst as usize] = Some((src, sf, kind, amount));
+                s.shift_valid_mask |= 1u32 << dst;
+            });
         }
     }
 
+    #[inline]
     fn lookup_shift(
         &self,
         reg: u8,
@@ -1033,12 +1077,18 @@ impl Aarch64CodeGen {
         if (reg as usize) >= 32 {
             return None;
         }
-        let entry = self.recent_shifts.lock().unwrap()[reg as usize]?;
-        if entry.1 == sf {
-            Some((entry.0, entry.2, entry.3))
-        } else {
-            None
-        }
+        AARCH64_SCRATCH.with(|cell| {
+            let s = cell.borrow();
+            if (s.shift_valid_mask & (1u32 << reg)) == 0 {
+                return None;
+            }
+            let entry = s.recent_shifts[reg as usize]?;
+            if entry.1 == sf {
+                Some((entry.0, entry.2, entry.3))
+            } else {
+                None
+            }
+        })
     }
 
     fn emit_store_fault_pc_val(
@@ -1172,7 +1222,7 @@ impl Aarch64CodeGen {
     ) {
         let size_bytes = memop.size_bytes();
         let cache_pair = if cfg.fast_tag_mode {
-            self.loop_tlb_cache.lock().unwrap().0
+            AARCH64_SCRATCH.with(|cell| cell.borrow().loop_tlb_cache.0)
         } else {
             None
         };
@@ -1221,24 +1271,27 @@ impl Aarch64CodeGen {
         emit_qemu_load_indexed(buf, sf, dst, base_reg, idx, memop);
         let resume_off = buf.offset();
 
-        let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
         let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
-        let loop_iter = *self.loop_iter_state.lock().unwrap();
-        self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
-            is_store: false,
-            slow_branches,
-            resume_off,
-            cur_pc,
-            lazy_sync,
-            sf,
-            val_or_dst: dst,
-            addr,
-            addr_is_32,
-            memop,
-            cache_pair,
-            sync_fp,
-            vec128: None,
-            loop_iter,
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let lazy_sync = std::mem::take(&mut s.lazy_sync);
+            let loop_iter = s.loop_iter_state;
+            s.slow_paths.push(SoftMmuSlowPath {
+                is_store: false,
+                slow_branches,
+                resume_off,
+                cur_pc,
+                lazy_sync,
+                sf,
+                val_or_dst: dst,
+                addr,
+                addr_is_32,
+                memop,
+                cache_pair,
+                sync_fp,
+                vec128: None,
+                loop_iter,
+            });
         });
     }
 
@@ -1260,7 +1313,7 @@ impl Aarch64CodeGen {
         let bswap = memop.is_bswap();
         let size_bytes = memop.size_bytes();
         let cache_pair = if cfg.fast_tag_mode {
-            self.loop_tlb_cache.lock().unwrap().1
+            AARCH64_SCRATCH.with(|cell| cell.borrow().loop_tlb_cache.1)
         } else {
             None
         };
@@ -1350,24 +1403,27 @@ impl Aarch64CodeGen {
         }
         let resume_off = buf.offset();
 
-        let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
         let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
-        let loop_iter = *self.loop_iter_state.lock().unwrap();
-        self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
-            is_store: true,
-            slow_branches,
-            resume_off,
-            cur_pc,
-            lazy_sync,
-            sf: true,
-            val_or_dst: val,
-            addr,
-            addr_is_32,
-            memop,
-            cache_pair,
-            sync_fp,
-            vec128: None,
-            loop_iter,
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let lazy_sync = std::mem::take(&mut s.lazy_sync);
+            let loop_iter = s.loop_iter_state;
+            s.slow_paths.push(SoftMmuSlowPath {
+                is_store: true,
+                slow_branches,
+                resume_off,
+                cur_pc,
+                lazy_sync,
+                sf: true,
+                val_or_dst: val,
+                addr,
+                addr_is_32,
+                memop,
+                cache_pair,
+                sync_fp,
+                vec128: None,
+                loop_iter,
+            });
         });
     }
 
@@ -1388,12 +1444,14 @@ impl Aarch64CodeGen {
         sync_fp: bool,
     ) {
         let cache_pair = if cfg.fast_tag_mode {
-            let guard = self.loop_tlb_cache.lock().unwrap();
-            if is_store {
-                guard.1
-            } else {
-                guard.0
-            }
+            AARCH64_SCRATCH.with(|cell| {
+                let s = cell.borrow();
+                if is_store {
+                    s.loop_tlb_cache.1
+                } else {
+                    s.loop_tlb_cache.0
+                }
+            })
         } else {
             None
         };
@@ -1433,24 +1491,27 @@ impl Aarch64CodeGen {
         }
         let resume_off = buf.offset();
 
-        let lazy_sync = std::mem::take(&mut *self.lazy_sync.lock().unwrap());
         let cur_pc = self.cur_insn_pc.load(Ordering::Relaxed);
-        let loop_iter = *self.loop_iter_state.lock().unwrap();
-        self.slow_paths.lock().unwrap().push(SoftMmuSlowPath {
-            is_store,
-            slow_branches,
-            resume_off,
-            cur_pc,
-            lazy_sync,
-            sf: true,
-            val_or_dst: 0,
-            addr,
-            addr_is_32: false,
-            memop: MemOp::uq(),
-            cache_pair,
-            sync_fp,
-            vec128: Some((vreg_byte_off, insn, helper)),
-            loop_iter,
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let lazy_sync = std::mem::take(&mut s.lazy_sync);
+            let loop_iter = s.loop_iter_state;
+            s.slow_paths.push(SoftMmuSlowPath {
+                is_store,
+                slow_branches,
+                resume_off,
+                cur_pc,
+                lazy_sync,
+                sf: true,
+                val_or_dst: 0,
+                addr,
+                addr_is_32: false,
+                memop: MemOp::uq(),
+                cache_pair,
+                sync_fp,
+                vec128: Some((vreg_byte_off, insn, helper)),
+                loop_iter,
+            });
         });
     }
 
@@ -1859,15 +1920,14 @@ impl Aarch64CodeGen {
             let branch_off = buf.offset();
             emitter::b_cond(buf, emitter::Cond::Ls, 0);
             let resume_off = buf.offset();
-            self.fp_underflow_paths
-                .lock()
-                .unwrap()
-                .push(FpUnderflowPath {
+            AARCH64_SCRATCH.with(|cell| {
+                cell.borrow_mut().fp_underflow_paths.push(FpUnderflowPath {
                     branch_off,
                     resume_off,
                     dst,
                     is_f64,
                 });
+            });
         }
     }
 
@@ -2080,9 +2140,11 @@ impl HostCodeGen for Aarch64CodeGen {
         if self.mmio.is_none() {
             return false;
         }
-        let mut slot = self.lazy_sync.lock().unwrap();
-        slot.clear();
-        slot.extend_from_slice(globals);
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.lazy_sync.clear();
+            s.lazy_sync.extend_from_slice(globals);
+        });
         true
     }
 
@@ -2103,7 +2165,8 @@ impl HostCodeGen for Aarch64CodeGen {
         loop_top: usize,
     ) -> bool {
         self.clear_shift_track();
-        let iter_reg = self.loop_iter_state.lock().unwrap().map(|(r, _, _)| r);
+        let iter_reg = AARCH64_SCRATCH
+            .with(|cell| cell.borrow().loop_iter_state.map(|(r, _, _)| r));
         let has_exit_check =
             self.exit_flag_ptr_off != 0 || self.neg_align_off != 0;
         if has_exit_check {
@@ -2162,7 +2225,9 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn set_loop_iter_state(&self, state: Option<(u8, u32, u32)>) {
-        *self.loop_iter_state.lock().unwrap() = state;
+        AARCH64_SCRATCH.with(|cell| {
+            cell.borrow_mut().loop_iter_state = state;
+        });
     }
 
     fn emit_loop_iter_inc(&self, buf: &mut CodeBuffer, iter_reg: u8) {
@@ -2223,12 +2288,16 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn clear_slow_paths(&self) {
-        self.slow_paths.lock().unwrap().clear();
-        self.fp_underflow_paths.lock().unwrap().clear();
-        self.vec_fp_slow_paths.lock().unwrap().clear();
-        self.lazy_sync.lock().unwrap().clear();
-        *self.loop_tlb_cache.lock().unwrap() = (None, None);
-        *self.loop_iter_state.lock().unwrap() = None;
+        AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.goto_tb_info = [None, None];
+            s.slow_paths.clear();
+            s.fp_underflow_paths.clear();
+            s.vec_fp_slow_paths.clear();
+            s.lazy_sync.clear();
+            s.loop_tlb_cache = (None, None);
+            s.loop_iter_state = None;
+        });
         self.clear_shift_track();
     }
 
@@ -2241,11 +2310,15 @@ impl HostCodeGen for Aarch64CodeGen {
         read: Option<(u8, u8)>,
         write: Option<(u8, u8)>,
     ) {
-        *self.loop_tlb_cache.lock().unwrap() = (read, write);
+        AARCH64_SCRATCH.with(|cell| {
+            cell.borrow_mut().loop_tlb_cache = (read, write);
+        });
     }
 
     fn clear_loop_tlb_cache(&self) {
-        *self.loop_tlb_cache.lock().unwrap() = (None, None);
+        AARCH64_SCRATCH.with(|cell| {
+            cell.borrow_mut().loop_tlb_cache = (None, None);
+        });
     }
 
     fn on_bb_boundary(&self) {
@@ -2283,19 +2356,22 @@ impl HostCodeGen for Aarch64CodeGen {
         &self,
         buf: &mut CodeBuffer,
     ) -> Result<(), crate::code_buffer::BufferFull> {
-        let fp_jobs =
-            std::mem::take(&mut *self.fp_underflow_paths.lock().unwrap());
+        let (fp_jobs, vfp_jobs, jobs) = AARCH64_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            (
+                std::mem::take(&mut s.fp_underflow_paths),
+                std::mem::take(&mut s.vec_fp_slow_paths),
+                std::mem::take(&mut s.slow_paths),
+            )
+        });
         for fp in fp_jobs {
             buf.check_highwater()?;
             self.emit_one_fp_underflow_path(buf, fp);
         }
-        let vfp_jobs =
-            std::mem::take(&mut *self.vec_fp_slow_paths.lock().unwrap());
         for sp in vfp_jobs {
             buf.check_highwater()?;
             self.emit_one_vec_fp_slow_path(buf, sp);
         }
-        let jobs = std::mem::take(&mut *self.slow_paths.lock().unwrap());
         if jobs.is_empty() {
             return Ok(());
         }
@@ -3492,18 +3568,18 @@ impl HostCodeGen for Aarch64CodeGen {
                     let ok = emitter::str_q(buf, VRES, regs::ENV, vd_off);
                     debug_assert!(ok);
                     let resume_off = buf.offset();
-                    let lazy_sync =
-                        std::mem::take(&mut *self.lazy_sync.lock().unwrap());
-                    self.vec_fp_slow_paths.lock().unwrap().push(
-                        VecFpSlowPath {
+                    AARCH64_SCRATCH.with(|cell| {
+                        let mut s = cell.borrow_mut();
+                        let lazy_sync = std::mem::take(&mut s.lazy_sync);
+                        s.vec_fp_slow_paths.push(VecFpSlowPath {
                             branch_off,
                             resume_off,
                             vd_off,
                             insn,
                             helper,
                             lazy_sync,
-                        },
-                    );
+                        });
+                    });
                 } else {
                     let ok = emitter::str_q(buf, VRES, regs::ENV, vd_off);
                     debug_assert!(ok);
@@ -3537,9 +3613,14 @@ impl HostCodeGen for Aarch64CodeGen {
                     .expect("goto_tb slot must fit usize");
                 assert!(slot < 2, "goto_tb slot {slot} out of range");
                 let (jmp, reset) = self.emit_goto_tb(buf);
-                let mut info = self.goto_tb_info.lock().unwrap();
-                assert!(info[slot].is_none(), "duplicate goto_tb slot {slot}");
-                info[slot] = Some((jmp, reset));
+                AARCH64_SCRATCH.with(|cell| {
+                    let mut s = cell.borrow_mut();
+                    assert!(
+                        s.goto_tb_info[slot].is_none(),
+                        "duplicate goto_tb slot {slot}"
+                    );
+                    s.goto_tb_info[slot] = Some((jmp, reset));
+                });
             }
             Opcode::GotoPtr => {
                 self.clear_shift_track();
@@ -3667,10 +3748,12 @@ impl HostCodeGen for Aarch64CodeGen {
     }
 
     fn goto_tb_offsets(&self) -> [Option<(usize, usize)>; 2] {
-        *self.goto_tb_info.lock().unwrap()
+        AARCH64_SCRATCH.with(|cell| cell.borrow().goto_tb_info)
     }
 
     fn clear_goto_tb_offsets(&self) {
-        *self.goto_tb_info.lock().unwrap() = [None, None];
+        AARCH64_SCRATCH.with(|cell| {
+            cell.borrow_mut().goto_tb_info = [None, None];
+        });
     }
 }

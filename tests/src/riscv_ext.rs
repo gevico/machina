@@ -917,7 +917,13 @@ fn test_sstc_stimecmp_and_stip_delivery() {
     fcpu.cpu.csr_write(CSR_MIDELEG, 1 << 5);
     fcpu.cpu.csr_write(CSR_MIE, 1 << 5);
     fcpu.cpu.csr.mstatus |= 1 << 1; // SIE
+
+    // A previously latched software STIP must be suppressed while Sstc is
+    // active with the default u64::MAX comparator.
+    fcpu.cpu.csr.mip |= 1 << 5;
     fcpu.cpu.set_priv(PrivLevel::Supervisor);
+    assert_eq!(fcpu.cpu.csr.stimecmp, u64::MAX);
+    assert!(!fcpu.pending_interrupt());
 
     // stimecmp > time -> no pending interrupt.
     fcpu.cpu.csr_write(CSR_STIMECMP, 2000);

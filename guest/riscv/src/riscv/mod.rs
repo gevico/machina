@@ -85,6 +85,8 @@ pub struct RiscvDisasContext {
     pub vmem_helper: u64,
     /// Byte offset of `RiscvCpu::jmp_cache` from `env` (0 = disabled).
     pub jmp_cache_offset: i64,
+    /// Known privilege level (`0=U, 1=S, 3=M`) from `tb_flags`.
+    pub tb_priv: u8,
     /// Known `mstatus.FS` (0..=3) from `tb_flags` (`None` = runtime check).
     pub tb_fs: Option<u8>,
     /// Known `mstatus.VS` (0..=3) from `tb_flags` (`None` = runtime check).
@@ -133,6 +135,7 @@ impl RiscvDisasContext {
             cbo_helper: 0,
             vmem_helper: 0,
             jmp_cache_offset: 0,
+            tb_priv: 3,
             tb_fs: None,
             tb_vs: None,
             tb_frm: None,

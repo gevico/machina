@@ -425,6 +425,10 @@ impl GuestCpu for LoongArchFullSystemCpu {
     fn take_dirty_pages(&mut self) -> Vec<u64> {
         self.cpu.take_dirty_pages()
     }
+
+    fn tracks_code_page_writes(&self) -> bool {
+        self.code_pages.is_some()
+    }
 }
 
 fn loongarch_tb_flags(cpu: &LoongArchCpu) -> u32 {

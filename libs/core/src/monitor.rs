@@ -31,6 +31,7 @@ pub struct MonitorState {
     inner: Mutex<VmState>,
     pause_barrier: Condvar,
     resume_cv: Condvar,
+    pause_requested: AtomicBool,
     quit_requested: AtomicBool,
     wfi_wakers: Mutex<Vec<Arc<crate::wfi::WfiWaker>>>,
     snapshot: Mutex<Option<CpuSnapshot>>,
@@ -49,6 +50,7 @@ impl MonitorState {
             inner: Mutex::new(VmState::Running),
             pause_barrier: Condvar::new(),
             resume_cv: Condvar::new(),
+            pause_requested: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
             wfi_wakers: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
@@ -63,6 +65,7 @@ impl MonitorState {
         let mut state = self.inner.lock().unwrap();
         if !self.is_quit_requested() {
             *state = VmState::PauseRequested;
+            self.pause_requested.store(true, Ordering::Release);
         }
     }
 
@@ -99,6 +102,7 @@ impl MonitorState {
     pub fn notify_stop(&self) {
         let mut state = self.inner.lock().unwrap();
         *state = VmState::Running;
+        self.pause_requested.store(false, Ordering::Release);
         self.resume_cv.notify_all();
         self.pause_barrier.notify_all();
     }
@@ -157,6 +161,7 @@ impl MonitorState {
             return;
         }
         *state = VmState::PauseRequested;
+        self.pause_requested.store(true, Ordering::Release);
         for wk in self.wfi_wakers.lock().unwrap().iter() {
             wk.monitor_wake();
         }
@@ -175,6 +180,7 @@ impl MonitorState {
             return;
         }
         *state = VmState::Running;
+        self.pause_requested.store(false, Ordering::Release);
         self.resume_cv.notify_all();
         self.pause_barrier.notify_all();
         for wk in self.wfi_wakers.lock().unwrap().iter() {
@@ -190,6 +196,7 @@ impl MonitorState {
         }
         let mut state = self.inner.lock().unwrap();
         *state = VmState::Running;
+        self.pause_requested.store(false, Ordering::Release);
         self.resume_cv.notify_all();
         self.pause_barrier.notify_all();
         drop(state);
@@ -218,6 +225,9 @@ impl MonitorState {
         if self.is_stopped() {
             return true;
         }
+        if !self.pause_requested.load(Ordering::Acquire) {
+            return false;
+        }
         let mut state = self.inner.lock().unwrap();
         if *state == VmState::PauseRequested || *state == VmState::Paused {
             *state = VmState::Paused;
@@ -234,10 +244,10 @@ impl MonitorState {
         *self.inner.lock().unwrap()
     }
 
-    /// Check if pause is requested (non-blocking).
+    /// Check if pause is requested (non-blocking, lock-free).
+    #[inline]
     pub fn is_pause_requested(&self) -> bool {
-        let s = self.inner.lock().unwrap();
-        *s == VmState::PauseRequested || *s == VmState::Paused
+        self.pause_requested.load(Ordering::Acquire)
     }
 }
 

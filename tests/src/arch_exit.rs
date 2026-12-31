@@ -93,7 +93,7 @@ fn task46_riscv_sfence_vma_flushes_tlb_and_tbs() {
     let mut cpu = riscv_cpu();
     assert_eq!(
         cpu.handle_arch_exit(EXCP_RISCV_SFENCE_VMA),
-        ArchExitAction::FlushAllTb
+        ArchExitAction::FlushJumpCache
     );
 }
 

@@ -542,9 +542,14 @@ impl CpuManager {
                     let ops = slot.enter_active();
                     if ops.sfence_vma || ops.fence_i {
                         if let ManagedCpu::Riscv(rv) = cpu {
-                            rv.cpu.mmu.flush();
+                            if ops.sfence_vma {
+                                rv.cpu.mmu.flush();
+                            }
                             rv.invalidate_inline_jmp_cache();
-                            rv.cpu.tb_flush_pending = true;
+                            rv.cpu.jmp_cache_flush_pending = true;
+                            if ops.fence_i && !rv.tracks_code_page_writes() {
+                                rv.cpu.tb_flush_pending = true;
+                            }
                         }
                     }
                     self.active = true;

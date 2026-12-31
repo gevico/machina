@@ -19,6 +19,7 @@ const NUM_GPRS: usize = 32;
 struct TestCpu {
     cpu: RiscvCpu,
     code: Vec<u8>,
+    last_phys_pc: u64,
 }
 
 impl GuestCpu for TestCpu {
@@ -32,10 +33,14 @@ impl GuestCpu for TestCpu {
     fn get_flags(&self) -> u32 {
         0
     }
+    fn last_phys_pc(&self) -> u64 {
+        self.last_phys_pc
+    }
     fn translate_pc(&self, pc: u64) -> u64 {
         pc
     }
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
+        self.last_phys_pc = pc;
         let code = GuestCodeView::from_bytes(0, &self.code);
         let avail = (self.code.len() as u64 - pc) / 4;
         let limit = max_insns.min(avail as u32);
@@ -147,6 +152,7 @@ fn test_mt_sum_loop() {
         let mut cpu = TestCpu {
             cpu: RiscvCpu::new(),
             code: code1,
+            last_phys_pc: 0,
         };
         cpu.cpu.gpr[3] = 100; // sum 1..=100
         let mut pc = new_per_cpu();
@@ -161,6 +167,7 @@ fn test_mt_sum_loop() {
         let mut cpu = TestCpu {
             cpu: RiscvCpu::new(),
             code: code2,
+            last_phys_pc: 0,
         };
         cpu.cpu.gpr[3] = 200; // sum 1..=200
         let mut pc = new_per_cpu();
@@ -191,6 +198,7 @@ fn test_shared_tb_cache() {
             let mut cpu = TestCpu {
                 cpu: RiscvCpu::new(),
                 code: c,
+                last_phys_pc: 0,
             };
             let mut pc = new_per_cpu();
             let r = cpu_exec_loop(&s, &mut pc, &mut cpu);
@@ -221,6 +229,7 @@ fn test_concurrent_tb_lookup() {
         let mut cpu = TestCpu {
             cpu: RiscvCpu::new(),
             code: code.clone(),
+            last_phys_pc: 0,
         };
         let mut pc = new_per_cpu();
         cpu_exec_loop(&shared, &mut pc, &mut cpu);
@@ -236,6 +245,7 @@ fn test_concurrent_tb_lookup() {
             let mut cpu = TestCpu {
                 cpu: RiscvCpu::new(),
                 code: c,
+                last_phys_pc: 0,
             };
             let mut pc = new_per_cpu();
             let r = cpu_exec_loop(&s, &mut pc, &mut cpu);
@@ -267,6 +277,7 @@ fn test_concurrent_chaining() {
             let mut cpu = TestCpu {
                 cpu: RiscvCpu::new(),
                 code: c,
+                last_phys_pc: 0,
             };
             cpu.cpu.gpr[3] = 50 + i as u64;
             let mut pc = new_per_cpu();
@@ -299,6 +310,7 @@ fn test_concurrent_translation() {
             let mut cpu = TestCpu {
                 cpu: RiscvCpu::new(),
                 code: c,
+                last_phys_pc: 0,
             };
             cpu.cpu.gpr[3] = 10 * (i + 1) as u64;
             let mut pc = new_per_cpu();
@@ -374,6 +386,7 @@ fn test_concurrent_chain_and_invalidate() {
             let mut cpu = TestCpu {
                 cpu: RiscvCpu::new(),
                 code: c,
+                last_phys_pc: 0,
             };
             let mut per_cpu = new_per_cpu();
             let mut prev_patched = 0u64;

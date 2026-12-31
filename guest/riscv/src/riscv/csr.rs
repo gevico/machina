@@ -301,6 +301,9 @@ pub struct CsrFile {
     pub mstateen: [u64; 4],
     pub mhpmevent: [u64; 29],
     pub mhpmcounter: [u64; 29],
+    /// Bit `i` is set iff `mhpmevent[i]` selects a tracked event (cycles or
+    /// instructions). Avoids a 29-entry scan on every TB exit when unused.
+    hpm_active_mask: u32,
     pub miselect: u64,
     pub miprio: [u64; 16],
 
@@ -368,6 +371,7 @@ impl CsrFile {
             mstateen: [0u64; 4],
             mhpmevent: [0u64; 29],
             mhpmcounter: [0u64; 29],
+            hpm_active_mask: 0,
             miselect: 0,
             miprio: [0u64; 16],
             pmpcfg: [0u64; 4],
@@ -429,10 +433,13 @@ impl CsrFile {
         priv_level: PrivLevel,
         ext_sscofpmf: bool,
     ) {
-        if !ext_sscofpmf {
+        if !ext_sscofpmf || self.hpm_active_mask == 0 {
             return;
         }
-        for i in 0..29 {
+        let mut active = self.hpm_active_mask;
+        while active != 0 {
+            let i = active.trailing_zeros() as usize;
+            active &= active - 1;
             let ctr_bit = 1u64 << (i + 3);
             if (self.mcountinhibit & ctr_bit) != 0 {
                 continue;
@@ -1466,7 +1473,14 @@ impl CsrFile {
                 Ok(())
             }
             CSR_MHPMEVENT3..=CSR_MHPMEVENT31 => {
-                self.mhpmevent[(addr - CSR_MHPMEVENT3) as usize] = val;
+                let idx = (addr - CSR_MHPMEVENT3) as usize;
+                self.mhpmevent[idx] = val;
+                let sel = val & MHPMEVENT_SEL_MASK;
+                if matches!(sel, 1 | 2) {
+                    self.hpm_active_mask |= 1u32 << idx;
+                } else {
+                    self.hpm_active_mask &= !(1u32 << idx);
+                }
                 Ok(())
             }
 
