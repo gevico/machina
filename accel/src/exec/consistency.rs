@@ -354,11 +354,16 @@ impl CodePageRegistry {
     pub fn mark_code_page(&self, phys_page: u64) {
         let idx = phys_page as usize;
         if idx < self.code_pages.len() {
-            self.code_pages[idx]
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
-                    Some(v.saturating_add(1))
-                })
-                .ok();
+            let atom = &self.code_pages[idx];
+            let mut cur = atom.load(Ordering::Relaxed);
+            while let Err(actual) = atom.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                cur = actual;
+            }
             return;
         }
         let mut high = self.high_pages.lock().unwrap();
@@ -371,11 +376,16 @@ impl CodePageRegistry {
     pub fn unmark_code_page(&self, phys_page: u64) {
         let idx = phys_page as usize;
         if idx < self.code_pages.len() {
-            self.code_pages[idx]
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(1))
-                })
-                .ok();
+            let atom = &self.code_pages[idx];
+            let mut cur = atom.load(Ordering::Relaxed);
+            while let Err(actual) = atom.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                cur = actual;
+            }
             return;
         }
         let mut high = self.high_pages.lock().unwrap();
