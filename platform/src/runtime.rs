@@ -17,6 +17,7 @@ use machina_accel::exec::{ExecEnv, ExitReason, PlatformConsistency};
 use machina_accel::new_host_backend;
 use machina_accel::HostBackend;
 use machina_core::monitor::MonitorState;
+use machina_core::rfence::RemoteFenceSlot;
 use machina_dt::NodeId;
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, LoongArchCpuInterruptState, EXIT_FLAG_PTR_CPU_OFFSET,
@@ -353,6 +354,7 @@ struct ClusterCleanup {
     clints: Vec<Arc<Aclint>>,
     loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
     reset_slots: Vec<Arc<CpuResetSlot>>,
+    rfence_slots: Vec<Arc<RemoteFenceSlot>>,
     monitor_state: Option<Arc<MonitorState>>,
     gdb_state: Option<Arc<GdbState>>,
     address_space: Option<Arc<AddressSpace>>,
@@ -383,6 +385,9 @@ impl Drop for ClusterCleanup {
         for slot in &self.reset_slots {
             slot.detach();
         }
+        for slot in &self.rfence_slots {
+            slot.detach_waker();
+        }
         for clint in &self.clints {
             clint.cancel_timers();
             clint.clear_exit_requests();
@@ -407,6 +412,7 @@ fn prepare_riscv_cluster(
     hooks: &RunHooks,
     next_gdb_cpu_idx: &mut usize,
     htif_exits: &mut Vec<Arc<AtomicU64>>,
+    rfence_slots: &mut HashMap<u32, Arc<RemoteFenceSlot>>,
     cleanup: &mut ClusterCleanup,
 ) -> Result<PreparedCluster, PlatformError> {
     let mut backend = new_host_backend();
@@ -503,59 +509,23 @@ fn prepare_riscv_cluster(
         harts.push(hart);
     }
 
-    if builtin_sbi {
-        let uart =
-            find_first_instance::<Uart16550Dt>(machine).ok_or_else(|| {
-                PlatformError::Runtime {
-                    reason: String::from(
-                        "builtin SBI requires a probed 16550 UART device",
-                    ),
-                }
-            })?;
-        let clint =
-            clint_dt.as_ref().ok_or_else(|| PlatformError::Runtime {
-                reason: String::from(
-                    "builtin SBI requires a probed CLINT/ACLINT device",
-                ),
-            })?;
-        let sbi_stop = Arc::clone(&stop_signal);
-        let power_slot = machine.power_request_slot();
-        let shutdown_cb: Arc<dyn Fn(u32) + Send + Sync> =
-            Arc::new(move |reset_type| {
-                let req = match reset_type {
-                    0 => PowerRequest::Shutdown,
-                    1 | 2 => PowerRequest::Reset,
-                    other => PowerRequest::Fail(other),
-                };
-                *power_slot.lock().expect("power_request lock") = Some(req);
-                sbi_stop.stop();
-            });
-        let hart_slots: HashMap<u32, Arc<CpuResetSlot>> = machine
-            .instances()
-            .iter()
-            .filter_map(|inst| {
-                let dev = Arc::clone(&inst.device);
-                let any: Arc<dyn Any + Send + Sync> = dev;
-                any.downcast::<RiscvHartDt>().ok()
-            })
-            .map(|h| (h.hart_id(), Arc::clone(h.reset_slot())))
-            .collect();
-        let sbi = Arc::new(
-            SbiBackend::new(
-                Arc::clone(uart.device()),
-                Arc::clone(clint.device()),
-                shutdown_cb,
-            )
-            .with_hart_slots(hart_slots),
-        );
-        let fw_fn: FirmwareCallFn = Arc::new(move |cpu| sbi.handle_call(cpu));
-        mgr.set_firmware_handler(fw_fn);
-    }
-
-    // Attach per-hart exit requests after all `add_cpu` moves finish so
-    // `neg_align` pointers remain stable for the lifetime of `mgr`.
+    // Attach per-hart exit requests and remote fence mailboxes after all
+    // `add_cpu` moves finish so `neg_align` pointers remain stable for the
+    // lifetime of `mgr`.
     for (local_idx, hart) in harts.iter().enumerate() {
         let exit_req = mgr.cpu(local_idx).exit_request_handle();
+        let rfence_slot = Arc::new(RemoteFenceSlot::new());
+        let rf_exit = Arc::clone(&exit_req);
+        let rf_waker = Arc::clone(hart.wfi_waker());
+        rfence_slot.attach_waker(Arc::new(move || {
+            rf_exit();
+            rf_waker.wake();
+        }));
+        mgr.cpu_mut(local_idx)
+            .set_rfence_slot(Arc::clone(&rfence_slot));
+        cleanup.rfence_slots.push(Arc::clone(&rfence_slot));
+        rfence_slots.insert(hart.hart_id(), rfence_slot);
+
         hart.set_exit_request(Some(Arc::clone(&exit_req)));
         if let Some(ref clint) = clint_dt {
             let hid = hart.hart_id();
@@ -1030,7 +1000,11 @@ impl Machine {
         }
 
         let mut next_gdb_cpu_idx = 0usize;
+        let mut riscv_cluster_indices: Vec<usize> = Vec::new();
+        let mut rfence_slots: HashMap<u32, Arc<RemoteFenceSlot>> =
+            HashMap::new();
         for cluster in clusters {
+            let is_riscv = cluster.isa == ClusterIsa::Riscv;
             let item = match cluster.isa {
                 ClusterIsa::Riscv => prepare_riscv_cluster(
                     self,
@@ -1042,6 +1016,7 @@ impl Machine {
                     hooks,
                     &mut next_gdb_cpu_idx,
                     &mut htif_exits,
+                    &mut rfence_slots,
                     &mut cleanup,
                 )?,
                 ClusterIsa::LoongArch => prepare_loongarch_cluster(
@@ -1053,7 +1028,83 @@ impl Machine {
                     &mut cleanup,
                 ),
             };
+            if is_riscv {
+                riscv_cluster_indices.push(prepared.len());
+            }
             prepared.push(item);
+        }
+        if matches!(self.bios(), BiosMode::Builtin)
+            && !riscv_cluster_indices.is_empty()
+        {
+            let uart =
+                find_first_instance::<Uart16550Dt>(self).ok_or_else(|| {
+                    PlatformError::Runtime {
+                        reason: String::from(
+                            "builtin SBI requires a probed 16550 UART device",
+                        ),
+                    }
+                })?;
+            let clint =
+                find_first_instance::<ClintDt>(self).ok_or_else(|| {
+                    PlatformError::Runtime {
+                        reason: String::from(
+                            "builtin SBI requires a probed CLINT/ACLINT device",
+                        ),
+                    }
+                })?;
+            let sbi_stop = Arc::clone(&stop_signal);
+            let power_slot = self.power_request_slot();
+            let shutdown_cb: Arc<dyn Fn(u32) + Send + Sync> =
+                Arc::new(move |reset_type| {
+                    let req = match reset_type {
+                        0 => PowerRequest::Shutdown,
+                        1 | 2 => PowerRequest::Reset,
+                        other => PowerRequest::Fail(other),
+                    };
+                    *power_slot.lock().expect("power_request lock") = Some(req);
+                    sbi_stop.stop();
+                });
+            let hart_slots: HashMap<u32, Arc<CpuResetSlot>> = self
+                .instances()
+                .iter()
+                .filter_map(|inst| {
+                    let dev = Arc::clone(&inst.device);
+                    let any: Arc<dyn Any + Send + Sync> = dev;
+                    any.downcast::<RiscvHartDt>().ok()
+                })
+                .map(|h| (h.hart_id(), Arc::clone(h.reset_slot())))
+                .collect();
+            let flush_envs: Vec<_> = riscv_cluster_indices
+                .iter()
+                .map(|&idx| prepared[idx].env.shared.clone())
+                .collect();
+            let tb_flush_cb: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || {
+                    for shared in &flush_envs {
+                        shared
+                            .tb_store
+                            .invalidate_all(shared.code_buf(), &shared.backend);
+                    }
+                });
+            let sbi = Arc::new(
+                SbiBackend::new(
+                    Arc::clone(uart.device()),
+                    Arc::clone(clint.device()),
+                    shutdown_cb,
+                )
+                .with_hart_slots(hart_slots)
+                .with_rfence(
+                    rfence_slots,
+                    tb_flush_cb,
+                    Arc::clone(&running_flag),
+                ),
+            );
+            for &idx in &riscv_cluster_indices {
+                let sbi_ref = Arc::clone(&sbi);
+                let fw_fn: FirmwareCallFn =
+                    Arc::new(move |cpu| sbi_ref.handle_call(cpu));
+                prepared[idx].mgr.set_firmware_handler(fw_fn);
+            }
         }
         if next_gdb_cpu_idx > 0 {
             if let Some(ref gs) = hooks.gdb_state {
