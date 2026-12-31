@@ -3650,6 +3650,10 @@ impl HostCodeGen for Aarch64CodeGen {
         emitter::dmb(buf, domain);
     }
 
+    fn guest_base_offset(&self) -> i32 {
+        self.guest_base_offset
+    }
+
     fn neg_align_offset(&self) -> i32 {
         self.neg_align_off
     }

@@ -35,19 +35,20 @@ fn register_helper(addr: u64, kind: HelperEnvKind) -> u64 {
 }
 
 /// Verify that `addr` was produced by `accel::helper` for either a pure
-/// numeric helper or a typed helper matching `Env` or its `#[repr(C)]`
-/// `BaseEnv` prefix.
+/// numeric helper (`Some(false)`) or a typed helper matching `Env` or its
+/// `#[repr(C)]` `BaseEnv` prefix (`Some(true)`). Returns `None` when `addr`
+/// is unregistered or belongs to a different `Env` type.
 #[must_use]
-pub(crate) fn is_registered_helper<Env: 'static, BaseEnv: 'static>(
+pub(crate) fn registered_helper_requires_env<Env: 'static, BaseEnv: 'static>(
     addr: u64,
-) -> bool {
+) -> Option<bool> {
     let reg = helper_registry().read().unwrap();
     match reg.get(&addr).copied() {
-        Some(HelperEnvKind::Pure) => true,
-        Some(HelperEnvKind::Typed(tid)) => {
-            tid == TypeId::of::<Env>() || tid == TypeId::of::<BaseEnv>()
-        }
-        None => false,
+        Some(HelperEnvKind::Pure) => Some(false),
+        Some(HelperEnvKind::Typed(tid)) => (tid == TypeId::of::<Env>()
+            || tid == TypeId::of::<BaseEnv>())
+        .then_some(true),
+        None => None,
     }
 }
 

@@ -302,6 +302,13 @@ pub trait HostCodeGen {
     /// `TCG_BAR_*` values).
     fn emit_mb(&self, buf: &mut CodeBuffer, bar: u32);
 
+    /// Byte offset of the guest RAM base (`guest_base`) field within the CPU
+    /// struct. Both host backends load 8 bytes at `[env + guest_base_offset]`
+    /// in the prologue.
+    fn guest_base_offset(&self) -> i32 {
+        0
+    }
+
     /// Byte offset of the inline exit-request flag (neg_align)
     /// within the CPU struct, or 0 if not configured.
     fn neg_align_offset(&self) -> i32;

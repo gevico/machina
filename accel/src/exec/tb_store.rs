@@ -1,7 +1,8 @@
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::consistency::{CodePageRegistry, CODE_REFCOUNT_PAGES};
 use crate::code_buffer::CodeBuffer;
@@ -14,10 +15,31 @@ struct PageEntry {
     tbs: Vec<usize>,
 }
 
+struct TbHashTable {
+    buckets: Vec<Option<usize>>,
+    next: Vec<Option<usize>>,
+}
+
+impl TbHashTable {
+    fn new() -> Self {
+        Self {
+            buckets: vec![None; TB_HASH_SIZE],
+            next: vec![None; MAX_TBS],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buckets.fill(None);
+        self.next.fill(None);
+    }
+}
+
 /// Thread-safe storage and hash-table lookup for TBs.
 ///
-/// Uses `UnsafeCell<Vec>` + `AtomicUsize` for lock-free reads
-/// and a `Mutex` for hash table mutations.
+/// Uses a fixed-capacity boxed slice of `UnsafeCell<MaybeUninit<TB>>`
+/// slots plus an `AtomicUsize` length so concurrent readers never race
+/// against a non-atomic `Vec` length field during `alloc()`, and a
+/// `Mutex` for hash table mutations.
 ///
 /// Also maintains a per-page reference count: the count is
 /// incremented when a TB is created on that page and
@@ -27,9 +49,9 @@ struct PageEntry {
 /// tracking -- replacing the old clear-and-rebuild bitmap
 /// approach with O(1) incremental updates.
 pub struct TbStore {
-    tbs: UnsafeCell<Vec<TranslationBlock>>,
+    tbs: Box<[UnsafeCell<MaybeUninit<TranslationBlock>>]>,
     len: AtomicUsize,
-    hash: Mutex<Vec<Option<usize>>>,
+    hash: Mutex<TbHashTable>,
     /// Per-page local indicator (0 = no code, 1 = has code TBs) for
     /// pages below 4 GiB. Stored as AtomicU8 for lock-free reads.
     code_pages: Vec<AtomicU8>,
@@ -67,6 +89,10 @@ pub struct TbStore {
     /// while a TB runs, never while `chain_lock` is held.  The order
     /// therefore has no cycle.
     chain_lock: Mutex<()>,
+    /// Separates concurrent public TB reads/invalidations (`read`) from
+    /// destructive `flush()` (`write`), even when `TbStore` is accessed
+    /// directly without `SharedState::code_cache_lock`.
+    flush_lock: RwLock<()>,
 }
 
 /// Result of [`TbStore::chain`].
@@ -82,10 +108,13 @@ pub enum ChainOutcome {
 }
 
 // SAFETY:
-// - tbs Vec is pre-allocated (no realloc). New entries are
-//   appended under translate_lock, then len is published
-//   with Release. Readers use Acquire on len.
-// - hash is protected by its own Mutex.
+// - `tbs` is a fixed-capacity boxed slice of `UnsafeCell<MaybeUninit<TB>>`.
+//   `alloc()` writes to `tbs[idx]` under `translate_lock` (and
+//   `flush_lock.read()`) before publishing `len = idx + 1` with Release;
+//   readers Acquire `len` and only access initialized slots `idx < len`.
+// - `flush()` takes `flush_lock.write()` to exclude all concurrent readers
+//   and allocators before resetting `len` and dropping initialized slots.
+// - `hash` and `pages` are protected by their own Mutexes.
 unsafe impl Sync for TbStore {}
 unsafe impl Send for TbStore {}
 
@@ -100,24 +129,25 @@ impl TbStore {
     }
 
     fn new_inner(registry: Option<Arc<CodePageRegistry>>) -> Self {
-        let mut v = Vec::with_capacity(MAX_TBS);
-        // Ensure capacity is reserved upfront.
-        assert!(v.capacity() >= MAX_TBS);
-        v.clear();
+        let mut slots = Vec::with_capacity(MAX_TBS);
+        for _ in 0..MAX_TBS {
+            slots.push(UnsafeCell::new(MaybeUninit::uninit()));
+        }
         let mut cp = Vec::with_capacity(CODE_REFCOUNT_PAGES);
         for _ in 0..CODE_REFCOUNT_PAGES {
             cp.push(AtomicU8::new(0));
         }
         Self {
-            tbs: UnsafeCell::new(v),
+            tbs: slots.into_boxed_slice(),
             len: AtomicUsize::new(0),
-            hash: Mutex::new(vec![None; TB_HASH_SIZE]),
+            hash: Mutex::new(TbHashTable::new()),
             code_pages: cp,
             has_high_pages: AtomicBool::new(false),
             pages: Mutex::new(HashMap::new()),
             registry,
             global_gen: AtomicUsize::new(1),
             chain_lock: Mutex::new(()),
+            flush_lock: RwLock::new(()),
         }
     }
 
@@ -145,6 +175,11 @@ impl TbStore {
         code_buf: &CodeBuffer,
         backend: &B,
     ) -> ChainOutcome {
+        let _flush = self.flush_lock.read().unwrap();
+        let len = self.len.load(Ordering::Acquire);
+        if src >= len || dst >= len {
+            return ChainOutcome::Skipped;
+        }
         let src_tb = self.get(src);
         let jmp_off = match src_tb.jmp_insn_offset[slot] {
             Some(off) => off as usize,
@@ -157,6 +192,8 @@ impl TbStore {
             || dst_tb.contains_atomic
             || src_tb.cflags != 0
             || dst_tb.cflags != 0
+            || src_tb.ram_id != dst_tb.ram_id
+            || src_tb.ram_base != dst_tb.ram_base
         {
             return ChainOutcome::Skipped;
         }
@@ -186,8 +223,70 @@ impl TbStore {
                 .retain(|&(s, n)| !(s == src && n == slot));
         }
         dst_tb.jmp.lock().unwrap().jmp_list.push((src, slot));
-        backend.patch_jump(code_buf, jmp_off, dst_tb.host_offset);
+        backend.patch_jump(
+            code_buf,
+            jmp_off,
+            dst_tb.host_offset.load(Ordering::Acquire),
+        );
         ChainOutcome::Patched
+    }
+
+    /// Return the next TB slot index to be assigned on [`publish`](Self::publish),
+    /// without advancing `len` or exposing an uninitialized slot to readers.
+    ///
+    /// Caller must hold `translate_lock`.
+    pub(crate) fn next_slot(&self) -> Option<usize> {
+        let idx = self.len.load(Ordering::Relaxed);
+        (idx < self.tbs.len()).then_some(idx)
+    }
+
+    /// Atomically verify `global_gen == expected_gen`, write a fully
+    /// initialized `TranslationBlock` into `expected_idx`, publish `len`, and
+    /// (when `mark_pages` is true) register its physical code pages under
+    /// `self.pages` lock so a concurrent [`invalidate_all`](Self::invalidate_all)
+    /// can neither leave a stale TB published nor lose a newly marked code page.
+    ///
+    /// Returns `Some((tb_idx, flush_tlb))` on success, or `None` if
+    /// `global_gen` advanced before publication (caller must rewind and retry).
+    ///
+    /// # Safety
+    /// Caller must hold `translate_lock` exclusively.
+    pub(crate) unsafe fn publish_if_gen(
+        &self,
+        expected_idx: usize,
+        expected_gen: usize,
+        tb: TranslationBlock,
+        mark_pages: bool,
+    ) -> Option<(usize, bool)> {
+        let _flush = self.flush_lock.read().unwrap();
+        let mut pages = self.pages.lock().unwrap();
+        if self.global_gen.load(Ordering::Acquire) != expected_gen {
+            return None;
+        }
+        let idx = self.len.load(Ordering::Relaxed);
+        assert_eq!(
+            idx, expected_idx,
+            "TbStore::publish_if_gen slot mismatch: expected {expected_idx}, got {idx}"
+        );
+        assert!(idx < self.tbs.len(), "TbStore capacity exceeded");
+        let phys_pc = tb.phys_pc;
+        let phys_pc2 = tb.phys_pc2;
+        (*self.tbs[idx].get()).write(tb);
+        self.len.store(idx + 1, Ordering::Release);
+
+        let mut flush_tlb = false;
+        if mark_pages {
+            let page1 = phys_pc >> 12;
+            flush_tlb |= self.mark_code_page_locked(&mut pages, page1, idx);
+            if let Some(p2) = phys_pc2 {
+                let page2 = p2 >> 12;
+                if page2 != page1 {
+                    flush_tlb |=
+                        self.mark_code_page_locked(&mut pages, page2, idx);
+                }
+            }
+        }
+        Some((idx, flush_tlb))
     }
 
     /// Allocate a new TB. Must be called under translate_lock.
@@ -201,14 +300,17 @@ impl TbStore {
         flags: u32,
         cflags: u32,
     ) -> Option<usize> {
-        let tbs = &mut *self.tbs.get();
-        let idx = tbs.len();
-        if idx >= MAX_TBS {
+        let _flush = self.flush_lock.read().unwrap();
+        let idx = self.len.load(Ordering::Relaxed);
+        if idx >= self.tbs.len() {
             return None;
         }
-        tbs.push(TranslationBlock::new(pc, flags, cflags));
-        // Publish the new length so readers can see it.
-        self.len.store(tbs.len(), Ordering::Release);
+        // SAFETY: Caller holds `translate_lock` (unique writer to slot `idx`),
+        // `flush_lock.read()` blocks concurrent `flush()`, and `idx >= len` so
+        // no reader can access `self.tbs[idx]` until `len` is published below.
+        (*self.tbs[idx].get()).write(TranslationBlock::new(pc, flags, cflags));
+        // Publish the new length so readers can see slot `idx`.
+        self.len.store(idx + 1, Ordering::Release);
         Some(idx)
     }
 
@@ -218,26 +320,29 @@ impl TbStore {
     pub(crate) fn get(&self, idx: usize) -> &TranslationBlock {
         let len = self.len.load(Ordering::Acquire);
         assert!(idx < len, "TB index {idx} out of bounds (len {len})");
-        // SAFETY: `idx < len`, and the entry was written before `len` was
-        // published with Release ordering in `alloc`. Callers hold
-        // `code_cache_lock.read()` or exclusive `translate_lock`.
-        unsafe {
-            let tbs = &*self.tbs.get();
-            &tbs[idx]
-        }
+        // SAFETY: `idx < len`, and slot `idx` was initialized before `len` was
+        // published with Release ordering in `alloc()`. Callers hold
+        // `code_cache_lock.read()`, `flush_lock.read()`, or `translate_lock`.
+        unsafe { (*self.tbs[idx].get()).assume_init_ref() }
     }
 
     /// Return the host code-buffer offset of TB `idx`, if in bounds.
     #[must_use]
     pub fn host_offset(&self, idx: usize) -> Option<usize> {
+        let _flush = self.flush_lock.read().unwrap();
         let len = self.len.load(Ordering::Acquire);
         if idx >= len {
             return None;
         }
-        // SAFETY: `idx < len` and `host_offset` is immutable after publish.
+        // SAFETY: `flush_lock.read()` prevents concurrent `flush()`, `idx < len`
+        // guarantees slot `idx` is initialized, and `host_offset` is atomic.
         unsafe {
-            let tbs = &*self.tbs.get();
-            Some(tbs[idx].host_offset)
+            Some(
+                (*self.tbs[idx].get())
+                    .assume_init_ref()
+                    .host_offset
+                    .load(Ordering::Acquire),
+            )
         }
     }
 
@@ -245,14 +350,20 @@ impl TbStore {
     /// bounds.
     #[must_use]
     pub fn is_invalid(&self, idx: usize) -> Option<bool> {
+        let _flush = self.flush_lock.read().unwrap();
         let len = self.len.load(Ordering::Acquire);
         if idx >= len {
             return None;
         }
-        // SAFETY: `idx < len` and `invalid` is an atomic field.
+        // SAFETY: `flush_lock.read()` prevents concurrent `flush()`, `idx < len`
+        // guarantees slot `idx` is initialized, and `invalid` is atomic.
         unsafe {
-            let tbs = &*self.tbs.get();
-            Some(tbs[idx].invalid.load(Ordering::Acquire))
+            Some(
+                (*self.tbs[idx].get())
+                    .assume_init_ref()
+                    .invalid
+                    .load(Ordering::Acquire),
+            )
         }
     }
 
@@ -266,7 +377,7 @@ impl TbStore {
     pub unsafe fn get_mut(&self, idx: usize) -> &mut TranslationBlock {
         let len = self.len.load(Ordering::Acquire);
         assert!(idx < len, "TB index out of bounds");
-        &mut (&mut *self.tbs.get())[idx]
+        (*self.tbs[idx].get()).assume_init_mut()
     }
 
     /// Lookup a valid TB by (pc, flags) with `cflags == 0` in the hash table.
@@ -283,39 +394,63 @@ impl TbStore {
         flags: u32,
         cflags: u32,
     ) -> Option<usize> {
+        self.lookup_inner(pc, flags, cflags, None)
+    }
+
+    /// Lookup a valid TB by `(pc, flags, cflags)` that also matches exact
+    /// guest RAM identity `(ram_id, ram_base)`.
+    pub(crate) fn lookup_with_cflags_and_ram(
+        &self,
+        pc: u64,
+        flags: u32,
+        cflags: u32,
+        ram_id: u64,
+        ram_base: u64,
+    ) -> Option<usize> {
+        self.lookup_inner(pc, flags, cflags, Some((ram_id, ram_base)))
+    }
+
+    fn lookup_inner(
+        &self,
+        pc: u64,
+        flags: u32,
+        cflags: u32,
+        ram_identity: Option<(u64, u64)>,
+    ) -> Option<usize> {
+        let _flush = self.flush_lock.read().unwrap();
         let gen = self.global_gen.load(Ordering::Acquire);
         let hash = self.hash.lock().unwrap();
         let bucket = TranslationBlock::hash(pc, flags);
-        let mut cur = hash[bucket];
+        let mut cur = hash.buckets[bucket];
         while let Some(idx) = cur {
             let tb = self.get(idx);
-            if !tb.invalid.load(Ordering::Acquire)
-                && tb.gen.load(Ordering::Acquire) == gen
+            let ram_ok = ram_identity.is_none_or(|(rid, rbase)| {
+                tb.ram_id == rid && tb.ram_base == rbase
+            });
+            if tb.gen.load(Ordering::Acquire) == gen
+                && !tb.invalid.load(Ordering::Acquire)
                 && tb.pc == pc
                 && tb.flags == flags
                 && tb.cflags == cflags
+                && ram_ok
             {
                 return Some(idx);
             }
-            cur = tb.hash_next;
+            cur = hash.next[idx];
         }
         None
     }
 
     /// Insert a TB into the hash table (prepend to bucket).
     pub fn insert(&self, tb_idx: usize) {
+        let _flush = self.flush_lock.read().unwrap();
         let tb = self.get(tb_idx);
         let pc = tb.pc;
         let flags = tb.flags;
         let bucket = TranslationBlock::hash(pc, flags);
         let mut hash = self.hash.lock().unwrap();
-        // SAFETY: we need to set hash_next on the TB. This is
-        // only called under translate_lock.
-        unsafe {
-            let tb_mut = self.get_mut(tb_idx);
-            tb_mut.hash_next = hash[bucket];
-        }
-        hash[bucket] = Some(tb_idx);
+        hash.next[tb_idx] = hash.buckets[bucket];
+        hash.buckets[bucket] = Some(tb_idx);
     }
 
     /// Mark a TB as invalid, unlink all chained jumps, and
@@ -326,7 +461,23 @@ impl TbStore {
         code_buf: &CodeBuffer,
         backend: &B,
     ) {
+        let _flush = self.flush_lock.read().unwrap();
+        self.invalidate_locked(tb_idx, code_buf, backend);
+    }
+
+    fn invalidate_locked<B: HostCodeGen>(
+        &self,
+        tb_idx: usize,
+        code_buf: &CodeBuffer,
+        backend: &B,
+    ) {
+        if tb_idx >= self.len.load(Ordering::Acquire) {
+            return;
+        }
         let tb = self.get(tb_idx);
+        if tb.gen.load(Ordering::Acquire) == 0 {
+            return;
+        }
 
         // Marking the TB invalid, resetting every branch into it and
         // removing its outgoing edges form one critical section under
@@ -376,30 +527,27 @@ impl TbStore {
             }
         }
 
-        // 3. Remove from hash chain.
+        // 3. Remove from hash chain (link storage lives inside `hash` Mutex,
+        // avoiding any `&mut TranslationBlock` aliasing concurrent readers).
         let pc = tb.pc;
         let flags = tb.flags;
         let bucket = TranslationBlock::hash(pc, flags);
         let mut hash = self.hash.lock().unwrap();
         let mut prev: Option<usize> = None;
-        let mut cur = hash[bucket];
+        let mut cur = hash.buckets[bucket];
         while let Some(idx) = cur {
             if idx == tb_idx {
-                let next = self.get(idx).hash_next;
+                let next = hash.next[idx];
                 if let Some(p) = prev {
-                    unsafe {
-                        self.get_mut(p).hash_next = next;
-                    }
+                    hash.next[p] = next;
                 } else {
-                    hash[bucket] = next;
+                    hash.buckets[bucket] = next;
                 }
-                unsafe {
-                    self.get_mut(idx).hash_next = None;
-                }
+                hash.next[idx] = None;
                 return;
             }
             prev = cur;
-            cur = self.get(idx).hash_next;
+            cur = hash.next[idx];
         }
     }
 
@@ -428,14 +576,16 @@ impl TbStore {
         _code_buf: &CodeBuffer,
         _backend: &B,
     ) {
-        // Bump generation: all existing TBs become stale.
-        let old = self.global_gen.fetch_add(1, Ordering::Release);
+        // Hold `pages` across the generation bump and page-table drain so
+        // `publish_if_gen` cannot publish a TB with the old generation or have
+        // its newly registered code pages wiped by a racing clear.
+        let mut pages = self.pages.lock().unwrap();
+        let old = self.global_gen.fetch_add(1, Ordering::SeqCst);
         // Avoid wrap-around to 0 (reserved for new TBs).
         if old + 1 == 0 {
-            self.global_gen.store(1, Ordering::Release);
+            self.global_gen.store(1, Ordering::SeqCst);
         }
-        // Clear all active code pages and notify the shared registry.
-        self.clear_all_code_pages();
+        self.clear_all_code_pages_locked(&mut pages);
     }
 
     /// Invalidate all TBs whose phys_pc falls within the
@@ -449,6 +599,7 @@ impl TbStore {
         code_buf: &CodeBuffer,
         backend: &B,
     ) {
+        let _flush = self.flush_lock.read().unwrap();
         let gen = self.global_gen.load(Ordering::Acquire);
         let len = self.len.load(Ordering::Acquire);
         // Fast path: per-page TB index list.
@@ -471,22 +622,28 @@ impl TbStore {
         };
         if !tb_list.is_empty() {
             for idx in tb_list {
-                self.invalidate(idx, code_buf, backend);
+                self.invalidate_locked(idx, code_buf, backend);
             }
             return;
         }
         // Fallback: full scan if refcount says there are
         // TBs on this page but the list was empty.
+        // Acquire `tb.gen == gen` BEFORE reading non-atomic `phys_pc`/`phys_pc2`
+        // so we establish happens-before with the Release store that publishes
+        // a newly translated TB.
         if self.is_code_page(phys_page) {
             for i in 0..len {
                 let tb = self.get(i);
-                let matches_page = (tb.phys_pc >> 12) == phys_page
-                    || tb.phys_pc2.is_some_and(|p2| (p2 >> 12) == phys_page);
-                if !tb.invalid.load(Ordering::Acquire)
-                    && tb.gen.load(Ordering::Acquire) == gen
-                    && matches_page
+                if tb.gen.load(Ordering::Acquire) == gen
+                    && !tb.invalid.load(Ordering::Acquire)
                 {
-                    self.invalidate(i, code_buf, backend);
+                    let matches_page = (tb.phys_pc >> 12) == phys_page
+                        || tb
+                            .phys_pc2
+                            .is_some_and(|p2| (p2 >> 12) == phys_page);
+                    if matches_page {
+                        self.invalidate_locked(i, code_buf, backend);
+                    }
                 }
             }
         }
@@ -495,12 +652,16 @@ impl TbStore {
     /// Flush all TBs and reset the hash table.
     ///
     /// # Safety
-    /// Caller must ensure no other threads are accessing TBs.
+    /// Caller must ensure no other threads hold borrowed `&TranslationBlock`
+    /// references (e.g. via `SharedState::code_cache_lock`) or execute JIT
+    /// code referencing the flushed entries.
     pub unsafe fn flush(&self) {
-        let tbs = &mut *self.tbs.get();
-        tbs.clear();
-        self.len.store(0, Ordering::Release);
-        self.hash.lock().unwrap().fill(None);
+        let _flush = self.flush_lock.write().unwrap();
+        let old_len = self.len.swap(0, Ordering::SeqCst);
+        for slot in &self.tbs[..old_len] {
+            (*slot.get()).assume_init_drop();
+        }
+        self.hash.lock().unwrap().clear();
         self.clear_all_code_pages();
     }
 
@@ -511,6 +672,15 @@ impl TbStore {
     /// Returns `true` when `phys_page` newly transitioned from 0 to 1.
     pub fn mark_code_page(&self, phys_page: u64, tb_idx: usize) -> bool {
         let mut pages = self.pages.lock().unwrap();
+        self.mark_code_page_locked(&mut pages, phys_page, tb_idx)
+    }
+
+    fn mark_code_page_locked(
+        &self,
+        pages: &mut HashMap<u64, PageEntry>,
+        phys_page: u64,
+        tb_idx: usize,
+    ) -> bool {
         let entry = pages
             .entry(phys_page)
             .or_insert_with(|| PageEntry { tbs: Vec::new() });
@@ -535,21 +705,22 @@ impl TbStore {
     /// Clear every active page tracked by this store and unmark each in
     /// the shared registry.
     fn clear_all_code_pages(&self) {
-        let drained: Vec<u64> = {
-            let mut pages = self.pages.lock().unwrap();
-            let list: Vec<u64> = pages.keys().copied().collect();
-            pages.clear();
-            for &phys_page in &list {
-                let idx = phys_page as usize;
-                if idx < self.code_pages.len() {
-                    self.code_pages[idx].store(0, Ordering::Release);
-                }
+        let mut pages = self.pages.lock().unwrap();
+        self.clear_all_code_pages_locked(&mut pages);
+    }
+
+    fn clear_all_code_pages_locked(&self, pages: &mut HashMap<u64, PageEntry>) {
+        let list: Vec<u64> = pages.keys().copied().collect();
+        pages.clear();
+        for &phys_page in &list {
+            let idx = phys_page as usize;
+            if idx < self.code_pages.len() {
+                self.code_pages[idx].store(0, Ordering::Release);
             }
-            self.has_high_pages.store(false, Ordering::Release);
-            list
-        };
+        }
+        self.has_high_pages.store(false, Ordering::Release);
         if let Some(ref reg) = self.registry {
-            for phys_page in drained {
+            for phys_page in list {
                 reg.unmark_code_page(phys_page);
             }
         }
@@ -623,6 +794,12 @@ impl TbStore {
 
 impl Drop for TbStore {
     fn drop(&mut self) {
+        let len = *self.len.get_mut();
+        for slot in &mut self.tbs[..len] {
+            // SAFETY: `&mut self` guarantees exclusive access and slots
+            // `0..len` are initialized.
+            unsafe { slot.get_mut().assume_init_drop() };
+        }
         self.clear_all_code_pages();
     }
 }

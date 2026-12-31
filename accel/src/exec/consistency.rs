@@ -159,6 +159,20 @@ impl AtomicTbLock {
         }
     }
 
+    /// Return true if `owner_key` currently holds an uninvalidated reservation
+    /// covering `phys_addr`'s 64-byte granule, without consuming it.
+    ///
+    /// Used by SC implementations while holding the lock so
+    /// `active_reservations` remains non-zero across the read-compare-write
+    /// critical section until `clear_reservation` runs at completion.
+    pub fn has_reservation(&self, owner_key: u64, phys_addr: u64) -> bool {
+        let line = phys_addr & RESERVATION_GRANULE_MASK;
+        let table = self.reservations.lock().unwrap();
+        table
+            .iter()
+            .any(|&(k, reserved_line)| k == owner_key && reserved_line == line)
+    }
+
     /// Check and consume `owner_key`'s reservation for `phys_addr`.
     /// Returns true only if `owner_key` still holds an uninvalidated
     /// reservation on `phys_addr`'s 64-byte granule.
@@ -409,6 +423,41 @@ impl CodePageRegistry {
         };
         for engine in targets {
             engine.invalidate_code_page(phys_page);
+        }
+    }
+
+    /// Notify all live registered engines that every tracked code page
+    /// overlapping `[start_pa, end_pa)` was replaced (for example, when guest
+    /// RAM backing is swapped at the same physical base address).
+    pub fn invalidate_phys_range(&self, start_pa: u64, end_pa: u64) {
+        if end_pa <= start_pa {
+            return;
+        }
+        let first_page = start_pa >> 12;
+        let last_page = (end_pa - 1) >> 12;
+        let mut active_pages = Vec::new();
+
+        let low_cap = self.code_pages.len() as u64;
+        if first_page < low_cap {
+            let low_end = last_page.min(low_cap - 1);
+            for page in first_page..=low_end {
+                if self.code_pages[page as usize].load(Ordering::Acquire) > 0 {
+                    active_pages.push(page);
+                }
+            }
+        }
+
+        if last_page >= low_cap && self.has_high_pages.load(Ordering::Acquire) {
+            let high = self.high_pages.lock().unwrap();
+            for (&page, &count) in high.iter() {
+                if count > 0 && page >= first_page && page <= last_page {
+                    active_pages.push(page);
+                }
+            }
+        }
+
+        for page in active_pages {
+            self.notify_write(page);
         }
     }
 

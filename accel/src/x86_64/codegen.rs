@@ -830,6 +830,10 @@ impl HostCodeGen for X86_64CodeGen {
         emit_mfence(buf);
     }
 
+    fn guest_base_offset(&self) -> i32 {
+        self.guest_base_offset
+    }
+
     fn neg_align_offset(&self) -> i32 {
         self.neg_align_off
     }

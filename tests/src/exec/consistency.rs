@@ -201,7 +201,7 @@ fn test_atomic_tb_skips_chaining() {
             (c, code_start + 64, true),
         ] {
             let tb = shared.tb_store.get_mut(idx);
-            tb.host_offset = off;
+            tb.host_offset.store(off, Ordering::Release);
             tb.contains_atomic = atomic;
             tb.gen.store(gen, Ordering::Release);
             tb.set_jmp_insn_offset(0, (off + 8) as u32);

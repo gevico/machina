@@ -1846,7 +1846,7 @@ impl TbHarness {
         // SAFETY: exclusive ownership of `self.tb_store` during setup.
         unsafe {
             let tb = self.tb_store.get_mut(tb_idx);
-            tb.host_offset = host_offset;
+            tb.host_offset.store(host_offset, Ordering::Release);
             tb.host_size = host_size;
             tb.gen.store(gen, Ordering::Release);
             for (slot, pair) in offsets.iter().enumerate() {

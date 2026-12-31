@@ -26,10 +26,31 @@ pub use exit_flag::ExitFlagSlot;
 pub use tb_store::{ChainOutcome, TbStore};
 
 use std::any::TypeId;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Engine ID for which the current thread already holds `code_cache_lock`
+    /// in read mode (`0` when none). Prevents re-entrant `RwLock::read()`
+    /// deadlocks when a running vCPU triggers `CodePageInvalidator` on its own
+    /// `SharedState` while another thread waits in `reset_code_cache()`.
+    static ACTIVE_EXEC_ENGINE: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) struct ExecReadLockGuard<'a> {
+    _guard: Option<RwLockReadGuard<'a, ()>>,
+    prev_engine: u64,
+}
+
+impl Drop for ExecReadLockGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_EXEC_ENGINE.with(|cell| cell.set(self.prev_engine));
+    }
+}
 
 use crate::code_buffer::CodeBuffer;
 use crate::ir::tb::JumpCache;
@@ -128,6 +149,9 @@ pub struct SharedState<B: HostCodeGen> {
     /// Read-write lock separating concurrent execution/invalidation (`read`)
     /// from destructive code-cache reset (`write`).
     pub(crate) code_cache_lock: RwLock<()>,
+    /// Unique identifier for this `SharedState` instance so `PerCpuState`
+    /// invalidates its jump cache when reused across engines.
+    pub(crate) engine_id: u64,
     /// Concrete `GuestCpu::Env` type bound to this engine on first execution
     /// so mismatched CPU types can never share one `SharedState`.
     bound_env_type: OnceLock<TypeId>,
@@ -187,6 +211,22 @@ impl<B: HostCodeGen> SharedState<B> {
         );
     }
 
+    /// Acquire `code_cache_lock` in read mode unless this thread already holds
+    /// it for this engine (avoiding writer-starvation re-entrant deadlocks).
+    pub(crate) fn enter_code_cache_read(&self) -> ExecReadLockGuard<'_> {
+        let prev = ACTIVE_EXEC_ENGINE.with(Cell::get);
+        let guard = if prev == self.engine_id {
+            None
+        } else {
+            Some(self.code_cache_lock.read().unwrap())
+        };
+        ACTIVE_EXEC_ENGINE.with(|cell| cell.set(self.engine_id));
+        ExecReadLockGuard {
+            _guard: guard,
+            prev_engine: prev,
+        }
+    }
+
     /// Flush all cached TBs and rewind the JIT code buffer to `code_gen_start`.
     ///
     /// Acquires exclusive `code_cache_lock` and `translate_lock` so no vCPU
@@ -209,7 +249,7 @@ impl<B: HostCodeGen> SharedState<B> {
 
 impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
     fn invalidate_code_page(&self, phys_page: u64) {
-        let _cache_read = self.code_cache_lock.read().unwrap();
+        let _cache_read = self.enter_code_cache_read();
         if self.tb_store.is_code_page(phys_page) {
             self.tb_store.invalidate_phys_page(
                 phys_page,
@@ -229,7 +269,9 @@ pub struct PerCpuState {
     pub last_inline_flags: u32,
     pub last_inline_epoch: u64,
     pub last_inline_gen: usize,
+    pub last_inline_engine_id: u64,
     pub last_flush_gen: usize,
+    pub last_engine_id: u64,
 }
 
 impl PerCpuState {
@@ -240,7 +282,9 @@ impl PerCpuState {
             last_inline_flags: u32::MAX,
             last_inline_epoch: u64::MAX,
             last_inline_gen: usize::MAX,
+            last_inline_engine_id: 0,
             last_flush_gen: usize::MAX,
+            last_engine_id: 0,
         }
     }
 }
@@ -311,6 +355,7 @@ impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
             code_pages: consistency.code_pages,
             invalidate_epoch: AtomicU64::new(0),
             code_cache_lock: RwLock::new(()),
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             bound_env_type: OnceLock::new(),
         });
         shared
