@@ -160,10 +160,10 @@ impl DeviceTree {
             .ok_or_else(|| DtError::NodeNotFound(bus_path.clone()))?;
         let child_cells = cell_bytes(self.address_cells(bus));
         let parent_cells = cell_bytes(self.address_cells(parent));
-        let size_cells = cell_bytes(self.size_cells(parent));
+        let size_cells = cell_bytes(self.size_cells(bus));
         let entry = child_cells + parent_cells + size_cells;
         let raw = self.property(bus, "ranges")?;
-        if !raw.len().is_multiple_of(entry) {
+        if entry == 0 || !raw.len().is_multiple_of(entry) {
             return Err(DtError::InvalidValue {
                 node: bus_path,
                 name: String::from("ranges"),
