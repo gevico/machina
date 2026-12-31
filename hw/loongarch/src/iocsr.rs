@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use machina_guest_loongarch::loongarch::cpu::{IocsrDispatcher, LoongArchCpu};
+use machina_guest_loongarch::loongarch::cpu::{
+    IocsrDispatcher, IocsrHandler, LoongArchCpu,
+};
 use machina_hw_intc::eiointc::Eiointc;
 use machina_hw_intc::ipi::LoongArchIpi;
 
@@ -50,12 +52,8 @@ impl VirtIocsrBus {
     }
 
     pub fn install_on(self: &Arc<Self>, cpu: &mut LoongArchCpu) {
-        let opaque = Arc::as_ptr(self).cast_mut().cast::<()>();
-        cpu.set_iocsr_dispatcher(IocsrDispatcher::new(
-            opaque,
-            Self::read_callback,
-            Self::write_callback,
-        ));
+        let handler: Arc<dyn IocsrHandler> = Arc::clone(self) as _;
+        cpu.set_iocsr_dispatcher(IocsrDispatcher::from_handler(handler));
     }
 
     #[must_use]
@@ -109,33 +107,15 @@ impl VirtIocsrBus {
         }
         self.write(target_cpu, dest, 4, u64::from(merged))
     }
+}
 
-    unsafe extern "C" fn read_callback(
-        opaque: *mut (),
-        cpu_id: u32,
-        addr: u32,
-        width: u32,
-        out: *mut u64,
-    ) -> bool {
-        let bus = unsafe { &*opaque.cast::<VirtIocsrBus>() };
-        let Some(val) = bus.read(cpu_id, addr, width) else {
-            return false;
-        };
-        unsafe {
-            *out = val;
-        }
-        true
+impl IocsrHandler for VirtIocsrBus {
+    fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64> {
+        VirtIocsrBus::read(self, cpu_id, addr, width)
     }
 
-    unsafe extern "C" fn write_callback(
-        opaque: *mut (),
-        cpu_id: u32,
-        addr: u32,
-        width: u32,
-        val: u64,
-    ) -> bool {
-        let bus = unsafe { &*opaque.cast::<VirtIocsrBus>() };
-        bus.write(cpu_id, addr, width, val)
+    fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool {
+        VirtIocsrBus::write(self, cpu_id, addr, width, val)
     }
 }
 

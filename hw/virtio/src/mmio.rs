@@ -70,17 +70,9 @@ pub struct VirtioMmioState {
     // Legacy compat fields.
     guest_page_size: u32,
 
-    // Guest RAM access.
-    ram_ptr: *mut u8,
-    ram_base: u64,
-    ram_size: u64,
-    /// Optional multi-range guest DMA memory space (all RAM/ROM windows).
+    /// Multi-range guest DMA memory space (all RAM/ROM windows).
     dma_space: Option<Arc<AddressSpace>>,
 }
-
-// SAFETY: ram_ptr points to mmap'd memory that outlives
-// VirtioMmioState.
-unsafe impl Send for VirtioMmioState {}
 
 impl VirtioMmioState {
     fn set_irq(&self, level: bool) {
@@ -120,10 +112,6 @@ impl VirtioMmioState {
         self.queues.get_mut(idx as usize)
     }
 
-    pub fn ram_info(&self) -> (*mut u8, u64, u64) {
-        (self.ram_ptr, self.ram_base, self.ram_size)
-    }
-
     pub fn dma_space(&self) -> Option<Arc<AddressSpace>> {
         self.dma_space.clone()
     }
@@ -148,21 +136,10 @@ impl VirtioMmioState {
         if self.status & 0x4 == 0 {
             return;
         }
-        let n = if let Some(ref space) = self.dma_space {
-            self.device.handle_queue_space(sel as u32, q, space)
-        } else {
-            // SAFETY: `ram_ptr` was configured via `set_ram`/`new` for
-            // `[ram_base, ram_base + ram_size)`.
-            unsafe {
-                self.device.handle_queue(
-                    sel as u32,
-                    q,
-                    self.ram_ptr,
-                    self.ram_base,
-                    self.ram_size,
-                )
-            }
+        let Some(ref space) = self.dma_space else {
+            return;
         };
+        let n = self.device.handle_queue_space(sel as u32, q, space);
         if n > 0 {
             self.interrupt_status |= 1;
             self.set_irq(true);
@@ -182,38 +159,34 @@ impl VirtioMmio {
     pub fn new(
         device: Box<dyn VirtioDevice>,
         irq: IrqLine,
-        ram_ptr: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
+        dma_space: Arc<AddressSpace>,
     ) -> Self {
-        Self::new_named("virtio-mmio", device, irq, ram_ptr, ram_base, ram_size)
+        Self::new_named("virtio-mmio", device, irq, dma_space)
     }
 
     pub fn new_named(
         local_id: &str,
         device: Box<dyn VirtioDevice>,
         irq: IrqLine,
-        ram_ptr: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
+        dma_space: Arc<AddressSpace>,
     ) -> Self {
         let mut state = SysBusDeviceState::new(local_id);
         state.register_irq(irq.clone()).expect(
             "virtio-mmio IRQ registration \
                  must succeed at creation",
         );
-        Self::with_state(state, device, Some(irq), ram_ptr, ram_base, ram_size)
+        Self::with_state(state, device, Some(irq), Some(dma_space))
     }
 
     /// Creates a transport whose interrupt line is wired later with
-    /// [`Self::wire_irq`] and whose guest RAM is supplied later
-    /// with [`Self::set_ram`].
+    /// [`Self::wire_irq`] and whose guest DMA address space is supplied later
+    /// with [`Self::set_dma_address_space`].
     pub fn new_unwired(local_id: &str, device: Box<dyn VirtioDevice>) -> Self {
         let mut state = SysBusDeviceState::new(local_id);
         state
             .declare_irq()
             .expect("virtio-mmio IRQ slot must be declarable at creation");
-        Self::with_state(state, device, None, std::ptr::null_mut(), 0, 0)
+        Self::with_state(state, device, None, None)
     }
 
     /// Connects the interrupt output of an unwired transport.
@@ -221,16 +194,6 @@ impl VirtioMmio {
         self.device.connect_irq(0, irq.clone())?;
         self.state.lock().unwrap().irq = Some(irq);
         Ok(())
-    }
-
-    /// Supplies the guest RAM window the device performs DMA on.
-    ///
-    /// The window must stay valid for as long as the transport lives.
-    pub fn set_ram(&self, ram_ptr: *mut u8, ram_base: u64, ram_size: u64) {
-        let mut state = self.state.lock().unwrap();
-        state.ram_ptr = ram_ptr;
-        state.ram_base = ram_base;
-        state.ram_size = ram_size;
     }
 
     /// Supplies a multi-range guest DMA [`AddressSpace`] covering every RAM
@@ -243,9 +206,7 @@ impl VirtioMmio {
         state: SysBusDeviceState,
         device: Box<dyn VirtioDevice>,
         irq: Option<IrqLine>,
-        ram_ptr: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
+        dma_space: Option<Arc<AddressSpace>>,
     ) -> Self {
         let nq = device.num_queues().max(1);
         let mmio_state = Arc::new(Mutex::new(VirtioMmioState {
@@ -259,10 +220,7 @@ impl VirtioMmio {
             queues: (0..nq).map(|_| VirtQueue::new()).collect(),
             interrupt_status: 0,
             guest_page_size: 0,
-            ram_ptr,
-            ram_base,
-            ram_size,
-            dma_space: None,
+            dma_space,
         }));
         mmio_state
             .lock()

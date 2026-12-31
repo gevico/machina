@@ -35,6 +35,18 @@ fn make_test_device() -> (VirtioMmio, Arc<DummySink>) {
     make_named_test_device("virtio-mmio")
 }
 
+fn make_empty_dma_space() -> Arc<AddressSpace> {
+    Arc::new(AddressSpace::new(MemoryRegion::container("dma", u64::MAX)))
+}
+
+fn make_ram_dma_space(base: u64, size: u64, fill: u8) -> Arc<AddressSpace> {
+    let mut root = MemoryRegion::container("dma", u64::MAX);
+    let (ram, block) = MemoryRegion::ram("ram", size);
+    let _ = block.write_bytes(0, &vec![fill; size as usize]);
+    root.add_subregion(ram, GPA::new(base));
+    Arc::new(AddressSpace::new(root))
+}
+
 fn make_named_test_device(local_id: &str) -> (VirtioMmio, Arc<DummySink>) {
     let mut f = tempfile::NamedTempFile::new().unwrap();
     f.write_all(&[0u8; 512]).unwrap();
@@ -48,9 +60,7 @@ fn make_named_test_device(local_id: &str) -> (VirtioMmio, Arc<DummySink>) {
         local_id,
         Box::new(blk),
         irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
+        make_empty_dma_space(),
     );
     (mmio, sink)
 }
@@ -235,13 +245,7 @@ fn make_net_device() -> (VirtioMmio, Arc<DummySink>) {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let mmio = VirtioMmio::new(
-        Box::new(net),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let mmio = VirtioMmio::new(Box::new(net), irq, make_empty_dma_space());
     (mmio, sink)
 }
 
@@ -323,13 +327,11 @@ impl machina_hw_virtio::VirtioDevice for SpyDevice {
     fn config_read(&self, _offset: u64, _size: u32) -> u64 {
         0
     }
-    unsafe fn handle_queue(
+    fn handle_queue_space(
         &mut self,
         idx: u32,
         _queue: &mut VirtQueue,
-        _ram: *mut u8,
-        _ram_base: u64,
-        _ram_size: u64,
+        _space: &AddressSpace,
     ) -> u32 {
         self.called.fetch_add(1, Ordering::SeqCst);
         self.last_queue.store(idx, Ordering::SeqCst);
@@ -349,13 +351,7 @@ fn test_queue1_notify_dispatches_handle_queue() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let dev = VirtioMmio::new(
-        Box::new(spy),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let dev = VirtioMmio::new(Box::new(spy), irq, make_empty_dma_space());
     // Set up queue 1: select, set size, mark ready.
     dev.write(0x030, 4, 1); // QUEUE_SEL = 1
     dev.write(0x038, 4, 16); // QUEUE_NUM = 16
@@ -364,7 +360,7 @@ fn test_queue1_notify_dispatches_handle_queue() {
     dev.write(0x050, 4, 1); // QUEUE_NOTIFY q=1
     assert!(
         called.load(Ordering::SeqCst) > 0,
-        "handle_queue was not called"
+        "handle_queue_space was not called"
     );
     assert_eq!(
         last_q.load(Ordering::SeqCst),
@@ -374,96 +370,66 @@ fn test_queue1_notify_dispatches_handle_queue() {
 }
 
 // ===== VirtQueue ring address bounds (#58) =====
-//
-// All ring access paths must reject out-of-range / underflowing
-// guest addresses without panicking, even in debug builds. These
-// tests configure a queue with a bad avail_addr or used_addr and
-// drive the unsafe entry points; the host RAM buffer is filled
-// with a sentinel so any accidental write would be visible.
-
-unsafe fn ring_test_buf() -> Vec<u8> {
-    vec![0xA5u8; 4096]
-}
 
 #[test]
-fn read_avail_ring_with_avail_addr_below_ram_base_returns_zero_no_panic() {
+fn read_avail_ring_with_avail_addr_below_ram_base_returns_none_no_panic() {
     let mut q = VirtQueue::new();
     q.num = 16;
-    // ram_base = 0x10000, avail_addr = 0x100 < ram_base.
     q.avail_addr = 0x100;
-    let buf = unsafe { ring_test_buf() };
-    let got = unsafe {
-        q.read_avail_ring(0, buf.as_ptr(), 0x10000, buf.len() as u64)
-    };
-    assert_eq!(got, 0, "underflowing avail_addr must return 0");
-    // The buffer must be untouched (it's read-only here, but
-    // double-check no out-of-bounds host access scribbled it).
-    assert!(buf.iter().all(|&b| b == 0xA5));
+    let space = make_ram_dma_space(0x10000, 4096, 0xA5);
+    let got = q.read_avail_ring_space(0, &space);
+    assert!(got.is_none(), "underflowing avail_addr must return None");
 }
 
 #[test]
-fn read_avail_ring_with_overflowing_addr_returns_zero_no_panic() {
+fn read_avail_ring_with_overflowing_addr_returns_none_no_panic() {
     let mut q = VirtQueue::new();
     q.num = 16;
-    // avail_addr near u64 max so + 4 + i*2 overflows.
     q.avail_addr = u64::MAX - 1;
-    let buf = unsafe { ring_test_buf() };
-    let got =
-        unsafe { q.read_avail_ring(0, buf.as_ptr(), 0, buf.len() as u64) };
-    assert_eq!(got, 0, "overflowing avail_addr arithmetic must return 0");
+    let space = make_ram_dma_space(0, 4096, 0xA5);
+    let got = q.read_avail_ring_space(0, &space);
+    assert!(got.is_none(), "overflowing avail_addr must return None");
 }
 
 #[test]
 fn write_used_with_used_addr_below_ram_base_is_a_noop_no_panic() {
     let mut q = VirtQueue::new();
     q.num = 16;
-    q.used_addr = 0x80; // below ram_base.
-    let mut buf = unsafe { ring_test_buf() };
-    unsafe {
-        q.write_used(0, 1, 4, buf.as_mut_ptr(), 0x10000, buf.len() as u64);
-    }
-    assert!(
-        buf.iter().all(|&b| b == 0xA5),
-        "underflowing used_addr must not write any host memory",
-    );
+    q.used_addr = 0x80;
+    let space = make_ram_dma_space(0x10000, 4096, 0xA5);
+    assert!(!q.write_used_space(0, 1, 4, &space));
+    let mut check = vec![0u8; 4096];
+    assert!(space.read_bytes(GPA::new(0x10000), &mut check));
+    assert!(check.iter().all(|&b| b == 0xA5));
 }
 
 #[test]
 fn write_used_idx_with_used_addr_below_ram_base_is_a_noop_no_panic() {
     let mut q = VirtQueue::new();
-    q.used_addr = 0x80; // below ram_base.
-    let mut buf = unsafe { ring_test_buf() };
-    unsafe {
-        q.write_used_idx(7, buf.as_mut_ptr(), 0x10000, buf.len() as u64);
-    }
-    assert!(
-        buf.iter().all(|&b| b == 0xA5),
-        "underflowing used_addr must not write the index",
-    );
+    q.used_addr = 0x80;
+    let space = make_ram_dma_space(0x10000, 4096, 0xA5);
+    assert!(!q.write_used_idx_space(7, &space));
+    let mut check = vec![0u8; 4096];
+    assert!(space.read_bytes(GPA::new(0x10000), &mut check));
+    assert!(check.iter().all(|&b| b == 0xA5));
 }
 
 #[test]
 fn read_used_idx_returns_none_for_underflowing_used_addr() {
     let mut q = VirtQueue::new();
     q.used_addr = 0x80;
-    let buf = unsafe { ring_test_buf() };
-    let got =
-        unsafe { q.read_used_idx(buf.as_ptr(), 0x10000, buf.len() as u64) };
+    let space = make_ram_dma_space(0x10000, 4096, 0xA5);
+    let got = q.read_used_idx_space(&space);
     assert!(got.is_none(), "underflowing used_addr must surface as None");
 }
 
 #[test]
 fn read_used_idx_returns_value_for_in_range_addr() {
-    // ram_base = 0x1000, ram_size = 0x1000, used_addr = 0x1100.
-    // used.idx is at used_addr + 2 = 0x1102 -> off = 0x102.
-    // Pre-write 0x1234 there.
-    let mut buf = unsafe { ring_test_buf() };
-    let off: usize = 0x102;
-    buf[off] = 0x34;
-    buf[off + 1] = 0x12;
+    let space = make_ram_dma_space(0x1000, 0x1000, 0xA5);
+    assert!(space.write_bytes(GPA::new(0x1102), &0x1234u16.to_le_bytes()));
 
     let mut q = VirtQueue::new();
     q.used_addr = 0x1100;
-    let got = unsafe { q.read_used_idx(buf.as_ptr(), 0x1000, 0x1000) };
+    let got = q.read_used_idx_space(&space);
     assert_eq!(got, Some(0x1234));
 }

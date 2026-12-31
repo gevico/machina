@@ -362,14 +362,9 @@ impl Drop for QemuProbe {
 
 #[cfg(unix)]
 fn terminate_qemu(child: &mut Child) -> Result<(), String> {
-    let pid = child.id() as libc::pid_t;
-    // SAFETY: kill(2) is async-signal-safe, pid is valid while Child is alive.
-    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!("send SIGTERM to {pid}: {err}"));
-    }
-    Ok(())
+    let pid = child.id();
+    machina_os::signal::send_sigterm(pid)
+        .map_err(|err| format!("send SIGTERM to {pid}: {err}"))
 }
 
 #[cfg(not(unix))]

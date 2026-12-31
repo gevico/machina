@@ -14,6 +14,7 @@ members = [
     "monitor",
     "gdbstub",
     "libs/core",
+    "libs/os",
     "libs/util",
     "libs/decode",
     "libs/disas",
@@ -56,6 +57,7 @@ authors = ["Chao Liu <chao.liu.zevorn@gmail.com>"]
 [workspace.dependencies]
 # Internal crates — version required for crates.io publish
 machina-core            = { version = "0.1.2", path = "libs/core" }
+machina-os              = { version = "0.1.2", path = "libs/os" }
 machina-util            = { version = "0.1.2", path = "libs/util" }
 machina-decode          = { version = "0.1.2", path = "libs/decode" }
 machina-disas           = { version = "0.1.2", path = "libs/disas" }

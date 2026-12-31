@@ -340,68 +340,38 @@ fn mask_iocsr_width(val: u64, width: u32) -> u64 {
     }
 }
 
-pub type IocsrReadFn = unsafe extern "C" fn(
-    opaque: *mut (),
-    cpu_id: u32,
-    addr: u32,
-    width: u32,
-    out: *mut u64,
-) -> bool;
-pub type IocsrWriteFn = unsafe extern "C" fn(
-    opaque: *mut (),
-    cpu_id: u32,
-    addr: u32,
-    width: u32,
-    val: u64,
-) -> bool;
+/// Safe trait for platform IOCSR bus handlers attached to [`LoongArchCpu`].
+pub trait IocsrHandler: Send + Sync {
+    fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64>;
+    fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool;
+}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 pub struct IocsrDispatcher {
-    opaque: usize,
-    read: Option<IocsrReadFn>,
-    write: Option<IocsrWriteFn>,
+    handler: Option<std::sync::Arc<dyn IocsrHandler>>,
 }
 
 impl IocsrDispatcher {
     #[must_use]
     pub const fn none() -> Self {
-        Self {
-            opaque: 0,
-            read: None,
-            write: None,
-        }
+        Self { handler: None }
     }
 
     #[must_use]
-    pub fn new(
-        opaque: *mut (),
-        read: IocsrReadFn,
-        write: IocsrWriteFn,
-    ) -> Self {
+    pub fn from_handler(handler: std::sync::Arc<dyn IocsrHandler>) -> Self {
         Self {
-            opaque: opaque as usize,
-            read: Some(read),
-            write: Some(write),
+            handler: Some(handler),
         }
     }
 
     fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64> {
-        let read = self.read?;
-        let mut out = 0;
-        if unsafe {
-            read(self.opaque as *mut (), cpu_id, addr, width, &mut out)
-        } {
-            Some(out)
-        } else {
-            None
-        }
+        self.handler.as_ref()?.read(cpu_id, addr, width)
     }
 
     fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool {
-        let Some(write) = self.write else {
-            return false;
-        };
-        unsafe { write(self.opaque as *mut (), cpu_id, addr, width, val) }
+        self.handler
+            .as_ref()
+            .is_some_and(|h| h.write(cpu_id, addr, width, val))
     }
 }
 

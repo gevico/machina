@@ -281,10 +281,8 @@ impl Default for StdoutChardev {
 ///   Ctrl+A, Ctrl+A — send literal Ctrl+A
 pub struct StdioChardev {
     _thread: Option<std::thread::JoinHandle<()>>,
-    /// Saved terminal state for raw-mode restore on drop.
-    /// Unix only: Windows has no termios.
-    #[cfg(unix)]
-    saved_termios: Option<libc::termios>,
+    /// RAII guard restoring terminal mode when dropped.
+    _raw_guard: Option<machina_os::term::RawTermGuard>,
     /// Monitor line callback for Ctrl+A C toggle.
     monitor_cb: Option<ByteCb>,
     /// Quit callback for Ctrl+A X.
@@ -301,18 +299,16 @@ Ctrl+A, then Ctrl+A  send Ctrl+A";
 
 impl StdioChardev {
     pub fn new() -> Self {
+        let guard = machina_os::term::enable_raw_mode();
         #[cfg(unix)]
-        let saved = enable_raw_mode();
-        #[cfg(unix)]
-        if saved.is_some() {
+        if guard.is_some() {
             eprintln!("{STDIO_HELP_PROMPT}");
         }
         #[cfg(not(unix))]
         eprintln!("{STDIO_HELP_PROMPT}");
         Self {
             _thread: None,
-            #[cfg(unix)]
-            saved_termios: saved,
+            _raw_guard: guard,
             monitor_cb: None,
             quit_cb: None,
         }
@@ -333,15 +329,6 @@ impl StdioChardev {
 impl Default for StdioChardev {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for StdioChardev {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(ref t) = self.saved_termios {
-            restore_termios(t);
-        }
     }
 }
 
@@ -444,52 +431,10 @@ fn send_to(
     }
 }
 
-/// Global saved termios for atexit restore.
-#[cfg(unix)]
-static SAVED_TERMIOS: std::sync::Mutex<Option<libc::termios>> =
-    std::sync::Mutex::new(None);
-
 /// Restore terminal from raw mode. Safe to call
-/// multiple times or from signal handlers.
+/// multiple times or from exit paths.
 pub fn restore_terminal() {
-    #[cfg(unix)]
-    if let Ok(guard) = SAVED_TERMIOS.lock() {
-        if let Some(ref t) = *guard {
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, t);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn enable_raw_mode() -> Option<libc::termios> {
-    unsafe {
-        let mut orig: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(0, &mut orig) != 0 {
-            return None;
-        }
-        // Save globally for atexit restore.
-        if let Ok(mut g) = SAVED_TERMIOS.lock() {
-            *g = Some(orig);
-        }
-        let mut raw = orig;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
-            return None;
-        }
-        Some(orig)
-    }
-}
-
-#[cfg(unix)]
-fn restore_termios(orig: &libc::termios) {
-    unsafe {
-        libc::tcsetattr(0, libc::TCSANOW, orig);
-    }
+    machina_os::term::restore_terminal();
 }
 
 /// Unix-socket backed chardev (for integration testing).

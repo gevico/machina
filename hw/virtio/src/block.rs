@@ -8,7 +8,7 @@ use std::sync::Arc;
 use machina_core::address::GPA;
 use machina_hw_core::block::BlockBackend;
 use machina_memory::address_space::AddressSpace;
-use memmap2::MmapMut;
+use machina_os::mmap::MappedFile;
 
 use crate::queue::{Desc, VirtQueue, MAX_QUEUE_SIZE, VRING_DESC_F_WRITE};
 use crate::VirtioDevice;
@@ -34,7 +34,7 @@ const VIRTIO_BLK_SEG_MAX: u32 = MAX_QUEUE_SIZE - 2;
 /// Where the disk contents live.
 enum Storage {
     /// A raw image mapped into the host address space.
-    Mmap(MmapMut),
+    Mmap(MappedFile),
     /// A block backend supplied by the embedder.
     Backend(Arc<dyn BlockBackend>),
 }
@@ -43,10 +43,9 @@ impl Storage {
     fn read_at(&self, off: u64, dst: &mut [u8]) -> bool {
         match self {
             Self::Mmap(mmap) => {
-                let Some(src) = usize::try_from(off)
-                    .ok()
-                    .and_then(|o| mmap.get(o..o.checked_add(dst.len())?))
-                else {
+                let Some(src) = usize::try_from(off).ok().and_then(|o| {
+                    mmap.as_slice().get(o..o.checked_add(dst.len())?)
+                }) else {
                     return false;
                 };
                 dst.copy_from_slice(src);
@@ -59,10 +58,9 @@ impl Storage {
     fn write_at(&mut self, off: u64, src: &[u8]) -> bool {
         match self {
             Self::Mmap(mmap) => {
-                let Some(dst) = usize::try_from(off)
-                    .ok()
-                    .and_then(|o| mmap.get_mut(o..o.checked_add(src.len())?))
-                else {
+                let Some(dst) = usize::try_from(off).ok().and_then(|o| {
+                    mmap.as_mut_slice().get_mut(o..o.checked_add(src.len())?)
+                }) else {
                     return false;
                 };
                 dst.copy_from_slice(src);
@@ -79,9 +77,6 @@ pub struct VirtioBlk {
     capacity: u64,
 }
 
-// SAFETY: MmapMut pointer is stable for the file's lifetime.
-unsafe impl Send for VirtioBlk {}
-
 impl VirtioBlk {
     /// Open a raw disk image and mmap it.
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -97,9 +92,7 @@ impl VirtioBlk {
                 ),
             ));
         }
-        // SAFETY: file is opened read-write and remains
-        // alive for the lifetime of the mmap.
-        let mmap = unsafe { MmapMut::map_mut(&file)? };
+        let mmap = MappedFile::map_mut(&file)?;
         Ok(Self {
             capacity: len as u64 / SECTOR_SIZE,
             storage: Storage::Mmap(mmap),
@@ -124,163 +117,6 @@ impl VirtioBlk {
     /// Device capacity in 512-byte sectors.
     pub fn capacity(&self) -> u64 {
         self.capacity
-    }
-
-    /// Process a single block request from a descriptor
-    /// chain. Returns total bytes written to
-    /// device-writable descriptors.
-    fn process_request(
-        &mut self,
-        chain: &[Desc],
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
-    ) -> u32 {
-        if chain.len() < 2 {
-            return 0;
-        }
-
-        // First descriptor: header (16 bytes,
-        // device-readable).
-        let hdr = &chain[0];
-        let hdr_off = match hdr.addr.checked_sub(ram_base) {
-            Some(o) if o + 16 <= ram_size => o,
-            _ => return 0,
-        };
-        if hdr.len < 16 {
-            return 0;
-        }
-        let (req_type, sector) = unsafe {
-            let p = ram.add(hdr_off as usize);
-            let t = (p as *const u32).read_unaligned();
-            let s = (p.add(8) as *const u64).read_unaligned();
-            (t, s)
-        };
-
-        // Last descriptor: status (1 byte,
-        // device-writable).
-        let status_desc = &chain[chain.len() - 1];
-        let status_off =
-            status_desc.addr.checked_sub(ram_base).unwrap_or(u64::MAX);
-        let status_valid = status_off < ram_size
-            && status_desc.flags & VRING_DESC_F_WRITE != 0;
-
-        let mut total_written = 0u32;
-        let status = match req_type {
-            VIRTIO_BLK_T_IN => self.do_read(
-                sector,
-                &chain[1..chain.len() - 1],
-                ram,
-                ram_base,
-                ram_size,
-                &mut total_written,
-            ),
-            VIRTIO_BLK_T_OUT => self.do_write(
-                sector,
-                &chain[1..chain.len() - 1],
-                ram,
-                ram_base,
-                ram_size,
-            ),
-            _ => VIRTIO_BLK_S_UNSUPP,
-        };
-
-        // Write status byte.
-        if status_valid {
-            unsafe {
-                *ram.add(status_off as usize) = status;
-            }
-            total_written += 1;
-        }
-        total_written
-    }
-
-    fn do_read(
-        &self,
-        sector: u64,
-        data_descs: &[Desc],
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
-        total_written: &mut u32,
-    ) -> u8 {
-        let mut disk_off = match sector.checked_mul(SECTOR_SIZE) {
-            Some(o) => o,
-            None => return VIRTIO_BLK_S_IOERR,
-        };
-        let disk_cap = self.capacity * SECTOR_SIZE;
-        for desc in data_descs {
-            if desc.flags & VRING_DESC_F_WRITE == 0 {
-                continue;
-            }
-            let guest_off = match desc.addr.checked_sub(ram_base) {
-                Some(o) => o,
-                None => return VIRTIO_BLK_S_IOERR,
-            };
-            let len = desc.len as u64;
-            if guest_off + len > ram_size {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            if disk_off + len > disk_cap {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            // SAFETY: guest_off + len was checked against ram_size above.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    ram.add(guest_off as usize),
-                    len as usize,
-                )
-            };
-            if !self.storage.read_at(disk_off, dst) {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            disk_off += len;
-            *total_written += desc.len;
-        }
-        VIRTIO_BLK_S_OK
-    }
-
-    fn do_write(
-        &mut self,
-        sector: u64,
-        data_descs: &[Desc],
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
-    ) -> u8 {
-        let mut disk_off = match sector.checked_mul(SECTOR_SIZE) {
-            Some(o) => o,
-            None => return VIRTIO_BLK_S_IOERR,
-        };
-        let disk_cap = self.capacity * SECTOR_SIZE;
-        for desc in data_descs {
-            if desc.flags & VRING_DESC_F_WRITE != 0 {
-                continue;
-            }
-            let guest_off = match desc.addr.checked_sub(ram_base) {
-                Some(o) => o,
-                None => return VIRTIO_BLK_S_IOERR,
-            };
-            let len = desc.len as u64;
-            if guest_off + len > ram_size {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            if disk_off + len > disk_cap {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            // SAFETY: guest_off + len was checked against ram_size above.
-            let src = unsafe {
-                std::slice::from_raw_parts(
-                    ram.add(guest_off as usize),
-                    len as usize,
-                )
-            };
-            if !self.storage.write_at(disk_off, src) {
-                return VIRTIO_BLK_S_IOERR;
-            }
-            disk_off += len;
-        }
-        VIRTIO_BLK_S_OK
     }
 
     fn process_request_space(
@@ -503,51 +339,6 @@ impl VirtioDevice for VirtioBlk {
         if processed > 0 {
             let _ = queue.write_used_idx_space(used_idx, space);
         }
-        processed
-    }
-
-    unsafe fn handle_queue(
-        &mut self,
-        _idx: u32,
-        queue: &mut VirtQueue,
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
-    ) -> u32 {
-        let avail_idx = queue.read_avail_idx(ram, ram_base, ram_size);
-        let mut processed = 0u32;
-        // Delegate the used.idx read to VirtQueue so the bounds
-        // checks live next to the rest of the ring arithmetic
-        // and a bad guest used_addr cannot wrap into a huge
-        // host-side offset here.
-        let mut used_idx = match queue.read_used_idx(ram, ram_base, ram_size) {
-            Some(v) => v,
-            None => return 0,
-        };
-
-        while queue.last_avail_idx != avail_idx {
-            let desc_head = queue.read_avail_ring(
-                queue.last_avail_idx,
-                ram,
-                ram_base,
-                ram_size,
-            );
-            let chain = queue.walk_chain(desc_head, ram, ram_base, ram_size);
-            let written = self.process_request(&chain, ram, ram_base, ram_size);
-            queue.write_used(
-                used_idx,
-                desc_head as u32,
-                written,
-                ram,
-                ram_base,
-                ram_size,
-            );
-            used_idx = used_idx.wrapping_add(1);
-            queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
-            processed += 1;
-        }
-
-        queue.write_used_idx(used_idx, ram, ram_base, ram_size);
         processed
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Oracle dynamic comparison tool.
 //!
 //! Provides runtime comparison of Machina device behavior against
@@ -362,7 +364,7 @@ fn spawn_probe(cmd: &mut Command) -> std::io::Result<Child> {
     loop {
         match cmd.spawn() {
             Err(err)
-                if err.raw_os_error() == Some(libc::ETXTBSY)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && attempts < MAX_TEXT_BUSY_RETRIES =>
             {
                 attempts += 1;

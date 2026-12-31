@@ -14,9 +14,7 @@ machina-core = { workspace = true }
 machina-dt = { workspace = true }
 machina-hw-core-macros = { workspace = true }
 machina-memory = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+machina-os = { workspace = true }
 
 [lints]
 workspace = true

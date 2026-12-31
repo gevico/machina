@@ -514,6 +514,73 @@ impl AddressSpace {
         true
     }
 
+    /// Atomic 64-bit compare-and-swap on a writable RAM range at 8-byte aligned
+    /// guest physical address `addr`. Returns `None` if `addr` is unaligned or
+    /// not backed by writable RAM; returns `Some(true)` if the swap succeeded.
+    pub fn cas_u64(&self, addr: GPA, expected: u64, new: u64) -> Option<bool> {
+        if !addr.0.is_multiple_of(8) {
+            return None;
+        }
+        let fv = self.flat_view.read().unwrap();
+        let fr = fv.lookup(addr)?;
+        let FlatRangeKind::Ram { block } = &fr.kind else {
+            return None;
+        };
+        let off = fr.offset_in_region + (addr.0 - fr.addr.0);
+        if (addr.0 - fr.addr.0).checked_add(8)? > fr.size {
+            return None;
+        }
+        block.cas_u64(off, expected, new)
+    }
+
+    /// Atomically zero `len` bytes in writable RAM starting at `addr`.
+    /// Returns `false` without writing if any byte lies outside writable RAM.
+    pub fn zero_bytes(&self, addr: GPA, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let zeros = vec![0u8; len.min(4096)];
+        let mut cur = addr.0;
+        let mut remaining = len;
+        while remaining > 0 {
+            let step = remaining.min(zeros.len());
+            if !self.write_bytes(GPA::new(cur), &zeros[..step]) {
+                return false;
+            }
+            cur = match cur.checked_add(step as u64) {
+                Some(n) => n,
+                None => return false,
+            };
+            remaining -= step;
+        }
+        true
+    }
+
+    /// Look up the backing `RamBlock` and byte offset covering `[addr, addr + len)`
+    /// in any RAM or ROM flat range.
+    pub fn find_ram_block(
+        &self,
+        addr: GPA,
+        len: u64,
+    ) -> Option<(std::sync::Arc<crate::ram::RamBlock>, u64, bool)> {
+        let fv = self.flat_view.read().unwrap();
+        let fr = fv.lookup(addr)?;
+        let range_off = addr.0.checked_sub(fr.addr.0)?;
+        if range_off.checked_add(len)? > fr.size {
+            return None;
+        }
+        let off = fr.offset_in_region.checked_add(range_off)?;
+        match &fr.kind {
+            FlatRangeKind::Ram { block } => (off.checked_add(len)?
+                <= block.size())
+            .then(|| (std::sync::Arc::clone(block), off, true)),
+            FlatRangeKind::Rom { block } => (off.checked_add(len)?
+                <= block.size())
+            .then(|| (std::sync::Arc::clone(block), off, false)),
+            FlatRangeKind::Io { .. } => None,
+        }
+    }
+
     // ----- convenience accessors -----
 
     pub fn read_u32(&self, addr: GPA) -> u32 {
