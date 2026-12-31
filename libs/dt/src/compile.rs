@@ -52,7 +52,7 @@ pub fn compile(input: &DtsInput<'_>) -> Result<Vec<u8>, DtError> {
     for source in sources {
         let abs = source.canonicalize()?;
         wrapper.push_str("#include \"");
-        wrapper.push_str(&abs.to_string_lossy());
+        wrapper.push_str(&format_cpp_include_path(&abs));
         wrapper.push_str("\"\n");
     }
 
@@ -71,7 +71,7 @@ pub fn compile(input: &DtsInput<'_>) -> Result<Vec<u8>, DtError> {
     ];
     for dir in input.include_dirs {
         cpp_args.push(OsString::from("-I"));
-        cpp_args.push(dir.as_os_str().to_os_string());
+        cpp_args.push(normalize_cpp_dir_arg(dir));
     }
     for define in input.defines {
         cpp_args.push(OsString::from("-D"));
@@ -148,6 +148,34 @@ fn resolve_tool(
     match std::env::var(env_var) {
         Ok(program) if !program.is_empty() => (program, env_var),
         _ => (default.to_string(), env_var),
+    }
+}
+
+/// Formats a canonical path for a C preprocessor `#include "..."` directive.
+///
+/// On Windows `Path::canonicalize` returns an extended-length UNC path
+/// (`\\?\C:\...`) whose prefix and backslashes are rejected by MinGW `cc -E`.
+fn format_cpp_include_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+/// Normalizes a `-I` include directory argument for `cc -E`.
+fn normalize_cpp_dir_arg(dir: &Path) -> OsString {
+    #[cfg(windows)]
+    {
+        OsString::from(format_cpp_include_path(dir))
+    }
+    #[cfg(not(windows))]
+    {
+        dir.as_os_str().to_os_string()
     }
 }
 
