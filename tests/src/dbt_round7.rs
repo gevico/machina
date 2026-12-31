@@ -147,6 +147,9 @@ fn csrrw(rd: u32, csr: u32, rs1: u32) -> u32 {
 fn csrrs(rd: u32, csr: u32, rs1: u32) -> u32 {
     rv_i(csr as i32, rs1, 2, rd, 0x73)
 }
+fn csrrc(rd: u32, csr: u32, rs1: u32) -> u32 {
+    rv_i(csr as i32, rs1, 3, rd, 0x73)
+}
 fn ecall() -> u32 {
     0x0000_0073
 }
@@ -998,4 +1001,97 @@ fn test_round7_cpu_model_updates_guest_dt_isa_and_mmu() {
     );
     assert!(isa.contains("zvbb"), "rva23 isa must advertise zvbb: {isa}");
     assert_eq!(mmu, "riscv,sv48");
+}
+
+#[test]
+fn test_round7_rvv_fast_path_invalidated_by_vstart_and_mstatus_vs_writes() {
+    let vsetivli_e32_4 =
+        (0b11 << 30) | (0x10 << 20) | (4 << 15) | (0b111 << 12) | 0x57;
+    let vadd_v3_v1_v2 = (1 << 25) | (1 << 20) | (2 << 15) | (3 << 7) | 0x57;
+
+    // Part 1: TB starts with vstart==0 and fast RVV enabled, writes vstart=2,
+    // then executes vadd.vv in what would otherwise stay in the same TB.
+    let code_vstart = [
+        vsetivli_e32_4,
+        // New TB starts here with tb_rvv_fast_sew != 0.
+        addi(5, 0, 2),
+        csrrw(0, 0x008, 5), // csrw vstart, t0
+        vadd_v3_v1_v2,      // must preserve lanes 0..2 and clear vstart
+        csrrs(6, 0x008, 0), // csrr t1, vstart
+        ecall(),
+    ];
+    let (env, mut cpu, _space) =
+        setup_fullsys(RiscvCpuModel::Rva23, &code_vstart);
+    cpu.cpu.csr.mstatus |= (3 << 9) | (3 << 13); // VS=Dirty, FS=Dirty
+    let write_vec_u32 =
+        |cpu: &mut FullSystemCpu, vreg: usize, lanes: [u32; 4]| {
+            cpu.cpu.vec.vreg[vreg][0] =
+                u64::from(lanes[0]) | (u64::from(lanes[1]) << 32);
+            cpu.cpu.vec.vreg[vreg][1] =
+                u64::from(lanes[2]) | (u64::from(lanes[3]) << 32);
+        };
+    let read_vec_u32 = |cpu: &FullSystemCpu, vreg: usize| -> [u32; 4] {
+        let lo = cpu.cpu.vec.vreg[vreg][0];
+        let hi = cpu.cpu.vec.vreg[vreg][1];
+        [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+    };
+    write_vec_u32(&mut cpu, 1, [10, 20, 30, 40]);
+    write_vec_u32(&mut cpu, 2, [1, 2, 3, 4]);
+    write_vec_u32(&mut cpu, 3, [99, 88, 77, 66]);
+
+    let mut per_cpu = PerCpuState::new();
+    let reason = cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu);
+    assert!(matches!(reason, ExitReason::Ecall { .. }));
+    assert_eq!(
+        read_vec_u32(&cpu, 3),
+        [99, 88, 33, 44],
+        "vadd.vv after csrw vstart=2 must preserve elements before vstart"
+    );
+    assert_eq!(cpu.cpu.gpr[6], 0, "vadd.vv must clear vstart to 0");
+    assert_eq!(cpu.cpu.csr.vstart, 0);
+
+    // Part 2: TB starts with VS=Dirty and fast RVV enabled, disables
+    // mstatus.VS via csrrc, then executes vadd.vv which must trap as illegal
+    // instruction (mcause=2) instead of running native NEON.
+    let trap_handler_off = 0x100usize;
+    let mut code_vs_off = vec![0x0000_0013u32; trap_handler_off / 4 + 4];
+    code_vs_off[0] = vsetivli_e32_4;
+    // New TB starts here with tb_rvv_fast_sew != 0.
+    code_vs_off[1] = addi(5, 0, 3 << 9); // MSTATUS_VS mask
+    code_vs_off[2] = csrrc(0, 0x300, 5); // csrc mstatus, t0 (VS -> Off)
+    code_vs_off[3] = vadd_v3_v1_v2; // must raise illegal instruction
+    code_vs_off[4] = addi(7, 0, 1); // must not be reached
+    code_vs_off[5] = ecall();
+    // Trap handler: record mcause in x10, mepc in x11, then ecall.
+    let h = trap_handler_off / 4;
+    code_vs_off[h] = csrrs(10, 0x342, 0); // csrr a0, mcause
+    code_vs_off[h + 1] = csrrs(11, 0x341, 0); // csrr a1, mepc
+    code_vs_off[h + 2] = ecall();
+
+    let (env2, mut cpu2, _space2) =
+        setup_fullsys(RiscvCpuModel::Rva23, &code_vs_off);
+    cpu2.cpu.csr.mstatus |= (3 << 9) | (3 << 13);
+    cpu2.cpu.csr.mtvec = RAM_BASE + trap_handler_off as u64;
+    write_vec_u32(&mut cpu2, 1, [10, 20, 30, 40]);
+    write_vec_u32(&mut cpu2, 2, [1, 2, 3, 4]);
+    write_vec_u32(&mut cpu2, 3, [99, 88, 77, 66]);
+
+    let mut per_cpu2 = PerCpuState::new();
+    let reason2 = cpu_exec_loop(&env2.shared, &mut per_cpu2, &mut cpu2);
+    assert!(matches!(reason2, ExitReason::Ecall { .. }));
+    assert_eq!(cpu2.cpu.gpr[7], 0, "instruction after trapping vadd ran");
+    assert_eq!(
+        cpu2.cpu.gpr[10], 2,
+        "expected illegal instruction (mcause=2)"
+    );
+    assert_eq!(
+        cpu2.cpu.gpr[11],
+        RAM_BASE + 12,
+        "mepc must point to the trapping vadd.vv"
+    );
+    assert_eq!(
+        read_vec_u32(&cpu2, 3),
+        [99, 88, 77, 66],
+        "trapping vadd.vv must not modify destination register"
+    );
 }
