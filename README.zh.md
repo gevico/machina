@@ -30,7 +30,7 @@ Apple Silicon（`aarch64-apple-darwin`）实机顺序测试，覆盖 CoreMark 1.
 
 ### CoreMark 1.0 实机对比（Machina vs QEMU TCG）
 
-运行同一份 GCC 16.1.0 编译的 RISC-V 64 ELF（90,000 次迭代，官方校验通过），按 1.0x 真实墙钟同步录制（Machina **7,959** / **11.35s** 对比 QEMU TCG **2,465** / **36.53s**，加速 **3.22x**）：
+运行同一份 GCC 16.1.0 编译的 RISC-V 64 ELF（90,000 次迭代，官方校验通过），画内计时器保持真实墙钟读数并以 4x 倍速播放（Machina **7,833** / **11.53s** 对比 QEMU TCG **2,423** / **37.17s**，加速 **3.22x**）：
 
 <p align="center">
   <img src="docs/assets/demo-coremark.gif" alt="CoreMark 1.0 实机对比 Machina 与 QEMU TCG" width="900">
