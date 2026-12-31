@@ -7,7 +7,7 @@
     soc {
         #address-cells = <1>;
         #size-cells = <1>;
-        ranges = <0x0 0x0 0x10000000 0x0 0x10000000>;
+        ranges = <0x0 0x0 0x10000000 0x10000000>;
 
         virtio@2000 {
             compatible = "virtio,mmio";

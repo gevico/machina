@@ -112,3 +112,30 @@ fn zero_size_cells_gives_size_zero_reg() {
     let cpu = tree.node_by_path("/cpus/cpu@0").expect("cpu node");
     assert_eq!(tree.reg(cpu).unwrap(), [RegEntry { addr: 0, size: 0 }],);
 }
+
+#[test]
+fn ranges_size_cells_come_from_child_bus() {
+    let tree = compile_address();
+
+    // wide-bus (#size-cells=2 under soc #size-cells=1) maps 0x3000 ->
+    // soc 0x10003000; soc's second 4-cell entry (#size-cells=1 under
+    // root #size-cells=2) maps 0x10003000 -> root 0x20003000.
+    let device = tree
+        .node_by_path("/soc/wide-bus/device@3000")
+        .expect("wide-bus device");
+    assert_eq!(
+        tree.reg(device).unwrap(),
+        [RegEntry {
+            addr: 0x3000,
+            size: 0x200,
+        }],
+    );
+    assert_eq!(tree.translate_to_root(device, 0x3000).unwrap(), 0x2000_3000);
+    assert_eq!(
+        tree.mmio_ranges(device).unwrap(),
+        [RegEntry {
+            addr: 0x2000_3000,
+            size: 0x200,
+        }],
+    );
+}
