@@ -1,0 +1,10 @@
+family:
+  - name: canaan-k230
+    series:
+      - name: k230
+        socs:
+          - name: k230
+            cpuclusters:
+              # cluster0 is the little core, cluster1 the big core.
+              - name: cluster0
+              - name: cluster1

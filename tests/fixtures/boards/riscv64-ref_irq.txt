@@ -1,0 +1,4 @@
+rtc plic_source=11
+uart0 plic_source=10
+virtio_base plic_source=1
+virtio_net plic_source=12

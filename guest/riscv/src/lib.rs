@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! TCG Frontend — guest instruction decoding and IR generation.
 //!
 //! Provides the generic translation framework (`TranslatorOps` trait

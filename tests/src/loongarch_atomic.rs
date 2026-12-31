@@ -1,8 +1,11 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_UNDEF, TB_EXIT_IDX1};
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET,
 };
@@ -17,6 +20,10 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::translator_loop;
+use machina_memory::ram::{GuestCodeView, RamBlock};
+use machina_system::loongarch_cpu::{
+    loongarch_soft_mmu_config, LoongArchFullSystemCpu,
+};
 
 const OP_ADD_D: u32 = 0b00000000000100001;
 const OP_ADDI_D: u32 = 0b0000001011;
@@ -77,7 +84,7 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
     let code: Vec<u8> =
         insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
@@ -86,8 +93,11 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
     let mut ir = Context::new();
     backend.init_context(&mut ir);
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, code.as_ptr(), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        GuestCodeView::from_bytes(0, &code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = insns.len() as u32;
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 
@@ -128,14 +138,12 @@ fn write_test_tlb_entry(
 
 #[test]
 fn loongarch_ll_sc_pairs_update_memory_and_status() {
-    let mut mem = [0u8; 64];
-    mem[8..12].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
-    mem[16..24].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let ram = Arc::new(RamBlock::new(64));
+    assert!(ram.write_bytes(8, &0xFFFF_FFFEu32.to_le_bytes()));
+    assert!(ram.write_bytes(16, &0x1122_3344_5566_7788u64.to_le_bytes()));
 
     let mut cpu = LoongArchCpu::new();
-    cpu.set_guest_base(mem.as_mut_ptr() as u64);
-    cpu.set_ram_base(0);
-    cpu.set_ram_end(mem.len() as u64);
+    cpu.set_ram(Arc::clone(&ram), 0);
     cpu.write_gpr(2, 0);
 
     let insns = [
@@ -152,21 +160,19 @@ fn loongarch_ll_sc_pairs_update_memory_and_status() {
     assert_eq!(run_la(&mut cpu, &insns), 0);
     assert_eq!(cpu.read_gpr(6), (-2i64) as u64);
     assert_eq!(cpu.read_gpr(5), 1);
-    assert_eq!(read_u32(&mem, 8), 0x123);
+    assert_eq!(ram.read_u32_le(8).unwrap(), 0x123);
     assert_eq!(cpu.read_gpr(8), 0x1122_3344_5566_7788);
     assert_eq!(cpu.read_gpr(7), 1);
-    assert_eq!(read_u64(&mem, 16), 0x456);
+    assert_eq!(ram.read_atomic(16, 8).unwrap(), 0x456);
 }
 
 #[test]
 fn loongarch_sc_fails_without_or_after_lost_reservation() {
-    let mut mem = [0u8; 64];
-    mem[8..12].copy_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+    let ram = Arc::new(RamBlock::new(64));
+    assert!(ram.write_bytes(8, &0xAAAA_AAAAu32.to_le_bytes()));
 
     let mut cpu = LoongArchCpu::new();
-    cpu.set_guest_base(mem.as_mut_ptr() as u64);
-    cpu.set_ram_base(0);
-    cpu.set_ram_end(mem.len() as u64);
+    cpu.set_ram(Arc::clone(&ram), 0);
     cpu.write_gpr(2, 0);
     cpu.write_gpr(5, 0x1111_1111);
     cpu.write_gpr(9, 0xBBBB_BBBB);
@@ -182,18 +188,16 @@ fn loongarch_sc_fails_without_or_after_lost_reservation() {
     assert_eq!(run_la(&mut cpu, &insns), 0);
     assert_eq!(cpu.read_gpr(5), 0);
     assert_eq!(cpu.read_gpr(6), 0);
-    assert_eq!(read_u32(&mem, 8), 0xBBBB_BBBB);
+    assert_eq!(ram.read_u32_le(8).unwrap(), 0xBBBB_BBBB);
 }
 
 #[test]
 fn loongarch_sc_status_is_visible_to_following_branch() {
-    let mut mem = [0u8; 64];
-    mem[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let ram = Arc::new(RamBlock::new(64));
+    assert!(ram.write_bytes(8, &0x1122_3344_5566_7788u64.to_le_bytes()));
 
     let mut cpu = LoongArchCpu::new();
-    cpu.set_guest_base(mem.as_mut_ptr() as u64);
-    cpu.set_ram_base(0);
-    cpu.set_ram_end(mem.len() as u64);
+    cpu.set_ram(Arc::clone(&ram), 0);
     cpu.write_gpr(2, 0);
 
     let success_insns = [
@@ -205,9 +209,9 @@ fn loongarch_sc_status_is_visible_to_following_branch() {
 
     assert_eq!(run_la(&mut cpu, &success_insns), TB_EXIT_IDX1 as usize);
     assert_eq!(cpu.read_gpr(5), 1);
-    assert_eq!(read_u64(&mem, 8), 0);
+    assert_eq!(ram.read_atomic(8, 8).unwrap(), 0);
 
-    mem[8..12].copy_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+    assert!(ram.write_bytes(8, &0xAAAA_AAAAu32.to_le_bytes()));
     cpu.write_gpr(5, 0);
     cpu.write_gpr(8, 0);
 
@@ -222,7 +226,7 @@ fn loongarch_sc_status_is_visible_to_following_branch() {
 
     assert_eq!(run_la(&mut cpu, &failure_insns), TB_EXIT_IDX1 as usize);
     assert_eq!(cpu.read_gpr(5), 0);
-    assert_eq!(read_u32(&mem, 8), 0x33);
+    assert_eq!(ram.read_u32_le(8).unwrap(), 0x33);
 }
 
 #[test]
@@ -241,13 +245,10 @@ fn task83_store_conditional_dirty_fault_traps_instead_of_failing() {
 
     for (name, size, ll_op, sc_op, initial, replacement) in cases {
         let va = 0x4000_u64;
-        let mut mem = [0u8; 64];
-        mem[..size].copy_from_slice(&initial.to_le_bytes()[..size]);
+        let ram = Arc::new(RamBlock::new(0x1000));
+        assert!(ram.write_bytes(0, &initial.to_le_bytes()[..size]));
 
         let mut cpu = LoongArchCpu::new();
-        cpu.set_guest_base(mem.as_mut_ptr() as u64);
-        cpu.set_ram_base(0);
-        cpu.set_ram_end(mem.len() as u64);
         cpu.csr_write(CSR_CRMD, CRMD_PG);
         cpu.write_gpr(2, va);
 
@@ -261,25 +262,56 @@ fn task83_store_conditional_dirty_fault_traps_instead_of_failing() {
             tlbelo_test(1, true, true, 0),
         );
 
-        let exit = run_la(
-            &mut cpu,
-            &[
-                r2_si14(ll_op, 0, 2, 5),
-                r2_si12(OP_ADDI_D, replacement as i16, 0, 5),
-                r2_si14(sc_op, 0, 2, 5),
-            ],
+        let mut sys = LoongArchFullSystemCpu::new(
+            cpu,
+            Arc::clone(&ram),
+            0,
+            None,
+            Arc::new(AtomicBool::new(true)),
         );
+        let insns = [
+            r2_si14(ll_op, 0, 2, 5),
+            r2_si12(OP_ADDI_D, replacement as i16, 0, 5),
+            r2_si14(sc_op, 0, 2, 5),
+        ];
+        let code: Vec<u8> =
+            insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
+        let mut backend = new_host_backend();
+        backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
+        backend.mmio = Some(loongarch_soft_mmu_config());
+        let mut buf = CodeBuffer::new(4096).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+        let mut ir = Context::new();
+        backend.init_context(&mut ir);
+        let mut ctx = LoongArchDisasContext::new(
+            0,
+            GuestCodeView::from_bytes(0, &code),
+            LoongArchCfg::default(),
+        );
+        ctx.base.max_insns = insns.len() as u32;
+        translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
+        let exit = unsafe {
+            translate_and_execute(
+                &mut ir,
+                &backend,
+                &mut buf,
+                std::ptr::from_mut(&mut sys).cast::<u8>(),
+            )
+        };
 
         assert_eq!(exit, EXCP_LOONGARCH_DONE as usize, "{name}");
-        assert_eq!(cpu.read_gpr(5), replacement, "{name}");
+        assert_eq!(sys.cpu.read_gpr(5), replacement, "{name}");
+        let mut actual = vec![0u8; size];
+        assert!(ram.read_bytes(0, &mut actual));
         assert_eq!(
-            &mem[..size],
+            &actual[..],
             &initial.to_le_bytes()[..size],
             "{name} must not write dirty page"
         );
-        assert_eq!(cpu.csr_read(CSR_BADV), va, "{name}");
+        assert_eq!(sys.cpu.csr_read(CSR_BADV), va, "{name}");
         assert_eq!(
-            (cpu.csr_read(CSR_ESTAT) >> 16) & 0x3F,
+            (sys.cpu.csr_read(CSR_ESTAT) >> 16) & 0x3F,
             u64::from(ECODE_PME),
             "{name}"
         );
@@ -408,13 +440,11 @@ fn loongarch_barriers_preserve_registers_and_ibar_stops_tb() {
 
 #[test]
 fn task16_normal_ertn_invalidates_ll_sc_reservation() {
-    let mut mem = [0u8; 64];
-    mem[8..12].copy_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+    let ram = Arc::new(RamBlock::new(64));
+    assert!(ram.write_bytes(8, &0xAAAA_AAAAu32.to_le_bytes()));
 
     let mut cpu = LoongArchCpu::new();
-    cpu.set_guest_base(mem.as_mut_ptr() as u64);
-    cpu.set_ram_base(0);
-    cpu.set_ram_end(mem.len() as u64);
+    cpu.set_ram(Arc::clone(&ram), 0);
     cpu.write_gpr(2, 0);
 
     assert_eq!(run_la(&mut cpu, &[r2_si14(OP_LL_W, 2, 2, 5)]), 0);
@@ -429,18 +459,16 @@ fn task16_normal_ertn_invalidates_ll_sc_reservation() {
     assert_eq!(run_la(&mut cpu, &[r2_si14(OP_SC_W, 2, 2, 5)]), 0);
 
     assert_eq!(cpu.read_gpr(5), 0);
-    assert_eq!(read_u32(&mem, 8), 0xAAAA_AAAA);
+    assert_eq!(ram.read_u32_le(8).unwrap(), 0xAAAA_AAAA);
 }
 
 #[test]
 fn task16_tlbr_ertn_invalidates_ll_sc_reservation() {
-    let mut mem = [0u8; 64];
-    mem[8..12].copy_from_slice(&0xBBBB_BBBBu32.to_le_bytes());
+    let ram = Arc::new(RamBlock::new(64));
+    assert!(ram.write_bytes(8, &0xBBBB_BBBBu32.to_le_bytes()));
 
     let mut cpu = LoongArchCpu::new();
-    cpu.set_guest_base(mem.as_mut_ptr() as u64);
-    cpu.set_ram_base(0);
-    cpu.set_ram_end(mem.len() as u64);
+    cpu.set_ram(Arc::clone(&ram), 0);
     cpu.write_gpr(2, 0);
 
     assert_eq!(run_la(&mut cpu, &[r2_si14(OP_LL_W, 2, 2, 5)]), 0);
@@ -454,7 +482,7 @@ fn task16_tlbr_ertn_invalidates_ll_sc_reservation() {
     assert_eq!(run_la(&mut cpu, &[r2_si14(OP_SC_W, 2, 2, 5)]), 0);
 
     assert_eq!(cpu.read_gpr(5), 0);
-    assert_eq!(read_u32(&mem, 8), 0xBBBB_BBBB);
+    assert_eq!(ram.read_u32_le(8).unwrap(), 0xBBBB_BBBB);
 }
 
 #[test]

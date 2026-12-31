@@ -7,19 +7,50 @@
 //! Reference: `~/qemu/accel/tcg/cpu-exec.c`,
 //! `~/qemu/accel/tcg/translate-all.c`.
 
+pub mod consistency;
 pub mod exec_loop;
+pub mod exit_flag;
 pub mod tb_store;
 
 mod arch_exit;
 
 pub use arch_exit::handle_riscv_arch_exit;
-pub use exec_loop::{cpu_exec_loop_env, ExitReason};
-pub use tb_store::TbStore;
+pub use consistency::{
+    AtomicTbLock, AtomicTbLockGuard, CodePageInvalidator, CodePageRegistry,
+    PlatformConsistency, SharedAtomicLock, CODE_REFCOUNT_PAGES,
+};
+pub use exec_loop::{
+    cpu_exec_loop, cpu_exec_loop_env, exec_single_insn, ExitReason,
+};
+pub use exit_flag::ExitFlagSlot;
+pub use tb_store::{ChainOutcome, TbStore};
 
-use std::cell::UnsafeCell;
+use std::any::TypeId;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Engine ID for which the current thread already holds `code_cache_lock`
+    /// in read mode (`0` when none). Prevents re-entrant `RwLock::read()`
+    /// deadlocks when a running vCPU triggers `CodePageInvalidator` on its own
+    /// `SharedState` while another thread waits in `reset_code_cache()`.
+    static ACTIVE_EXEC_ENGINE: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) struct ExecReadLockGuard<'a> {
+    _guard: Option<RwLockReadGuard<'a, ()>>,
+    prev_engine: u64,
+}
+
+impl Drop for ExecReadLockGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_EXEC_ENGINE.with(|cell| cell.set(self.prev_engine));
+    }
+}
 
 use crate::code_buffer::CodeBuffer;
 use crate::ir::tb::JumpCache;
@@ -97,7 +128,7 @@ pub struct TranslateGuard {
     pub ir_ctx: Context,
 }
 
-/// Shared across all vCPU threads.
+/// Shared across all vCPU threads in an engine / cluster.
 pub struct SharedState<B: HostCodeGen> {
     pub tb_store: TbStore,
     /// Code buffer wrapped in UnsafeCell: emit methods need
@@ -108,7 +139,22 @@ pub struct SharedState<B: HostCodeGen> {
     pub code_gen_start: usize,
     /// Serializes code generation (IR + emit).
     pub translate_lock: Mutex<TranslateGuard>,
-    pub atomic_lock: AtomicTbLock,
+    /// Platform-wide atomic lock shared across engines/clusters.
+    pub atomic_lock: SharedAtomicLock,
+    /// Platform-wide code-page registry shared across engines/clusters.
+    pub code_pages: Arc<CodePageRegistry>,
+    /// Monotonically incremented whenever any TB is invalidated so vCPUs
+    /// drop stale inline indirect-branch cache entries.
+    pub invalidate_epoch: AtomicU64,
+    /// Read-write lock separating concurrent execution/invalidation (`read`)
+    /// from destructive code-cache reset (`write`).
+    pub(crate) code_cache_lock: RwLock<()>,
+    /// Unique identifier for this `SharedState` instance so `PerCpuState`
+    /// invalidates its jump cache when reused across engines.
+    pub(crate) engine_id: u64,
+    /// Concrete `GuestCpu::Env` type bound to this engine on first execution
+    /// so mismatched CPU types can never share one `SharedState`.
+    bound_env_type: OnceLock<TypeId>,
 }
 
 // SAFETY: code_buf emit is serialized by translate_lock;
@@ -132,64 +178,87 @@ impl<B: HostCodeGen> SharedState<B> {
     pub unsafe fn code_buf_mut(&self) -> &mut CodeBuffer {
         &mut *self.code_buf.get()
     }
-}
 
-/// Spin lock used only to serialize translated atomic TB execution.
-///
-/// It can be force-unlocked after helper longjmp because Rust destructors are
-/// skipped by that control transfer.
-pub struct AtomicTbLock {
-    locked: AtomicBool,
-}
+    /// Raw pointer to the platform-wide code-page bitmap for JIT store
+    /// helpers.
+    pub fn code_pages_ptr(&self) -> *const AtomicU8 {
+        self.code_pages.bitmap_ptr()
+    }
 
-pub struct AtomicTbLockGuard<'a> {
-    lock: &'a AtomicTbLock,
-}
+    /// Number of entries in the platform-wide code-page bitmap.
+    pub fn code_pages_len(&self) -> usize {
+        self.code_pages.bitmap_len()
+    }
 
-impl AtomicTbLock {
-    pub fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
+    /// Bump the TB invalidation epoch so all vCPUs flush inline jump caches.
+    pub fn bump_invalidate_epoch(&self) {
+        self.invalidate_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Broadcast a guest write to `phys_page` to all engines registered
+    /// in the shared [`CodePageRegistry`].
+    pub fn notify_code_page_write(&self, phys_page: u64) {
+        self.code_pages.notify_write(phys_page);
+    }
+
+    /// Verify or bind the `GuestCpu::Env` type executed on this `SharedState`.
+    pub(crate) fn bind_env_type<Env: 'static>(&self) {
+        let tid = TypeId::of::<Env>();
+        let bound = *self.bound_env_type.get_or_init(|| tid);
+        assert_eq!(
+            bound, tid,
+            "SharedState cannot execute mismatched GuestCpu::Env types"
+        );
+    }
+
+    /// Acquire `code_cache_lock` in read mode unless this thread already holds
+    /// it for this engine (avoiding writer-starvation re-entrant deadlocks).
+    pub(crate) fn enter_code_cache_read(&self) -> ExecReadLockGuard<'_> {
+        let prev = ACTIVE_EXEC_ENGINE.with(Cell::get);
+        let guard = if prev == self.engine_id {
+            None
+        } else {
+            Some(self.code_cache_lock.read().unwrap())
+        };
+        ACTIVE_EXEC_ENGINE.with(|cell| cell.set(self.engine_id));
+        ExecReadLockGuard {
+            _guard: guard,
+            prev_engine: prev,
         }
     }
 
-    pub fn lock(&self) -> AtomicTbLockGuard<'_> {
-        let mut spins = 0usize;
-        while self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            std::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(64) {
-                std::thread::yield_now();
-            }
+    /// Flush all cached TBs and rewind the JIT code buffer to `code_gen_start`.
+    ///
+    /// Acquires exclusive `code_cache_lock` and `translate_lock` so no vCPU
+    /// thread or cross-engine `CodePageInvalidator` callback can observe the
+    /// cache while it is being cleared.
+    pub fn reset_code_cache(&self) {
+        let _cache_write = self.code_cache_lock.write().unwrap();
+        let _guard = self.translate_lock.lock().unwrap();
+        self.tb_store.invalidate_all(self.code_buf(), &self.backend);
+        // SAFETY: `code_cache_lock` write lock and `translate_lock` are both
+        // held, guaranteeing zero concurrent readers, patchers, invalidators,
+        // or executing vCPU threads.
+        unsafe {
+            self.tb_store.flush();
+            self.code_buf_mut().set_offset(self.code_gen_start);
         }
-        AtomicTbLockGuard { lock: self }
-    }
-
-    pub fn try_lock(&self) -> Result<AtomicTbLockGuard<'_>, &'static str> {
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| AtomicTbLockGuard { lock: self })
-            .map_err(|_| "WouldBlock")
-    }
-
-    pub(crate) fn force_unlock(&self) {
-        self.locked.store(false, Ordering::Release);
+        self.bump_invalidate_epoch();
     }
 }
 
-impl Default for AtomicTbLock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for AtomicTbLockGuard<'_> {
-    fn drop(&mut self) {
-        self.lock.force_unlock();
+impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
+    fn invalidate_code_page(&self, phys_page: u64) {
+        let _cache_read = self.enter_code_cache_read();
+        if self.tb_store.is_code_page(phys_page) {
+            self.tb_store.invalidate_phys_page(
+                phys_page,
+                self.code_buf(),
+                &self.backend,
+            );
+            self.bump_invalidate_epoch();
+            self.atomic_lock.notify_tlb_write_flush();
+        }
     }
 }
 
@@ -197,7 +266,12 @@ impl Drop for AtomicTbLockGuard<'_> {
 pub struct PerCpuState {
     pub jump_cache: JumpCache,
     pub stats: ExecStats,
-    pub atomic_lock_held: bool,
+    pub last_inline_flags: u32,
+    pub last_inline_epoch: u64,
+    pub last_inline_gen: usize,
+    pub last_inline_engine_id: u64,
+    pub last_flush_gen: usize,
+    pub last_engine_id: u64,
 }
 
 impl PerCpuState {
@@ -205,7 +279,12 @@ impl PerCpuState {
         Self {
             jump_cache: JumpCache::new(),
             stats: ExecStats::default(),
-            atomic_lock_held: false,
+            last_inline_flags: u32::MAX,
+            last_inline_epoch: u64::MAX,
+            last_inline_gen: usize::MAX,
+            last_inline_engine_id: 0,
+            last_flush_gen: usize::MAX,
+            last_engine_id: 0,
         }
     }
 }
@@ -226,36 +305,66 @@ pub struct ExecEnv<B: HostCodeGen> {
     pub per_cpu: PerCpuState,
 }
 
-impl<B: HostCodeGen> ExecEnv<B> {
+impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
     pub fn new(backend: B) -> Self {
         Self::with_code_buffer_size(backend, 1024 * 1024 * 1024)
     }
 
-    pub fn with_code_buffer_size(mut backend: B, size: usize) -> Self {
+    pub fn with_code_buffer_size(backend: B, size: usize) -> Self {
+        Self::with_consistency(backend, size, PlatformConsistency::new())
+    }
+
+    /// Create an `ExecEnv` attached to a shared [`PlatformConsistency`]
+    /// bundle so atomic operations and code-page invalidations are
+    /// coordinated with sibling engines/clusters.
+    pub fn new_with_consistency(
+        backend: B,
+        consistency: PlatformConsistency,
+    ) -> Self {
+        Self::with_consistency(backend, 1024 * 1024 * 1024, consistency)
+    }
+
+    /// Create an `ExecEnv` with an explicit code buffer size and a
+    /// shared [`PlatformConsistency`] bundle.
+    pub fn with_consistency(
+        mut backend: B,
+        size: usize,
+        consistency: PlatformConsistency,
+    ) -> Self {
+        let size = size.min(backend.max_code_buffer_size());
         let mut code_buf = CodeBuffer::new(size).expect("mmap failed");
-        backend.emit_prologue(&mut code_buf);
-        backend.emit_epilogue(&mut code_buf);
+        code_buf.write_scope(|buf| {
+            backend.emit_prologue(buf);
+            backend.emit_epilogue(buf);
+        });
         let code_gen_start = code_buf.offset();
 
         let mut ir_ctx = Context::new();
         backend.init_context(&mut ir_ctx);
 
+        let tb_store = TbStore::with_code_page_registry(Arc::clone(
+            &consistency.code_pages,
+        ));
         let shared = Arc::new(SharedState {
-            tb_store: TbStore::new(),
+            tb_store,
             code_buf: UnsafeCell::new(code_buf),
             backend,
             code_gen_start,
             translate_lock: Mutex::new(TranslateGuard { ir_ctx }),
-            atomic_lock: AtomicTbLock::new(),
+            atomic_lock: consistency.atomic_lock,
+            code_pages: consistency.code_pages,
+            invalidate_epoch: AtomicU64::new(0),
+            code_cache_lock: RwLock::new(()),
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+            bound_env_type: OnceLock::new(),
         });
+        shared
+            .code_pages
+            .register(Arc::downgrade(&shared) as Weak<dyn CodePageInvalidator>);
 
         Self {
             shared,
-            per_cpu: PerCpuState {
-                jump_cache: JumpCache::new(),
-                stats: ExecStats::default(),
-                atomic_lock_held: false,
-            },
+            per_cpu: PerCpuState::new(),
         }
     }
 }

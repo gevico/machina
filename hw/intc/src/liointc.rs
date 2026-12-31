@@ -10,6 +10,13 @@ const NUM_CORES: usize = 4;
 const NUM_IPS: usize = 4;
 const NUM_PARENTS: usize = NUM_CORES * NUM_IPS;
 
+/// Number of input interrupt lines of the LIOINTC.
+pub const IRQ_COUNT: u32 = NUM_IRQS as u32;
+/// Maximum number of parent outputs (4 cores x 4 IP lines).
+pub const PARENT_COUNT: usize = NUM_PARENTS;
+/// Minimum MMIO window size covering mapper, status, enable, and per-core ISR.
+pub const MMIO_SIZE: u64 = R_END;
+
 const R_MAPPER_END: u64 = 0x20;
 const R_ISR: u64 = 0x20;
 const R_IEN: u64 = 0x24;
@@ -126,21 +133,20 @@ impl Liointc {
 
         regs.isr = regs.pin_state & regs.ien;
 
-        for core in 0..NUM_CORES {
-            regs.per_core_isr[core] = 0;
-        }
+        regs.per_core_isr.fill(0);
 
         for irq in 0..NUM_IRQS {
             if regs.isr & (1 << irq) == 0 {
                 continue;
             }
-            for core in 0..NUM_CORES {
-                if regs.mapper[irq] & (1 << core) != 0 {
-                    regs.per_core_isr[core] |= 1 << irq;
+            let map = regs.mapper[irq];
+            for (core, isr) in regs.per_core_isr.iter_mut().enumerate() {
+                if map & (1 << core) != 0 {
+                    *isr |= 1 << irq;
                 }
             }
             for (ip, item) in per_ip_isr.iter_mut().enumerate().take(NUM_IPS) {
-                if regs.mapper[irq] & (1 << (ip + 4)) != 0 {
+                if map & (1 << (ip + 4)) != 0 {
                     *item |= 1 << irq;
                 }
             }

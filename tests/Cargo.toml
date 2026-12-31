@@ -29,6 +29,8 @@ machina-hw-watchdog = { workspace = true }
 machina-hw-misc = { workspace = true }
 machina-hw-gpio = { workspace = true }
 machina-hw-rtc = { workspace = true }
+machina-dt = { workspace = true }
+machina-platform = { workspace = true }
 machina-oracle = { workspace = true }
 machina-hw-virtio = { workspace = true }
 machina-disas = { workspace = true }
@@ -41,6 +43,7 @@ parking_lot = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 flate2 = { workspace = true }
+sbi-spec = { workspace = true }
 sha2 = { workspace = true }
 
 [lints]

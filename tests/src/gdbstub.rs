@@ -854,13 +854,13 @@ fn test_serve_integration_full_path() {
     }
     // Allocate RAM for memory tests.
     let ram_size: u64 = 1024 * 1024; // 1 MiB
-    let mut ram = vec![0u8; ram_size as usize];
+    let ram = Arc::new(machina_memory::ram::RamBlock::new(ram_size));
     // Write a known pattern at offset 0.
-    ram[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    assert!(ram.write_bytes(0, &[0xde, 0xad, 0xbe, 0xef]));
 
     // Create GdbState and configure memory access.
     let gs = Arc::new(GdbState::new());
-    gs.set_mem_access(ram.as_ptr(), ram_size, 0x8000_0000, 0);
+    gs.set_mem_access(Some((ram, 0x8000_0000)), None);
     gs.set_connected(true);
 
     // Start mock exec loop thread.
@@ -979,11 +979,11 @@ fn test_serve_integration_full_path() {
 
 #[test]
 fn test_gdb_memory_access_uses_configured_ram_base() {
-    let mut ram = vec![0u8; 16];
-    ram[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let ram = Arc::new(machina_memory::ram::RamBlock::new(4096));
+    assert!(ram.write_bytes(0, &[0xde, 0xad, 0xbe, 0xef]));
 
     let gs = GdbState::new();
-    gs.set_mem_access(ram.as_ptr(), ram.len() as u64, 0, 0);
+    gs.set_mem_access(Some((ram, 0)), None);
 
     assert_eq!(gs.read_memory(0, 4), vec![0xde, 0xad, 0xbe, 0xef]);
     assert!(gs.write_memory(4, &[0xca, 0xfe]));
@@ -998,36 +998,10 @@ fn test_gdb_memory_access_uses_configured_ram_base() {
 
 use std::process::{Child, Command, Stdio};
 
-fn project_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
-fn bin_path(name: &str) -> std::path::PathBuf {
-    let base = project_root().join("target").join("debug").join(name);
-    if cfg!(windows) {
-        base.with_extension("exe")
-    } else {
-        base
-    }
-}
+use crate::target_bin::{ensure_machina_built, machina_bin, project_root};
 
 fn sifive_pass_bin() -> std::path::PathBuf {
     project_root().join("tests/firmware/sifive_pass.bin")
-}
-
-fn ensure_machina_built() {
-    // Serialise concurrent builds: on Windows multiple linkers
-    // cannot write the same .exe simultaneously.
-    use std::sync::{Mutex, OnceLock};
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK.get_or_init(Mutex::default).lock().unwrap();
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "machina-emu"])
-        .current_dir(project_root())
-        .status()
-        .expect("cargo build machina-emu failed");
-    assert!(status.success(), "cargo build machina-emu failed");
 }
 
 /// RSP recv that tolerates connection close (process exit).
@@ -1103,7 +1077,7 @@ fn test_gdb_production_integration() {
 
     // Spawn machina: -S (freeze) -gdb tcp::PORT
     // -bios none -kernel sifive_pass.bin -nographic
-    let mut child = Command::new(bin_path("machina"))
+    let mut child = Command::new(machina_bin())
         .args([
             "-M",
             "riscv64-ref",
@@ -1326,4 +1300,52 @@ fn test_gdb_production_integration() {
     // Cleanup.
     stream.shutdown(std::net::Shutdown::Both).ok();
     wait_process(&mut child, Duration::from_secs(5));
+}
+
+#[test]
+fn test_recv_packet_bytes_and_binary_x_write_non_utf8() {
+    // Raw binary payload containing non-UTF-8 bytes (0xCF, 0xFF) plus escaped
+    // 0x7D ('}' ^ 0x20 = 0x5D) decoding to 7 bytes.
+    let mut payload = b"X10,7:".to_vec();
+    let pte_bytes = [0xCFu8, 0x00, 0x00, 0x20, 0x7D, 0x5D, 0xFF, 0x00];
+    payload.extend_from_slice(&pte_bytes);
+    let cksum: u8 = payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    let mut wire = Vec::new();
+    wire.push(b'$');
+    wire.extend_from_slice(&payload);
+    wire.extend_from_slice(format!("#{cksum:02x}").as_bytes());
+
+    let mut cursor = std::io::Cursor::new(wire);
+    let raw = protocol::recv_packet_bytes(&mut cursor).unwrap();
+    assert_eq!(raw, payload);
+
+    let mut h = GdbHandler::new();
+    let mut t = MockTarget::new();
+    assert_eq!(h.handle_bytes(&raw, &mut t).unwrap(), "OK");
+    assert_eq!(
+        &t.mem[0x10..0x17],
+        &[0xCF, 0x00, 0x00, 0x20, 0x7D, 0xFF, 0x00]
+    );
+
+    // Mismatched declared length (declares 8 bytes, payload decodes to 7) must
+    // be rejected without modifying target memory.
+    let mut bad_len = b"X20,8:".to_vec();
+    bad_len.extend_from_slice(&pte_bytes);
+    assert_eq!(h.handle_bytes(&bad_len, &mut t).unwrap(), "E01");
+    assert_eq!(&t.mem[0x20..0x28], &[0u8; 8]);
+
+    // Trailing lone escape byte 0x7D must be rejected without writing memory.
+    let trailing_esc = b"X20,2:\xAA\x7D";
+    assert_eq!(h.handle_bytes(trailing_esc, &mut t).unwrap(), "E01");
+    assert_eq!(&t.mem[0x20..0x22], &[0u8; 2]);
+
+    // Leading '+' signs in either address or length must be rejected separately
+    // without modifying memory.
+    let signed_addr = b"X+10,1:A";
+    assert_eq!(h.handle_bytes(signed_addr, &mut t).unwrap(), "E01");
+    assert_eq!(t.mem[0x10], 0xCF);
+
+    let signed_len = b"X10,+1:A";
+    assert_eq!(h.handle_bytes(signed_len, &mut t).unwrap(), "E01");
+    assert_eq!(t.mem[0x10], 0xCF);
 }

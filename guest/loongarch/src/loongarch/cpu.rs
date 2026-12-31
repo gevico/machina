@@ -1,6 +1,14 @@
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering,
+};
+use std::sync::{Arc, Condvar, Mutex};
+
+use machina_accel::exec::consistency::SharedAtomicLock;
+use machina_accel::exec::ExitFlagSlot;
+use machina_memory::ram::RamBlock;
+
+static NEXT_LA_OWNER_ID: AtomicU64 = AtomicU64::new(1u64 << 60);
 
 use super::csr::{
     ASID_WRITE_MASK, CRMD_DA, CRMD_IE, CRMD_PG, CRMD_PLV_MASK, CSR_ASID,
@@ -110,7 +118,8 @@ pub struct LoongArchCpu {
 
     pub(crate) interrupt_request: AtomicU32,
     pub(crate) halted: AtomicBool,
-    pub(crate) neg_align: i32,
+    pub(crate) neg_align: AtomicI32,
+    pub(crate) exit_flag_ptr: u64,
     pub(crate) last_phys_pc: u64,
 
     pub(crate) mmu: LoongArchMmu,
@@ -121,16 +130,24 @@ pub struct LoongArchCpu {
     pub(crate) ipi_mailbox: [u64; 4],
     pub(crate) iocsr_dispatcher: IocsrDispatcher,
 
-    pub(crate) as_ptr: u64,
     pub(crate) ram_base: u64,
     pub(crate) ram_end: u64,
-    pub(crate) code_pages_ptr: u64,
-    pub(crate) code_pages_len: u64,
+    pub(crate) dirty_pages: Vec<u64>,
     pub(crate) tb_flush_pending: bool,
     pub(crate) translation_fault_pending: bool,
     pub(crate) mem_fault_cause: u64,
     pub(crate) fault_pc: u64,
     pub(crate) cfg: LoongArchCfg,
+    pub ram_window: Option<(Arc<RamBlock>, u64)>,
+    exit_slot: ExitFlagSlot,
+    atomic_lock: Option<SharedAtomicLock>,
+    owner_id: u64,
+}
+
+impl Drop for LoongArchCpu {
+    fn drop(&mut self) {
+        self.clear_shared_ll();
+    }
 }
 
 pub struct LoongArchCpuInterruptState {
@@ -138,6 +155,7 @@ pub struct LoongArchCpuInterruptState {
     ipi_pending: AtomicBool,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
+    exit_request: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for LoongArchCpuInterruptState {
@@ -147,11 +165,25 @@ impl Default for LoongArchCpuInterruptState {
             ipi_pending: AtomicBool::new(false),
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
+            exit_request: Mutex::new(None),
         }
     }
 }
 
 impl LoongArchCpuInterruptState {
+    /// Installs or clears an exec-loop exit-request callback invoked when
+    /// an asynchronous HWI or IPI is asserted.
+    pub fn set_exit_request(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.exit_request.lock().unwrap() = cb;
+    }
+
+    fn request_exit(&self) {
+        let cb = self.exit_request.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     pub fn set_hwi_interrupt_pending(&self, hwi: u8, pending: bool) {
         if hwi >= 8 {
             return;
@@ -159,6 +191,7 @@ impl LoongArchCpuInterruptState {
         let mask = 1_u32 << hwi;
         if pending {
             self.hwi_pending.fetch_or(mask, Ordering::Release);
+            self.request_exit();
         } else {
             self.hwi_pending.fetch_and(!mask, Ordering::Release);
         }
@@ -167,6 +200,9 @@ impl LoongArchCpuInterruptState {
 
     pub fn set_ipi_interrupt_pending(&self, pending: bool) {
         self.ipi_pending.store(pending, Ordering::Release);
+        if pending {
+            self.request_exit();
+        }
         self.wake_waiters();
     }
 
@@ -182,15 +218,23 @@ impl LoongArchCpuInterruptState {
         running: &AtomicBool,
         run_gate: Option<&AtomicBool>,
     ) -> bool {
+        self.wait_for_irq_until(|| {
+            !running.load(Ordering::Acquire)
+                || run_gate.is_some_and(|gate| !gate.load(Ordering::Acquire))
+        })
+    }
+
+    #[must_use]
+    pub fn wait_for_irq_until<F>(&self, should_abort: F) -> bool
+    where
+        F: Fn() -> bool,
+    {
         let mut guard = self.wait_lock.lock().unwrap();
         loop {
             if self.has_pending_irq() {
                 return true;
             }
-            if !running.load(Ordering::Acquire) {
-                return false;
-            }
-            if run_gate.is_some_and(|gate| !gate.load(Ordering::Acquire)) {
+            if should_abort() {
                 return false;
             }
             guard = self.wait_cv.wait(guard).unwrap();
@@ -255,6 +299,8 @@ pub const RAM_BASE_OFFSET: usize = offset_of!(LoongArchCpu, ram_base);
 pub const RAM_END_OFFSET: usize = offset_of!(LoongArchCpu, ram_end);
 pub const GUEST_BASE_CPU_OFFSET: usize = offset_of!(LoongArchCpu, guest_base);
 pub const NEG_ALIGN_CPU_OFFSET: usize = offset_of!(LoongArchCpu, neg_align);
+pub const EXIT_FLAG_PTR_CPU_OFFSET: usize =
+    offset_of!(LoongArchCpu, exit_flag_ptr);
 pub const FAST_TLB_PTR_OFFSET: usize =
     offset_of!(LoongArchCpu, mmu) + offset_of!(LoongArchMmu, fast_tlb);
 pub const MEM_FAULT_CAUSE_OFFSET: usize =
@@ -312,68 +358,38 @@ fn mask_iocsr_width(val: u64, width: u32) -> u64 {
     }
 }
 
-pub type IocsrReadFn = unsafe extern "C" fn(
-    opaque: *mut (),
-    cpu_id: u32,
-    addr: u32,
-    width: u32,
-    out: *mut u64,
-) -> bool;
-pub type IocsrWriteFn = unsafe extern "C" fn(
-    opaque: *mut (),
-    cpu_id: u32,
-    addr: u32,
-    width: u32,
-    val: u64,
-) -> bool;
+/// Safe trait for platform IOCSR bus handlers attached to [`LoongArchCpu`].
+pub trait IocsrHandler: Send + Sync {
+    fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64>;
+    fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool;
+}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 pub struct IocsrDispatcher {
-    opaque: usize,
-    read: Option<IocsrReadFn>,
-    write: Option<IocsrWriteFn>,
+    handler: Option<std::sync::Arc<dyn IocsrHandler>>,
 }
 
 impl IocsrDispatcher {
     #[must_use]
     pub const fn none() -> Self {
-        Self {
-            opaque: 0,
-            read: None,
-            write: None,
-        }
+        Self { handler: None }
     }
 
     #[must_use]
-    pub fn new(
-        opaque: *mut (),
-        read: IocsrReadFn,
-        write: IocsrWriteFn,
-    ) -> Self {
+    pub fn from_handler(handler: std::sync::Arc<dyn IocsrHandler>) -> Self {
         Self {
-            opaque: opaque as usize,
-            read: Some(read),
-            write: Some(write),
+            handler: Some(handler),
         }
     }
 
     fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64> {
-        let read = self.read?;
-        let mut out = 0;
-        if unsafe {
-            read(self.opaque as *mut (), cpu_id, addr, width, &mut out)
-        } {
-            Some(out)
-        } else {
-            None
-        }
+        self.handler.as_ref()?.read(cpu_id, addr, width)
     }
 
     fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool {
-        let Some(write) = self.write else {
-            return false;
-        };
-        unsafe { write(self.opaque as *mut (), cpu_id, addr, width, val) }
+        self.handler
+            .as_ref()
+            .is_some_and(|h| h.write(cpu_id, addr, width, val))
     }
 }
 
@@ -433,6 +449,8 @@ impl LoongArchCpu {
         gcsr[super::csr::CSR_PRCFG1 as usize] = 0x72F8;
         gcsr[super::csr::CSR_PRCFG2 as usize] = 0x4020_5000;
         gcsr[super::csr::CSR_PRCFG3 as usize] = 0x0080_73F2;
+        let exit_slot = ExitFlagSlot::new();
+        let exit_flag_ptr = exit_slot.as_addr();
 
         Self {
             gpr: [0; NUM_GPRS],
@@ -493,7 +511,8 @@ impl LoongArchCpu {
             gcsr,
             interrupt_request: AtomicU32::new(0),
             halted: AtomicBool::new(false),
-            neg_align: 0,
+            neg_align: AtomicI32::new(0),
+            exit_flag_ptr,
             last_phys_pc: 0,
             mmu: LoongArchMmu::new(),
             guest_mmu: Box::new(LoongArchMmu::new()),
@@ -501,16 +520,18 @@ impl LoongArchCpu {
             ipi_enable: 0,
             ipi_mailbox: [0; 4],
             iocsr_dispatcher: IocsrDispatcher::none(),
-            as_ptr: 0,
             ram_base: 0,
             ram_end: 0,
-            code_pages_ptr: 0,
-            code_pages_len: 0,
+            dirty_pages: Vec::new(),
             tb_flush_pending: false,
             translation_fault_pending: false,
             mem_fault_cause: 0,
             fault_pc: 0,
             cfg,
+            ram_window: None,
+            exit_slot,
+            atomic_lock: None,
+            owner_id: NEXT_LA_OWNER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -1155,12 +1176,23 @@ impl LoongArchCpu {
         self.guest_mmu.flush_fast_tlb();
     }
 
+    /// Clear all writable fast-TLB tags across primary and guest MMUs.
+    pub fn flush_fast_tlb_writes(&mut self) {
+        self.mmu.flush_fast_tlb_writes();
+        self.guest_mmu.flush_fast_tlb_writes();
+    }
+
+    /// Clear the writable fast-TLB tag for `va` in the active MMU.
+    pub fn clear_fast_tlb_write_tag(&mut self, va: u64) {
+        self.active_tlb_mmu_mut().clear_fast_tlb_write_tag(va);
+    }
+
     pub(crate) fn invalidate_tlb_translations(&mut self) {
         self.flush_fast_tlb();
         self.request_tb_flush();
     }
 
-    pub(crate) fn request_tb_flush(&mut self) {
+    pub fn request_tb_flush(&mut self) {
         self.tb_flush_pending = true;
         self.set_exit_request();
     }
@@ -1334,10 +1366,7 @@ impl LoongArchCpu {
     }
 
     pub fn tlb_search(&self) -> Option<usize> {
-        use super::mmu::{
-            mtlb_flat_index, stlb_flat_index, stlb_set_index, MTLB_SIZE,
-            STLB_WAYS,
-        };
+        use super::mmu::{mtlb_flat_index, stlb_flat_index, stlb_set_index};
         let entryhi = if self.active_tlbrera() & 1 != 0 {
             self.active_tlbrehi()
         } else {
@@ -1347,15 +1376,13 @@ impl LoongArchCpu {
         let gid = self.target_gid();
         let ps = self.active_translation_stlbps();
         let mmu = self.active_tlb_mmu();
-        for i in 0..MTLB_SIZE {
-            let e = &mmu.mtlb[i];
+        for (i, e) in mmu.mtlb.iter().enumerate() {
             if Self::tlb_entry_matches_va(e, entryhi, asid, gid) {
                 return mtlb_flat_index(i);
             }
         }
         if let Some(set_idx) = stlb_set_index(entryhi, ps) {
-            for w in 0..STLB_WAYS {
-                let e = &mmu.stlb[set_idx][w];
+            for (w, e) in mmu.stlb[set_idx].iter().enumerate() {
                 if Self::tlb_entry_matches_va(e, entryhi, asid, gid) {
                     return stlb_flat_index(set_idx, w);
                 }
@@ -1415,17 +1442,13 @@ impl LoongArchCpu {
     }
 
     fn read_phys_u64(&self, pa: u64) -> u64 {
-        if self.guest_base == 0 {
+        let Some((block, base)) = &self.ram_window else {
             return 0;
-        }
-        if pa < self.ram_base
-            || pa.checked_add(8).is_none_or(|end| end > self.ram_end)
-        {
+        };
+        let Some(offset) = pa.checked_sub(*base) else {
             return 0;
-        }
-        let ptr = (self.guest_base + pa) as *const u64;
-        // SAFETY: bounds were checked against the RAM window above.
-        unsafe { ptr.read_unaligned() }
+        };
+        block.read_atomic(offset, 8).unwrap_or(0)
     }
 
     fn read_page_walk_u64(&self, gpa: u64) -> u64 {
@@ -1880,13 +1903,71 @@ impl LoongArchCpu {
         self.ram_end = val;
     }
 
-    #[must_use]
-    pub fn address_space_ptr(&self) -> u64 {
-        self.as_ptr
+    pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let rebinding = self.ram_window.is_some();
+        if rebinding {
+            block.bump_version();
+            self.request_tb_flush();
+        }
+        self.guest_base = block.host_addr().wrapping_sub(base as usize) as u64;
+        self.ram_base = base;
+        self.ram_end = base.saturating_add(block.size());
+        self.ram_window = Some((block, base));
+        // Flush cached fast-TLB addends and LL/SC reservations from prior RAM.
+        self.flush_fast_tlb();
+        self.llbctl = 0;
+        self.ll_res_addr = u64::MAX;
+        self.ll_res_val = 0;
+        self.clear_shared_ll();
     }
 
-    pub fn set_address_space_ptr(&mut self, ptr: u64) {
-        self.as_ptr = ptr;
+    pub fn set_atomic_lock(&mut self, lock: SharedAtomicLock) {
+        self.clear_shared_ll();
+        self.atomic_lock = Some(lock);
+    }
+
+    #[must_use]
+    pub fn atomic_lock(&self) -> Option<&SharedAtomicLock> {
+        self.atomic_lock.as_ref()
+    }
+
+    #[must_use]
+    pub fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+
+    pub(crate) fn reserve_shared_ll(&self, pa: u64) {
+        if let Some(ref lock) = self.atomic_lock {
+            lock.reserve(self.owner_id, pa);
+        }
+    }
+
+    pub(crate) fn has_shared_ll(&self, pa: u64) -> bool {
+        self.atomic_lock
+            .as_ref()
+            .is_none_or(|lock| lock.has_reservation(self.owner_id, pa))
+    }
+
+    pub(crate) fn clear_shared_ll(&self) {
+        if let Some(ref lock) = self.atomic_lock {
+            lock.clear_reservation(self.owner_id);
+        }
+    }
+
+    pub fn record_dirty_page(&mut self, phys_page: u64) {
+        if !self.dirty_pages.contains(&phys_page) {
+            self.dirty_pages.push(phys_page);
+        }
+    }
+
+    pub fn take_dirty_pages(&mut self) -> Vec<u64> {
+        let mut pages = std::mem::take(&mut self.dirty_pages);
+        for page in self.mmu.take_dirty_fast_tlb_pages() {
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
+        }
+        pages
     }
 
     #[must_use]
@@ -1894,17 +1975,34 @@ impl LoongArchCpu {
         self.fault_pc
     }
 
+    #[must_use]
+    pub fn exit_slot(&self) -> &ExitFlagSlot {
+        &self.exit_slot
+    }
+
     pub fn set_exit_request(&mut self) {
-        self.neg_align = -1;
+        self.exit_slot.request_exit();
+        self.neg_align.store(-1, Ordering::SeqCst);
     }
 
     pub fn reset_exit_request(&mut self) {
-        self.neg_align = 0;
+        self.exit_slot.reset();
+        self.neg_align.store(0, Ordering::SeqCst);
     }
 
     #[must_use]
     pub fn neg_align_val(&self) -> i32 {
-        self.neg_align
+        self.neg_align.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn neg_align_ref(&self) -> &AtomicI32 {
+        &self.neg_align
+    }
+
+    #[must_use]
+    pub fn neg_align_ptr(&self) -> u64 {
+        &self.neg_align as *const AtomicI32 as u64
     }
 
     pub fn set_last_phys_pc(&mut self, val: u64) {

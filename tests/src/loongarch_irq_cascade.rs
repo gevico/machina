@@ -56,9 +56,7 @@ fn make_virtio(
         "virtio-mmio0",
         Box::new(blk),
         cascade.virtio_irq_line(0),
-        std::ptr::null_mut(),
-        0x9000_0000,
-        128 * 1024 * 1024,
+        Arc::new(AddressSpace::new(MemoryRegion::container("dma", u64::MAX))),
     );
     (mmio, path)
 }

@@ -20,20 +20,20 @@ Rust crate boundaries in mind.
 
 | Path | Purpose |
 |------|---------|
-| `accel/` | Execution loop, DBT control, CPU run state |
-| `core/` | Core traits and shared emulator interfaces |
-| `decode/` | Guest instruction decoding |
-| `disas/` | Disassembly helpers |
-| `gdbstub/` | GDB remote protocol support |
-| `guest/` | Guest architecture support code |
-| `hw/` | Device models and machine-specific hardware |
+| `cli/` | `machina` CLI binary and difftest entrypoint |
+| `catalog/` | Hardware catalog (`boards/`, `socs/`, `include/`, `snippets/`, `firmware/`) |
+| `platform/` | Devicetree board discovery, fixups, boot protocols, and `Machine` runtime |
+| `accel/` | Execution loop, DBT compiler (AArch64/x86_64), IR, and regalloc |
+| `guest/` | Guest architecture support (`riscv/`, `loongarch/`) |
+| `hw/` | Device models and devicetree drivers |
 | `memory/` | Address spaces, regions, and memory transactions |
+| `system/` | Multi-vCPU execution, power state, and CPU orchestration |
 | `monitor/` | QMP/HMP monitor handling |
-| `softfloat/` | Floating-point helpers |
-| `system/` | Machine assembly and CPU orchestration |
-| `tests/` | Centralized `machina-tests` crate |
+| `gdbstub/` | GDB remote protocol support |
+| `libs/` | Foundational crates (`core/`, `util/`, `decode/`, `disas/`, `softfloat/`, `dt/`) |
+| `firmware/` | Boot firmware sources (RustSBI) |
+| `tests/` | Centralized `machina-tests` crate, `tests/mtest`, and `tests/images/` |
 | `tools/` | Developer and oracle tooling |
-| `util/` | Shared low-level utilities |
 
 ## QEMU Concept Mapping
 

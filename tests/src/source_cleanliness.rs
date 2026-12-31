@@ -25,7 +25,6 @@ const DEVICE_SOURCE_FILES: &[&str] = &[
     "hw/intc/src/pch_msi.rs",
     "hw/intc/src/pch_pic.rs",
     "hw/intc/src/plic.rs",
-    "hw/loongarch/src/boot.rs",
     "hw/misc/src/cmgcr.rs",
     "hw/misc/src/cpc.rs",
     "hw/misc/src/led.rs",
@@ -63,7 +62,7 @@ const DEVICE_SOURCE_FILES: &[&str] = &[
 ];
 
 const MOM_CORE_FILES: &[&str] = &[
-    "core/src/mobject.rs",
+    "libs/core/src/mobject.rs",
     "hw/core/src/bus.rs",
     "hw/core/src/mdev.rs",
     "hw/core/src/reset.rs",
@@ -201,27 +200,24 @@ fn mom_core_does_not_use_unsafe_or_qemu_c_qom_terms() {
 }
 
 #[test]
-fn ref_machine_mom_object_infos_use_object_tree_snapshot() {
+fn platform_machine_object_infos_collect_probed_instances() {
     let repo = repo_root();
     let content =
-        std::fs::read_to_string(repo.join("hw/riscv/src/ref_machine.rs"))
-            .unwrap();
+        std::fs::read_to_string(repo.join("platform/src/machine.rs")).unwrap();
     let start = content
-        .find("fn mom_object_infos")
-        .expect("RefMachine has mom_object_infos");
+        .find("pub fn object_infos")
+        .expect("Machine has object_infos");
     let rest = &content[start..];
-    let end = rest
-        .find("\n    fn object_matches")
-        .expect("mom_object_infos is followed by object_matches");
+    let end = rest.find("\n    ///").unwrap_or(rest.len());
     let body = &rest[..end];
 
     assert!(
-        body.contains("self.mom_tree.infos()"),
-        "RefMachine mom_object_infos must be generated from MObjectTree snapshot"
+        body.contains("self.instances"),
+        "Machine::object_infos must iterate probed devicetree instances"
     );
     assert!(
-        !body.contains("if let Some("),
-        "RefMachine mom_object_infos must not hand-collect each optional device"
+        !repo.join("hw/riscv/src/ref_machine.rs").exists(),
+        "legacy RefMachine source must remain removed"
     );
 }
 
@@ -252,6 +248,239 @@ fn translated_devices_use_mom_accessor_helpers() {
         violations.is_empty(),
         "translated device sources should use MOM derive/attribute wrappers instead of hand-written forwarding or low-level accessor helpers: {violations:#?}"
     );
+}
+
+const TRUSTED_UNSAFE_PACKAGES: &[&str] = &[
+    "machina-accel",
+    "machina-memory",
+    "machina-os",
+    "machina-tests",
+];
+
+#[test]
+fn workspace_crates_outside_tcb_forbid_unsafe_code() {
+    let repo = repo_root();
+    let cargo =
+        std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
+    let output = std::process::Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(repo)
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("metadata.packages array");
+    assert!(!packages.is_empty(), "workspace has no packages");
+
+    let mut violations = Vec::new();
+    for pkg in packages {
+        let name = pkg["name"].as_str().expect("package.name");
+        if TRUSTED_UNSAFE_PACKAGES.contains(&name) {
+            continue;
+        }
+        let manifest_path =
+            Path::new(pkg["manifest_path"].as_str().expect("manifest_path"));
+        let crate_dir = manifest_path.parent().expect("manifest parent dir");
+        let targets = pkg["targets"].as_array().expect("package.targets");
+        assert!(
+            !targets.is_empty(),
+            "package {name} has no targets in cargo metadata"
+        );
+
+        for target in targets {
+            let src_path = Path::new(
+                target["src_path"].as_str().expect("target.src_path"),
+            );
+            let content = std::fs::read_to_string(src_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
+            let stripped = strip_rust_comments_and_strings(&content);
+            let has_forbid = stripped
+                .lines()
+                .any(|l| l.trim() == "#![forbid(unsafe_code)]");
+            if !has_forbid {
+                let rel = src_path.strip_prefix(repo).unwrap_or(src_path);
+                violations.push(format!(
+                    "{name} ({}): target root must declare #![forbid(unsafe_code)]",
+                    rel.display()
+                ));
+            }
+        }
+
+        let mut stack = vec![crate_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n == "target") {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    let stripped = strip_rust_comments_and_strings(&src);
+                    if contains_token(&stripped, "unsafe") {
+                        let rel = path.strip_prefix(repo).unwrap_or(&path);
+                        violations.push(format!(
+                            "{}: contains `unsafe` outside the 3-crate TCB",
+                            rel.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "unsafe code escaped the 3-crate TCB (accel, memory, libs/os):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Remove `//` line comments, nested `/* ... */` block comments, and string
+/// literal bodies (standard `"..."`, byte/C strings, and raw `r#"..."#`
+/// strings) from Rust source while preserving newlines so comment or string
+/// contents can neither trigger false positives nor spoof `#![forbid]`.
+fn strip_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len()
+                && bytes[i] == b'*'
+                && bytes[i + 1] == b'/'
+            {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        let raw_r_pos = if bytes[i] == b'r' {
+            Some(i)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = r_pos + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let hashes = j - (r_pos + 1);
+                    j += 1;
+                    out.push_str("\"\"");
+                    while j < bytes.len() {
+                        if bytes[j] == b'\n' {
+                            out.push('\n');
+                        }
+                        if bytes[j] == b'"' {
+                            let mut k = 0;
+                            while k < hashes
+                                && j + 1 + k < bytes.len()
+                                && bytes[j + 1 + k] == b'#'
+                            {
+                                k += 1;
+                            }
+                            if k == hashes {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Standard string literal: "..." (also covers b"..." / c"...").
+        if bytes[i] == b'"' {
+            out.push_str("\"\"");
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char literal so '"' does not look like a string start.
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len()
+                && bytes[i + 1] != b'\\'
+                && bytes[i + 2] == b'\''
+            {
+                out.push_str("' '");
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len()
+                && bytes[i + 1] == b'\\'
+                && bytes[i + 3] == b'\''
+            {
+                out.push_str("' '");
+                i += 4;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn repo_root() -> &'static Path {

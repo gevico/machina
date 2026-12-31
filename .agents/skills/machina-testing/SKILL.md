@@ -12,13 +12,13 @@ All tests live in the standalone `tests/` crate named `machina-tests`.
 
 | Scope | Command |
 |-------|---------|
-| Full test suite | `make test` |
-| Backend tests | `make test-backend` |
-| Frontend tests | `make test-frontend` |
-| Integration tests | `make test-integration` |
+| Full test suite | `just test` |
+| Backend tests | `just test-backend` |
+| Frontend tests | `just test-frontend` |
+| Integration tests | `just test-integration` |
 | One Rust test | `cargo test -p machina-tests <filter>` |
-| Format check | `make fmt-check` |
-| Lint | `make clippy` |
+| Format check | `just fmt-check` |
+| Lint | `just clippy` |
 
 ## Adding Tests
 
@@ -32,8 +32,8 @@ All tests live in the standalone `tests/` crate named `machina-tests`.
 ## Running Tests
 
 - Start with the narrowest filter that exercises the changed behavior.
-- Run `make fmt-check` after code edits.
-- Run `make test` before PR submission when behavior changed.
+- Run `just fmt-check` after code edits.
+- Run `just test` before PR submission when behavior changed.
 - If a test is skipped, verify the skip is part of the intended harness
   contract and mention it in the result.
 

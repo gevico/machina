@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! tcg-irdump — static ELF → IR dump tool.
 //!
 //! Reads a guest ELF binary, translates it TB-by-TB into TCG IR,
@@ -13,11 +15,12 @@ use std::process;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::dump::dump_ops_with;
 use machina_accel::ir::serialize;
-use machina_accel::ir::TempIdx;
-use machina_guest_riscv::riscv::cpu::NUM_GPRS;
+use machina_accel::new_host_backend;
+use machina_accel::HostCodeGen;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
 use machina_guest_riscv::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const EM_RISCV: u16 = 243;
 
@@ -173,23 +176,38 @@ fn build_image(info: &elf::ElfInfo) -> (u64, Vec<u8>) {
     (lo, image)
 }
 
+struct CodeImage<'a> {
+    base_addr: u64,
+    bytes: &'a [u8],
+    code: GuestCodeView,
+}
+
 fn insn_annotation_riscv64(
     pc: u64,
-    guest_base: *const u8,
+    img: &CodeImage<'_>,
     w: &mut dyn Write,
 ) -> io::Result<()> {
-    unsafe {
-        let ptr = guest_base.add(pc as usize);
-        let half = (ptr as *const u16).read_unaligned();
-        let len = if half & 0x3 != 0x3 { 2 } else { 4 };
-        let data = std::slice::from_raw_parts(ptr, len);
-        let (asm, _) = machina_disas::riscv::print_insn_riscv64(pc, data);
-        if len == 2 {
-            write!(w, "  {half:04x}      {asm}")
-        } else {
-            let insn = (ptr as *const u32).read_unaligned();
-            write!(w, "  {insn:08x}  {asm}")
-        }
+    let Some(off) = pc
+        .checked_sub(img.base_addr)
+        .and_then(|d| usize::try_from(d).ok())
+    else {
+        return Ok(());
+    };
+    if off + 2 > img.bytes.len() {
+        return Ok(());
+    }
+    let half = u16::from_le_bytes([img.bytes[off], img.bytes[off + 1]]);
+    let len = if half & 0x3 != 0x3 { 2 } else { 4 };
+    if off + len > img.bytes.len() {
+        return Ok(());
+    }
+    let data = &img.bytes[off..off + len];
+    let (asm, _) = machina_disas::riscv::print_insn_riscv64(pc, data);
+    if len == 2 {
+        write!(w, "  {half:04x}      {asm}")
+    } else {
+        let insn = u32::from_le_bytes(data.try_into().unwrap());
+        write!(w, "  {insn:08x}  {asm}")
     }
 }
 
@@ -198,44 +216,37 @@ fn translate_tb(
     arch: Arch,
     ir: &mut Context,
     pc: u64,
-    guest_base: *const u8,
+    img: &CodeImage<'_>,
     max_insns: u32,
     w: &mut impl Write,
 ) -> (u64, DisasJumpType) {
     match arch {
-        Arch::Riscv64 => translate_tb_riscv64(ir, pc, guest_base, max_insns, w),
+        Arch::Riscv64 => translate_tb_riscv64(ir, pc, img, max_insns, w),
     }
 }
 
 fn translate_tb_riscv64(
     ir: &mut Context,
     pc: u64,
-    guest_base: *const u8,
+    img: &CodeImage<'_>,
     max_insns: u32,
     w: &mut impl Write,
 ) -> (u64, DisasJumpType) {
     let cfg = RiscvCfg::default();
     if ir.nb_globals() == 0 {
         // First TB — register globals via translator_loop.
-        let mut d = RiscvDisasContext::new(pc, guest_base, cfg);
+        let mut d = RiscvDisasContext::new(pc, img.code.clone(), cfg);
         d.base.max_insns = max_insns;
         translator_loop::<RiscvTranslator>(&mut d, ir);
-        let gb = guest_base;
-        dump_ops_with(ir, w, |pc, w| insn_annotation_riscv64(pc, gb, w))
+        dump_ops_with(ir, w, |pc, w| insn_annotation_riscv64(pc, img, w))
             .expect("write failed");
         (d.base.pc_next, d.base.is_jmp)
     } else {
         // Subsequent TBs — globals already registered.
         ir.reset();
-        let mut d = RiscvDisasContext::new(pc, guest_base, cfg);
+        let mut d = RiscvDisasContext::new(pc, img.code.clone(), cfg);
         d.base.max_insns = max_insns;
-        d.env = TempIdx(0);
-        for i in 0..NUM_GPRS {
-            d.gpr[i] = TempIdx(1 + i as u32);
-        }
-        d.pc = TempIdx(1 + NUM_GPRS as u32);
-        d.load_res = TempIdx(1 + NUM_GPRS as u32 + 1);
-        d.load_val = TempIdx(1 + NUM_GPRS as u32 + 2);
+        d.bind_existing_globals(false);
         RiscvTranslator::tb_start(&mut d, ir);
         loop {
             RiscvTranslator::insn_start(&mut d, ir);
@@ -249,8 +260,7 @@ fn translate_tb_riscv64(
             }
         }
         RiscvTranslator::tb_stop(&mut d, ir);
-        let gb = guest_base;
-        dump_ops_with(ir, w, |pc, w| insn_annotation_riscv64(pc, gb, w))
+        dump_ops_with(ir, w, |pc, w| insn_annotation_riscv64(pc, img, w))
             .expect("write failed");
         (d.base.pc_next, d.base.is_jmp)
     }
@@ -298,9 +308,7 @@ fn main() {
 
     let (base_addr, image) = build_image(&info);
     let image_end = base_addr + image.len() as u64;
-    // guest_base: host pointer such that guest_base + vaddr
-    // points to the right byte in `image`.
-    let guest_base = image.as_ptr().wrapping_sub(base_addr as usize);
+    let code = GuestCodeView::from_bytes(base_addr, &image);
 
     let start_pc = args.start.unwrap_or(info.entry);
     let max_count = args.count.unwrap_or(usize::MAX);
@@ -317,6 +325,7 @@ fn main() {
     };
 
     let mut ir = Context::new();
+    new_host_backend().init_context(&mut ir);
     let mut pc = start_pc;
     let mut tb_count = 0usize;
 
@@ -324,16 +333,15 @@ fn main() {
     let mut bin_contexts: Vec<Context> = Vec::new();
     let emit_bin = args.emit_bin.is_some();
 
+    let img = CodeImage {
+        base_addr,
+        bytes: &image,
+        code,
+    };
     while pc >= base_addr && pc < image_end && tb_count < max_count {
         writeln!(out, "TB #{tb_count} @ 0x{pc:x}").expect("write failed");
-        let (next_pc, _) = translate_tb(
-            arch,
-            &mut ir,
-            pc,
-            guest_base,
-            args.max_insns,
-            &mut out,
-        );
+        let (next_pc, _) =
+            translate_tb(arch, &mut ir, pc, &img, args.max_insns, &mut out);
         writeln!(out).expect("write failed");
 
         if emit_bin {

@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
+
 pub mod cmgcr;
 pub mod cpc;
+pub mod cpu_reset_ctrl;
+pub mod dt;
 pub mod led;
 pub mod pl050;
 pub mod pvpanic;
@@ -12,6 +16,7 @@ pub mod virt_ctrl;
 
 pub use cmgcr::{Cmgcr, CmgcrMmio, CpuResetBaseCb};
 pub use cpc::{Cpc, CpcMmio, CpcMtimeCb, CpcVpActionCb};
+pub use cpu_reset_ctrl::{CpuResetCtrl, CpuResetCtrlMmio, CPU_RESET_CTRL_SIZE};
 pub use led::Led;
 pub use led::LedColor;
 pub use pl050::{Pl050, Pl050Mmio};

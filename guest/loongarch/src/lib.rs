@@ -1,5 +1,6 @@
 //! LoongArch64 guest frontend for Machina.
 
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 pub mod loongarch;

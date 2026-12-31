@@ -1,0 +1,20 @@
+aclint -> hart0:3
+aclint -> hart0:7
+aclint -> hart1:3
+aclint -> hart1:7
+rtc -> plic:11 -> hart0:0:11
+rtc -> plic:11 -> hart0:1:9
+rtc -> plic:11 -> hart1:2:11
+rtc -> plic:11 -> hart1:3:9
+uart0 -> plic:10 -> hart0:0:11
+uart0 -> plic:10 -> hart0:1:9
+uart0 -> plic:10 -> hart1:2:11
+uart0 -> plic:10 -> hart1:3:9
+virtio_base -> plic:1 -> hart0:0:11
+virtio_base -> plic:1 -> hart0:1:9
+virtio_base -> plic:1 -> hart1:2:11
+virtio_base -> plic:1 -> hart1:3:9
+virtio_net -> plic:12 -> hart0:0:11
+virtio_net -> plic:12 -> hart0:1:9
+virtio_net -> plic:12 -> hart1:2:11
+virtio_net -> plic:12 -> hart1:3:9

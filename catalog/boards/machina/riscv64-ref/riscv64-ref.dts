@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
+/dts-v1/;
+
+#include <machina/ref-rv64/ref-rv64.dtsi>
+
+/ {
+	model = "Machina RISC-V Reference Platform";
+	compatible = "machina,riscv64-ref";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = &uart0;
+		machina,boot-protocol = "riscv-fw-dynamic";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x8000000>;
+		machina,resizable;
+	};
+};

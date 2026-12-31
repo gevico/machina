@@ -13,6 +13,21 @@ pub const LOONGARCH_DEVICE_HWI: u8 = 1;
 pub const LOONGARCH_UART_PCH_IRQ: u32 = 2;
 pub const LOONGARCH_VIRTIO_PCH_IRQ_BASE: u32 = 3;
 pub const LOONGARCH_RTC_PCH_IRQ: u32 = 6;
+pub const LOONGARCH_PCH_MSI_IRQ_BASE: u32 = 32;
+pub const LOONGARCH_PCH_MSI_IRQ_NUM: u32 = 224;
+
+pub(crate) struct LoongArchCpuIpiSink {
+    pub(crate) cpu: Arc<Mutex<LoongArchCpu>>,
+}
+
+impl IrqSink for LoongArchCpuIpiSink {
+    fn set_irq(&self, _irq: u32, level: bool) {
+        self.cpu
+            .lock()
+            .expect("loongarch cpu lock")
+            .set_ipi_interrupt_pending(level);
+    }
+}
 
 const PCH_INT_MASK: u64 = 0x020;
 const PCH_HTMSI_VEC: u64 = 0x200;
@@ -171,8 +186,16 @@ impl LoongArchInterruptCascade {
     }
 }
 
-struct LoongArchCpuHwiSink {
+/// Drives a hardware interrupt pin of one CPU.
+pub struct LoongArchCpuHwiSink {
     cpu: Arc<Mutex<LoongArchCpu>>,
+}
+
+impl LoongArchCpuHwiSink {
+    #[must_use]
+    pub fn new(cpu: Arc<Mutex<LoongArchCpu>>) -> Self {
+        Self { cpu }
+    }
 }
 
 impl IrqSink for LoongArchCpuHwiSink {

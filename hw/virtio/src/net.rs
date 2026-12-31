@@ -1,8 +1,12 @@
-// VirtIO network device with TAP and pipe backends.
+// VirtIO network device with TAP (Linux only) and pipe
+// backends.
 
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+use machina_core::address::GPA;
+use machina_memory::address_space::AddressSpace;
 
 use crate::mmio::VirtioMmioState;
 use crate::queue::{VirtQueue, VRING_DESC_F_WRITE};
@@ -34,99 +38,40 @@ pub trait NetBackend: Send + Sync {
 }
 
 // ── TAP backend ────────────────────────────────────────
+//
+// The TAP backend depends on Linux-specific APIs
+// (/dev/net/tun plus the TUNSETIFF ioctl), so it is only
+// compiled on Linux. Other hosts must reject `-netdev tap`
+// with a clear error before reaching this code.
 
 /// Linux TAP device backend.
+#[cfg(target_os = "linux")]
 pub struct TapBackend {
-    fd: RawFd,
+    dev: machina_os::tap::TapDevice,
 }
 
+#[cfg(target_os = "linux")]
 impl TapBackend {
     /// Open (or create) a TAP device with `ifname`.
     pub fn new(ifname: &str) -> std::io::Result<Self> {
-        // SAFETY: opening /dev/net/tun is a standard
-        // TAP-creation syscall sequence.
-        let fd = unsafe {
-            libc::open(
-                c"/dev/net/tun".as_ptr(),
-                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        // Build ifreq for TUNSETIFF.
-        let mut ifr = [0u8; 40]; // struct ifreq
-        let name_bytes = ifname.as_bytes();
-        let copy_len = name_bytes.len().min(15);
-        ifr[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-        // ifr_flags at offset 16: IFF_TAP | IFF_NO_PI
-        let flags: u16 = 0x0002 | 0x1000; // IFF_TAP | IFF_NO_PI
-        ifr[16..18].copy_from_slice(&flags.to_le_bytes());
-
-        // SAFETY: ioctl(TUNSETIFF) configures the TAP
-        // device on the open fd.
-        let ret = unsafe {
-            libc::ioctl(
-                fd,
-                0x400454CA_u64 as libc::c_ulong, // TUNSETIFF
-                ifr.as_ptr(),
-            )
-        };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: closing an fd we own.
-            unsafe { libc::close(fd) };
-            return Err(err);
-        }
-
-        Ok(Self { fd })
+        Ok(Self {
+            dev: machina_os::tap::TapDevice::open(ifname)?,
+        })
     }
 }
 
+#[cfg(target_os = "linux")]
 impl NetBackend for TapBackend {
     fn fd(&self) -> RawFd {
-        self.fd
+        self.dev.raw_fd()
     }
 
     fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // SAFETY: read from our owned TAP fd into the
-        // caller-supplied buffer.
-        let n = unsafe {
-            libc::read(
-                self.fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
+        self.dev.read(buf)
     }
 
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
-        // SAFETY: write to our owned nonblocking TAP fd.
-        let n = unsafe {
-            libc::write(self.fd, buf.as_ptr() as *const libc::c_void, buf.len())
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(0);
-            }
-            Err(err)
-        } else {
-            Ok(n as usize)
-        }
-    }
-}
-
-impl Drop for TapBackend {
-    fn drop(&mut self) {
-        // SAFETY: closing an fd we exclusively own.
-        unsafe { libc::close(self.fd) };
+        self.dev.write(buf)
     }
 }
 
@@ -134,88 +79,34 @@ impl Drop for TapBackend {
 
 /// Loopback pipe backend for unit tests.
 pub struct PipeBackend {
-    read_fd: RawFd,
-    write_fd: RawFd,
+    pipe: machina_os::tap::PipePair,
 }
 
 impl PipeBackend {
     pub fn new() -> std::io::Result<Self> {
-        let mut fds = [0i32; 2];
-        // SAFETY: pipe() writes two fds into `fds`.
-        let ret = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        if ret < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
         Ok(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
+            pipe: machina_os::tap::PipePair::new()?,
         })
     }
 
     /// Write a packet that can be received via
     /// `read_packet`.
     pub fn inject_packet(&self, data: &[u8]) -> std::io::Result<usize> {
-        // SAFETY: write to our owned pipe fd.
-        let n = unsafe {
-            libc::write(
-                self.write_fd,
-                data.as_ptr() as *const libc::c_void,
-                data.len(),
-            )
-        };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
+        self.pipe.write(data)
     }
 }
 
 impl NetBackend for PipeBackend {
     fn fd(&self) -> RawFd {
-        self.read_fd
+        self.pipe.read_fd()
     }
 
     fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // SAFETY: read from our owned pipe fd.
-        let n = unsafe {
-            libc::read(
-                self.read_fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
+        self.pipe.read(buf)
     }
 
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
-        // SAFETY: write to our owned pipe fd.
-        let n = unsafe {
-            libc::write(
-                self.write_fd,
-                buf.as_ptr() as *const libc::c_void,
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
-    }
-}
-
-impl Drop for PipeBackend {
-    fn drop(&mut self) {
-        // SAFETY: closing fds we exclusively own.
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.write_fd);
-        }
+        self.pipe.write(buf)
     }
 }
 
@@ -333,126 +224,90 @@ impl VirtioDevice for VirtioNet {
         self.start_rx_worker(mmio);
     }
 
-    /// Process a virtqueue notification.
-    ///
-    /// # Safety
-    /// Caller must ensure `ram` is valid for
-    /// [`ram_base`, `ram_base + ram_size`).
-    unsafe fn handle_queue(
+    fn handle_queue_space(
         &mut self,
         idx: u32,
         queue: &mut VirtQueue,
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
+        space: &AddressSpace,
     ) -> u32 {
         match idx {
-            // RX queue: host-initiated, nothing to do
-            // on a guest kick.
             0 => 0,
-            // TX queue: drain available buffers and
-            // write payloads to the backend.
-            1 => unsafe { self.tx_process(queue, ram, ram_base, ram_size) },
+            1 => self.tx_process_space(queue, space),
             _ => 0,
         }
     }
 }
 
 impl VirtioNet {
-    /// Walk the TX queue and send each packet to the
-    /// backend.
-    ///
-    /// # Safety
-    /// Caller must ensure `ram` is valid for
-    /// [`ram_base`, `ram_base + ram_size`).
-    unsafe fn tx_process(
+    fn tx_process_space(
         &mut self,
         queue: &mut VirtQueue,
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
+        space: &AddressSpace,
     ) -> u32 {
-        let avail_idx =
-            unsafe { queue.read_avail_idx(ram, ram_base, ram_size) };
-        let mut processed = 0u32;
-        let mut used_idx = {
-            let off = match queue
-                .used_addr
-                .checked_sub(ram_base)
-                .and_then(|o| o.checked_add(2))
-            {
-                Some(o)
-                    if o.checked_add(2).is_some_and(|end| end <= ram_size) =>
-                {
-                    o
-                }
-                _ => return 0,
-            };
-            // SAFETY: bounds-checked above.
-            unsafe { (ram.add(off as usize) as *const u16).read_unaligned() }
+        const MAX_NET_FRAME_BYTES: usize = 65536 + VIRTIO_NET_HDR_SIZE_MRG;
+        const CHUNK: usize = 4096;
+        let Some(avail_idx) = queue.read_avail_idx_space(space) else {
+            return 0;
         };
-
+        let mut processed = 0u32;
+        let Some(mut used_idx) = queue.read_used_idx_space(space) else {
+            return 0;
+        };
         let hdr_size = self.hdr_size();
-
+        let mut chunk = [0u8; CHUNK];
         while queue.last_avail_idx != avail_idx {
-            let desc_head = unsafe {
-                queue.read_avail_ring(
-                    queue.last_avail_idx,
-                    ram,
-                    ram_base,
-                    ram_size,
-                )
+            let Some(desc_head) =
+                queue.read_avail_ring_space(queue.last_avail_idx, space)
+            else {
+                break;
             };
-            let chain = queue.walk_chain(desc_head, ram, ram_base, ram_size);
-
-            // Collect entire packet from descriptor
-            // chain.
+            let Some(chain) = queue.walk_chain_space(desc_head, space) else {
+                break;
+            };
             let mut pkt = Vec::new();
+            let mut ok = true;
             for desc in &chain {
-                let off = match desc.addr.checked_sub(ram_base) {
-                    Some(o)
-                        if o.checked_add(desc.len as u64)
-                            .is_some_and(|e| e <= ram_size) =>
-                    {
-                        o
+                let len = desc.len as usize;
+                if pkt
+                    .len()
+                    .checked_add(len)
+                    .is_none_or(|t| t > MAX_NET_FRAME_BYTES)
+                {
+                    ok = false;
+                    break;
+                }
+                let mut copied = 0usize;
+                while copied < len {
+                    let step = (len - copied).min(CHUNK);
+                    let Some(addr) = desc.addr.checked_add(copied as u64)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !space.read_bytes(GPA::new(addr), &mut chunk[..step]) {
+                        ok = false;
+                        break;
                     }
-                    _ => continue,
-                };
-                // SAFETY: bounds-checked above.
-                let slice = unsafe {
-                    std::slice::from_raw_parts(
-                        ram.add(off as usize),
-                        desc.len as usize,
-                    )
-                };
-                pkt.extend_from_slice(slice);
+                    pkt.extend_from_slice(&chunk[..step]);
+                    copied += step;
+                }
+                if !ok {
+                    break;
+                }
             }
-
-            // Skip the virtio-net header and send.
-            // Backpressure (EAGAIN) silently drops the
-            // frame — standard for network devices.
-            if pkt.len() > hdr_size {
+            if ok && pkt.len() > hdr_size {
                 let _ = self.backend.write_packet(&pkt[hdr_size..]);
             }
-
-            let written = 0u32;
-            unsafe {
-                queue.write_used(
-                    used_idx,
-                    desc_head as u32,
-                    written,
-                    ram,
-                    ram_base,
-                    ram_size,
-                );
+            if !queue.write_used_space(used_idx, u32::from(desc_head), 0, space)
+            {
+                break;
             }
             used_idx = used_idx.wrapping_add(1);
             queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
             processed += 1;
         }
-
-        unsafe {
-            queue.write_used_idx(used_idx, ram, ram_base, ram_size);
+        if processed > 0 {
+            let _ = queue.write_used_idx_space(used_idx, space);
         }
         processed
     }
@@ -501,20 +356,10 @@ fn rx_worker_loop(
     let mut buf = vec![0u8; 65535];
 
     'outer: while !stop.load(Ordering::SeqCst) {
-        // Poll the backend fd with a 100ms timeout so
-        // we can check the stop flag frequently.
-        let mut pfd = libc::pollfd {
-            fd: backend.fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: pfd is a valid pollfd on the stack;
-        // nfds=1, timeout=100ms.
-        let ret = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 100) };
-        if ret <= 0 {
-            continue; // timeout or error — retry
-        }
-        if pfd.revents & libc::POLLIN == 0 {
+        if !matches!(
+            machina_os::tap::poll_readable(backend.fd(), 100),
+            Ok(true)
+        ) {
             continue;
         }
 
@@ -549,7 +394,9 @@ fn rx_worker_loop(
         if !state.is_driver_ok() {
             continue;
         }
-        let (ram, ram_base, ram_size) = state.ram_info();
+        let Some(space) = state.dma_space() else {
+            continue;
+        };
         let feats = state.negotiated_features();
         let hdr_size = if feats & VIRTIO_NET_F_MRG_RXBUF != 0 {
             VIRTIO_NET_HDR_SIZE_MRG
@@ -561,11 +408,8 @@ fn rx_worker_loop(
             _ => continue,
         };
         let total_len = hdr_size + packet.len();
-        let used = unsafe {
-            fill_rx_queue_raw(
-                hdr_size, queue, ram, ram_base, ram_size, packet, total_len,
-            )
-        };
+        let used =
+            fill_rx_queue_space(hdr_size, queue, &space, packet, total_len);
         state.inject_rx(0, used);
     }
 }
@@ -578,80 +422,51 @@ impl Drop for VirtioNet {
 
 // ── RX path (host-initiated) ──────────────────────────
 
-/// Fill the RX virtqueue with a received packet.
-///
-/// Prepends a zero-filled virtio-net header, then writes
-/// the packet payload into RX descriptors. Returns the
-/// number of used ring entries written.
-///
-/// # Safety
-/// Caller must ensure `ram` is valid for
-/// [`ram_base`, `ram_base + ram_size`).
-pub unsafe fn fill_rx_queue(
+/// Fill the RX virtqueue with a received packet via the guest [`AddressSpace`].
+pub fn fill_rx_queue(
     net: &VirtioNet,
     queue: &mut VirtQueue,
-    ram: *mut u8,
-    ram_base: u64,
-    ram_size: u64,
+    space: &AddressSpace,
     packet: &[u8],
 ) -> u32 {
     let hdr_size = net.hdr_size();
     let total_len = hdr_size + packet.len();
-    unsafe {
-        fill_rx_queue_raw(
-            hdr_size, queue, ram, ram_base, ram_size, packet, total_len,
-        )
-    }
+    fill_rx_queue_space(hdr_size, queue, space, packet, total_len)
 }
 
-/// Inner RX fill logic, parameterised by header size so
-/// it can be called without a `&VirtioNet` reference.
-///
-/// # Safety
-/// Caller must ensure `ram` is valid for
-/// [`ram_base`, `ram_base + ram_size`).
-unsafe fn fill_rx_queue_raw(
+/// Inner RX fill logic backed by a multi-range guest [`AddressSpace`].
+fn fill_rx_queue_space(
     hdr_size: usize,
     queue: &mut VirtQueue,
-    ram: *mut u8,
-    ram_base: u64,
-    ram_size: u64,
+    space: &AddressSpace,
     packet: &[u8],
     total_len: usize,
 ) -> u32 {
-    let avail_idx = unsafe { queue.read_avail_idx(ram, ram_base, ram_size) };
+    let Some(avail_idx) = queue.read_avail_idx_space(space) else {
+        return 0;
+    };
     if queue.last_avail_idx == avail_idx {
-        return 0; // no available descriptors
+        return 0;
     }
-
-    let mut used_idx = {
-        let off = match queue
-            .used_addr
-            .checked_sub(ram_base)
-            .and_then(|o| o.checked_add(2))
-        {
-            Some(o) if o.checked_add(2).is_some_and(|end| end <= ram_size) => o,
-            _ => return 0,
-        };
-        // SAFETY: bounds-checked above.
-        unsafe { (ram.add(off as usize) as *const u16).read_unaligned() }
+    let Some(mut used_idx) = queue.read_used_idx_space(space) else {
+        return 0;
     };
 
-    // Build the full frame: header + payload.
     let mut frame = vec![0u8; total_len];
-    // For mergeable RX buffers (12-byte header),
-    // num_buffers at offset 10 must be 1.
     if hdr_size == VIRTIO_NET_HDR_SIZE_MRG {
         frame[10..12].copy_from_slice(&1u16.to_le_bytes());
     }
     frame[hdr_size..].copy_from_slice(packet);
 
-    let desc_head = unsafe {
-        queue.read_avail_ring(queue.last_avail_idx, ram, ram_base, ram_size)
+    let Some(desc_head) =
+        queue.read_avail_ring_space(queue.last_avail_idx, space)
+    else {
+        return 0;
     };
-    let chain = queue.walk_chain(desc_head, ram, ram_base, ram_size);
+    let Some(chain) = queue.walk_chain_space(desc_head, space) else {
+        return 0;
+    };
 
-    // Copy frame bytes into writable descriptors.
     let mut remaining = &frame[..];
     for desc in &chain {
         if remaining.is_empty() {
@@ -660,50 +475,23 @@ unsafe fn fill_rx_queue_raw(
         if desc.flags & VRING_DESC_F_WRITE == 0 {
             continue;
         }
-        let off = match desc.addr.checked_sub(ram_base) {
-            Some(o)
-                if o.checked_add(desc.len as u64)
-                    .is_some_and(|e| e <= ram_size) =>
-            {
-                o
-            }
-            _ => continue,
-        };
         let copy_len = remaining.len().min(desc.len as usize);
-        // SAFETY: bounds-checked above.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                remaining.as_ptr(),
-                ram.add(off as usize),
-                copy_len,
-            );
+        if space.write_bytes(GPA::new(desc.addr), &remaining[..copy_len]) {
+            remaining = &remaining[copy_len..];
         }
-        remaining = &remaining[copy_len..];
     }
 
-    // If the frame didn't fit, skip the descriptor with
-    // a zero-length used entry so the queue doesn't wedge.
     let written = if !remaining.is_empty() {
         0u32
     } else {
         total_len as u32
     };
-    unsafe {
-        queue.write_used(
-            used_idx,
-            desc_head as u32,
-            written,
-            ram,
-            ram_base,
-            ram_size,
-        );
+    if !queue.write_used_space(used_idx, u32::from(desc_head), written, space) {
+        return 0;
     }
     used_idx = used_idx.wrapping_add(1);
     queue.last_avail_idx = queue.last_avail_idx.wrapping_add(1);
-
-    unsafe {
-        queue.write_used_idx(used_idx, ram, ram_base, ram_size);
-    }
+    let _ = queue.write_used_idx_space(used_idx, space);
     1
 }
 

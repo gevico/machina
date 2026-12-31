@@ -1,0 +1,44 @@
+[package]
+name = "machina-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Board and SoC catalog for Machina"
+
+[dependencies]
+machina-accel = { workspace = true }
+machina-catalog = { workspace = true }
+machina-core = { workspace = true }
+machina-dt = { workspace = true }
+machina-guest-loongarch = { workspace = true }
+machina-guest-riscv = { workspace = true }
+machina-hw-char = { workspace = true }
+machina-hw-core = { workspace = true }
+machina-hw-dma = { workspace = true }
+machina-hw-firmware = { workspace = true }
+machina-hw-gpio = { workspace = true }
+machina-hw-i2c = { workspace = true }
+machina-hw-intc = { workspace = true }
+machina-hw-loongarch = { workspace = true }
+machina-hw-misc = { workspace = true }
+machina-hw-riscv = { workspace = true }
+machina-hw-rtc = { workspace = true }
+machina-hw-sd = { workspace = true }
+machina-hw-sensor = { workspace = true }
+machina-hw-ssi = { workspace = true }
+machina-hw-storage = { workspace = true }
+machina-hw-timer = { workspace = true }
+machina-hw-virtio = { workspace = true }
+machina-hw-watchdog = { workspace = true }
+machina-memory = { workspace = true }
+machina-system = { workspace = true }
+dirs = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

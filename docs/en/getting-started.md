@@ -14,7 +14,8 @@ order; if a step fails see [Troubleshooting](#troubleshooting).
 
 - A current stable Rust toolchain (`rustc 1.80+`) plus `cargo`,
   installed via [`rustup`](https://rustup.rs/).
-- GNU `make`.
+- [`just`](https://github.com/casey/just), the command runner used
+  by the repository's `justfile`.
 - A working host C linker (`cc`) — Cargo invokes it for the
   release build.
 
@@ -23,7 +24,7 @@ order; if a step fails see [Troubleshooting](#troubleshooting).
 ```bash
 git clone https://github.com/gevico/machina.git
 cd machina
-make release
+just release
 ```
 
 The first build also pulls workspace dependencies (~1–3 minutes
@@ -62,7 +63,7 @@ Expected output begins with the RustSBI banner and ends with
 
 ### 4. Run the narrow tests for the area you are touching
 
-Always start with a focused filter so iteration is fast — `make
+Always start with a focused filter so iteration is fast — `just
 test` runs the full suite (slow). Examples:
 
 ```bash
@@ -84,21 +85,21 @@ cargo test -p machina-tests riscv_csr
 Before opening a pull request, the same checks CI runs:
 
 ```bash
-make fmt-check    # rustfmt diff must be empty
-make clippy       # zero clippy warnings
-make test         # full test suite
+just fmt-check    # rustfmt diff must be empty
+just clippy       # zero clippy warnings
+just test         # full test suite
 ```
 
-If `.agents/` was modified, also run `make check-agent-skills`.
+If `.agents/` was modified, also run `just check-agent-skills`.
 
 ### Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---------|--------------------|
-| `make release` fails on `cc not found` | Install the host build essentials (`build-essential` on Debian/Ubuntu, Xcode CLT on macOS, `gcc` on Fedora/Arch). |
+| `just release` fails on `cc not found` | Install the host build essentials (`build-essential` on Debian/Ubuntu, Xcode CLT on macOS, `gcc` on Fedora/Arch). |
 | `tests/firmware/*.bin` missing | The repo ships pre-built binaries. If you removed them, rebuild with `cd tests/firmware && ./build.sh`, which needs a `riscv64-elf-` cross toolchain. |
 | Smoke command hangs | Make sure you used `tests/firmware/sifive_pass.bin` with `-bios none`. The plain `sifive_pass` payload is a bare-metal kernel and will not work without `-bios none`. |
-| `make test` takes a long time | This is expected — the suite is large. While iterating, prefer `cargo test -p machina-tests <filter>` and only run `make test` before pushing. |
+| `just test` takes a long time | This is expected — the suite is large. While iterating, prefer `cargo test -p machina-tests <filter>` and only run `just test` before pushing. |
 | `info registers` says "VM must be paused" | You are connected to a running guest. Send `stop` (HMP) or `{"execute":"stop"}` (QMP) first, then retry the query. |
 
 ## Quick Start
@@ -108,7 +109,7 @@ If `.agents/` was modified, also run `make check-agent-skills`.
 ```bash
 git clone https://github.com/gevico/machina.git
 cd machina
-make release
+just release
 ```
 
 ### Run
@@ -133,11 +134,11 @@ make release
 
 | Command | Description |
 |---------|-------------|
-| `make build` | Build all crates (debug) |
-| `make release` | Build all crates (release) |
-| `make test` | Run all tests |
-| `make clippy` | Lint with `-D warnings` |
-| `make fmt` | Auto-format all code |
+| `just build` | Build all crates (debug) |
+| `just release` | Build all crates (release) |
+| `just test` | Run all tests |
+| `just clippy` | Lint with `-D warnings` |
+| `just fmt` | Auto-format all code |
 
 ## Machine Types
 

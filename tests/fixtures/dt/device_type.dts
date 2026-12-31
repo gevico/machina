@@ -1,0 +1,32 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x80000000 0x1000>;
+    };
+
+    both@5000 {
+        compatible = "vendor,new";
+        device_type = "memory";
+        reg = <0x5000 0x100>;
+    };
+
+    stranger@6000 {
+        compatible = "vendor,unclaimed";
+        device_type = "memory";
+        reg = <0x6000 0x100>;
+    };
+
+    other@7000 {
+        device_type = "other";
+        reg = <0x7000 0x100>;
+    };
+
+    plain@8000 {
+        reg = <0x8000 0x100>;
+    };
+};

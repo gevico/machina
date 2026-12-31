@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use machina_guest_loongarch::loongarch::cpu::{IocsrDispatcher, LoongArchCpu};
+use machina_guest_loongarch::loongarch::cpu::{
+    IocsrDispatcher, IocsrHandler, LoongArchCpu,
+};
 use machina_hw_intc::eiointc::Eiointc;
 use machina_hw_intc::ipi::LoongArchIpi;
 
@@ -29,36 +31,40 @@ const EIOINTC_CORE_ISR_BASE: u32 = 0x0400;
 const EIOINTC_COREMAP_BASE: u32 = 0x0800;
 
 pub struct VirtIocsrBus {
-    ipi: Arc<LoongArchIpi>,
-    eiointc: Arc<Eiointc>,
+    ipi: Option<Arc<LoongArchIpi>>,
+    eiointc: Option<Arc<Eiointc>>,
 }
 
 impl VirtIocsrBus {
     #[must_use]
     pub fn new(ipi: Arc<LoongArchIpi>, eiointc: Arc<Eiointc>) -> Arc<Self> {
+        Self::from_optional(Some(ipi), Some(eiointc))
+    }
+
+    /// Creates an IOCSR bus dispatcher wiring whichever of IPI and EIOINTC
+    /// controllers are present in the machine devicetree.
+    #[must_use]
+    pub fn from_optional(
+        ipi: Option<Arc<LoongArchIpi>>,
+        eiointc: Option<Arc<Eiointc>>,
+    ) -> Arc<Self> {
         Arc::new(Self { ipi, eiointc })
     }
 
     pub fn install_on(self: &Arc<Self>, cpu: &mut LoongArchCpu) {
-        let opaque = Arc::as_ptr(self).cast_mut().cast::<()>();
-        cpu.set_iocsr_dispatcher(IocsrDispatcher::new(
-            opaque,
-            Self::read_callback,
-            Self::write_callback,
-        ));
+        let handler: Arc<dyn IocsrHandler> = Arc::clone(self) as _;
+        cpu.set_iocsr_dispatcher(IocsrDispatcher::from_handler(handler));
     }
 
     #[must_use]
     pub fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64> {
         if is_ipi_addr(addr) {
-            return Some(self.ipi.mmio_read_sized(
-                cpu_id,
-                u64::from(addr),
-                width,
-            ));
+            let ipi = self.ipi.as_ref()?;
+            return Some(ipi.mmio_read_sized(cpu_id, u64::from(addr), width));
         }
         let offset = eiointc_offset(addr)?;
-        Some(self.eiointc.mmio_read_sized(cpu_id, offset, width))
+        let eiointc = self.eiointc.as_ref()?;
+        Some(eiointc.mmio_read_sized(cpu_id, offset, width))
     }
 
     pub fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool {
@@ -66,14 +72,19 @@ impl VirtIocsrBus {
             return self.write_any_send(val);
         }
         if is_ipi_addr(addr) {
-            self.ipi
-                .mmio_write_sized(cpu_id, u64::from(addr), width, val);
+            let Some(ipi) = &self.ipi else {
+                return false;
+            };
+            ipi.mmio_write_sized(cpu_id, u64::from(addr), width, val);
             return true;
         }
         let Some(offset) = eiointc_offset(addr) else {
             return false;
         };
-        self.eiointc.mmio_write_sized(cpu_id, offset, width, val);
+        let Some(eiointc) = &self.eiointc else {
+            return false;
+        };
+        eiointc.mmio_write_sized(cpu_id, offset, width, val);
         true
     }
 
@@ -96,33 +107,15 @@ impl VirtIocsrBus {
         }
         self.write(target_cpu, dest, 4, u64::from(merged))
     }
+}
 
-    unsafe extern "C" fn read_callback(
-        opaque: *mut (),
-        cpu_id: u32,
-        addr: u32,
-        width: u32,
-        out: *mut u64,
-    ) -> bool {
-        let bus = unsafe { &*opaque.cast::<VirtIocsrBus>() };
-        let Some(val) = bus.read(cpu_id, addr, width) else {
-            return false;
-        };
-        unsafe {
-            *out = val;
-        }
-        true
+impl IocsrHandler for VirtIocsrBus {
+    fn read(&self, cpu_id: u32, addr: u32, width: u32) -> Option<u64> {
+        VirtIocsrBus::read(self, cpu_id, addr, width)
     }
 
-    unsafe extern "C" fn write_callback(
-        opaque: *mut (),
-        cpu_id: u32,
-        addr: u32,
-        width: u32,
-        val: u64,
-    ) -> bool {
-        let bus = unsafe { &*opaque.cast::<VirtIocsrBus>() };
-        bus.write(cpu_id, addr, width, val)
+    fn write(&self, cpu_id: u32, addr: u32, width: u32, val: u64) -> bool {
+        VirtIocsrBus::write(self, cpu_id, addr, width, val)
     }
 }
 

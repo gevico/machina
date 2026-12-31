@@ -75,11 +75,8 @@ fn handle_info(arg: &str, svc: &Arc<Mutex<MonitorService>>) -> Option<String> {
             match s.take_snapshot() {
                 Some(snap) => {
                     let mut out = String::new();
-                    for i in 0..32 {
-                        out.push_str(&format!(
-                            " x{:<2} {:#018x}",
-                            i, snap.gpr[i]
-                        ));
+                    for (i, &val) in snap.gpr.iter().enumerate() {
+                        out.push_str(&format!(" x{:<2} {:#018x}", i, val));
                         if i % 4 == 3 {
                             out.push('\n');
                         }

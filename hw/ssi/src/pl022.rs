@@ -118,8 +118,13 @@ pub struct Pl022 {
 impl Pl022 {
     #[must_use]
     pub fn new() -> Self {
+        Self::new_named("pl022")
+    }
+
+    #[must_use]
+    pub fn new_named(local_id: &str) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new("pl022")),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(Pl022Regs::new()),
             irq: parking_lot::Mutex::new(None),
             ssi_bus: parking_lot::Mutex::new(None),

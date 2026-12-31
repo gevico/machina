@@ -44,8 +44,8 @@ pub fn liveness_analysis(ctx: &mut Context) {
         let nb_iargs = def.nb_iargs as usize;
 
         // Process output args
-        for i in 0..nb_oargs {
-            let tidx = op.args[i].0 as usize;
+        for (i, arg) in op.args.iter().enumerate().take(nb_oargs) {
+            let tidx = arg.0 as usize;
             if tidx < nb_temps && !temp_state[tidx] {
                 life.set_dead(i as u32);
             }

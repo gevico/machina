@@ -1,6 +1,8 @@
 use machina_accel::ir::opcode::Opcode;
 use machina_accel::ir::temp::{TempIdx, TempKind};
 use machina_accel::ir::Context;
+use machina_accel::new_host_backend;
+use machina_accel::HostCodeGen;
 use machina_guest_loongarch::loongarch::cpu::{
     gpr_offset, NUM_GPRS, PC_OFFSET,
 };
@@ -9,20 +11,26 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const ADDI_D_NOP: u32 = 0b0000001011 << 22;
 
-fn code_ptr(code: &[u32]) -> *const u8 {
-    code.as_ptr().cast::<u8>()
+fn code_view(code: &[u32]) -> GuestCodeView {
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    GuestCodeView::from_bytes(0, &bytes)
 }
 
 #[test]
 fn task81_translator_loop_registers_foundation_globals_before_locals() {
     let code = [ADDI_D_NOP];
-    let mut ctx =
-        LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        code_view(&code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = 1;
     let mut ir = Context::new();
+    new_host_backend().init_context(&mut ir);
 
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 
@@ -34,7 +42,7 @@ fn task81_translator_loop_registers_foundation_globals_before_locals() {
     assert_eq!(ctx.env, TempIdx(0));
     assert_eq!(ir.temp(ctx.env).kind, TempKind::Fixed);
     assert_eq!(ir.temp(ctx.env).name, Some("env"));
-    assert_eq!(ir.temp(ctx.env).reg, Some(5));
+    assert_eq!(ir.temp(ctx.env).reg, Some(ir.env_reg()));
 
     for i in 0..NUM_GPRS {
         let tmp = ctx.gpr[i];
@@ -66,13 +74,20 @@ fn task81_translator_loop_registers_foundation_globals_before_locals() {
 #[test]
 fn task81_translator_bind_existing_globals_matches_initialized_global_order() {
     let code = [ADDI_D_NOP];
-    let mut initialized =
-        LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
+    let mut initialized = LoongArchDisasContext::new(
+        0,
+        code_view(&code),
+        LoongArchCfg::default(),
+    );
     let mut ir = Context::new();
+    new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut initialized, &mut ir);
 
-    let mut rebound =
-        LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
+    let mut rebound = LoongArchDisasContext::new(
+        0,
+        code_view(&code),
+        LoongArchCfg::default(),
+    );
     rebound.bind_existing_globals(&ir);
 
     assert_eq!(rebound.env, initialized.env);
@@ -86,10 +101,14 @@ fn task81_translator_bind_existing_globals_matches_initialized_global_order() {
 #[test]
 fn task81_translator_loop_stops_straight_line_tb_with_fallthrough_exit() {
     let code = [ADDI_D_NOP];
-    let mut ctx =
-        LoongArchDisasContext::new(0, code_ptr(&code), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        code_view(&code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = 1;
     let mut ir = Context::new();
+    new_host_backend().init_context(&mut ir);
 
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 

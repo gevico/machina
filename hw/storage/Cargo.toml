@@ -2,13 +2,15 @@
 name = "machina-hw-storage"
 version.workspace = true
 edition.workspace = true
-publish = false
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Storage and parallel flash device models for Machina"
 
 [dependencies]
 machina-core = { workspace = true }
 machina-hw-core = { workspace = true }
 machina-memory = { workspace = true }
-libc = { workspace = true }
 
 [lints]
 workspace = true

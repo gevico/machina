@@ -1,0 +1,14 @@
+[package]
+name = "machina-os"
+version.workspace = true
+edition.workspace = true
+description = "Minimal host OS FFI boundary for Machina (termios, TAP, signals, file I/O)"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

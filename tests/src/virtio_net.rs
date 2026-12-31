@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
 use machina_hw_virtio::net::{
-    parse_mac, NetBackend, PipeBackend, TapBackend, VirtioNet, DEFAULT_MAC,
+    parse_mac, NetBackend, PipeBackend, VirtioNet, DEFAULT_MAC,
     VIRTIO_NET_HDR_SIZE_BASE, VIRTIO_NET_HDR_SIZE_MRG,
 };
 use machina_hw_virtio::VirtioDevice;
 
 // ── TapBackend error ─────────────────────────────────
+// TapBackend only exists on Linux (/dev/net/tun + TUNSETIFF).
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_tap_backend_invalid_ifname() {
+    use machina_hw_virtio::net::TapBackend;
     let result = TapBackend::new("nonexistent_xyz99");
     assert!(result.is_err());
 }
@@ -139,9 +142,22 @@ fn test_net_reset_clears_features() {
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use machina_core::address::GPA;
 use machina_hw_core::irq::{IrqLine, IrqSink};
 use machina_hw_virtio::mmio::VirtioMmio;
-use machina_memory::region::MmioOps;
+use machina_memory::address_space::AddressSpace;
+use machina_memory::region::{MemoryRegion, MmioOps};
+
+fn make_empty_space() -> Arc<AddressSpace> {
+    Arc::new(AddressSpace::new(MemoryRegion::container("dma", u64::MAX)))
+}
+
+fn make_guest_ram_space() -> Arc<AddressSpace> {
+    let mut root = MemoryRegion::container("dma", u64::MAX);
+    let (ram, _block) = MemoryRegion::ram("ram", RAM_SIZE as u64);
+    root.add_subregion(ram, GPA::new(RAM_BASE));
+    Arc::new(AddressSpace::new(root))
+}
 
 struct DummySink {
     level: AtomicBool,
@@ -160,13 +176,7 @@ fn make_net_mmio() -> (VirtioMmio, Arc<DummySink>) {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let mmio = VirtioMmio::new(
-        Box::new(net),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let mmio = VirtioMmio::new(Box::new(net), irq, make_empty_space());
     (mmio, sink)
 }
 
@@ -186,13 +196,7 @@ fn test_net_rx_worker_starts_on_create() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let mmio = VirtioMmio::new(
-        Box::new(net),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let mmio = VirtioMmio::new(Box::new(net), irq, make_empty_space());
     // The RX worker should be running. Dropping
     // the VirtioMmio should join the worker thread
     // without hanging.
@@ -208,13 +212,7 @@ fn test_net_drop_joins_rx_thread() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let mmio = VirtioMmio::new(
-        Box::new(net),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let mmio = VirtioMmio::new(Box::new(net), irq, make_empty_space());
     let start = std::time::Instant::now();
     drop(mmio);
     let elapsed = start.elapsed();
@@ -236,13 +234,7 @@ fn test_net_reset_does_not_deadlock() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let mmio = VirtioMmio::new(
-        Box::new(net),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let mmio = VirtioMmio::new(Box::new(net), irq, make_empty_space());
     // Inject a packet so the RX worker has data.
     backend.inject_packet(b"hello").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -280,13 +272,7 @@ fn test_net_reset_contention_via_shared_state() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let mmio = VirtioMmio::new(
-        Box::new(net),
-        irq,
-        std::ptr::null_mut(),
-        0x8000_0000,
-        128 * 1024 * 1024,
-    );
+    let mmio = VirtioMmio::new(Box::new(net), irq, make_empty_space());
 
     // Hold the MMIO lock to force worker contention.
     let ss = mmio.shared_state();
@@ -313,38 +299,34 @@ fn test_net_reset_contention_via_shared_state() {
 
 #[test]
 fn test_net_irq_distinct_from_blk() {
-    use machina_hw_riscv::ref_machine::REF_IRQMAP;
+    use machina_platform::{build_devicetree, CliFixups, HwRoot};
 
-    assert_ne!(
-        REF_IRQMAP.virtio_net, REF_IRQMAP.virtio_base,
-        "net IRQ must differ from block IRQ"
-    );
-    assert_eq!(REF_IRQMAP.virtio_net, 12);
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut fixups = CliFixups::default();
+    fixups.drives.insert(0);
+    fixups.netdevs.insert(0);
+    let tree =
+        build_devicetree(&root, &target, &[], &[], &fixups).expect("build dt");
+    let blk = tree
+        .node_by_path("/soc/virtio_mmio@10001000")
+        .expect("virtio blk node");
+    let net = tree
+        .node_by_path("/soc/virtio_mmio@10002000")
+        .expect("virtio net node");
+    let blk_irq = tree.interrupts(blk).expect("blk irq")[0].cells[0];
+    let net_irq = tree.interrupts(net).expect("net irq")[0].cells[0];
+    assert_ne!(net_irq, blk_irq, "net IRQ must differ from block IRQ");
+    assert_eq!(net_irq, 12);
 }
 
 // ── AC-2: descriptor-backed TX test ──────────────────
-
-fn alloc_guest_ram(size: usize) -> *mut u8 {
-    // SAFETY: mmap anonymous pages for test guest RAM.
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
-    ptr as *mut u8
-}
 
 const RAM_BASE: u64 = 0x8000_0000;
 const RAM_SIZE: usize = 4 * 1024 * 1024;
 
 fn setup_tx_queue(
-    ram: *mut u8,
+    space: &AddressSpace,
     desc_off: u64,
     avail_off: u64,
     used_off: u64,
@@ -352,48 +334,28 @@ fn setup_tx_queue(
     payload: &[u8],
     hdr_size: usize,
 ) {
-    // Write vnet header (zeros) + payload into data buf.
-    let data_ptr = unsafe { ram.add(data_off as usize) };
-    unsafe {
-        std::ptr::write_bytes(data_ptr, 0, hdr_size);
-        std::ptr::copy_nonoverlapping(
-            payload.as_ptr(),
-            data_ptr.add(hdr_size),
-            payload.len(),
-        );
-    }
+    let mut frame = vec![0u8; hdr_size + payload.len()];
+    frame[hdr_size..].copy_from_slice(payload);
+    assert!(space.write_bytes(GPA::new(RAM_BASE + data_off), &frame));
 
-    let total = hdr_size + payload.len();
-    // Descriptor 0: points to data buffer.
-    let dp = unsafe { ram.add(desc_off as usize) };
-    unsafe {
-        (dp as *mut u64).write_unaligned(RAM_BASE + data_off);
-        (dp.add(8) as *mut u32).write_unaligned(total as u32);
-        (dp.add(12) as *mut u16).write_unaligned(0);
-        (dp.add(14) as *mut u16).write_unaligned(0);
-    }
+    let total = frame.len() as u32;
+    let mut desc = [0u8; 16];
+    desc[0..8].copy_from_slice(&(RAM_BASE + data_off).to_le_bytes());
+    desc[8..12].copy_from_slice(&total.to_le_bytes());
+    assert!(space.write_bytes(GPA::new(RAM_BASE + desc_off), &desc));
 
-    // Avail ring: flags=0, idx=1, ring[0]=0.
-    let ap = unsafe { ram.add(avail_off as usize) };
-    unsafe {
-        (ap as *mut u16).write_unaligned(0); // flags
-        (ap.add(2) as *mut u16).write_unaligned(1); // idx
-        (ap.add(4) as *mut u16).write_unaligned(0); // ring[0]
-    }
+    let mut avail = [0u8; 6];
+    avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(space.write_bytes(GPA::new(RAM_BASE + avail_off), &avail));
 
-    // Used ring: flags=0, idx=0 (empty).
-    let up = unsafe { ram.add(used_off as usize) };
-    unsafe {
-        (up as *mut u16).write_unaligned(0);
-        (up.add(2) as *mut u16).write_unaligned(0);
-    }
+    assert!(space.write_bytes(GPA::new(RAM_BASE + used_off), &[0u8; 4]));
 }
 
 #[test]
 fn test_net_tx_strips_header_and_sends() {
     use machina_hw_virtio::queue::VirtQueue;
 
-    let ram = alloc_guest_ram(RAM_SIZE);
+    let space = make_guest_ram_space();
     let pipe = PipeBackend::new().unwrap();
     let pipe_arc = Arc::new(pipe);
     let nb: Arc<dyn machina_hw_virtio::net::NetBackend> =
@@ -408,11 +370,9 @@ fn test_net_tx_strips_header_and_sends() {
     let hdr_size = VIRTIO_NET_HDR_SIZE_BASE;
 
     setup_tx_queue(
-        ram, desc_off, avail_off, used_off, data_off, payload, hdr_size,
+        &space, desc_off, avail_off, used_off, data_off, payload, hdr_size,
     );
 
-    // Call handle_queue directly to avoid RX worker
-    // competing on the pipe read fd.
     let mut queue = VirtQueue::new();
     queue.num = 16;
     queue.ready = true;
@@ -420,12 +380,9 @@ fn test_net_tx_strips_header_and_sends() {
     queue.avail_addr = RAM_BASE + avail_off;
     queue.used_addr = RAM_BASE + used_off;
 
-    let n = unsafe {
-        net.handle_queue(1, &mut queue, ram, RAM_BASE, RAM_SIZE as u64)
-    };
-    assert!(n > 0, "handle_queue should process TX");
+    let n = net.handle_queue_space(1, &mut queue, &space);
+    assert!(n > 0, "handle_queue_space should process TX");
 
-    // Read what the backend sent via its write_packet.
     let mut recv_buf = [0u8; 256];
     let nr = pipe_arc.read_packet(&mut recv_buf).unwrap();
     assert_eq!(
@@ -435,59 +392,47 @@ fn test_net_tx_strips_header_and_sends() {
     );
 
     drop(net);
-    unsafe {
-        libc::munmap(ram as *mut libc::c_void, RAM_SIZE);
-    }
 }
 
 // ── AC-2: descriptor-backed RX test ──────────────────
 
 fn setup_rx_queue(
-    ram: *mut u8,
+    space: &AddressSpace,
     desc_off: u64,
     avail_off: u64,
     used_off: u64,
     buf_off: u64,
     buf_len: u32,
 ) {
-    // One writable descriptor pointing to receive buffer.
-    let dp = unsafe { ram.add(desc_off as usize) };
-    unsafe {
-        (dp as *mut u64).write_unaligned(RAM_BASE + buf_off);
-        (dp.add(8) as *mut u32).write_unaligned(buf_len);
-        // WRITE flag
-        (dp.add(12) as *mut u16).write_unaligned(0x0002);
-        (dp.add(14) as *mut u16).write_unaligned(0);
-    }
+    let mut desc = [0u8; 16];
+    desc[0..8].copy_from_slice(&(RAM_BASE + buf_off).to_le_bytes());
+    desc[8..12].copy_from_slice(&buf_len.to_le_bytes());
+    desc[12..14].copy_from_slice(&0x0002u16.to_le_bytes());
+    assert!(space.write_bytes(GPA::new(RAM_BASE + desc_off), &desc));
 
-    // Avail ring: flags=0, idx=1, ring[0]=0.
-    let ap = unsafe { ram.add(avail_off as usize) };
-    unsafe {
-        (ap as *mut u16).write_unaligned(0);
-        (ap.add(2) as *mut u16).write_unaligned(1);
-        (ap.add(4) as *mut u16).write_unaligned(0);
-    }
+    let mut avail = [0u8; 6];
+    avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(space.write_bytes(GPA::new(RAM_BASE + avail_off), &avail));
 
-    // Used ring: flags=0, idx=0.
-    let up = unsafe { ram.add(used_off as usize) };
-    unsafe {
-        (up as *mut u16).write_unaligned(0);
-        (up.add(2) as *mut u16).write_unaligned(0);
-    }
+    assert!(space.write_bytes(GPA::new(RAM_BASE + used_off), &[0u8; 4]));
 }
 
-fn read_used_idx(ram: *mut u8, used_off: u64) -> u16 {
-    unsafe { (ram.add((used_off + 2) as usize) as *const u16).read_unaligned() }
+fn read_used_idx(space: &AddressSpace, used_off: u64) -> u16 {
+    let mut raw = [0u8; 2];
+    assert!(space.read_bytes(GPA::new(RAM_BASE + used_off + 2), &mut raw));
+    u16::from_le_bytes(raw)
 }
 
-fn read_used_len(ram: *mut u8, used_off: u64, idx: u16) -> u32 {
+fn read_used_len(space: &AddressSpace, used_off: u64, idx: u16) -> u32 {
     let entry_off = used_off + 4 + (idx as u64) * 8 + 4;
-    unsafe { (ram.add(entry_off as usize) as *const u32).read_unaligned() }
+    let mut raw = [0u8; 4];
+    assert!(space.read_bytes(GPA::new(RAM_BASE + entry_off), &mut raw));
+    u32::from_le_bytes(raw)
 }
 
 #[test]
 fn test_net_rx_descriptor_payload() {
-    let ram = alloc_guest_ram(RAM_SIZE);
+    let space = make_guest_ram_space();
     let pipe = PipeBackend::new().unwrap();
     let backend = Arc::new(pipe);
     let nb: Arc<dyn NetBackend> = Arc::clone(&backend) as _;
@@ -496,8 +441,7 @@ fn test_net_rx_descriptor_payload() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let dev =
-        VirtioMmio::new(Box::new(net), irq, ram, RAM_BASE, RAM_SIZE as u64);
+    let dev = VirtioMmio::new(Box::new(net), irq, Arc::clone(&space));
 
     let desc_off: u64 = 0x10000;
     let avail_off: u64 = 0x11000;
@@ -505,61 +449,52 @@ fn test_net_rx_descriptor_payload() {
     let buf_off: u64 = 0x13000;
     let buf_len: u32 = 4096;
 
-    setup_rx_queue(ram, desc_off, avail_off, used_off, buf_off, buf_len);
+    setup_rx_queue(&space, desc_off, avail_off, used_off, buf_off, buf_len);
 
-    // Configure RX queue (queue 0).
-    dev.write(0x030, 4, 0); // QUEUE_SEL = 0
-    dev.write(0x038, 4, 16); // QUEUE_NUM = 16
+    dev.write(0x030, 4, 0);
+    dev.write(0x038, 4, 16);
     dev.write(0x080, 4, (RAM_BASE + desc_off) & 0xFFFF_FFFF);
     dev.write(0x084, 4, (RAM_BASE + desc_off) >> 32);
     dev.write(0x090, 4, (RAM_BASE + avail_off) & 0xFFFF_FFFF);
     dev.write(0x094, 4, (RAM_BASE + avail_off) >> 32);
     dev.write(0x0a0, 4, (RAM_BASE + used_off) & 0xFFFF_FFFF);
     dev.write(0x0a4, 4, (RAM_BASE + used_off) >> 32);
-    dev.write(0x044, 4, 1); // QUEUE_READY
-    dev.write(0x070, 4, 0x0f); // DRIVER_OK
+    dev.write(0x044, 4, 1);
+    dev.write(0x070, 4, 0x0f);
 
     let payload = b"RX_TEST_PAYLOAD";
     backend.inject_packet(payload).unwrap();
 
-    // Wait for the RX worker to consume the packet.
     let mut used = 0u16;
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        used = read_used_idx(ram, used_off);
+        used = read_used_idx(&space, used_off);
         if used > 0 {
             break;
         }
     }
     assert!(used > 0, "RX worker did not consume packet");
 
-    // Verify used length = header + payload.
     let hdr = VIRTIO_NET_HDR_SIZE_BASE;
-    let used_len = read_used_len(ram, used_off, 0) as usize;
+    let used_len = read_used_len(&space, used_off, 0) as usize;
     assert_eq!(used_len, hdr + payload.len(), "used length mismatch");
 
-    // Verify guest memory: header zeros then payload.
-    let buf_ptr = unsafe { ram.add(buf_off as usize) };
-    let header_bytes = unsafe { std::slice::from_raw_parts(buf_ptr, hdr) };
+    let mut frame = vec![0u8; hdr + payload.len()];
+    assert!(space.read_bytes(GPA::new(RAM_BASE + buf_off), &mut frame));
     assert!(
-        header_bytes.iter().all(|&b| b == 0),
+        frame[..hdr].iter().all(|&b| b == 0),
         "vnet header should be zeros"
     );
-    let payload_bytes =
-        unsafe { std::slice::from_raw_parts(buf_ptr.add(hdr), payload.len()) };
-    assert_eq!(payload_bytes, payload, "payload mismatch in guest RAM");
+    assert_eq!(&frame[hdr..], payload, "payload mismatch in guest RAM");
 
     drop(dev);
-    unsafe {
-        libc::munmap(ram as *mut libc::c_void, RAM_SIZE);
-    }
 }
 
 // ── AC-2: negotiated 12-byte MRG_RXBUF RX header ─
 
 #[test]
 fn test_net_rx_mrg_rxbuf_12byte_header() {
-    let ram = alloc_guest_ram(RAM_SIZE);
+    let space = make_guest_ram_space();
     let pipe = PipeBackend::new().unwrap();
     let backend = Arc::new(pipe);
     let nb: Arc<dyn NetBackend> = Arc::clone(&backend) as _;
@@ -568,20 +503,14 @@ fn test_net_rx_mrg_rxbuf_12byte_header() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let dev =
-        VirtioMmio::new(Box::new(net), irq, ram, RAM_BASE, RAM_SIZE as u64);
+    let dev = VirtioMmio::new(Box::new(net), irq, Arc::clone(&space));
 
-    // Negotiate features with MRG_RXBUF.
-    // Low 32 bits: MAC(1<<5) | MRG_RXBUF(1<<15) |
-    //              STATUS(1<<16)
     let feat_lo: u32 = (1 << 5) | (1 << 15) | (1 << 16);
-    // High 32 bits: VERSION_1(bit 0 of high word)
     let feat_hi: u32 = 1;
-    dev.write(0x024, 4, 0); // DRIVER_FEATURES_SEL=0
+    dev.write(0x024, 4, 0);
     dev.write(0x020, 4, feat_lo as u64);
-    dev.write(0x024, 4, 1); // DRIVER_FEATURES_SEL=1
+    dev.write(0x024, 4, 1);
     dev.write(0x020, 4, feat_hi as u64);
-    // Set STATUS = FEATURES_OK (triggers ack_features)
     dev.write(0x070, 4, 0x08);
 
     let desc_off: u64 = 0x40000;
@@ -589,18 +518,18 @@ fn test_net_rx_mrg_rxbuf_12byte_header() {
     let used_off: u64 = 0x42000;
     let buf_off: u64 = 0x43000;
 
-    setup_rx_queue(ram, desc_off, avail_off, used_off, buf_off, 4096);
+    setup_rx_queue(&space, desc_off, avail_off, used_off, buf_off, 4096);
 
-    dev.write(0x030, 4, 0); // QUEUE_SEL = 0
-    dev.write(0x038, 4, 16); // QUEUE_NUM
+    dev.write(0x030, 4, 0);
+    dev.write(0x038, 4, 16);
     dev.write(0x080, 4, (RAM_BASE + desc_off) & 0xFFFF_FFFF);
     dev.write(0x084, 4, (RAM_BASE + desc_off) >> 32);
     dev.write(0x090, 4, (RAM_BASE + avail_off) & 0xFFFF_FFFF);
     dev.write(0x094, 4, (RAM_BASE + avail_off) >> 32);
     dev.write(0x0a0, 4, (RAM_BASE + used_off) & 0xFFFF_FFFF);
     dev.write(0x0a4, 4, (RAM_BASE + used_off) >> 32);
-    dev.write(0x044, 4, 1); // QUEUE_READY
-    dev.write(0x070, 4, 0x0f); // DRIVER_OK
+    dev.write(0x044, 4, 1);
+    dev.write(0x070, 4, 0x0f);
 
     let payload = b"MRG_PAYLOAD";
     backend.inject_packet(payload).unwrap();
@@ -608,7 +537,7 @@ fn test_net_rx_mrg_rxbuf_12byte_header() {
     let mut used = 0u16;
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        used = read_used_idx(ram, used_off);
+        used = read_used_idx(&space, used_off);
         if used > 0 {
             break;
         }
@@ -619,42 +548,36 @@ fn test_net_rx_mrg_rxbuf_12byte_header() {
          with MRG_RXBUF"
     );
 
-    let hdr = VIRTIO_NET_HDR_SIZE_MRG; // 12
-    let used_len = read_used_len(ram, used_off, 0) as usize;
+    let hdr = VIRTIO_NET_HDR_SIZE_MRG;
+    let used_len = read_used_len(&space, used_off, 0) as usize;
     assert_eq!(
         used_len,
         hdr + payload.len(),
         "used length should be 12 + payload"
     );
 
-    let buf_ptr = unsafe { ram.add(buf_off as usize) };
-    let header_bytes = unsafe { std::slice::from_raw_parts(buf_ptr, hdr) };
-    // First 10 bytes zero, last 2 = num_buffers = 1.
+    let mut frame = vec![0u8; hdr + payload.len()];
+    assert!(space.read_bytes(GPA::new(RAM_BASE + buf_off), &mut frame));
     assert!(
-        header_bytes[..10].iter().all(|&b| b == 0),
+        frame[..10].iter().all(|&b| b == 0),
         "first 10 header bytes should be zeros"
     );
-    let num_buffers =
-        u16::from_le_bytes(header_bytes[10..12].try_into().unwrap());
+    let num_buffers = u16::from_le_bytes(frame[10..12].try_into().unwrap());
     assert_eq!(num_buffers, 1, "num_buffers should be 1");
-    let payload_bytes =
-        unsafe { std::slice::from_raw_parts(buf_ptr.add(hdr), payload.len()) };
     assert_eq!(
-        payload_bytes, payload,
+        &frame[hdr..],
+        payload,
         "payload after 12-byte header mismatch"
     );
 
     drop(dev);
-    unsafe {
-        libc::munmap(ram as *mut libc::c_void, RAM_SIZE);
-    }
 }
 
 // ── AC-3: restart-after-reset ────────────────────────
 
 #[test]
 fn test_net_restart_after_reset_consumes_packet() {
-    let ram = alloc_guest_ram(RAM_SIZE);
+    let space = make_guest_ram_space();
     let pipe = PipeBackend::new().unwrap();
     let backend = Arc::new(pipe);
     let nb: Arc<dyn NetBackend> = Arc::clone(&backend) as _;
@@ -663,16 +586,14 @@ fn test_net_restart_after_reset_consumes_packet() {
         level: AtomicBool::new(false),
     });
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 1);
-    let dev =
-        VirtioMmio::new(Box::new(net), irq, ram, RAM_BASE, RAM_SIZE as u64);
+    let dev = VirtioMmio::new(Box::new(net), irq, Arc::clone(&space));
 
     let desc_off: u64 = 0x20000;
     let avail_off: u64 = 0x21000;
     let used_off: u64 = 0x22000;
     let buf_off: u64 = 0x23000;
 
-    // First packet before reset.
-    setup_rx_queue(ram, desc_off, avail_off, used_off, buf_off, 4096);
+    setup_rx_queue(&space, desc_off, avail_off, used_off, buf_off, 4096);
     dev.write(0x030, 4, 0);
     dev.write(0x038, 4, 16);
     dev.write(0x080, 4, (RAM_BASE + desc_off) & 0xFFFF_FFFF);
@@ -687,26 +608,23 @@ fn test_net_restart_after_reset_consumes_packet() {
     backend.inject_packet(b"pkt1").unwrap();
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        if read_used_idx(ram, used_off) > 0 {
+        if read_used_idx(&space, used_off) > 0 {
             break;
         }
     }
     assert!(
-        read_used_idx(ram, used_off) > 0,
+        read_used_idx(&space, used_off) > 0,
         "first packet not consumed"
     );
 
-    // Reset device.
     dev.write(0x070, 4, 0);
     std::thread::sleep(std::time::Duration::from_millis(50));
 
-    // Re-setup RX queue after reset (uses new offsets
-    // to avoid stale data).
     let desc2: u64 = 0x30000;
     let avail2: u64 = 0x31000;
     let used2: u64 = 0x32000;
     let buf2: u64 = 0x33000;
-    setup_rx_queue(ram, desc2, avail2, used2, buf2, 4096);
+    setup_rx_queue(&space, desc2, avail2, used2, buf2, 4096);
     dev.write(0x030, 4, 0);
     dev.write(0x038, 4, 16);
     dev.write(0x080, 4, (RAM_BASE + desc2) & 0xFFFF_FFFF);
@@ -718,12 +636,11 @@ fn test_net_restart_after_reset_consumes_packet() {
     dev.write(0x044, 4, 1);
     dev.write(0x070, 4, 0x0f);
 
-    // Second packet after reset.
     backend.inject_packet(b"pkt2").unwrap();
     let mut consumed = false;
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        if read_used_idx(ram, used2) > 0 {
+        if read_used_idx(&space, used2) > 0 {
             consumed = true;
             break;
         }
@@ -734,15 +651,10 @@ fn test_net_restart_after_reset_consumes_packet() {
          post-reset packet"
     );
 
-    // Verify payload landed in second buffer.
     let hdr = VIRTIO_NET_HDR_SIZE_BASE;
-    let p = unsafe {
-        std::slice::from_raw_parts(ram.add((buf2 + hdr as u64) as usize), 4)
-    };
-    assert_eq!(p, b"pkt2");
+    let mut p = [0u8; 4];
+    assert!(space.read_bytes(GPA::new(RAM_BASE + buf2 + hdr as u64), &mut p));
+    assert_eq!(&p, b"pkt2");
 
     drop(dev);
-    unsafe {
-        libc::munmap(ram as *mut libc::c_void, RAM_SIZE);
-    }
 }

@@ -59,6 +59,7 @@ build_machina() {
 
 collect_tests() {
     find "${RISCV_TESTS_DIR}/isa" -maxdepth 1 -type f -name "rv${XLEN}*" \
+        ! -name "*.d" \
         ! -name "*.dump" \
         ! -name "*.hex" \
         ! -name "*.itb" \
@@ -113,6 +114,7 @@ run_tests() {
             timeout "${TIMEOUT_SECONDS}s" \
                 "${MACHINA_BIN}" \
                 -M riscv64-ref \
+                -cpu max \
                 -m 128 \
                 -bios none \
                 -kernel "${RISCV_TESTS_DIR}/isa/${test_name}" \

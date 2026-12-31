@@ -3,20 +3,24 @@ use std::sync::Arc;
 
 use machina_accel::ir::context::Context;
 use machina_accel::GuestCpu;
+use machina_accel::HostCodeGen;
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::csr::*;
+use machina_memory::ram::RamBlock;
 use machina_system::loongarch_cpu::{
     LoongArchFullSystemCpu, LOONGARCH_TB_FLAG_DA, LOONGARCH_TB_FLAG_FPE,
     LOONGARCH_TB_FLAG_PG, LOONGARCH_TB_FLAG_PLV_MASK,
 };
 
 fn make_cpu(code: &[u32]) -> LoongArchFullSystemCpu {
-    let ptr = code.as_ptr().cast::<u8>();
-    let size = (code.len() * 4) as u64;
+    let bytes: Vec<u8> =
+        code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let ram = Arc::new(RamBlock::new(bytes.len().max(1) as u64));
+    assert!(ram.write_bytes(0, &bytes));
     let stop = Arc::new(AtomicBool::new(true));
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_CRMD, CRMD_DA);
-    unsafe { LoongArchFullSystemCpu::new(cpu, ptr, 0, size, 0, stop) }
+    LoongArchFullSystemCpu::new(cpu, ram, 0, None, stop)
 }
 
 #[test]
@@ -25,6 +29,7 @@ fn gen_code_returns_byte_span_for_normal_tb() {
     let code: [u32; 2] = [0x0340_0000, 0x0340_0000];
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
     let size = cpu.gen_code(&mut ir, 0, 2);
     assert_eq!(size, 8);
 }
@@ -34,6 +39,7 @@ fn gen_code_returns_nonzero_for_illegal_insn() {
     let code: [u32; 1] = [0x0000_0000]; // invalid
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
     let size = cpu.gen_code(&mut ir, 0, 512);
     assert_eq!(size, 4);
 }
@@ -44,6 +50,7 @@ fn task47_gen_code_clamps_large_tbs_to_backend_spill_budget() {
     let code = [0x0340_0000; 128];
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     let size = cpu.gen_code(&mut ir, 0, 512);
 
@@ -55,6 +62,7 @@ fn ir_globals_stable_across_translations() {
     let code: [u32; 2] = [0x0340_0000, 0x0340_0000];
     let mut cpu = make_cpu(&code);
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     cpu.gen_code(&mut ir, 0, 1);
     let globals_after_first = ir.nb_globals();
@@ -119,13 +127,11 @@ fn syscall_helper_preserves_sys_ecode() {
     cpu.cpu.set_pc(0x200);
     cpu.cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let vec = unsafe {
-        helpers::loongarch_helper_raise_exception(
-            cpu.cpu.env_ptr(),
-            0x0B, // SYS
-            0,
-        )
-    };
+    let vec = helpers::loongarch_helper_raise_exception(
+        &mut cpu.cpu,
+        0x0B, // SYS
+        0,
+    );
     cpu.cpu.set_pc(vec);
 
     // SYS ecode should be preserved, not overwritten by INE

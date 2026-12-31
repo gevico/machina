@@ -19,11 +19,11 @@ use machina_hw_core::irq::InterruptSource;
 use machina_memory::region::MmioOps;
 
 const PRIORITY_BASE: u64 = 0x00_0000;
-const PENDING_BASE: u64 = 0x00_1000;
+pub(crate) const PENDING_BASE: u64 = 0x00_1000;
 const ENABLE_BASE: u64 = 0x00_2000;
 const ENABLE_STRIDE: u64 = 0x80;
-const CONTEXT_BASE: u64 = 0x20_0000;
-const CONTEXT_STRIDE: u64 = 0x1000;
+pub(crate) const CONTEXT_BASE: u64 = 0x20_0000;
+pub(crate) const CONTEXT_STRIDE: u64 = 0x1000;
 
 /// Per-context mutable state protected by a mutex.
 pub struct PlicContexts {
@@ -111,6 +111,20 @@ impl Plic {
         if (ctx as usize) < outputs.len() {
             outputs[ctx as usize] = Some(irq);
         }
+    }
+
+    /// Number of contexts this PLIC was built with.
+    pub fn num_contexts(&self) -> u32 {
+        self.num_contexts
+    }
+
+    /// Downstream input number driven by `ctx`, if connected.
+    pub fn context_output_irq(&self, ctx: u32) -> Option<u32> {
+        let outputs = self.context_outputs.lock();
+        outputs
+            .get(ctx as usize)?
+            .as_ref()
+            .map(InterruptSource::irq_num)
     }
 
     pub fn reset_runtime(&self) {

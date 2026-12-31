@@ -6,129 +6,17 @@
 //! semantics. Used by block devices (SD card model, pflash, m25p80,
 //! virtio-blk, etc.) to decouple storage I/O from device logic.
 
-use std::fmt;
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+pub mod dt;
 pub mod pflash;
 
-/// Typed storage error returned by all backend operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StorageError {
-    /// The backend is read-only and a write / program / erase was
-    /// attempted.
-    ReadOnly,
-    /// Offset + length overflowed u64.
-    Overflow,
-    /// Offset or the span [offset, offset+len) is out of range.
-    OutOfRange,
-    /// Fewer bytes were transferred than requested.
-    ShortIO {
-        /// Number of bytes requested.
-        expected: usize,
-        /// Number of bytes actually transferred.
-        actual: usize,
-    },
-    /// A caller-supplied argument is invalid (e.g. zero block size).
-    InvalidInput(String),
-    /// A backend-specific I/O failure.
-    Backend(String),
-}
-
-impl fmt::Display for StorageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReadOnly => f.write_str("backend is read-only"),
-            Self::Overflow => f.write_str("offset + length overflow"),
-            Self::OutOfRange => f.write_str("access out of range"),
-            Self::ShortIO { expected, actual } => {
-                write!(f, "short I/O: expected {expected} bytes, got {actual}")
-            }
-            Self::InvalidInput(msg) => f.write_str(msg),
-            Self::Backend(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for StorageError {}
-
-/// A block storage backend providing raw byte-level read/write access.
-pub trait BlockBackend: Send + Sync {
-    /// Read up to `buf.len()` bytes at `offset` into `buf`.
-    ///
-    /// Returns the number of bytes actually read. Fewer than `buf.len()`
-    /// bytes indicates end-of-medium was reached. Returns an error for
-    /// overflow or backend failures.
-    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, StorageError>;
-
-    /// Write `buf` at `offset`.
-    ///
-    /// Returns the number of bytes actually written. Returns an error
-    /// for read-only backends, overflow, or backend failures.
-    fn write(&self, offset: u64, buf: &[u8]) -> Result<usize, StorageError>;
-
-    /// Flush any pending writes to the backing medium.
-    fn flush(&self) -> Result<(), StorageError>;
-
-    /// Total size of the backend in bytes.
-    fn size(&self) -> u64;
-
-    /// Return true if the backend is read-only.
-    fn readonly(&self) -> bool;
-
-    /// Read exactly `buf.len()` bytes at `offset`.
-    ///
-    /// Returns `StorageError::ShortIO` if fewer bytes are available,
-    /// `StorageError::Overflow` if the span wraps around, and
-    /// `StorageError::OutOfRange` if offset is past the end.
-    fn read_exact(
-        &self,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), StorageError> {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(StorageError::Overflow)?;
-        let size = self.size();
-        if offset > size || end > size {
-            return Err(StorageError::OutOfRange);
-        }
-        let n = self.read(offset, buf)?;
-        if n != buf.len() {
-            return Err(StorageError::ShortIO {
-                expected: buf.len(),
-                actual: n,
-            });
-        }
-        Ok(())
-    }
-
-    /// Write exactly `buf.len()` bytes at `offset`.
-    ///
-    /// Returns `StorageError::ShortIO` if fewer bytes were written,
-    /// `StorageError::ReadOnly` on read-only backends, and
-    /// `StorageError::Overflow` if the span wraps around.
-    fn write_exact(&self, offset: u64, buf: &[u8]) -> Result<(), StorageError> {
-        if self.readonly() {
-            return Err(StorageError::ReadOnly);
-        }
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(StorageError::Overflow)?;
-        // write may extend the backend, so we only check offset overflow
-        let _ = end;
-        let n = self.write(offset, buf)?;
-        if n != buf.len() {
-            return Err(StorageError::ShortIO {
-                expected: buf.len(),
-                actual: n,
-            });
-        }
-        Ok(())
-    }
-}
+pub use machina_hw_core::block::{BlockBackend, StorageError};
 
 // ------------------------------------------------------------------
 // FileBackend
@@ -271,6 +159,15 @@ pub struct MemBackend {
 }
 
 impl MemBackend {
+    /// Maximum addressable size of the in-memory backend (1 GiB).
+    ///
+    /// Writes extending the backend beyond this limit are
+    /// rejected instead of attempted: on overcommitting hosts
+    /// (macOS) a multi-TiB `try_reserve` "succeeds" and the
+    /// following zero-fill then hangs the process, while Linux
+    /// overcommit accounting rejects it with an allocation error.
+    pub const MAX_SIZE: usize = 1024 * 1024 * 1024;
+
     /// Create a new in-memory backend pre-filled with `data`.
     pub fn new(data: Vec<u8>, readonly: bool) -> Self {
         Self {
@@ -323,6 +220,16 @@ impl BlockBackend for MemBackend {
             return Err(StorageError::Overflow);
         }
         let end = start.checked_add(buf.len()).ok_or(StorageError::Overflow)?;
+        // Reject runaway growth before reserving; backends
+        // pre-filled beyond MAX_SIZE may still grow within their
+        // existing length.
+        let limit = Self::MAX_SIZE.max(data.len());
+        if end > limit {
+            return Err(StorageError::Backend(format!(
+                "write past MemBackend size limit: end {} > limit {}",
+                end, limit
+            )));
+        }
         if end > data.len() {
             let extra = end - data.len();
             data.try_reserve(extra).map_err(|e| {

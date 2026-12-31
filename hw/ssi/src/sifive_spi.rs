@@ -122,12 +122,7 @@ fn is_bad_reg(addr: u64, allow_reserved: bool) -> bool {
     match addr {
         0x08 | 0x0C | 0x1C | 0x20 | 0x24 | 0x30 | 0x34 | 0x38 | 0x3C | 0x44
         | 0x58 | 0x5C | 0x68 | 0x6C => allow_reserved,
-        _ => {
-            if addr >= (SIFIVE_SPI_REG_NUM as u64) << 2 {
-                return true;
-            }
-            false
-        }
+        _ => addr >= (SIFIVE_SPI_REG_NUM as u64) << 2,
     }
 }
 
@@ -150,14 +145,17 @@ impl SiFiveSpi {
 
     #[must_use]
     pub fn with_num_cs(num_cs: u32) -> Self {
+        Self::with_num_cs_named("sifive_spi", num_cs)
+    }
+
+    #[must_use]
+    pub fn with_num_cs_named(local_id: &str, num_cs: u32) -> Self {
         let mut cs_lines = Vec::with_capacity(num_cs as usize);
         for _ in 0..num_cs {
             cs_lines.push(None);
         }
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new(
-                "sifive_spi",
-            )),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SiFiveSpiRegs::new(num_cs)),
             irq: parking_lot::Mutex::new(None),
             cs_lines: parking_lot::Mutex::new(cs_lines),

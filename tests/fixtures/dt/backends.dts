@@ -1,0 +1,25 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x10000000 0x1000000>;
+
+        host@100 {
+            compatible = "vendor,host";
+            reg = <0x100 0x10>;
+            machina,drive = <3>;
+            machina,netdev = <1>;
+        };
+
+        bare@200 {
+            compatible = "vendor,bare";
+            reg = <0x200 0x10>;
+        };
+    };
+};

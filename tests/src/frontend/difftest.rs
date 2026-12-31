@@ -12,9 +12,9 @@ use std::process::Command;
 
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::Context;
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
@@ -269,6 +269,44 @@ fn gen_branch_asm(test: &BranchTest) -> String {
     asm
 }
 
+/// External tools the QEMU side of difftests needs: a RISC-V
+/// cross compiler and qemu-riscv64 user-mode emulation. CI
+/// installs both on Linux (see `.github/workflows/
+/// machina-tests.yml`); hosts missing them skip difftests with a
+/// visible reason, following the oracle tests' convention for
+/// absent external dependencies.
+fn missing_difftest_deps() -> Option<String> {
+    fn tool_ok(bin: &str) -> bool {
+        Command::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    static DEPS: std::sync::OnceLock<Option<String>> =
+        std::sync::OnceLock::new();
+    DEPS.get_or_init(|| {
+        let mut missing = Vec::new();
+        if !tool_ok("riscv64-linux-gnu-gcc") {
+            missing.push("riscv64-linux-gnu-gcc");
+        }
+        if !tool_ok("qemu-riscv64") {
+            missing.push("qemu-riscv64");
+        }
+        if missing.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "difftest needs {} \
+                 (Debian/Ubuntu: gcc-riscv64-linux-gnu, qemu-user)",
+                missing.join(" and ")
+            ))
+        }
+    })
+    .clone()
+}
+
 /// Cross-compile assembly and run under qemu-riscv64.
 /// Returns the 32-element register array.
 fn run_qemu(asm_src: &str) -> [u64; 32] {
@@ -338,9 +376,8 @@ fn run_qemu(asm_src: &str) -> [u64; 32] {
 /// full CPU state.
 fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let guest_base = code.as_ptr();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -348,7 +385,11 @@ fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, RiscvCfg::default());
+    let mut disas = RiscvDisasContext::new(
+        0,
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
+        RiscvCfg::default(),
+    );
     disas.base.max_insns = insns.len() as u32;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 
@@ -371,6 +412,10 @@ fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
 /// Run an ALU difftest: compare tcg-rs vs QEMU for one
 /// instruction.
 fn difftest_alu(test: &AluTest) {
+    if let Some(reason) = missing_difftest_deps() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
     let asm = gen_alu_asm(test);
     let qemu_regs = run_qemu(&asm);
     let cpu = run_tcgrs(&test.init, &[test.insn]);
@@ -386,6 +431,10 @@ fn difftest_alu(test: &AluTest) {
 /// QEMU side uses assembly with taken/not-taken paths.
 /// tcg-rs side runs just the branch and checks the PC.
 fn difftest_branch(test: &BranchTest) {
+    if let Some(reason) = missing_difftest_deps() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
     let asm = gen_branch_asm(test);
     let qemu_regs = run_qemu(&asm);
     let qemu_taken = qemu_regs[7]; // x7 = t2

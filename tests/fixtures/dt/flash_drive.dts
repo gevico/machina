@@ -1,0 +1,19 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x10000000>;
+
+        flash@4000000 {
+            compatible = "cfi-flash";
+            bank-width = <4>;
+            reg = <0x4000000 0x400000>;
+            machina,drive = <0>;
+        };
+    };
+};

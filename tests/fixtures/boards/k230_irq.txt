@@ -1,0 +1,9 @@
+SD0 plic_source=142
+SD1 plic_source=144
+UART0 plic_source=16
+UART1 plic_source=17
+UART2 plic_source=18
+UART3 plic_source=19
+UART4 plic_source=20
+WDT0 plic_source=107
+WDT1 plic_source=108

@@ -12,7 +12,7 @@ clone 之后无需准备外部内核、磁盘镜像或 RISC-V 交叉工具链就
 
 - 当前 stable Rust 工具链（`rustc 1.80+`）以及 `cargo`，建议通过
   [`rustup`](https://rustup.rs/) 安装。
-- GNU `make`。
+- [`just`](https://github.com/casey/just)，仓库 `justfile` 使用的命令工具。
 - 一个可用的宿主链接器（`cc`），release 构建时 cargo 会调用它。
 
 ### 2. 克隆与构建
@@ -20,7 +20,7 @@ clone 之后无需准备外部内核、磁盘镜像或 RISC-V 交叉工具链就
 ```bash
 git clone https://github.com/gevico/machina.git
 cd machina
-make release
+just release
 ```
 
 首次构建会拉取工作区依赖（在主流笔记本上约 1–3 分钟）。可执行
@@ -55,7 +55,7 @@ Machina 干净退出。
 
 ### 4. 跑你正在改动那一块的窄测试
 
-迭代时永远先用 filter 跑窄测试，整套 `make test` 比较慢。示例：
+迭代时永远先用 filter 跑窄测试，整套 `just test` 比较慢。示例：
 
 ```bash
 # 启动工具自身的冒烟。
@@ -76,21 +76,21 @@ cargo test -p machina-tests riscv_csr
 提 PR 之前，按 CI 同样的检查跑一遍：
 
 ```bash
-make fmt-check    # rustfmt diff 必须为空
-make clippy       # 0 个 clippy 警告
-make test         # 全量测试套件
+just fmt-check    # rustfmt diff 必须为空
+just clippy       # 0 个 clippy 警告
+just test         # 全量测试套件
 ```
 
-如果改动了 `.agents/`，再跑一次 `make check-agent-skills`。
+如果改动了 `.agents/`，再跑一次 `just check-agent-skills`。
 
 ### 常见故障
 
 | 现象 | 大概率原因 / 修法 |
 |------|-------------------|
-| `make release` 提示 `cc not found` | 装宿主机的编译工具：Debian/Ubuntu 用 `build-essential`，macOS 装 Xcode CLT，Fedora/Arch 用 `gcc`。 |
+| `just release` 提示 `cc not found` | 装宿主机的编译工具：Debian/Ubuntu 用 `build-essential`，macOS 装 Xcode CLT，Fedora/Arch 用 `gcc`。 |
 | `tests/firmware/*.bin` 不存在 | 仓库自带预编译二进制。若被删掉，可在装好 `riscv64-elf-` 交叉工具链后执行 `cd tests/firmware && ./build.sh` 重建。 |
 | 冒烟命令卡住 | 检查参数是否漏了 `-bios none`。`sifive_pass.bin` 是裸金属内核，不带 `-bios none` 会被 RustSBI 接管而不退出。 |
-| `make test` 跑得很久 | 这是正常的——测试套件很大。日常迭代请用 `cargo test -p machina-tests <filter>` 跑窄测试，只在 push 之前跑一次 `make test`。 |
+| `just test` 跑得很久 | 这是正常的——测试套件很大。日常迭代请用 `cargo test -p machina-tests <filter>` 跑窄测试，只在 push 之前跑一次 `just test`。 |
 | `info registers` 提示 "VM must be paused" | 当前虚拟机仍在运行。先发 `stop`（HMP）或 `{"execute":"stop"}`（QMP）暂停，再查询寄存器。 |
 
 ## 快速开始
@@ -100,7 +100,7 @@ make test         # 全量测试套件
 ```bash
 git clone https://github.com/gevico/machina.git
 cd machina
-make release
+just release
 ```
 
 ### 运行
@@ -125,11 +125,11 @@ make release
 
 | Command | Description |
 |---------|-------------|
-| `make build` | Build all crates (debug) |
-| `make release` | Build all crates (release) |
-| `make test` | Run all tests |
-| `make clippy` | Lint with `-D warnings` |
-| `make fmt` | Auto-format all code |
+| `just build` | Build all crates (debug) |
+| `just release` | Build all crates (release) |
+| `just test` | Run all tests |
+| `just clippy` | Lint with `-D warnings` |
+| `just fmt` | Auto-format all code |
 
 ## 机器类型
 

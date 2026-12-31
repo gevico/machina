@@ -4,19 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
-fn bin_path(name: &str) -> PathBuf {
-    let base = project_root().join("target").join("debug").join(name);
-    // On Windows executables have an .exe extension.
-    if cfg!(windows) {
-        base.with_extension("exe")
-    } else {
-        base
-    }
-}
+use crate::target_bin::{bin_path, ensure_bins_built, project_root};
 
 fn guest_elf() -> PathBuf {
     project_root().join("tests/firmware/sbi_smoke.elf")
@@ -28,12 +16,7 @@ fn tmp_path(name: &str) -> PathBuf {
 
 /// Build both tools before running tests.
 fn ensure_built() {
-    let status = Command::new("cargo")
-        .args(["build", "-p", "machina-irdump", "-p", "machina-irbackend"])
-        .current_dir(project_root())
-        .status()
-        .expect("cargo build failed");
-    assert!(status.success(), "cargo build failed");
+    ensure_bins_built(&["machina-irdump", "machina-irbackend"]);
 }
 
 #[test]
@@ -295,18 +278,7 @@ fn irbackend_multiple_tbs() {
 }
 
 fn ensure_machina_built() {
-    // Serialise concurrent builds: on Windows multiple linkers
-    // cannot write the same .exe simultaneously.
-    use std::sync::{Mutex, OnceLock};
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK.get_or_init(Mutex::default).lock().unwrap();
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "machina-emu"])
-        .current_dir(project_root())
-        .status()
-        .expect("cargo build machina-emu failed");
-    assert!(status.success(), "cargo build machina-emu failed");
+    ensure_bins_built(&["machina-emu"]);
 }
 
 #[test]

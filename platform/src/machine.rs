@@ -1,0 +1,820 @@
+//! Assembly of a running machine from a board devicetree.
+//!
+//! [`build_machine`] turns a board target into a machine without any
+//! board-specific code: the devicetree is built from the catalog, every
+//! node is probed by its driver, the devices are connected to their
+//! interrupt controllers and mapped into one address space, and the boot
+//! protocol the tree names loads the guest and reports how each CPU starts.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use machina_core::mobject::MObjectInfo;
+use machina_dt::{DeviceTree, NodeId};
+use machina_hw_core::block::BlockBackend;
+use machina_hw_core::bus::SysBus;
+use machina_hw_core::chardev::{
+    ByteCb, CharFrontend, ChardevResolveError, ChardevResolver,
+};
+use machina_hw_core::dt::{
+    DtBackends, DtBuild, DtDevice, DtInstance, IrqDomainMap, PowerHandle,
+    PowerRequest,
+};
+use machina_hw_firmware::{dt::FwCfgDt, keys as fw_cfg_keys};
+use machina_hw_misc::dt::MemoryDt;
+use machina_memory::region::MemoryRegion;
+use machina_memory::AddressSpace;
+use machina_system::StopSignal;
+
+use machina_core::machine::NetdevOpts;
+
+use crate::boot::{
+    enabled_cpus, run_boot, select_boot_cpu, BiosMode, BootOptions,
+    BootProtocolId, BootState, CpuPower, CpuRef,
+};
+use crate::build::{
+    build_devicetree, build_devicetree_from_dtb, build_devicetree_from_dts,
+};
+use crate::error::PlatformError;
+use crate::fixup::CliFixups;
+use crate::loader::{apply_loaders, LoaderSpec};
+use crate::registry::driver_registry;
+use crate::root::{HwRoot, ResolvedTarget};
+use crate::serial::{resolve_serials, SerialBackends, SerialSpec};
+
+/// Name of the system bus every machine hangs its devices on.
+const SYSBUS_NAME: &str = "sysbus0";
+
+/// Everything besides the board that decides how a machine is built.
+#[derive(Debug, Clone, Default)]
+pub struct MachineOptions {
+    /// Catalog snippet names applied in the given order.
+    pub snippets: Vec<String>,
+    /// Caller overlay files applied after the snippets.
+    pub overlays: Vec<PathBuf>,
+    /// The `-smp`, `-m`, `-drive` and `-netdev` edits of the tree.
+    pub fixups: CliFixups,
+    /// The `-serial` backends, mapped onto `serial0`, `serial1`, ...
+    pub serials: Vec<SerialSpec>,
+    /// Whether `-nographic` gives the console stdio.
+    pub nographic: bool,
+    /// The `-bios` firmware selection.
+    pub bios: BiosMode,
+    /// The `-kernel` image.
+    pub kernel: Option<PathBuf>,
+    /// The `-initrd` image.
+    pub initrd: Option<PathBuf>,
+    /// The `-append` command line.
+    pub cmdline: Option<String>,
+    /// External `-dtb` blob for boot protocols that fix up a guest DTB.
+    pub dtb: Option<PathBuf>,
+    /// Additional `-device loader,...` images to load into guest memory.
+    pub loaders: Vec<LoaderSpec>,
+}
+
+/// A machine assembled from a board devicetree.
+pub struct Machine {
+    board: String,
+    tree: DeviceTree,
+    sysbus: SysBus,
+    address_space: Arc<AddressSpace>,
+    instances: Vec<DtInstance>,
+    irq_domains: IrqDomainMap,
+    unbound: Vec<String>,
+    cpus: Vec<CpuRef>,
+    serials: SerialBackends,
+    boot: BootState,
+    bios: BiosMode,
+    stop_signal: Arc<StopSignal>,
+    power_request: Arc<Mutex<Option<PowerRequest>>>,
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Machine")
+            .field("board", &self.board)
+            .field("instances", &self.instances.len())
+            .field("cpus", &self.cpus)
+            .field("unbound", &self.unbound)
+            .field("boot", &self.boot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Machine {
+    /// Name of the board the machine was built from.
+    #[must_use]
+    pub fn board(&self) -> &str {
+        &self.board
+    }
+
+    /// The devicetree the machine was built from, after every fixup.
+    #[must_use]
+    pub fn tree(&self) -> &DeviceTree {
+        &self.tree
+    }
+
+    /// The system bus holding every device window.
+    #[must_use]
+    pub fn sysbus(&self) -> &SysBus {
+        &self.sysbus
+    }
+
+    /// The guest physical address space.
+    #[must_use]
+    pub fn address_space(&self) -> &AddressSpace {
+        &self.address_space
+    }
+
+    /// Shareable handle to the guest physical address space.
+    #[must_use]
+    pub fn address_space_arc(&self) -> Arc<AddressSpace> {
+        Arc::clone(&self.address_space)
+    }
+
+    /// The probed devices in build order.
+    #[must_use]
+    pub fn instances(&self) -> &[DtInstance] {
+        &self.instances
+    }
+
+    /// Returns the probed device of `label_or_path` as its concrete
+    /// type `T`.
+    ///
+    /// The argument resolves like a devicetree reference: a string
+    /// starting with `/` names the node by its full tree path, any
+    /// other string names a node by its DTS label from `__symbols__`.
+    ///
+    /// Returns `None` when no node matches, when the node has no
+    /// probed instance, or when the instance is not a `T`.
+    #[must_use]
+    pub fn device<T: DtDevice + 'static>(
+        &self,
+        label_or_path: &str,
+    ) -> Option<Arc<T>> {
+        let node = if label_or_path.starts_with('/') {
+            self.tree.node_by_path(label_or_path)?
+        } else {
+            self.tree.node_by_label(label_or_path)?
+        };
+        let device = self
+            .instances
+            .iter()
+            .find(|instance| instance.node == node)?
+            .device
+            .clone();
+        let any: Arc<dyn std::any::Any + Send + Sync> = device;
+        any.downcast::<T>().ok()
+    }
+
+    /// The MOM metadata of every probed device that reports one, in
+    /// build order.
+    ///
+    /// An object's local id prefers the DTS label of its node, then
+    /// the node name; the id the device reports stands when neither
+    /// is available.
+    #[must_use]
+    pub fn object_infos(&self) -> Vec<MObjectInfo> {
+        let labels = node_labels(&self.tree);
+        self.instances
+            .iter()
+            .filter_map(|instance| {
+                let mut info = instance.device.object_info()?;
+                let local_id =
+                    labels.get(&instance.node).cloned().or_else(|| {
+                        self.tree.name(instance.node).ok().map(str::to_string)
+                    });
+                if let Some(local_id) = local_id {
+                    info.local_id = local_id;
+                }
+                Some(info)
+            })
+            .collect()
+    }
+
+    /// The interrupt domains the controllers registered, by node.
+    #[must_use]
+    pub fn irq_domains(&self) -> &IrqDomainMap {
+        &self.irq_domains
+    }
+
+    /// Paths of the enabled nodes that have a `compatible` string but no
+    /// driver.
+    #[must_use]
+    pub fn unbound(&self) -> &[String] {
+        &self.unbound
+    }
+
+    /// The enabled CPUs in devicetree order.
+    #[must_use]
+    pub fn cpus(&self) -> &[CpuRef] {
+        &self.cpus
+    }
+
+    /// The backend chosen for every serial alias.
+    #[must_use]
+    pub fn serials(&self) -> &SerialBackends {
+        &self.serials
+    }
+
+    /// The state every enabled CPU starts in.
+    #[must_use]
+    pub fn boot(&self) -> &BootState {
+        &self.boot
+    }
+
+    /// Firmware mode selected for this machine.
+    #[must_use]
+    pub fn bios(&self) -> &BiosMode {
+        &self.bios
+    }
+
+    /// Shared stop signal wired to the machine's power handle and CPU clusters.
+    #[must_use]
+    pub fn stop_signal(&self) -> &Arc<StopSignal> {
+        &self.stop_signal
+    }
+
+    /// Last guest power request reported by any power/finisher device.
+    #[must_use]
+    pub fn power_request(&self) -> Option<PowerRequest> {
+        *self.power_request.lock().expect("power_request lock")
+    }
+
+    /// Shareable handle to the machine's recorded power request slot.
+    pub(crate) fn power_request_slot(
+        &self,
+    ) -> Arc<Mutex<Option<PowerRequest>>> {
+        Arc::clone(&self.power_request)
+    }
+
+    /// Clears the recorded power request (used before re-running after reset).
+    pub(crate) fn clear_power_request(&self) {
+        *self.power_request.lock().expect("power_request lock") = None;
+    }
+
+    /// Resets all probed devices, re-arms the stop signal, and reloads boot
+    /// images and `-device loader` payloads in place so serial backends and
+    /// reader threads remain attached across guest reboots.
+    ///
+    /// # Errors
+    ///
+    /// Returns boot protocol or loader errors if reloading fails.
+    pub fn reset_and_reload(
+        &mut self,
+        options: &MachineOptions,
+    ) -> Result<(), PlatformError> {
+        for inst in &self.instances {
+            inst.device.reset();
+        }
+        self.clear_power_request();
+        self.stop_signal.reset();
+        self.boot = prepare_boot_state(
+            &self.tree,
+            &self.address_space,
+            &self.instances,
+            &self.cpus,
+            options,
+        )?;
+        Ok(())
+    }
+
+    /// The machine description as DTS text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be rendered.
+    pub fn dts(&self) -> Result<String, PlatformError> {
+        tree_to_dts(&self.tree)
+    }
+
+    /// Total writable RAM size (excluding ROM) in bytes across all probed
+    /// `MemoryDt` regions.
+    #[must_use]
+    pub fn total_ram_size(&self) -> u64 {
+        let mut total = 0u64;
+        for inst in &self.instances {
+            let dev = Arc::clone(&inst.device);
+            let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+            if let Ok(mem) = any.downcast::<MemoryDt>() {
+                if mem.is_writable() {
+                    for (_, block) in mem.ranges() {
+                        total = total.saturating_add(block.size());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Returns whether any enabled node in the devicetree carries `prop`.
+    #[must_use]
+    pub fn has_enabled_property(&self, prop: &str) -> bool {
+        fn walk(tree: &DeviceTree, node: NodeId, prop: &str) -> bool {
+            if tree.is_enabled(node) && tree.property(node, prop).is_ok() {
+                return true;
+            }
+            let Ok(children) = tree.children(node) else {
+                return false;
+            };
+            children.iter().any(|&c| walk(tree, c, prop))
+        }
+        walk(&self.tree, self.tree.root(), prop)
+    }
+
+    /// Returns the resolved boot protocol identifier declared by this
+    /// machine's devicetree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `/chosen/machina,boot-protocol` names an unknown
+    /// protocol.
+    pub fn boot_protocol_id(&self) -> Result<BootProtocolId, PlatformError> {
+        BootProtocolId::from_tree(&self.tree)
+    }
+}
+
+/// Renders a tree as DTS text.
+fn tree_to_dts(tree: &DeviceTree) -> Result<String, PlatformError> {
+    tree.to_dts().map_err(|source| PlatformError::Devicetree {
+        node: String::from("/"),
+        source,
+    })
+}
+
+/// Maps every labeled node to its DTS label, read from `__symbols__`.
+fn node_labels(tree: &DeviceTree) -> HashMap<NodeId, String> {
+    let mut labels = HashMap::new();
+    let Some(symbols) = tree.node_by_path("/__symbols__") else {
+        return labels;
+    };
+    let Ok(names) = tree.property_names(symbols) else {
+        return labels;
+    };
+    for name in names {
+        // Each __symbols__ value is the path of the labeled node.
+        let Ok(path) = tree.get_str(symbols, name) else {
+            continue;
+        };
+        if let Some(node) = tree.node_by_path(path) {
+            labels.insert(node, name.to_string());
+        }
+    }
+    labels
+}
+
+/// Builds the board devicetree for `options`.
+fn options_tree(
+    root: &HwRoot,
+    target: &ResolvedTarget,
+    options: &MachineOptions,
+) -> Result<DeviceTree, PlatformError> {
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
+    build_devicetree(
+        root,
+        target,
+        &snippets,
+        &options.overlays,
+        &options.fixups,
+    )
+}
+
+/// Returns the machine description of a board as DTS text without
+/// starting it, for `--dump-dts`.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_devicetree`] and of rendering the tree.
+pub fn dump_dts(
+    root: &HwRoot,
+    target: &ResolvedTarget,
+    options: &MachineOptions,
+) -> Result<String, PlatformError> {
+    tree_to_dts(&options_tree(root, target, options)?)
+}
+
+/// Returns the fixed-up DTS text of an arbitrary `.dts` file without
+/// starting it, for `--dump-dts`.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_devicetree_from_dts`] and of rendering.
+pub fn dump_dts_from_dts(
+    dts_path: &Path,
+    root: Option<&HwRoot>,
+    options: &MachineOptions,
+) -> Result<String, PlatformError> {
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
+    let tree = build_devicetree_from_dts(
+        dts_path,
+        root,
+        &snippets,
+        &options.overlays,
+        &options.fixups,
+    )?;
+    tree_to_dts(&tree)
+}
+
+/// Returns the fixed-up DTS text of a prebuilt `.dtb` file without
+/// starting it, for `--dump-dts`.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_devicetree_from_dtb`] and of rendering.
+pub fn dump_dts_from_dtb(
+    dtb_path: &Path,
+    options: &MachineOptions,
+) -> Result<String, PlatformError> {
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
+    let tree = build_devicetree_from_dtb(
+        dtb_path,
+        &snippets,
+        &options.overlays,
+        &options.fixups,
+    )?;
+    tree_to_dts(&tree)
+}
+
+/// The embedder's backends, with the serial nodes the `-serial` options
+/// resolved as the fallback for a character backend and a machine-owned
+/// power wrapper that stops all CPU clusters on guest power requests.
+struct MachineBackends<'a> {
+    inner: &'a dyn DtBackends,
+    serials: &'a SerialBackends,
+    power_handle: Option<PowerHandle>,
+    failure: Mutex<Option<PlatformError>>,
+}
+
+impl DtBackends for MachineBackends<'_> {
+    fn drive(&self, index: u32) -> Option<Arc<dyn BlockBackend>> {
+        self.inner.drive(index)
+    }
+
+    fn netdev(&self, index: u32) -> Option<NetdevOpts> {
+        self.inner.netdev(index)
+    }
+
+    fn chardev(&self, path: &str) -> Option<CharFrontend> {
+        if let Some(frontend) = self.inner.chardev(path) {
+            return Some(frontend);
+        }
+        match self.serials.take_frontend(path) {
+            Ok(frontend) => Some(frontend),
+            // A node without a serial alias has no backend.
+            Err(ChardevResolveError::UnknownPath(_)) => None,
+            Err(err) => {
+                let mut failure = self.failure.lock().expect("failure slot");
+                failure.get_or_insert(PlatformError::SerialBackend {
+                    node: path.to_string(),
+                    reason: err.to_string(),
+                });
+                None
+            }
+        }
+    }
+
+    fn power(&self) -> Option<PowerHandle> {
+        self.power_handle.clone()
+    }
+}
+
+/// Default [`DtBackends`] for running a [`Machine`] with optional drives,
+/// netdevs, stdio escape callbacks, and an enabled guest power/finisher handle.
+#[derive(Default)]
+pub struct RuntimeBackends {
+    /// Block backends indexed by `machina,drive = <N>`.
+    pub drives: Vec<Arc<dyn BlockBackend>>,
+    /// Network options indexed by `machina,netdev = <N>`.
+    pub netdevs: Vec<NetdevOpts>,
+    /// Optional Ctrl+A X quit callback installed on stdio serial consoles.
+    pub stdio_quit_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional Ctrl+A C monitor byte callback installed on stdio consoles.
+    pub stdio_monitor_cb: Option<ByteCb>,
+}
+
+impl RuntimeBackends {
+    /// Creates an empty runtime backend set with power control enabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl DtBackends for RuntimeBackends {
+    fn drive(&self, index: u32) -> Option<Arc<dyn BlockBackend>> {
+        self.drives.get(index as usize).map(Arc::clone)
+    }
+
+    fn netdev(&self, index: u32) -> Option<NetdevOpts> {
+        self.netdevs.get(index as usize).cloned()
+    }
+
+    fn chardev(&self, _path: &str) -> Option<CharFrontend> {
+        None
+    }
+
+    fn power(&self) -> Option<PowerHandle> {
+        Some(Arc::new(|_req| {}))
+    }
+
+    fn stdio_quit_cb(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.stdio_quit_cb.as_ref().map(Arc::clone)
+    }
+
+    fn stdio_monitor_cb(&self) -> Option<ByteCb> {
+        self.stdio_monitor_cb.as_ref().map(Arc::clone)
+    }
+}
+
+fn driver_error<'a>(
+    board: &'a str,
+    phase: &'static str,
+) -> impl FnOnce(machina_hw_core::dt::DtError) -> PlatformError + 'a {
+    move |source| PlatformError::Driver {
+        board: board.to_string(),
+        phase,
+        source,
+    }
+}
+
+/// Builds a [`Machine`] from a compiled, fixed-up [`DeviceTree`].
+fn build_machine_from_tree(
+    board: String,
+    tree: DeviceTree,
+    options: &MachineOptions,
+    backends: &dyn DtBackends,
+) -> Result<Machine, PlatformError> {
+    let registry = driver_registry()
+        .map_err(|source| PlatformError::Registry { source })?;
+    let serials = resolve_serials(&tree, &options.serials, options.nographic)?
+        .with_stdio_hooks(
+            backends.stdio_quit_cb(),
+            backends.stdio_monitor_cb(),
+        );
+    let stop_signal = Arc::new(StopSignal::new());
+    let power_request: Arc<Mutex<Option<PowerRequest>>> =
+        Arc::new(Mutex::new(None));
+    let outer_power = backends.power();
+    let power_handle: Option<PowerHandle> = outer_power.map(|outer| {
+        let stop = Arc::clone(&stop_signal);
+        let slot = Arc::clone(&power_request);
+        let handle: PowerHandle = Arc::new(move |req: PowerRequest| {
+            *slot.lock().expect("power_request lock") = Some(req);
+            outer(req);
+            stop.stop();
+        });
+        handle
+    });
+    let machine_backends = MachineBackends {
+        inner: backends,
+        serials: &serials,
+        power_handle,
+        failure: Mutex::new(None),
+    };
+
+    let mut sysbus = SysBus::new(SYSBUS_NAME);
+    let build =
+        DtBuild::probe_all(&tree, &registry, &mut sysbus, &machine_backends)
+            .map_err(driver_error(&board, "probe"))?;
+    if let Some(err) = machine_backends.failure.lock().expect("failure").take()
+    {
+        return Err(err);
+    }
+    build
+        .connect_all(&mut sysbus)
+        .map_err(driver_error(&board, "connect"))?;
+
+    let mut address_space =
+        AddressSpace::new(MemoryRegion::container("system", u64::MAX));
+    build
+        .post_build_all(&mut sysbus, &mut address_space)
+        .map_err(driver_error(&board, "post-build"))?;
+
+    let instances: Vec<DtInstance> = build
+        .instances()
+        .iter()
+        .map(|instance| DtInstance {
+            node: instance.node,
+            device: Arc::clone(&instance.device),
+        })
+        .collect();
+    let irq_domains = build.irq_domains().clone();
+    let mut unbound = Vec::new();
+    for node in &build.plan().unbound {
+        let path =
+            tree.path(*node)
+                .map_err(|source| PlatformError::Devicetree {
+                    node: String::from("?"),
+                    source,
+                })?;
+        unbound.push(path.to_string());
+    }
+
+    let cpus = enabled_cpus(&tree)?;
+    let boot =
+        prepare_boot_state(&tree, &address_space, &instances, &cpus, options)?;
+
+    Ok(Machine {
+        board,
+        tree,
+        sysbus,
+        address_space: Arc::new(address_space),
+        instances,
+        irq_domains,
+        unbound,
+        cpus,
+        serials,
+        boot,
+        bios: options.bios.clone(),
+        stop_signal,
+        power_request,
+    })
+}
+
+fn populate_fw_cfg(
+    instances: &[DtInstance],
+    cpus: &[CpuRef],
+    options: &MachineOptions,
+) -> Result<(), PlatformError> {
+    let fw_cfg = instances.iter().find_map(|inst| {
+        let dev = Arc::clone(&inst.device);
+        let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+        any.downcast::<FwCfgDt>().ok()
+    });
+    let Some(fw_cfg_dt) = fw_cfg else {
+        return Ok(());
+    };
+    let fw_cfg = fw_cfg_dt.device();
+    let ram_total: u64 = instances
+        .iter()
+        .filter_map(|inst| {
+            let dev = Arc::clone(&inst.device);
+            let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+            any.downcast::<MemoryDt>().ok()
+        })
+        .filter(|m| m.is_writable())
+        .map(|m| m.ranges().iter().map(|(_, b)| b.size()).sum::<u64>())
+        .sum();
+    fw_cfg.add_i16(
+        fw_cfg_keys::NB_CPUS,
+        u16::try_from(cpus.len()).unwrap_or(u16::MAX),
+    );
+    fw_cfg.add_i64(fw_cfg_keys::RAM_SIZE, ram_total);
+
+    if let Some(ref kernel_path) = options.kernel {
+        let data =
+            std::fs::read(kernel_path).map_err(|source| PlatformError::Io {
+                path: kernel_path.clone(),
+                source,
+            })?;
+        if let Ok(len) = u32::try_from(data.len()) {
+            fw_cfg.add_i32(fw_cfg_keys::KERNEL_SIZE, len);
+            fw_cfg.add_bytes(fw_cfg_keys::KERNEL_DATA, data);
+        }
+    }
+    if let Some(ref cmdline) = options.cmdline {
+        if !cmdline.is_empty() {
+            let mut bytes = cmdline.as_bytes().to_vec();
+            bytes.push(0);
+            if let Ok(len) = u32::try_from(bytes.len()) {
+                fw_cfg.add_i32(fw_cfg_keys::CMDLINE_SIZE, len);
+                fw_cfg.add_bytes(fw_cfg_keys::CMDLINE_DATA, bytes);
+            }
+        }
+    }
+    if let Some(ref initrd_path) = options.initrd {
+        let data =
+            std::fs::read(initrd_path).map_err(|source| PlatformError::Io {
+                path: initrd_path.clone(),
+                source,
+            })?;
+        if let Ok(len) = u32::try_from(data.len()) {
+            fw_cfg.add_i32(fw_cfg_keys::INITRD_SIZE, len);
+            fw_cfg.add_bytes(fw_cfg_keys::INITRD_DATA, data);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_boot_state(
+    tree: &DeviceTree,
+    address_space: &AddressSpace,
+    instances: &[DtInstance],
+    cpus: &[CpuRef],
+    options: &MachineOptions,
+) -> Result<BootState, PlatformError> {
+    let protocol_id = BootProtocolId::from_tree(tree)?;
+    let mut boot = if options.kernel.is_none()
+        && !options.loaders.is_empty()
+        && protocol_id == BootProtocolId::Elf
+    {
+        // Payloads are supplied solely through `-device loader`.
+        BootState::all_off(cpus.len())
+    } else {
+        let mut boot_options = BootOptions::new(select_boot_cpu(tree)?);
+        boot_options.bios.clone_from(&options.bios);
+        boot_options.kernel.clone_from(&options.kernel);
+        boot_options.initrd.clone_from(&options.initrd);
+        boot_options.cmdline.clone_from(&options.cmdline);
+        boot_options.dtb.clone_from(&options.dtb);
+        run_boot(tree, address_space, &boot_options)?
+    };
+    populate_fw_cfg(instances, cpus, options)?;
+    apply_loaders(&options.loaders, tree, address_space, &mut boot)
+        .map_err(|source| PlatformError::Loader { source })?;
+    // Honor `machina,start-powered-off` on any CPU not explicitly marked off.
+    for (idx, cpu_ref) in cpus.iter().enumerate() {
+        if tree.get_bool(cpu_ref.node, "machina,start-powered-off") {
+            boot.cpus[idx].power = CpuPower::Off;
+        }
+    }
+    Ok(boot)
+}
+
+/// Builds the machine of a board target.
+///
+/// The steps run in the order the devices expect: the devicetree is built,
+/// every enabled node is probed by its driver, the devices are connected to
+/// their interrupt controllers, the address space is created, the devices
+/// are mapped into it in the post-build phase and the boot protocol the tree
+/// names loads the guest. The serial backends are resolved right after the
+/// tree is built, because a UART takes its backend while it is probed; a
+/// backend the embedder supplies through `backends` wins over them.
+///
+/// # Errors
+///
+/// Returns the errors of building the tree, of resolving the serial
+/// backends and of the boot protocol, and a [`PlatformError::Driver`]
+/// naming the board and the node at fault when a driver fails.
+pub fn build_machine(
+    root: &HwRoot,
+    target: &ResolvedTarget,
+    options: &MachineOptions,
+    backends: &dyn DtBackends,
+) -> Result<Machine, PlatformError> {
+    let board = target.board.file.board.name.clone();
+    let tree = options_tree(root, target, options)?;
+    build_machine_from_tree(board, tree, options, backends)
+}
+
+/// Builds a machine directly from an arbitrary `.dts` file.
+///
+/// Any enabled node whose `compatible` is registered in
+/// [`driver_registry`](crate::driver_registry) is probed, wired, and mapped
+/// without requiring board-specific Rust code.
+///
+/// # Errors
+///
+/// Returns compilation, overlay, fixup, driver, boot, or loader errors.
+pub fn build_machine_from_dts(
+    dts_path: &Path,
+    root: Option<&HwRoot>,
+    options: &MachineOptions,
+    backends: &dyn DtBackends,
+) -> Result<Machine, PlatformError> {
+    let board = dts_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom")
+        .to_string();
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
+    let tree = build_devicetree_from_dts(
+        dts_path,
+        root,
+        &snippets,
+        &options.overlays,
+        &options.fixups,
+    )?;
+    build_machine_from_tree(board, tree, options, backends)
+}
+
+/// Builds a machine directly from a prebuilt `.dtb` file.
+///
+/// # Errors
+///
+/// Returns DTB parsing, overlay, fixup, driver, boot, or loader errors.
+pub fn build_machine_from_dtb(
+    dtb_path: &Path,
+    options: &MachineOptions,
+    backends: &dyn DtBackends,
+) -> Result<Machine, PlatformError> {
+    let board = dtb_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom")
+        .to_string();
+    let snippets: Vec<&str> =
+        options.snippets.iter().map(String::as_str).collect();
+    let tree = build_devicetree_from_dtb(
+        dtb_path,
+        &snippets,
+        &options.overlays,
+        &options.fixups,
+    )?;
+    build_machine_from_tree(board, tree, options, backends)
+}

@@ -11,6 +11,7 @@ pub struct CsrEntry {
 
 /// Common RISC-V CSRs exposed to GDB (register
 /// numbers 66+, in order).
+// COUPLED: scripts/gdb/helper/constants.py
 pub const GDB_CSRS: &[CsrEntry] = &[
     CsrEntry {
         name: "mstatus",

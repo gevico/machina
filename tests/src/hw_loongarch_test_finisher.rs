@@ -55,29 +55,9 @@ fn finisher_fires_only_on_magic_words() {
 // the finisher device), and the loongarch-tests CI runs on Linux anyway.
 #[cfg(unix)]
 mod smoke {
-    use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
 
-    fn project_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-    }
-
-    fn machina_bin() -> PathBuf {
-        project_root().join("target").join("debug").join("machina")
-    }
-
-    fn ensure_machina_built() {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = LOCK.get_or_init(Mutex::default).lock().unwrap();
-
-        let status = Command::new("cargo")
-            .args(["build", "-p", "machina-emu"])
-            .current_dir(project_root())
-            .status()
-            .expect("cargo build machina-emu failed");
-        assert!(status.success(), "cargo build machina-emu failed");
-    }
+    use crate::target_bin::{ensure_machina_built, machina_bin, project_root};
 
     #[test]
     fn loongarch_smoke_binary_passes_via_finisher() {

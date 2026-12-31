@@ -1,8 +1,13 @@
+#![forbid(unsafe_code)]
+
 pub mod block;
+pub mod dt;
 pub mod mmio;
 #[cfg(unix)]
 pub mod net;
 pub mod queue;
+
+use machina_memory::address_space::AddressSpace;
 
 use crate::queue::VirtQueue;
 
@@ -27,17 +32,12 @@ pub trait VirtioDevice: Send {
         _mmio: std::sync::Arc<std::sync::Mutex<crate::mmio::VirtioMmioState>>,
     ) {
     }
-    /// Process pending requests in the given queue.
-    ///
-    /// # Safety
-    /// Caller must ensure `ram` is valid for the range
-    /// [`ram_base`, `ram_base + ram_size`).
-    unsafe fn handle_queue(
+    /// Process pending requests in the given queue against the guest
+    /// [`AddressSpace`].
+    fn handle_queue_space(
         &mut self,
         idx: u32,
         queue: &mut VirtQueue,
-        ram: *mut u8,
-        ram_base: u64,
-        ram_size: u64,
+        space: &AddressSpace,
     ) -> u32;
 }

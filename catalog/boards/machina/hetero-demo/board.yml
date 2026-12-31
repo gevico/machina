@@ -1,0 +1,9 @@
+board:
+  name: hetero-demo
+  full_name: Machina heterogeneous RISC-V + LoongArch demo board
+  vendor: machina
+  socs:
+    - name: hetero-demo
+machina:
+  smp:
+    max: 2

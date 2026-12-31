@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET,
 };
@@ -10,6 +12,7 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::translator_loop;
+use machina_memory::ram::{GuestCodeView, RamBlock};
 
 const OP_ADDI_D: u32 = 0b0000001011;
 const OP_LD_WU: u32 = 0b0010101010;
@@ -66,7 +69,7 @@ fn run_until_end(cpu: &mut LoongArchCpu, insns: &[u32]) {
             "LoongArch PC outside test program: pc={pc:#x}, len={code_len:#x}"
         );
 
-        let mut backend = X86_64CodeGen::new();
+        let mut backend = new_host_backend();
         backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
         let mut buf = CodeBuffer::new(4096).unwrap();
         backend.emit_prologue(&mut buf);
@@ -77,7 +80,7 @@ fn run_until_end(cpu: &mut LoongArchCpu, insns: &[u32]) {
 
         let mut ctx = LoongArchDisasContext::new(
             pc,
-            code.as_ptr(),
+            GuestCodeView::from_bytes(0, &code),
             LoongArchCfg::default(),
         );
         ctx.base.max_insns = ((code_len - pc) / 4) as u32;
@@ -176,19 +179,17 @@ fn loongarch_ll_sc_status_tracks_control_flow_and_interference() {
     ];
 
     for (flag, status, value) in [(1u32, 1u64, 0x123u64), (0, 0, 0x777)] {
-        let mut mem = [0u8; 32];
-        mem[0..4].copy_from_slice(&flag.to_le_bytes());
-        mem[8..12].copy_from_slice(&0x100u32.to_le_bytes());
+        let ram = Arc::new(RamBlock::new(64));
+        assert!(ram.write_bytes(0, &flag.to_le_bytes()));
+        assert!(ram.write_bytes(8, &0x100u32.to_le_bytes()));
 
         let mut cpu = LoongArchCpu::new();
-        cpu.set_guest_base(mem.as_mut_ptr() as u64);
-        cpu.set_ram_base(0);
-        cpu.set_ram_end(mem.len() as u64);
+        cpu.set_ram(Arc::clone(&ram), 0);
         cpu.write_gpr(20, 0);
 
         run_until_end(&mut cpu, &program);
         assert_eq!(cpu.read_gpr(5), status);
         assert_eq!(cpu.read_gpr(6), value);
-        assert_eq!(read_u32(&mem, 8), value as u32);
+        assert_eq!(ram.read_u32_le(8).unwrap(), value as u32);
     }
 }

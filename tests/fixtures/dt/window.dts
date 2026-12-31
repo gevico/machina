@@ -1,0 +1,101 @@
+/dts-v1/;
+
+/*
+ * One device per build, chosen by a -D define, whose reg window is SIZE
+ * bytes. The tests shrink SIZE below the register block of the device.
+ */
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <10000000>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+
+            cpu0_intc: interrupt-controller {
+                compatible = "riscv,cpu-intc";
+                interrupt-controller;
+                #interrupt-cells = <1>;
+            };
+        };
+    };
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x10000000>;
+
+#ifdef UART
+        serial@1000 {
+            compatible = "ns16550a";
+            reg = <0x1000 SIZE>;
+            reg-shift = <SHIFT>;
+        };
+#endif
+
+#ifdef PLIC
+        interrupt-controller@1000 {
+            compatible = "sifive,plic-1.0.0";
+            reg = <0x1000 SIZE>;
+            riscv,ndev = <31>;
+            interrupt-controller;
+            #interrupt-cells = <1>;
+        };
+#endif
+
+#ifdef PLIC_CONTEXT
+        interrupt-controller@1000 {
+            compatible = "sifive,plic-1.0.0";
+            reg = <0x1000 SIZE>;
+            riscv,ndev = <31>;
+            interrupt-controller;
+            #interrupt-cells = <1>;
+            interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>;
+        };
+#endif
+
+#ifdef CLINT
+        clint@1000 {
+            compatible = "riscv,clint0";
+            reg = <0x1000 SIZE>;
+            interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+        };
+#endif
+
+#ifdef RTC
+        rtc@1000 {
+            compatible = "google,goldfish-rtc";
+            reg = <0x1000 SIZE>;
+        };
+#endif
+
+#ifdef FINISHER
+        test@1000 {
+            compatible = "sifive,test0";
+            reg = <0x1000 SIZE>;
+        };
+#endif
+
+#ifdef FW_CFG
+        fw_cfg@1000 {
+            compatible = "qemu,fw-cfg-mmio";
+            reg = <0x1000 SIZE>;
+        };
+#endif
+
+#ifdef VIRTIO
+        virtio@1000 {
+            compatible = "virtio,mmio";
+            reg = <0x1000 SIZE>;
+            machina,drive = <0>;
+        };
+#endif
+    };
+};

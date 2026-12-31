@@ -664,7 +664,7 @@ Signed-off-by: Name <email>
 | `difftest` | 差分测试客户端 |
 | `tests` | 测试套件 |
 | `docs` | 文档 |
-| `project` | 跨模块变更（CI、Makefile、配置） |
+| `project` | 跨模块变更（CI、justfile、配置） |
 
 #### 常用动词前缀
 
@@ -761,9 +761,9 @@ PR 难以审查。
 
 请求 review 前确保所有 CI 检查通过：
 
-- `make test`——所有测试通过
-- `make clippy`——零警告
-- `make fmt-check`——格式正确
+- `just test`——所有测试通过
+- `just clippy`——零警告
+- `just fmt-check`——格式正确
 
 #### 引用 issue
 
@@ -814,7 +814,7 @@ cargo test -- --test-threads=4    # 4 线程
 
 #### 按改动主题选最窄的 filter
 
-迭代时优先用按主题命中的 filter，不要默认跑全量 `make test`。
+迭代时优先用按主题命中的 filter，不要默认跑全量 `just test`。
 `cargo test` 只接受一个 `TESTNAME` 位置参数，所以下表每行只给一
 个 filter，按子串匹配选中所有符合的模块（例如 `cli_` / `riscv_`
 匹配所有同前缀模块）。若一个主题确实需要多个前缀，拆成多行，

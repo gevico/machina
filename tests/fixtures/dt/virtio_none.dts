@@ -1,0 +1,17 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x10000000>;
+
+        virtio@3000 {
+            compatible = "virtio,mmio";
+            reg = <0x3000 0x1000>;
+        };
+    };
+};

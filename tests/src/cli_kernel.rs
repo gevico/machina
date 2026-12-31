@@ -3,10 +3,10 @@
 //! failure to ELF load inside `machina_system`.
 
 use std::io::Read;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use crate::target_bin::{ensure_machina_built, machina_bin};
 
 /// Spawn machina, wait up to `timeout` for it to exit, then kill if
 /// still alive. Returns the captured stderr (best effort). Used by
@@ -29,33 +29,6 @@ fn machina_stderr_bounded(args: &[&str], timeout: Duration) -> String {
     }
     let _ = child.wait();
     stderr
-}
-
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
-fn machina_bin() -> PathBuf {
-    let base = project_root().join("target").join("debug").join("machina");
-    if cfg!(windows) {
-        base.with_extension("exe")
-    } else {
-        base
-    }
-}
-
-fn ensure_machina_built() {
-    // Serialise concurrent builds: on Windows multiple linkers cannot
-    // write the same .exe simultaneously.
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK.get_or_init(Mutex::default).lock().unwrap();
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "machina-emu"])
-        .current_dir(project_root())
-        .status()
-        .expect("cargo build machina-emu failed");
-    assert!(status.success(), "cargo build machina-emu failed");
 }
 
 #[test]

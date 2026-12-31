@@ -94,7 +94,7 @@ pub fn optimize(ctx: &mut Context) {
         let args = ctx.op(op_idx).args;
         let def = opc.def();
 
-        // --- BB boundary: reset all temp info ---
+        // --- BB boundary: reset all non-const temp info ---
         if matches!(
             opc,
             Opcode::SetLabel
@@ -105,7 +105,41 @@ pub fn optimize(ctx: &mut Context) {
                 | Opcode::Call
         ) {
             invalidate_outputs(&mut info, def, &args, ctx);
-            reset_copies(&mut info);
+            reset_temp_info(&mut info, ctx);
+            continue;
+        }
+
+        // Propagate copies into read-only memory operands even for
+        // side-effecting load/store ops before invalidating outputs.
+        if matches!(
+            opc,
+            Opcode::QemuLd
+                | Opcode::QemuSt
+                | Opcode::QemuLd128
+                | Opcode::QemuSt128
+                | Opcode::FpBinOp
+                | Opcode::FpFma
+                | Opcode::Ld
+                | Opcode::Ld8U
+                | Opcode::Ld8S
+                | Opcode::Ld16U
+                | Opcode::Ld16S
+                | Opcode::Ld32U
+                | Opcode::Ld32S
+                | Opcode::St
+                | Opcode::St8
+                | Opcode::St16
+                | Opcode::St32
+        ) {
+            let iarg_start = def.nb_oargs as usize;
+            let iarg_end = iarg_start + def.nb_iargs as usize;
+            for (slot, &tidx) in args[iarg_start..iarg_end].iter().enumerate() {
+                if let Some(src) = resolve_copy(&info, tidx) {
+                    ctx.op_mut(op_idx).args[iarg_start + slot] = src;
+                }
+            }
+            let args = ctx.op(op_idx).args;
+            invalidate_outputs(&mut info, def, &args, ctx);
             continue;
         }
 
@@ -169,6 +203,113 @@ pub fn optimize(ctx: &mut Context) {
             }
         }
     }
+
+    coalesce_single_use_movs(ctx);
+}
+
+/// Fold `op dst_tmp, ...; mov target, dst_tmp` into `op target, ...` when
+/// `dst_tmp` is a single-def, single-use local EBB temp. Eliminates redundant
+/// register copies across RISC-V and LoongArch frontends.
+fn coalesce_single_use_movs(ctx: &mut Context) {
+    use crate::ir::temp::TempKind;
+
+    let n_temps = ctx.nb_temps() as usize;
+    let num_ops = ctx.num_ops();
+    let mut defs = vec![0u32; n_temps];
+    let mut uses = vec![0u32; n_temps];
+
+    for oi in 0..num_ops {
+        let op = &ctx.ops()[oi];
+        if op.opc == Opcode::Nop || op.opc == Opcode::InsnStart {
+            continue;
+        }
+        if op.opc == Opcode::Call {
+            let n = op.nargs as usize;
+            if n >= 3 {
+                let d_idx = op.args[0].0 as usize;
+                if d_idx < n_temps {
+                    defs[d_idx] = defs[d_idx].saturating_add(1);
+                }
+                for &tidx in &op.args[1..n - 2] {
+                    let idx = tidx.0 as usize;
+                    if idx < n_temps {
+                        uses[idx] = uses[idx].saturating_add(1);
+                    }
+                }
+            }
+            continue;
+        }
+        let def = op.opc.def();
+        let o = def.nb_oargs as usize;
+        let i = def.nb_iargs as usize;
+        for &tidx in &op.args[..o] {
+            let idx = tidx.0 as usize;
+            if idx < n_temps {
+                defs[idx] = defs[idx].saturating_add(1);
+            }
+        }
+        for &tidx in &op.args[o..o + i] {
+            let idx = tidx.0 as usize;
+            if idx < n_temps {
+                uses[idx] = uses[idx].saturating_add(1);
+            }
+        }
+    }
+
+    for oi in 0..num_ops {
+        let (opc, ty, d) = {
+            let op = &ctx.ops()[oi];
+            let def = op.opc.def();
+            if def.nb_oargs != 1
+                || def.flags.contains(OpFlags::BB_END)
+                || matches!(
+                    op.opc,
+                    Opcode::Nop
+                        | Opcode::InsnStart
+                        | Opcode::Call
+                        | Opcode::SetLabel
+                        | Opcode::Br
+                        | Opcode::BrCond
+                        | Opcode::ExitTb
+                        | Opcode::GotoTb
+                        | Opcode::GotoPtr
+                        | Opcode::Mb
+                        | Opcode::Discard
+                )
+            {
+                continue;
+            }
+            (op.opc, op.op_type, op.args[0])
+        };
+        let d_idx = d.0 as usize;
+        if d_idx >= n_temps
+            || ctx.temp(d).kind != TempKind::Ebb
+            || defs[d_idx] != 1
+            || uses[d_idx] != 1
+        {
+            continue;
+        }
+        // Only coalesce into an immediately following Mov (skipping Nops).
+        let mut next = oi + 1;
+        while next < num_ops && ctx.ops()[next].opc == Opcode::Nop {
+            next += 1;
+        }
+        if next >= num_ops {
+            continue;
+        }
+        let next_op = &ctx.ops()[next];
+        if next_op.opc == Opcode::Mov
+            && next_op.args[1] == d
+            && next_op.op_type == ty
+            && (opc != Opcode::Mov || next_op.args[0] != ctx.ops()[oi].args[1])
+        {
+            let target = next_op.args[0];
+            ctx.op_mut(OpIdx(oi as u32)).args[0] = target;
+            let mov_op = ctx.op_mut(OpIdx(next as u32));
+            mov_op.opc = Opcode::Nop;
+            mov_op.nargs = 0;
+        }
+    }
 }
 
 // ---- Helper functions ----
@@ -183,10 +324,14 @@ fn resolve_copy(info: &[TempInfo], tidx: TempIdx) -> Option<TempIdx> {
     }
 }
 
-/// Reset all copy relationships (at BB boundaries).
-fn reset_copies(info: &mut [TempInfo]) {
-    for ti in info.iter_mut() {
+/// Reset copy relationships and mutable constant facts at BB boundaries and
+/// helper calls while keeping `TempKind::Const` entries intact.
+fn reset_temp_info(info: &mut [TempInfo], ctx: &Context) {
+    for (idx, ti) in info.iter_mut().enumerate() {
         ti.copy_of = None;
+        if !ctx.temp(TempIdx(idx as u32)).is_const() {
+            ti.is_const = false;
+        }
     }
 }
 
@@ -222,10 +367,20 @@ fn ti(info: &[TempInfo], tidx: TempIdx) -> TempInfo {
     }
 }
 
+/// Clear every entry whose `copy_of` points at `dst`.
+fn clear_copies_of(info: &mut [TempInfo], dst: TempIdx) {
+    for ti in info.iter_mut() {
+        if ti.copy_of == Some(dst) {
+            ti.copy_of = None;
+        }
+    }
+}
+
 /// Record that `dst` is now a known constant.
 fn set_const(info: &mut Vec<TempInfo>, dst: TempIdx, val: u64) {
     let i = dst.0 as usize;
     ensure_info(info, i);
+    clear_copies_of(info, dst);
     info[i].is_const = true;
     info[i].val = val;
     info[i].copy_of = None;
@@ -233,9 +388,13 @@ fn set_const(info: &mut Vec<TempInfo>, dst: TempIdx, val: u64) {
 
 /// Record that `dst` is a copy of `src`.
 fn set_copy(info: &mut Vec<TempInfo>, dst: TempIdx, src: TempIdx) {
+    if dst == src {
+        return;
+    }
     let i = dst.0 as usize;
     ensure_info(info, i);
     let si = ti(info, src);
+    clear_copies_of(info, dst);
     if si.is_const {
         info[i].is_const = true;
         info[i].val = si.val;

@@ -15,6 +15,9 @@ const IOCSR_MAIL_SEND: u64 = 0x048;
 const IOCSR_ANY_SEND: u64 = 0x158;
 const NUM_MAILBOX: usize = 4;
 
+/// Bytes of the register block, up to the end of the mail send register.
+pub const MMIO_SIZE: u64 = IOCSR_MAIL_SEND + 8;
+
 #[derive(Clone, Copy)]
 struct IpiCore {
     status: u32,

@@ -1,9 +1,9 @@
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::types::Type;
 use machina_accel::ir::{Context, Op, Opcode};
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 
 use super::{
     run_riscv_tb, setup_riscv_globals, split_i128, split_u128, RiscvCpuState,
@@ -335,6 +335,7 @@ fn test_exec_rotate_and_bitfield_ops() {
 
 #[test]
 fn test_exec_andc() {
+    #[cfg(target_arch = "x86_64")]
     if !std::is_x86_feature_detected!("bmi1") {
         return;
     }
@@ -395,6 +396,7 @@ fn test_exec_bswap_ops() {
 
 #[test]
 fn test_exec_clz_ctz_ctpop() {
+    #[cfg(target_arch = "x86_64")]
     if !std::is_x86_feature_detected!("lzcnt")
         || !std::is_x86_feature_detected!("bmi1")
         || !std::is_x86_feature_detected!("popcnt")
@@ -731,7 +733,7 @@ fn test_exec_extrh_i64_i32() {
 
 #[test]
 fn test_exec_goto_ptr() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -779,7 +781,7 @@ fn test_exec_goto_ptr() {
 /// Test: compute sum 1..5 using a loop
 #[test]
 fn test_sum_loop() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);

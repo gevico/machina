@@ -4,11 +4,14 @@
 //! SD/MMC host-to-card command/response/data protocol used by
 //! SDHCI controllers, SPI-SD bridges, and PL181.
 
+#![forbid(unsafe_code)]
+
 use std::sync::{Arc, Mutex};
 
 use machina_core::device_cell::DeviceRefCell;
 
 pub mod card;
+pub mod dt;
 pub mod pl181;
 pub mod sdhci;
 pub mod ssi_sd;

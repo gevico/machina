@@ -960,19 +960,21 @@ fn test_decode_near_miss_cacop_prefix_bit_flip() {
 #[test]
 fn test_translator_dispatch_valid_insn() {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
+    use machina_memory::ram::GuestCodeView;
 
     // ADDI.D r0, r0, 0 (NOP): opcode=0000001011, si12=0, rj=0, rd=0
     let code: [u32; 1] = [0b0000001011 << 22];
-    let guest_base = code.as_ptr().cast::<u8>();
+    let view = GuestCodeView::from_bytes(0, &code[0].to_le_bytes());
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -986,19 +988,21 @@ fn test_translator_dispatch_valid_insn() {
 #[test]
 fn test_translator_dispatch_invalid_insn() {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
+    use machina_memory::ram::GuestCodeView;
 
     // Invalid instruction (all zeros)
     let code: [u32; 1] = [0x0000_0000];
-    let guest_base = code.as_ptr().cast::<u8>();
+    let view = GuestCodeView::from_bytes(0, &code[0].to_le_bytes());
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1012,17 +1016,18 @@ fn test_translator_dispatch_invalid_insn() {
 /// Helper to translate one instruction and return number of IR ops emitted.
 fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::TranslatorOps;
+    use machina_memory::ram::GuestCodeView;
 
-    let code: [u32; 1] = [insn];
-    let guest_base = code.as_ptr().cast::<u8>();
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let view = GuestCodeView::from_bytes(0, &insn.to_le_bytes());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     let ops_before = ir.ops().len();
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1033,17 +1038,18 @@ fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
 
 fn translate_one_ir(insn: u32) -> machina_accel::ir::Context {
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::TranslatorOps;
+    use machina_memory::ram::GuestCodeView;
 
-    let code: [u32; 1] = [insn];
-    let guest_base = code.as_ptr().cast::<u8>();
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let view = GuestCodeView::from_bytes(0, &insn.to_le_bytes());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
     LoongArchTranslator::translate_insn(&mut ctx, &mut ir);
@@ -1240,7 +1246,10 @@ fn test_helper_bitrev_4b_sign_extends() {
     // Input 0x0100_0000: byte 3 = 0x01, reversed = 0x80
     // Result low 32 = 0x8000_0000, sign-extended = 0xFFFF_FFFF_8000_0000
     let result = loongarch_helper_bitrev_4b(0x0100_0000);
-    assert_eq!(result, -0x8000_0000_i64, "BITREV.4B must sign-extend");
+    assert_eq!(
+        result as i64, -0x8000_0000_i64,
+        "BITREV.4B must sign-extend"
+    );
 }
 
 #[test]
@@ -1252,7 +1261,7 @@ fn test_helper_revb_2h_sign_extends() {
     // Low 32 = 0x8000_3412, bit 31 set → sign-extend
     let result = loongarch_helper_revb_2h(0x0080_1234);
     assert_eq!(
-        result as u64, 0xFFFF_FFFF_8000_3412,
+        result, 0xFFFF_FFFF_8000_3412,
         "REVB.2H must sign-extend when bit 31 is set"
     );
 }
@@ -1291,18 +1300,20 @@ fn test_beq_translation() {
 fn test_translator_tb_stop_emits_goto_and_exit() {
     use machina_accel::ir::opcode::Opcode;
     use machina_accel::ir::Context;
+    use machina_accel::HostCodeGen;
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
+    use machina_memory::ram::GuestCodeView;
 
     let code: [u32; 1] = [0b0000001011 << 22]; // ADDI.D NOP
-    let guest_base = code.as_ptr().cast::<u8>();
+    let view = GuestCodeView::from_bytes(0, &code[0].to_le_bytes());
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
+    machina_accel::new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -1452,9 +1463,16 @@ fn test_all_atomic_handlers_set_contains_atomic() {
 fn test_privacy_fixture_fails_to_compile() {
     let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/loongarch_privacy_fail");
-    let output = std::process::Command::new("cargo")
-        .args(["check", "--manifest-path"])
-        .arg(fixture_dir.join("Cargo.toml"))
+    // Check the fixture for this harness's target: a host build
+    // fails on Apple Silicon until an AArch64 JIT backend exists,
+    // which would mask the expected private-field error.
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["check", "--manifest-path"])
+        .arg(fixture_dir.join("Cargo.toml"));
+    if let Some(triple) = crate::target_bin::target_triple() {
+        cmd.arg("--target").arg(triple);
+    }
+    let output = cmd
         .output()
         .expect("failed to run cargo check on privacy fixture");
 

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! QEMU hardware probe tool.
 //!
 //! Satisfies the RuntimeOracle CLI contract:

@@ -5,6 +5,8 @@ mod arch_exit;
 #[cfg(test)]
 mod backend;
 #[cfg(test)]
+mod board_golden;
+#[cfg(test)]
 mod cli_bios;
 #[cfg(test)]
 mod cli_device;
@@ -29,9 +31,23 @@ mod core;
 #[cfg(test)]
 mod core_address;
 #[cfg(test)]
+mod dbt_round7;
+#[cfg(test)]
+mod dbt_round8;
+#[cfg(test)]
 mod decode;
 #[cfg(test)]
 mod disas_bitmanip;
+#[cfg(test)]
+mod dt_address;
+#[cfg(test)]
+mod dt_compile;
+#[cfg(test)]
+mod dt_edit;
+#[cfg(test)]
+mod dt_irq;
+#[cfg(test)]
+mod dt_tree;
 #[cfg(test)]
 mod exec;
 #[cfg(test)]
@@ -46,6 +62,38 @@ mod hw_chardev;
 mod hw_clock;
 #[cfg(test)]
 mod hw_dma;
+#[cfg(test)]
+mod hw_dt_build;
+#[cfg(test)]
+mod hw_dt_bus_devices;
+#[cfg(test)]
+mod hw_dt_clint;
+#[cfg(test)]
+mod hw_dt_cpu;
+#[cfg(test)]
+mod hw_dt_k230;
+#[cfg(test)]
+mod hw_dt_loongarch;
+#[cfg(test)]
+mod hw_dt_memory;
+#[cfg(test)]
+mod hw_dt_peripherals;
+#[cfg(test)]
+mod hw_dt_plan;
+#[cfg(test)]
+mod hw_dt_plic;
+#[cfg(test)]
+mod hw_dt_probe_ctx;
+#[cfg(test)]
+mod hw_dt_registry;
+#[cfg(test)]
+mod hw_dt_simple;
+#[cfg(test)]
+mod hw_dt_uart;
+#[cfg(test)]
+mod hw_dt_virtio;
+#[cfg(test)]
+mod hw_dt_window;
 #[cfg(test)]
 mod hw_eiointc;
 #[cfg(test)]
@@ -69,8 +117,6 @@ mod hw_k230_gzip_dma;
 #[cfg(test)]
 mod hw_k230_kpu;
 #[cfg(test)]
-mod hw_k230_machine;
-#[cfg(test)]
 mod hw_k230_pufs;
 #[cfg(test)]
 mod hw_k230_wdt;
@@ -90,8 +136,6 @@ mod hw_pflash;
 mod hw_plic;
 #[cfg(test)]
 mod hw_qdev;
-#[cfg(test)]
-mod hw_ref_machine;
 #[cfg(test)]
 mod hw_rtc;
 #[cfg(test)]
@@ -113,9 +157,9 @@ mod hw_watchdog;
 #[cfg(test)]
 mod integration;
 #[cfg(test)]
-mod loongarch_atomic;
+mod jit_abi;
 #[cfg(test)]
-mod loongarch_boot;
+mod loongarch_atomic;
 #[cfg(test)]
 mod loongarch_boot_checkpoint;
 #[cfg(test)]
@@ -149,13 +193,33 @@ mod loongarch_system;
 #[cfg(test)]
 mod loongarch_translator;
 #[cfg(test)]
-mod loongarch_virt_board;
-#[cfg(test)]
 mod memory_region;
 #[cfg(test)]
 mod monitor;
 #[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod platform_boot;
+#[cfg(test)]
+mod platform_build;
+#[cfg(test)]
+mod platform_catalog;
+#[cfg(test)]
+mod platform_dts;
+#[cfg(test)]
+mod platform_fixup;
+#[cfg(test)]
+mod platform_machine;
+#[cfg(test)]
+mod platform_registry;
+#[cfg(test)]
+mod platform_roots;
+#[cfg(test)]
+mod platform_run;
+#[cfg(test)]
+mod platform_serial;
+#[cfg(test)]
+mod platform_validate;
 #[cfg(test)]
 mod riscv_cpu_model;
 #[cfg(test)]
@@ -163,11 +227,17 @@ mod riscv_csr;
 #[cfg(test)]
 mod riscv_exception;
 #[cfg(test)]
+mod riscv_ext;
+#[cfg(test)]
 mod riscv_mmu;
 #[cfg(test)]
 mod riscv_pmp;
 #[cfg(test)]
 mod riscv_pmp_internal;
+#[cfg(test)]
+mod riscv_rvv;
+#[cfg(test)]
+mod riscv_scheduler;
 #[cfg(test)]
 mod riscv_thead_csr;
 #[cfg(test)]
@@ -180,6 +250,10 @@ mod softmmu_exec;
 mod source_cleanliness;
 #[cfg(test)]
 mod system_cpu_manager;
+#[cfg(test)]
+mod target_bin;
+#[cfg(test)]
+mod tcb_safety;
 #[cfg(test)]
 mod tools;
 #[cfg(test)]

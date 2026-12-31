@@ -1,0 +1,29 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+
+/dts-v1/;
+
+#include <canaan/k230/k230.dtsi>
+
+/ {
+	model = "Canaan Kendryte K230";
+	compatible = "canaan,k230";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+		serial2 = &uart2;
+		serial3 = &uart3;
+		serial4 = &uart4;
+	};
+
+	chosen {
+		stdout-path = &uart0;
+		machina,boot-protocol = "k230-sdk";
+	};
+
+	/* The DDR size is fixed: -m may only repeat it. */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x00000000 0x0 0x80000000>;
+	};
+};

@@ -1016,7 +1016,7 @@ for the current MOM scope.
   types are registered before children
 - Device factories return `Box<dyn MDevice>` so tests and future
   machine assembly can instantiate devices through metadata
-- Machina does not import QEMU C QOM layout mechanisms: no
+- Machina does not import C-style object layout mechanisms: no
   `ParentField`, `ParentInit`, `Opaque`, `ObjectType`, C ABI layout
   inheritance, unsafe upcast/downcast, or BQL synchronization premise
 
@@ -1033,9 +1033,8 @@ helpers.
 
 #### 2.7 Ergonomic Macros and Derives
 
-The current macro layer follows the same intent as Rust-in-QEMU's
-attribute-heavy QOM work: device authors should not have to repeat
-trait forwarding and standard accessor glue.
+The current macro layer reduces boilerplate so device authors do not
+have to repeat trait forwarding and standard accessor glue:
 
 - `machina_impl_mobject!` implements `MObject` for direct
   `MObjectState` fields
@@ -1066,10 +1065,9 @@ inside `hw/core` as compatibility and implementation detail.
 
 #### 2.8 Register State
 
-Guest-visible register banks use interior mutability by default. This
-matches the Rust-in-QEMU rule that QOM-like device objects are normally
-accessed through shared references, and mutable register state is entered
-through a cell-like wrapper.
+Guest-visible register banks use interior mutability by default: device
+objects are accessed through shared references (`Arc<T>`), and mutable
+register state is entered through a cell-like wrapper.
 
 - `DeviceRegs<T>` is the default container for register banks such as
   `FooRegs`

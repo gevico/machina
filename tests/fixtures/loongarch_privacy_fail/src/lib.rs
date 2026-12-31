@@ -20,9 +20,9 @@ pub fn try_write_estat() {
     cpu.estat = 1;
 }
 
-pub fn try_write_as_ptr() {
+pub fn try_write_exit_flag_ptr() {
     let mut cpu = LoongArchCpu::new();
-    cpu.as_ptr = 0xDEAD;
+    cpu.exit_flag_ptr = 0xDEAD;
 }
 
 pub fn try_write_ram_base() {

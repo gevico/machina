@@ -1,0 +1,18 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x1000000>;
+
+        serial@1000 {
+            compatible = "ns16550a";
+            reg = <0x1000 0x100>;
+            clock-frequency = <3686400>;
+        };
+    };
+};

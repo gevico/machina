@@ -116,10 +116,13 @@ impl SiFiveUOtp {
 
     #[must_use]
     pub fn with_serial(serial: u32) -> Self {
+        Self::new_named_with_serial("sifive_u_otp", serial)
+    }
+
+    #[must_use]
+    pub fn new_named_with_serial(local_id: &str, serial: u32) -> Self {
         Self {
-            state: parking_lot::Mutex::new(SysBusDeviceState::new(
-                "sifive_u_otp",
-            )),
+            state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             regs: DeviceRegs::new(SiFiveUOtpRegs::new(serial)),
         }
     }

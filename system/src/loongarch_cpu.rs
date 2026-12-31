@@ -1,9 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::power::CpuPowerState;
+
+use machina_accel::exec::consistency::{CodePageRegistry, SharedAtomicLock};
+use machina_accel::exec::ExitFlagSlot;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
-use machina_accel::x86_64::emitter::SoftMmuConfig;
+use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
 use machina_guest_loongarch::loongarch::cpu::{
@@ -18,6 +22,7 @@ use machina_guest_loongarch::loongarch::trans::{
 };
 use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
 use machina_memory::address_space::AddressSpace;
+use machina_memory::ram::{GuestCodeView, RamBlock};
 
 pub const LOONGARCH_TB_FLAG_PLV_MASK: u32 = 0b0000_0011;
 pub const LOONGARCH_TB_FLAG_DA: u32 = 1 << 2;
@@ -30,6 +35,20 @@ const TARGET_PAGE_OFFSET_MASK: u64 = TARGET_PAGE_SIZE - 1;
 const LOONGARCH_MAX_TB_INSNS: u32 = 64;
 
 #[must_use]
+pub fn loongarch_mem_read_addr() -> u64 {
+    machina_accel::jit_helper!(LoongArchFullSystemCpu, loongarch_mem_read, load)
+}
+
+#[must_use]
+pub fn loongarch_mem_write_addr() -> u64 {
+    machina_accel::jit_helper!(
+        LoongArchFullSystemCpu,
+        loongarch_mem_write,
+        store
+    )
+}
+
+#[must_use]
 pub fn loongarch_soft_mmu_config() -> SoftMmuConfig {
     SoftMmuConfig {
         tlb_ptr_offset: FAST_TLB_PTR_OFFSET,
@@ -38,78 +57,169 @@ pub fn loongarch_soft_mmu_config() -> SoftMmuConfig {
         addr_write_off: mmu::fast_tlb_offsets::ADDR_WRITE,
         addend_off: mmu::fast_tlb_offsets::ADDEND,
         index_mask: (mmu::FAST_TLB_SIZE - 1) as u64,
-        load_helper: loongarch_mem_read as *const () as u64,
-        store_helper: loongarch_mem_write as *const () as u64,
+        load_helper: loongarch_mem_read_addr(),
+        store_helper: loongarch_mem_write_addr(),
         fault_cause_offset: MEM_FAULT_CAUSE_OFFSET,
         fault_pc_offset: FAULT_PC_OFFSET,
         dirty_offset: mmu::fast_tlb_offsets::DIRTY,
         tb_ret_addr: 0,
+        fast_tag_mode: false,
     }
 }
 
+/// Full-system LoongArch CPU wrapper.
+///
+/// `#[repr(C)]` keeps `cpu: LoongArchCpu` at offset 0 so the JIT env pointer
+/// points simultaneously to `LoongArchCpu` (for guest helpers and inline
+/// state) and `LoongArchFullSystemCpu` (for SoftMMU slow-path helpers).
+#[repr(C)]
 pub struct LoongArchFullSystemCpu {
     pub cpu: LoongArchCpu,
+    ram_block: Arc<RamBlock>,
+    address_space: Option<Arc<AddressSpace>>,
+    code_pages: Option<Arc<CodePageRegistry>>,
     stop_flag: Arc<AtomicBool>,
     run_gate: Option<Arc<AtomicBool>>,
+    power_state: Arc<CpuPowerState>,
     interrupts: Option<Arc<LoongArchCpuInterruptState>>,
+    exit_slot: ExitFlagSlot,
+    last_res_epoch: u64,
+    peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-unsafe impl Send for LoongArchFullSystemCpu {}
-
 impl LoongArchFullSystemCpu {
-    /// # Safety
-    /// `ram_ptr` must point to valid memory of `ram_size` bytes.
-    pub unsafe fn new(
+    pub fn new(
         mut cpu: LoongArchCpu,
-        ram_ptr: *const u8,
+        ram: Arc<RamBlock>,
         ram_base: u64,
-        ram_size: u64,
-        address_space_ptr: u64,
+        address_space: Option<Arc<AddressSpace>>,
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
-        configure_cpu_memory(
-            &mut cpu,
-            ram_ptr,
-            ram_base,
-            ram_size,
-            address_space_ptr,
-        );
+        let exit_slot = cpu.exit_slot().clone();
+        cpu.set_ram(Arc::clone(&ram), ram_base);
         Self {
             cpu,
+            ram_block: ram,
+            address_space,
+            code_pages: None,
             stop_flag,
             run_gate: None,
+            power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: None,
+            exit_slot,
+            last_res_epoch: 0,
+            peer_waker_handle: None,
         }
     }
 
-    /// # Safety
-    /// `ram_ptr` must point to valid memory of `ram_size` bytes.
-    pub unsafe fn new_with_interrupts(
+    pub fn new_with_interrupts(
         mut cpu: LoongArchCpu,
-        ram_ptr: *const u8,
+        ram: Arc<RamBlock>,
         ram_base: u64,
-        ram_size: u64,
-        address_space_ptr: u64,
+        address_space: Option<Arc<AddressSpace>>,
         stop_flag: Arc<AtomicBool>,
         interrupts: Arc<LoongArchCpuInterruptState>,
     ) -> Self {
-        configure_cpu_memory(
-            &mut cpu,
-            ram_ptr,
-            ram_base,
-            ram_size,
-            address_space_ptr,
-        );
+        let exit_slot = cpu.exit_slot().clone();
+        cpu.set_ram(Arc::clone(&ram), ram_base);
         Self {
             cpu,
+            ram_block: ram,
+            address_space,
+            code_pages: None,
             stop_flag,
             run_gate: None,
+            power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: Some(interrupts),
+            exit_slot,
+            last_res_epoch: 0,
+            peer_waker_handle: None,
         }
     }
 
     pub fn set_run_gate(&mut self, run_gate: Option<Arc<AtomicBool>>) {
         self.run_gate = run_gate;
+    }
+
+    /// Replace the per-vCPU power state (for example, to start powered off).
+    pub fn set_power_state(&mut self, power_state: Arc<CpuPowerState>) {
+        self.power_state = power_state;
+    }
+
+    /// Return a shareable handle to this vCPU's power state.
+    #[must_use]
+    pub fn power_state(&self) -> Arc<CpuPowerState> {
+        Arc::clone(&self.power_state)
+    }
+
+    /// Return the safe cross-thread exit-flag slot for this vCPU.
+    #[must_use]
+    pub fn exit_slot(&self) -> &ExitFlagSlot {
+        &self.exit_slot
+    }
+
+    /// Return a shareable callback that safely requests an exec-loop exit.
+    #[must_use]
+    pub fn exit_request_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.exit_slot.callback()
+    }
+
+    /// Apply a fresh power-on entry PC before re-entering the exec loop.
+    pub(crate) fn apply_power_on_entry(&mut self, entry_pc: u64) {
+        self.cpu.set_pc(entry_pc);
+        self.cpu.set_halted_flag(false);
+        let _ = self.cpu.take_translation_fault_pending();
+    }
+
+    /// Attach the shared platform [`CodePageRegistry`] for SMC dirty tracking.
+    pub fn set_code_pages_registry(&mut self, registry: Arc<CodePageRegistry>) {
+        self.code_pages = Some(registry);
+    }
+
+    /// Attach the shared platform [`SharedAtomicLock`] for cross-core/GDB
+    /// LL/SC reservation tracking.
+    pub fn set_atomic_lock(&mut self, lock: SharedAtomicLock) {
+        self.last_res_epoch = lock.reservation_epoch();
+        let waker = self.exit_request_handle();
+        lock.register_peer_waker(self.cpu.owner_id(), Arc::downgrade(&waker));
+        self.peer_waker_handle = Some(waker);
+        self.cpu.set_atomic_lock(lock);
+    }
+
+    /// Flush writable fast-TLB tags whenever any hart has installed a new
+    /// LL/LR reservation or marked a code page.
+    fn sync_reservation_tlb(&mut self) {
+        if let Some(lock) = self.cpu.atomic_lock() {
+            let epoch = lock.reservation_epoch();
+            if epoch != self.last_res_epoch {
+                self.last_res_epoch = epoch;
+                self.cpu.flush_fast_tlb_writes();
+            }
+        }
+    }
+
+    /// Replace the backing guest RAM window, flushing fast TLB, cached
+    /// translation blocks overlapping the old or new RAM window, and LL/SC
+    /// reservation state.
+    pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let old_base = self.cpu.ram_base_val();
+        let old_end = self.cpu.ram_end_val();
+        let new_end = base.saturating_add(block.size());
+        self.ram_block = Arc::clone(&block);
+        self.cpu.set_ram(block, base);
+        self.cpu.request_tb_flush();
+        if let Some(ref reg) = self.code_pages {
+            reg.invalidate_phys_range(old_base, old_end);
+            reg.invalidate_phys_range(base, new_end);
+        }
+    }
+
+    #[inline]
+    fn active_ram_block(&self) -> &Arc<RamBlock> {
+        self.cpu
+            .ram_window
+            .as_ref()
+            .map_or(&self.ram_block, |(b, _)| b)
     }
 
     fn run_gate_open(&self) -> bool {
@@ -173,6 +283,8 @@ impl LoongArchFullSystemCpu {
 
 impl GuestCpu for LoongArchFullSystemCpu {
     type IrContext = Context;
+    type Env = Self;
+    type BaseEnv = LoongArchCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc()
@@ -183,12 +295,17 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
+        self.sync_reservation_tlb();
         self.apply_async_interrupts();
-        loongarch_gen_code(&mut self.cpu, ir, pc, max_insns)
+        loongarch_gen_code(self, ir, pc, max_insns)
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        self.cpu.env_ptr()
+    fn env_mut(&mut self) -> &mut Self::Env {
+        self
+    }
+
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
     }
 
     fn pending_interrupt(&self) -> bool {
@@ -244,19 +361,37 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn set_exit_request(&mut self) {
-        self.cpu.set_exit_request();
+        self.sync_reservation_tlb();
+        self.exit_slot.request_exit();
     }
 
     fn reset_exit_request(&mut self) {
+        self.sync_reservation_tlb();
         self.apply_async_interrupts();
         if self.cpu.masked_interrupt_line().is_some()
             || self.async_has_pending_irq()
             || loongarch_timer_counting(&self.cpu)
+            || self.should_exit()
         {
-            self.cpu.set_exit_request();
+            self.exit_slot.request_exit();
         } else {
-            self.cpu.reset_exit_request();
+            self.exit_slot.reset();
+            // Re-check after clearing the exit flag (Dekker's protocol) so a
+            // concurrent LL reservation, newly marked code page, stop,
+            // run_gate pause, or power_off cannot be missed.
+            self.sync_reservation_tlb();
+            if self.should_exit() {
+                self.exit_slot.request_exit();
+            }
         }
+    }
+
+    fn sync_reservation_tlb(&mut self) {
+        LoongArchFullSystemCpu::sync_reservation_tlb(self);
+    }
+
+    fn ram_identity(&self) -> (u64, u64) {
+        (self.active_ram_block().version(), self.cpu.ram_base_val())
     }
 
     fn last_phys_pc(&self) -> u64 {
@@ -271,13 +406,14 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn should_exit(&self) -> bool {
-        !self.stop_flag.load(Ordering::Relaxed) || !self.run_gate_open()
+        !self.stop_flag.load(Ordering::Acquire)
+            || !self.run_gate_open()
+            || !self.power_state.should_run()
     }
 
     fn wait_for_interrupt(&self) -> bool {
         self.interrupts.as_ref().is_some_and(|interrupts| {
-            interrupts
-                .wait_for_irq_or_stop(&self.stop_flag, self.run_gate.as_deref())
+            interrupts.wait_for_irq_until(|| self.should_exit())
         })
     }
 
@@ -285,21 +421,10 @@ impl GuestCpu for LoongArchFullSystemCpu {
         self.apply_async_interrupts();
         self.cpu.take_tb_flush()
     }
-}
 
-fn configure_cpu_memory(
-    cpu: &mut LoongArchCpu,
-    ram_ptr: *const u8,
-    ram_base: u64,
-    ram_size: u64,
-    address_space_ptr: u64,
-) {
-    cpu.set_guest_base(
-        (ram_ptr as usize).wrapping_sub(ram_base as usize) as u64
-    );
-    cpu.set_ram_base(ram_base);
-    cpu.set_ram_end(ram_base + ram_size);
-    cpu.set_address_space_ptr(address_space_ptr);
+    fn take_dirty_pages(&mut self) -> Vec<u64> {
+        self.cpu.take_dirty_pages()
+    }
 }
 
 fn loongarch_tb_flags(cpu: &LoongArchCpu) -> u32 {
@@ -327,32 +452,68 @@ fn loongarch_timer_counting(cpu: &LoongArchCpu) -> bool {
     cpu.csr_read(CSR_TCFG) & 1 != 0 && cpu.tval() != 0
 }
 
+fn resolve_loongarch_fetch_window(
+    fs: &LoongArchFullSystemCpu,
+    phys_pc: u64,
+) -> Option<(Arc<RamBlock>, u64, u64, u64)> {
+    let ram_block = fs.active_ram_block();
+    let ram_base = fs.cpu.ram_base_val();
+    let ram_size = ram_block.size();
+    let ram_end = ram_base.saturating_add(ram_size);
+    if phys_pc >= ram_base
+        && phys_pc.checked_add(4).is_some_and(|end| end <= ram_end)
+    {
+        return Some((Arc::clone(ram_block), 0, ram_base, ram_size));
+    }
+    if let Some(ref as_) = fs.address_space {
+        return as_.code_window(GPA::new(phys_pc), 4);
+    }
+    None
+}
+
 fn loongarch_gen_code(
-    cpu: &mut LoongArchCpu,
+    fs: &mut LoongArchFullSystemCpu,
     ir: &mut Context,
     pc: u64,
     max_insns: u32,
 ) -> u32 {
-    machina_util::trace::trace_tb(pc, loongarch_tb_flags(cpu));
-    let phys_pc = match cpu.translate_address_or_exception(
+    machina_util::trace::trace_tb(pc, loongarch_tb_flags(&fs.cpu));
+    let phys_pc = match fs.cpu.translate_address_or_exception(
         pc,
         mmu::AccessType::Fetch,
         pc,
     ) {
         Ok(pa) => pa,
         Err(vec) => {
-            cpu.set_pc(vec);
-            cpu.set_translation_fault_pending();
+            fs.cpu.set_pc(vec);
+            fs.cpu.set_translation_fault_pending();
             return 0;
         }
     };
-    cpu.set_last_phys_pc(phys_pc);
-    let guest_base = (cpu.guest_base_val() as usize)
-        .wrapping_add(phys_pc as usize)
-        .wrapping_sub(pc as usize) as *const u8;
+    fs.cpu.set_last_phys_pc(phys_pc);
+    let Some((block, block_off, region_base, region_size)) =
+        resolve_loongarch_fetch_window(fs, phys_pc)
+    else {
+        return 0;
+    };
+    let phys_offset = phys_pc.wrapping_sub(region_base);
+    let region_remain = region_size.saturating_sub(phys_offset);
+    let page_remain = TARGET_PAGE_SIZE - (phys_pc & TARGET_PAGE_OFFSET_MASK);
+    let avail_bytes = region_remain.min(page_remain);
+    let avail_insns = (avail_bytes / 4) as u32;
+    if avail_insns == 0 {
+        return 0;
+    }
+
+    let code_view = GuestCodeView::from_ram_window(
+        block,
+        block_off.saturating_add(phys_offset),
+        pc,
+        avail_bytes,
+    );
     let cfg = LoongArchCfg::default();
-    let mut ctx = LoongArchDisasContext::new(pc, guest_base, cfg);
-    ctx.base.max_insns = max_insns.min(LOONGARCH_MAX_TB_INSNS);
+    let mut ctx = LoongArchDisasContext::new(pc, code_view, cfg);
+    ctx.base.max_insns = max_insns.min(LOONGARCH_MAX_TB_INSNS).min(avail_insns);
 
     if ir.nb_globals() == 0 {
         LoongArchTranslator::init_disas_context(&mut ctx, ir);
@@ -386,164 +547,187 @@ fn loongarch_handle_interrupt(cpu: &mut LoongArchCpu) {
         return;
     };
     machina_util::trace::trace_exception(0, cpu.pc());
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception(
-                cpu.env_ptr(),
-                0, // ECODE_INT
-                0,
-            )
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception(
+            cpu,
+            0, // ECODE_INT
+            0,
+        );
     cpu.set_pc(cpu.external_interrupt_vector(irq, vec));
 }
 
 fn loongarch_handle_exception(cpu: &mut LoongArchCpu) {
     // LoongArch EXCP_UNDEF -> raise INE (illegal instruction).
     machina_util::trace::trace_exception(0x0D, cpu.pc());
-    unsafe {
-        let vec = machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception(
-                cpu.env_ptr(),
-                0x0D, // ECODE_INE
-                0,
-            );
-        cpu.set_pc(vec);
-    }
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception(
+            cpu,
+            0x0D, // ECODE_INE
+            0,
+        );
+    cpu.set_pc(vec);
 }
 
 fn translate_for_helper(
-    cpu: &mut LoongArchCpu,
+    fs: &mut LoongArchFullSystemCpu,
     gva: u64,
     access: mmu::AccessType,
     size: u32,
 ) -> Option<u64> {
-    let fault_pc = cpu.fault_pc_val();
-    let pa = match cpu.translate_address_or_exception(gva, access, fault_pc) {
+    let fault_pc = fs.cpu.fault_pc_val();
+    let pa = match fs.cpu.translate_address_or_exception(gva, access, fault_pc)
+    {
         Ok(pa) => pa,
         Err(vector) => {
-            cpu.set_pc(vector);
-            cpu.set_memory_fault_pending(fault_pc);
+            fs.cpu.set_pc(vector);
+            fs.cpu.set_memory_fault_pending(fault_pc);
             return None;
         }
     };
 
-    let addend = helper_fast_tlb_addend(cpu, gva, pa, size);
-    cpu.fill_fast_tlb_for_translation(gva, access, pa, addend);
+    let addend = helper_fast_tlb_addend(fs, gva, pa, size);
+    fs.cpu
+        .fill_fast_tlb_for_translation(gva, access, pa, addend);
+    let phys_page = pa >> 12;
+    let must_trap_writes = fs
+        .cpu
+        .atomic_lock()
+        .is_some_and(|lock| lock.is_page_reserved(phys_page))
+        || fs
+            .code_pages
+            .as_ref()
+            .is_some_and(|reg| reg.is_code_page(phys_page));
+    if must_trap_writes {
+        fs.cpu.clear_fast_tlb_write_tag(gva);
+    }
     Some(pa)
 }
 
 fn helper_fast_tlb_addend(
-    cpu: &LoongArchCpu,
+    fs: &LoongArchFullSystemCpu,
     gva: u64,
     pa: u64,
-    size: u32,
+    _size: u32,
 ) -> usize {
-    if let Some(as_) = unsafe { address_space_for(cpu) } {
-        if as_.is_mapped(GPA::new(pa), size) {
+    let pa_page = pa & mmu::FAST_TLB_PAGE_MASK;
+    if let Some(ref as_) = fs.address_space {
+        if as_.has_non_ram_in_range(GPA::new(pa_page), TARGET_PAGE_SIZE) {
             return mmu::FAST_TLB_MMIO_ADDEND;
         }
     }
-    if pa >= cpu.ram_base_val()
-        && pa
-            .checked_add(u64::from(size))
-            .is_some_and(|end| end <= cpu.ram_end_val())
+    let ram_base = fs.cpu.ram_base_val();
+    let ram_end = fs.cpu.ram_end_val();
+    if pa_page >= ram_base
+        && pa_page
+            .checked_add(TARGET_PAGE_SIZE)
+            .is_some_and(|end| end <= ram_end)
     {
-        return cpu
+        return fs
+            .cpu
             .guest_base_val()
-            .wrapping_add(pa & mmu::FAST_TLB_PAGE_MASK)
+            .wrapping_add(pa_page)
             .wrapping_sub(gva & mmu::FAST_TLB_PAGE_MASK)
             as usize;
     }
     mmu::FAST_TLB_MMIO_ADDEND
 }
 
-unsafe fn read_phys_sized(cpu: *const LoongArchCpu, pa: u64, size: u32) -> u64 {
-    let cpu_ref = &*cpu;
-    let address_space = address_space_for(cpu_ref);
-    if let Some(as_) = address_space {
-        if as_.is_mapped(GPA::new(pa), size) {
+fn read_phys_sized(fs: &LoongArchFullSystemCpu, pa: u64, size: u32) -> u64 {
+    let _guard = fs
+        .cpu
+        .atomic_lock()
+        .filter(|lock| lock.has_active_reservations())
+        .and_then(|lock| lock.lock_if_not_held());
+    if let Some(ref as_) = fs.address_space {
+        if as_.is_non_ram_mapped(GPA::new(pa), size) {
             return as_.read(GPA::new(pa), size);
         }
     }
-    if pa >= cpu_ref.ram_base_val()
+    let ram_base = fs.cpu.ram_base_val();
+    let ram_end = fs.cpu.ram_end_val();
+    if pa >= ram_base
         && pa
             .checked_add(u64::from(size))
-            .is_some_and(|end| end <= cpu_ref.ram_end_val())
+            .is_some_and(|end| end <= ram_end)
     {
-        let ptr = (cpu_ref.guest_base_val() + pa) as *const u8;
-        match size {
-            1 => *ptr as u64,
-            2 => (ptr as *const u16).read_unaligned() as u64,
-            4 => (ptr as *const u32).read_unaligned() as u64,
-            8 => (ptr as *const u64).read_unaligned(),
-            _ => 0,
-        }
-    } else if let Some(as_) = address_space {
+        fs.active_ram_block()
+            .read_atomic(pa - ram_base, size)
+            .unwrap_or(0)
+    } else if let Some(ref as_) = fs.address_space {
         as_.read(GPA::new(pa), size)
     } else {
         0
     }
 }
 
-unsafe fn read_phys_bytes(cpu: *const LoongArchCpu, pa: u64, size: u32) -> u64 {
+fn read_phys_bytes(fs: &LoongArchFullSystemCpu, pa: u64, size: u32) -> u64 {
     let mut val = 0_u64;
     for i in 0..size {
-        val |= (read_phys_sized(cpu, pa.wrapping_add(u64::from(i)), 1) & 0xff)
+        val |= (read_phys_sized(fs, pa.wrapping_add(u64::from(i)), 1) & 0xff)
             << (i * 8);
     }
     val
 }
 
-unsafe fn write_phys_sized(
-    cpu: *mut LoongArchCpu,
+fn record_code_page_write(fs: &mut LoongArchFullSystemCpu, pa: u64) {
+    let page = pa >> 12;
+    if fs
+        .code_pages
+        .as_ref()
+        .is_some_and(|reg| reg.is_code_page(page))
+    {
+        fs.cpu.record_dirty_page(page);
+    }
+}
+
+fn write_phys_sized(
+    fs: &mut LoongArchFullSystemCpu,
     pa: u64,
     val: u64,
     size: u32,
 ) {
-    let cpu_ref = &*cpu;
-    let address_space = address_space_for(cpu_ref);
-    if let Some(as_) = address_space {
-        if as_.is_mapped(GPA::new(pa), size) {
+    let atomic_lock = fs.cpu.atomic_lock().cloned();
+    let _guard = atomic_lock
+        .as_deref()
+        .filter(|lock| lock.has_active_reservations())
+        .and_then(|lock| lock.lock_if_not_held());
+    if let Some(ref as_) = fs.address_space {
+        if as_.is_non_ram_mapped(GPA::new(pa), size) {
             as_.write(GPA::new(pa), size, val);
+            record_code_page_write(fs, pa);
+            if let Some(ref lock) = atomic_lock {
+                lock.invalidate_range(pa, size as usize);
+            }
             return;
         }
     }
-    if pa >= cpu_ref.ram_base_val()
+    let ram_base = fs.cpu.ram_base_val();
+    let ram_end = fs.cpu.ram_end_val();
+    if pa >= ram_base
         && pa
             .checked_add(u64::from(size))
-            .is_some_and(|end| end <= cpu_ref.ram_end_val())
+            .is_some_and(|end| end <= ram_end)
     {
-        let ptr = (cpu_ref.guest_base_val() + pa) as *mut u8;
-        match size {
-            1 => *ptr = val as u8,
-            2 => (ptr as *mut u16).write_unaligned(val as u16),
-            4 => (ptr as *mut u32).write_unaligned(val as u32),
-            8 => (ptr as *mut u64).write_unaligned(val),
-            _ => {}
-        }
-    } else if let Some(as_) = address_space {
+        let _ = fs.active_ram_block().write_atomic(pa - ram_base, size, val);
+        record_code_page_write(fs, pa);
+    } else if let Some(ref as_) = fs.address_space {
         as_.write(GPA::new(pa), size, val);
+        record_code_page_write(fs, pa);
+    }
+    if let Some(ref lock) = atomic_lock {
+        lock.invalidate_range(pa, size as usize);
     }
 }
 
-unsafe fn address_space_for(cpu_ref: &LoongArchCpu) -> Option<&AddressSpace> {
-    let ptr = cpu_ref.address_space_ptr();
-    if ptr == 0 {
-        None
-    } else {
-        Some(&*(ptr as *const AddressSpace))
-    }
-}
-
-unsafe fn write_phys_bytes(
-    cpu: *mut LoongArchCpu,
+fn write_phys_bytes(
+    fs: &mut LoongArchFullSystemCpu,
     pa: u64,
     val: u64,
     size: u32,
 ) {
     for i in 0..size {
         write_phys_sized(
-            cpu,
+            fs,
             pa.wrapping_add(u64::from(i)),
             (val >> (i * 8)) & 0xff,
             1,
@@ -564,59 +748,48 @@ fn split_page_access(gva: u64, size: u32) -> Option<(u32, u64, u32)> {
     Some((first_len, second_gva, size - first_len))
 }
 
-/// # Safety
-/// `env` must point to a valid `LoongArchCpu` for the duration of the call.
-#[no_mangle]
-pub unsafe extern "sysv64" fn loongarch_mem_read(
-    env: *mut u8,
+pub fn loongarch_mem_read(
+    fs: &mut LoongArchFullSystemCpu,
     gva: u64,
     size: u32,
 ) -> u64 {
-    let cpu = &mut *(env as *mut LoongArchCpu);
-    let Some(pa) = translate_for_helper(cpu, gva, mmu::AccessType::Load, size)
+    let Some(pa) = translate_for_helper(fs, gva, mmu::AccessType::Load, size)
     else {
         return 0;
     };
     let Some((first_len, second_gva, second_len)) =
         split_page_access(gva, size)
     else {
-        return read_phys_sized(cpu, pa, size);
+        return read_phys_sized(fs, pa, size);
     };
-    let Some(second_pa) = translate_for_helper(
-        cpu,
-        second_gva,
-        mmu::AccessType::Load,
-        second_len,
-    ) else {
+    let Some(second_pa) =
+        translate_for_helper(fs, second_gva, mmu::AccessType::Load, second_len)
+    else {
         return 0;
     };
 
-    read_phys_bytes(cpu, pa, first_len)
-        | (read_phys_bytes(cpu, second_pa, second_len) << (first_len * 8))
+    read_phys_bytes(fs, pa, first_len)
+        | (read_phys_bytes(fs, second_pa, second_len) << (first_len * 8))
 }
 
-/// # Safety
-/// `env` must point to a valid `LoongArchCpu` for the duration of the call.
-#[no_mangle]
-pub unsafe extern "sysv64" fn loongarch_mem_write(
-    env: *mut u8,
+pub fn loongarch_mem_write(
+    fs: &mut LoongArchFullSystemCpu,
     gva: u64,
     val: u64,
     size: u32,
 ) {
-    let cpu = &mut *(env as *mut LoongArchCpu);
-    let Some(pa) = translate_for_helper(cpu, gva, mmu::AccessType::Store, size)
+    let Some(pa) = translate_for_helper(fs, gva, mmu::AccessType::Store, size)
     else {
         return;
     };
     let Some((first_len, second_gva, second_len)) =
         split_page_access(gva, size)
     else {
-        write_phys_sized(cpu, pa, val, size);
+        write_phys_sized(fs, pa, val, size);
         return;
     };
     let Some(second_pa) = translate_for_helper(
-        cpu,
+        fs,
         second_gva,
         mmu::AccessType::Store,
         second_len,
@@ -624,6 +797,6 @@ pub unsafe extern "sysv64" fn loongarch_mem_write(
         return;
     };
 
-    write_phys_bytes(cpu, pa, val, first_len);
-    write_phys_bytes(cpu, second_pa, val >> (first_len * 8), second_len);
+    write_phys_bytes(fs, pa, val, first_len);
+    write_phys_bytes(fs, second_pa, val >> (first_len * 8), second_len);
 }

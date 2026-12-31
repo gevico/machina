@@ -1,6 +1,9 @@
+#![forbid(unsafe_code)]
+
 pub mod aclint;
 pub mod aplic;
 pub mod dintc;
+pub mod dt;
 pub mod eiointc;
 pub mod imsic;
 pub mod ipi;

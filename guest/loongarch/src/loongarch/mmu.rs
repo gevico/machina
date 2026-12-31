@@ -175,6 +175,20 @@ impl LoongArchMmu {
         self.fast_tlb.fill(FastTlbEntry::default());
     }
 
+    /// Clear all writable fast-TLB tags so subsequent stores take the slow
+    /// path (used when another hart installs an LL reservation or marks a
+    /// code page).
+    pub fn flush_fast_tlb_writes(&mut self) {
+        for entry in self.fast_tlb.iter_mut() {
+            entry.addr_write = FAST_TLB_INVALID_TAG;
+        }
+    }
+
+    /// Clear the writable fast-TLB tag for the slot covering `va`.
+    pub fn clear_fast_tlb_write_tag(&mut self, va: u64) {
+        self.fast_tlb[fast_tlb_index(va)].addr_write = FAST_TLB_INVALID_TAG;
+    }
+
     pub fn fast_tlb_lookup_addend(
         &self,
         va: u64,
@@ -225,8 +239,25 @@ impl LoongArchMmu {
             AccessType::Fetch => entry.addr_code = access_tag,
         }
         entry.addend = addend;
-        entry.dirty = 0;
         entry.phys_page = pa >> 12;
+    }
+
+    /// Collect physical pages marked dirty by JIT fast-path stores
+    /// since the last call and clear all dirty flags.
+    pub fn take_dirty_fast_tlb_pages(&mut self) -> Vec<u64> {
+        let mut pages = Vec::new();
+        for entry in self.fast_tlb.iter_mut() {
+            if entry.dirty != 0 {
+                entry.dirty = 0;
+                if entry.addr_write != FAST_TLB_INVALID_TAG
+                    && entry.addend != FAST_TLB_MMIO_ADDEND
+                    && !pages.contains(&entry.phys_page)
+                {
+                    pages.push(entry.phys_page);
+                }
+            }
+        }
+        pages
     }
 
     pub fn entry(&self, index: usize) -> Option<&TlbEntry> {

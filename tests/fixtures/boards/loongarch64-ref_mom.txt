@@ -1,0 +1,12 @@
+/machine
+/sysbus0
+/sysbus0/eiointc0
+/sysbus0/fw_cfg0
+/sysbus0/ipi0
+/sysbus0/ls7a-rtc0
+/sysbus0/pch-msi0
+/sysbus0/pch-pic0
+/sysbus0/pflash0
+/sysbus0/pflash1
+/sysbus0/uart0
+/sysbus0/uart1

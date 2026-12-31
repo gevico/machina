@@ -132,8 +132,8 @@ impl Cmgcr {
         let num_vps = regs.num_vps as usize;
         let cb = self.vp_reset_base_cb.lock().unwrap();
         let val = CM_RESET_VEC & GCR_CL_RESET_BASE_RESETBASE_MSK;
-        for vp in 0..num_vps {
-            regs.reset_base[vp] = val;
+        for (vp, slot) in regs.reset_base.iter_mut().enumerate().take(num_vps) {
+            *slot = val;
             if let Some(ref cb) = *cb {
                 cb(vp, val);
             }

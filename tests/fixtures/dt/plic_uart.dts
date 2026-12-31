@@ -1,0 +1,28 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x10000000 0x10000000>;
+
+        plic: interrupt-controller@c000 {
+            compatible = "sifive,plic-1.0.0";
+            reg = <0xc000 0x4000>;
+            riscv,ndev = <31>;
+            interrupt-controller;
+            #interrupt-cells = <1>;
+        };
+
+        serial@1000 {
+            compatible = "ns16550a";
+            reg = <0x1000 0x100>;
+            clock-frequency = <3686400>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+        };
+    };
+};

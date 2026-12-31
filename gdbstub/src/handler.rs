@@ -93,6 +93,22 @@ impl GdbHandler {
         }
     }
 
+    /// Process one raw RSP packet (supporting binary `X` memory writes that
+    /// carry arbitrary non-UTF-8 octets) and return the reply payload.
+    pub fn handle_bytes(
+        &mut self,
+        packet: &[u8],
+        target: &mut dyn GdbTarget,
+    ) -> Option<String> {
+        if let Some(rest) = packet.strip_prefix(b"X") {
+            return Some(self.handle_write_memory_binary_bytes(target, rest));
+        }
+        let Ok(text) = std::str::from_utf8(packet) else {
+            return Some(String::new());
+        };
+        self.handle(text, target)
+    }
+
     pub fn handle(
         &mut self,
         packet: &str,
@@ -331,18 +347,39 @@ impl GdbHandler {
         target: &mut dyn GdbTarget,
         args: &str,
     ) -> String {
-        let colon = match args.find(':') {
-            Some(i) => i,
-            None => return "E01".to_string(),
+        self.handle_write_memory_binary_bytes(target, args.as_bytes())
+    }
+
+    fn handle_write_memory_binary_bytes(
+        &self,
+        target: &mut dyn GdbTarget,
+        args: &[u8],
+    ) -> String {
+        let Some(colon) = args.iter().position(|&b| b == b':') else {
+            return "E01".to_string();
         };
-        let header = &args[..colon];
+        let Ok(header) = std::str::from_utf8(&args[..colon]) else {
+            return "E01".to_string();
+        };
         let data = &args[colon + 1..];
         let parts: Vec<&str> = header.splitn(2, ',').collect();
         if parts.len() != 2 {
             return "E01".to_string();
         }
-        let addr = protocol::parse_hex(parts[0]);
-        let unescaped = unescape_binary(data.as_bytes());
+        let Some(addr) = parse_strict_hex_u64(parts[0]) else {
+            return "E01".to_string();
+        };
+        let Some(expected_len) = parse_strict_hex_u64(parts[1])
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return "E01".to_string();
+        };
+        let Some(unescaped) = unescape_binary(data) else {
+            return "E01".to_string();
+        };
+        if unescaped.len() != expected_len {
+            return "E01".to_string();
+        }
         if target.write_memory(addr, &unescaped) {
             "OK".to_string()
         } else {
@@ -608,12 +645,24 @@ fn encode_o_packet(s: &str) -> String {
     out
 }
 
-/// Unescape GDB binary data (}XOR escaping).
-fn unescape_binary(data: &[u8]) -> Vec<u8> {
+/// Parse a strictly hexadecimal unsigned 64-bit integer (no signs or prefixes).
+fn parse_strict_hex_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
+/// Unescape GDB binary data (`}` XOR `0x20` escaping).
+/// Returns `None` if a trailing lone escape byte `0x7d` is present.
+fn unescape_binary(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
-        if data[i] == b'}' && i + 1 < data.len() {
+        if data[i] == b'}' {
+            if i + 1 >= data.len() {
+                return None;
+            }
             out.push(data[i + 1] ^ 0x20);
             i += 2;
         } else {
@@ -621,7 +670,7 @@ fn unescape_binary(data: &[u8]) -> Vec<u8> {
             i += 1;
         }
     }
-    out
+    Some(out)
 }
 
 impl Default for GdbHandler {

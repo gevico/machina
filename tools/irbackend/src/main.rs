@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! tcg-irbackend — IR → x86-64 backend code generation tool.
 //!
 //! Reads a .tcgir binary IR file, runs the backend pipeline
@@ -12,7 +14,7 @@ use std::process;
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::serialize;
 use machina_accel::translate::translate;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 
 struct Args {
     ir_path: String,
@@ -130,7 +132,7 @@ fn main() {
 
     eprintln!("loaded {} TB(s)", contexts.len());
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(64 * 1024).expect("mmap failed");
 
     // Emit prologue + epilogue first (ExitTb needs
@@ -142,7 +144,14 @@ fn main() {
     for (i, mut ctx) in contexts.into_iter().enumerate() {
         backend.init_context(&mut ctx);
         backend.clear_goto_tb_offsets();
-        let tb_start = translate(&mut ctx, &backend, &mut buf);
+        let tb_start =
+            translate(&mut ctx, &backend, &mut buf).unwrap_or_else(|e| {
+                eprintln!(
+                    "TB #{i}: {e:?}: does not fit in the {} byte code buffer",
+                    buf.capacity()
+                );
+                process::exit(1);
+            });
         let tb_end = buf.offset();
         let tb_size = tb_end - tb_start;
         eprintln!("TB #{i}: {tb_size} bytes @ offset 0x{tb_start:x}");

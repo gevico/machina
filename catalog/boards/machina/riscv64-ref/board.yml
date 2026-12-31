@@ -1,0 +1,12 @@
+board:
+  name: riscv64-ref
+  full_name: Machina RISC-V 64-bit reference board
+  vendor: machina
+  socs:
+    - name: ref-rv64
+machina:
+  smp:
+    cluster: cluster0
+    max: 8
+  aliases:
+    - riscv64

@@ -1,9 +1,11 @@
 use crate::code_buffer::CodeBuffer;
 use crate::constraint::OpConstraint;
-use crate::ir::{Cond, Context, Op, Opcode, Type};
+use crate::ir::{Cond, Context, LabelUse, Op, Opcode, Type};
 use crate::x86_64::emitter::*;
 use crate::x86_64::regs::{
-    Reg, CALLEE_SAVED, STACK_ADDEND, STATIC_CALL_ARGS_SIZE, TB_ENTRY_ARG_REGS,
+    Reg, ALLOCATABLE_REGS, CALLEE_SAVED, CALLER_SAVED, CALL_ARG_REGS_NUM,
+    LABEL_KIND_REL32, SCRATCH_REG, STACK_ADDEND, STATIC_CALL_ARGS_SIZE,
+    TB_ENTRY_ARG_REGS,
 };
 use crate::HostCodeGen;
 
@@ -13,30 +15,47 @@ impl HostCodeGen for X86_64CodeGen {
     }
 
     fn emit_prologue(&mut self, buf: &mut CodeBuffer) {
-        self.prologue_offset = buf.offset();
-        for &reg in CALLEE_SAVED {
-            emit_push(buf, reg);
-        }
-        // Move the TB entry's first argument into TCG_AREG0 (RBP).
-        emit_mov_rr(buf, true, Reg::Rbp, TB_ENTRY_ARG_REGS[0]);
-        // Load guest_base into R14: mov r14, [rbp+guest_base_offset]
-        emit_load(buf, true, Reg::R14, Reg::Rbp, self.guest_base_offset);
-        // sub rsp, STACK_ADDEND
-        emit_arith_ri(buf, ArithOp::Sub, true, Reg::Rsp, STACK_ADDEND as i32);
-        // Jump to the TB pointer passed as the TB entry's second argument.
-        emit_jmp_reg(buf, TB_ENTRY_ARG_REGS[1]);
-        self.code_gen_start = buf.offset();
+        buf.write_scope(|buf| {
+            self.prologue_offset = buf.offset();
+            for &reg in CALLEE_SAVED {
+                emit_push(buf, reg);
+            }
+            // Move the TB entry's first argument into TCG_AREG0 (RBP).
+            emit_mov_rr(buf, true, Reg::Rbp, TB_ENTRY_ARG_REGS[0]);
+            // Load guest_base into R14: mov r14, [rbp+guest_base_offset]
+            emit_load(buf, true, Reg::R14, Reg::Rbp, self.guest_base_offset);
+            // sub rsp, STACK_ADDEND
+            emit_arith_ri(
+                buf,
+                ArithOp::Sub,
+                true,
+                Reg::Rsp,
+                STACK_ADDEND as i32,
+            );
+            // Jump to the TB pointer passed as the TB entry's second
+            // argument.
+            emit_jmp_reg(buf, TB_ENTRY_ARG_REGS[1]);
+            self.code_gen_start = buf.offset();
+        });
     }
 
     fn emit_epilogue(&mut self, buf: &mut CodeBuffer) {
-        self.epilogue_return_zero_offset = buf.offset();
-        emit_mov_ri(buf, false, Reg::Rax, 0);
-        self.tb_ret_offset = buf.offset();
-        emit_arith_ri(buf, ArithOp::Add, true, Reg::Rsp, STACK_ADDEND as i32);
-        for &reg in CALLEE_SAVED.iter().rev() {
-            emit_pop(buf, reg);
-        }
-        emit_ret(buf);
+        buf.write_scope(|buf| {
+            self.epilogue_return_zero_offset = buf.offset();
+            emit_mov_ri(buf, false, Reg::Rax, 0);
+            self.tb_ret_offset = buf.offset();
+            emit_arith_ri(
+                buf,
+                ArithOp::Add,
+                true,
+                Reg::Rsp,
+                STACK_ADDEND as i32,
+            );
+            for &reg in CALLEE_SAVED.iter().rev() {
+                emit_pop(buf, reg);
+            }
+            emit_ret(buf);
+        });
     }
 
     fn patch_jump(
@@ -50,7 +69,9 @@ impl HostCodeGen for X86_64CodeGen {
             (i32::MIN as i64..=i32::MAX as i64).contains(&disp),
             "jump displacement out of i32 range"
         );
-        buf.patch_u32(jump_offset + 1, disp as u32);
+        buf.patch_scope(jump_offset + 1, 4, |buf| {
+            buf.patch_u32(jump_offset + 1, disp as u32)
+        });
     }
 
     fn epilogue_offset(&self) -> usize {
@@ -60,6 +81,7 @@ impl HostCodeGen for X86_64CodeGen {
     fn init_context(&self, ctx: &mut crate::ir::Context) {
         use crate::x86_64::regs;
         ctx.reserved_regs = regs::RESERVED_REGS;
+        ctx.set_env_reg(Reg::Rbp as u8);
         ctx.set_frame(
             Reg::Rsp as u8,
             STATIC_CALL_ARGS_SIZE as i64,
@@ -124,7 +146,7 @@ impl HostCodeGen for X86_64CodeGen {
         oregs: &[u8],
         iregs: &[u8],
         cargs: &[u32],
-    ) {
+    ) -> Option<LabelUse> {
         let rexw = op.op_type == Type::I64;
         match op.opc {
             Opcode::Add => {
@@ -213,7 +235,12 @@ impl HostCodeGen for X86_64CodeGen {
                     emit_jcc(buf, x86c, label.value);
                 } else {
                     emit_opc(buf, OPC_JCC_long + (x86c as u32), 0, 0);
+                    let disp_off = buf.offset();
                     buf.emit_u32(0);
+                    return Some(LabelUse {
+                        offset: disp_off,
+                        kind: LABEL_KIND_REL32,
+                    });
                 }
             }
             Opcode::Ld => {
@@ -399,14 +426,29 @@ impl HostCodeGen for X86_64CodeGen {
                 let s = Reg::from_u8(iregs[0]);
                 let ofs = cargs[0];
                 let len = cargs[1];
-                assert!(ofs == 0, "Extract: only ofs=0 supported");
-                match len {
-                    8 => emit_movzx(buf, OPC_MOVZBL, d, s),
-                    16 => emit_movzx(buf, OPC_MOVZWL, d, s),
-                    32 => {
-                        emit_mov_rr(buf, false, d, s);
+                let bits = if rexw { 64 } else { 32 };
+                assert!(
+                    len >= 1 && ofs + len <= bits,
+                    "Extract: invalid ofs={ofs} len={len} for {bits}-bit op"
+                );
+                if ofs == 0 && len == 8 {
+                    emit_movzx(buf, OPC_MOVZBL | P_REXB_RM, d, s);
+                } else if ofs == 0 && len == 16 {
+                    emit_movzx(buf, OPC_MOVZWL, d, s);
+                } else if ofs == 0 && len == 32 && rexw {
+                    emit_mov_rr(buf, false, d, s);
+                } else {
+                    if d != s {
+                        emit_mov_rr(buf, rexw, d, s);
                     }
-                    _ => panic!("Extract: unsupported len={len}"),
+                    let shl = bits - (ofs + len);
+                    let shr = bits - len;
+                    if shl > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shl, rexw, d, shl as u8);
+                    }
+                    if shr > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shr, rexw, d, shr as u8);
+                    }
                 }
             }
             // -- Bit-field extract (signed) --
@@ -415,52 +457,102 @@ impl HostCodeGen for X86_64CodeGen {
                 let s = Reg::from_u8(iregs[0]);
                 let ofs = cargs[0];
                 let len = cargs[1];
-                assert!(ofs == 0, "SExtract: only ofs=0 supported");
-                match len {
-                    8 => {
-                        let opc = if rexw {
-                            OPC_MOVSBL | P_REXW
-                        } else {
-                            OPC_MOVSBL
-                        };
-                        emit_movsx(buf, opc, d, s);
+                let bits = if rexw { 64 } else { 32 };
+                assert!(
+                    len >= 1 && ofs + len <= bits,
+                    "SExtract: invalid ofs={ofs} len={len} for {bits}-bit op"
+                );
+                if ofs == 0 && len == 8 {
+                    let opc = if rexw {
+                        OPC_MOVSBL | P_REXW | P_REXB_RM
+                    } else {
+                        OPC_MOVSBL | P_REXB_RM
+                    };
+                    emit_movsx(buf, opc, d, s);
+                } else if ofs == 0 && len == 16 {
+                    let opc = if rexw {
+                        OPC_MOVSWL | P_REXW
+                    } else {
+                        OPC_MOVSWL
+                    };
+                    emit_movsx(buf, opc, d, s);
+                } else if ofs == 0 && len == 32 && rexw {
+                    emit_movsx(buf, OPC_MOVSLQ, d, s);
+                } else {
+                    if d != s {
+                        emit_mov_rr(buf, rexw, d, s);
                     }
-                    16 => {
-                        let opc = if rexw {
-                            OPC_MOVSWL | P_REXW
-                        } else {
-                            OPC_MOVSWL
-                        };
-                        emit_movsx(buf, opc, d, s);
+                    let shl = bits - (ofs + len);
+                    let sar = bits - len;
+                    if shl > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shl, rexw, d, shl as u8);
                     }
-                    32 => {
-                        emit_movsx(buf, OPC_MOVSLQ, d, s);
+                    if sar > 0 {
+                        emit_shift_ri(buf, ShiftOp::Sar, rexw, d, sar as u8);
                     }
-                    _ => panic!("SExtract: unsupported len={len}"),
                 }
             }
-            // -- Deposit: bit-field store (ofs=0, len=8/16) --
+            // -- Deposit: bit-field insert for arbitrary ofs/len --
             Opcode::Deposit => {
                 let d = Reg::from_u8(oregs[0]);
-                let src = Reg::from_u8(iregs[1]);
+                let a = Reg::from_u8(iregs[0]);
+                let b = Reg::from_u8(iregs[1]);
                 let ofs = cargs[0];
                 let len = cargs[1];
-                assert!(ofs == 0, "Deposit: only ofs=0 supported");
-                match len {
-                    8 => {
-                        // MOV byte: overwrite low 8 bits
-                        emit_modrm(
+                let bits = if rexw { 64 } else { 32 };
+                assert!(
+                    len >= 1 && ofs + len <= bits,
+                    "Deposit: invalid ofs={ofs} len={len} for {bits}-bit op"
+                );
+                if len == bits {
+                    if d != b {
+                        emit_mov_rr(buf, rexw, d, b);
+                    }
+                } else {
+                    // n1_i2 guarantees d != a and d != b.
+                    // Compute d = a ^ (((b << ofs) ^ a) & mask).
+                    assert!(
+                        d != a && d != b,
+                        "Deposit requires output distinct from inputs"
+                    );
+                    emit_mov_rr(buf, rexw, d, b);
+                    if ofs > 0 {
+                        emit_shift_ri(buf, ShiftOp::Shl, rexw, d, ofs as u8);
+                    }
+                    emit_arith_rr(buf, ArithOp::Xor, rexw, d, a);
+                    let mask = ((1u64 << len) - 1) << ofs;
+                    if !rexw || mask <= i32::MAX as u64 {
+                        emit_arith_ri(buf, ArithOp::And, rexw, d, mask as i32);
+                    } else {
+                        let shl_top = bits - (ofs + len);
+                        let shr_all = bits - len;
+                        if shl_top > 0 {
+                            emit_shift_ri(
+                                buf,
+                                ShiftOp::Shl,
+                                rexw,
+                                d,
+                                shl_top as u8,
+                            );
+                        }
+                        emit_shift_ri(
                             buf,
-                            OPC_MOVB_EvGv | P_REXB_R | P_REXB_RM,
-                            src,
+                            ShiftOp::Shr,
+                            rexw,
                             d,
+                            shr_all as u8,
                         );
+                        if ofs > 0 {
+                            emit_shift_ri(
+                                buf,
+                                ShiftOp::Shl,
+                                rexw,
+                                d,
+                                ofs as u8,
+                            );
+                        }
                     }
-                    16 => {
-                        // MOV word: overwrite low 16 bits
-                        emit_modrm(buf, P_DATA16 | OPC_MOVL_EvGv, src, d);
-                    }
-                    _ => panic!("Deposit: unsupported len={len}"),
+                    emit_arith_rr(buf, ArithOp::Xor, rexw, d, a);
                 }
             }
             // -- Extract2: SHRD dst, src, imm --
@@ -510,14 +602,18 @@ impl HostCodeGen for X86_64CodeGen {
             Opcode::Clz => {
                 let d = Reg::from_u8(oregs[0]);
                 let a = Reg::from_u8(iregs[0]);
-                // Assume LZCNT available (BMI1)
+                let fallback = Reg::from_u8(iregs[1]);
+                // LZCNT sets CF=1 iff the source operand is zero.
                 emit_lzcnt(buf, rexw, d, a);
+                emit_cmovcc(buf, X86Cond::Jb, rexw, d, fallback);
             }
             Opcode::Ctz => {
                 let d = Reg::from_u8(oregs[0]);
                 let a = Reg::from_u8(iregs[0]);
-                // Assume TZCNT available (BMI1)
+                let fallback = Reg::from_u8(iregs[1]);
+                // TZCNT sets CF=1 iff the source operand is zero.
                 emit_tzcnt(buf, rexw, d, a);
+                emit_cmovcc(buf, X86Cond::Jb, rexw, d, fallback);
             }
             Opcode::CtPop => {
                 let d = Reg::from_u8(oregs[0]);
@@ -656,14 +752,15 @@ impl HostCodeGen for X86_64CodeGen {
             // [rbp + fault_pc_offset] for precise
             // fault delivery.
             Opcode::InsnStart => {
+                let pc = (cargs[1] as u64) << 32 | (cargs[0] as u64);
+                self.cur_insn_pc
+                    .store(pc, std::sync::atomic::Ordering::Relaxed);
+            }
+            Opcode::Call => {
                 if let Some(ref cfg) = self.mmio {
-                    let pc = (cargs[1] as u64) << 32 | (cargs[0] as u64);
-                    // Save R11 to stack scratch, write
-                    // fault_pc, then restore R11.
-                    // Scratch offset 112 matches
-                    // emitter::TLB_SAVE_R11.
-                    const SCRATCH_R11: i32 = 112;
-                    emit_store(buf, true, Reg::R11, Reg::Rsp, SCRATCH_R11);
+                    let pc = self
+                        .cur_insn_pc
+                        .load(std::sync::atomic::Ordering::Relaxed);
                     emit_mov_ri(buf, true, Reg::R11, pc);
                     emit_store(
                         buf,
@@ -672,10 +769,7 @@ impl HostCodeGen for X86_64CodeGen {
                         Reg::Rbp,
                         cfg.fault_pc_offset as i32,
                     );
-                    emit_load(buf, true, Reg::R11, Reg::Rsp, SCRATCH_R11);
                 }
-            }
-            Opcode::Call => {
                 let func = (cargs[1] as u64) << 32 | (cargs[0] as u64);
                 emit_mov_ri(buf, true, Reg::R11, func);
                 emit_call_reg(buf, Reg::R11);
@@ -684,10 +778,72 @@ impl HostCodeGen for X86_64CodeGen {
                 panic!("tcg_out_op: unhandled {:?}", op.opc,);
             }
         }
+        // Branches to unresolved labels return their LabelUse
+        // to the caller (regalloc.rs), which registers it with
+        // the label.
+        None
+    }
+
+    fn allocatable_regs(&self) -> crate::ir::RegSet {
+        ALLOCATABLE_REGS
+    }
+
+    fn caller_saved_regs(&self) -> &'static [u8] {
+        CALLER_SAVED
+    }
+
+    fn call_arg_regs(&self) -> &'static [u8] {
+        CALL_ARG_REGS_NUM
+    }
+
+    fn scratch_reg(&self) -> u8 {
+        SCRATCH_REG
+    }
+
+    fn emit_br(&self, buf: &mut CodeBuffer, target: usize) {
+        emit_jmp(buf, target);
+    }
+
+    fn emit_br_fwd(&self, buf: &mut CodeBuffer) -> LabelUse {
+        let offset = emit_jmp_fwd(buf);
+        LabelUse {
+            offset,
+            kind: LABEL_KIND_REL32,
+        }
+    }
+
+    fn patch_label_use(
+        &self,
+        buf: &mut CodeBuffer,
+        u: LabelUse,
+        target: usize,
+    ) {
+        let disp = (target as i64) - (u.offset as i64 + 4);
+        buf.patch_scope(u.offset, 4, |buf| {
+            buf.patch_u32(u.offset, disp as u32)
+        });
+    }
+
+    fn emit_mb(&self, buf: &mut CodeBuffer, _bar: u32) {
+        // x86-TSO: a single mfence satisfies every
+        // TCG_MO_*/TCG_BAR_* barrier combination.
+        emit_mfence(buf);
+    }
+
+    fn guest_base_offset(&self) -> i32 {
+        self.guest_base_offset
     }
 
     fn neg_align_offset(&self) -> i32 {
         self.neg_align_off
+    }
+
+    fn exit_flag_ptr_offset(&self) -> i32 {
+        self.exit_flag_ptr_off
+    }
+
+    fn soft_mmu_config(&self) -> Option<&crate::softmmu::SoftMmuConfig> {
+        self.mmio.as_ref()
     }
 
     fn goto_tb_offsets(&self) -> [Option<(usize, usize)>; 2] {

@@ -260,7 +260,7 @@ impl RiscvDisasContext {
     pub(super) fn gen_orc_b(&self, ir: &mut Context, a: &ArgsR2) -> bool {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let r = ir.new_temp(Type::I64);
-        ir.gen_call(r, helper_orc_b as *const () as u64, &[s1]);
+        ir.gen_call(r, machina_accel::jit_helper!(pure1, helper_orc_b), &[s1]);
         self.gen_set_gpr(ir, a.rd, r);
         true
     }

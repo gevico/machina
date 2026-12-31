@@ -15,9 +15,9 @@ use machina_accel::ir::tb::{
     EXCP_WFI, TB_EXIT_NOCHAIN,
 };
 use machina_accel::ir::Context;
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::ext::{MisaExt, RiscvCfg};
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
@@ -167,6 +167,9 @@ fn and(rd: u32, rs1: u32, rs2: u32) -> u32 {
 fn fence() -> u32 {
     0x0ff0_000f
 }
+fn fence_ps(pred: u32, succ: u32) -> u32 {
+    ((pred & 0xf) << 24) | ((succ & 0xf) << 20) | 0x0000_000f
+}
 fn ecall() -> u32 {
     0x0000_0073
 }
@@ -267,9 +270,8 @@ fn run_rv_insns_with_cfg(
         cpu.csr.mstatus |= 0x3 << 13;
     }
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let guest_base = code.as_ptr();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -277,7 +279,11 @@ fn run_rv_insns_with_cfg(
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, cfg);
+    let mut disas = RiscvDisasContext::new(
+        0,
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
+        cfg,
+    );
     disas.base.max_insns = insns.len() as u32;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 
@@ -680,9 +686,52 @@ fn test_and() {
 fn test_fence_nop() {
     let mut cpu = RiscvCpu::new();
     cpu.gpr[1] = 42;
-    // fence is a NOP; the TB falls through to tb_stop
+    // fence emits a barrier without modifying GPRs; TB falls through.
     run_rv(&mut cpu, fence());
     assert_eq!(cpu.gpr[1], 42); // unchanged
+}
+
+#[test]
+fn test_fence_emits_mb_with_barrier_flags() {
+    use machina_accel::ir::Opcode;
+
+    let translate_mb_args = |insn: u32| -> Vec<u32> {
+        let code = insn.to_le_bytes();
+        let backend = new_host_backend();
+        let mut ctx = Context::new();
+        backend.init_context(&mut ctx);
+        let mut disas = RiscvDisasContext::new(
+            0,
+            machina_memory::ram::GuestCodeView::from_bytes(0, &code),
+            RiscvCfg::default(),
+        );
+        disas.base.max_insns = 1;
+        translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
+        ctx.ops()
+            .iter()
+            .filter(|op| op.opc == Opcode::Mb)
+            .map(|op| op.cargs()[0].0)
+            .collect()
+    };
+
+    // TCG_MO_LD_LD=0x01, ST_LD=0x02, LD_ST=0x04, ST_ST=0x08,
+    // TCG_MO_ALL=0x0f, TCG_BAR_SC=0x30.
+    assert_eq!(translate_mb_args(fence()), vec![0x3f]);
+    assert_eq!(translate_mb_args(fence_ps(0x3, 0x3)), vec![0x3f]); // rw, rw
+    assert_eq!(translate_mb_args(fence_ps(0x2, 0x2)), vec![0x31]); // r, r
+    assert_eq!(translate_mb_args(fence_ps(0x1, 0x1)), vec![0x38]); // w, w
+    assert_eq!(translate_mb_args(fence_ps(0x2, 0x1)), vec![0x34]); // r, w
+    assert_eq!(translate_mb_args(fence_ps(0x1, 0x2)), vec![0x32]); // w, r
+    assert_eq!(translate_mb_args(fence_ps(0x2, 0x3)), vec![0x35]); // r, rw
+    assert_eq!(translate_mb_args(fence_ps(0x3, 0x1)), vec![0x3c]); // rw, w
+
+    // Device I/O bits map onto read (I=8) and write (O=4).
+    assert_eq!(translate_mb_args(fence_ps(0x8, 0x4)), vec![0x34]); // i, o
+    assert_eq!(translate_mb_args(fence_ps(0x4, 0x8)), vec![0x32]); // o, i
+
+    // Empty predecessor or successor (e.g. PAUSE hint) emits no Mb.
+    assert_eq!(translate_mb_args(fence_ps(0x1, 0x0)), Vec::<u32>::new());
+    assert_eq!(translate_mb_args(fence_ps(0x0, 0x0)), Vec::<u32>::new());
 }
 
 #[test]
@@ -1187,9 +1236,7 @@ fn count_insns(code: &[u8]) -> u32 {
 /// Translate and execute a raw byte stream of RISC-V
 /// instructions (supports mixed 16/32-bit).
 fn run_rv_bytes(cpu: &mut RiscvCpu, code: &[u8]) -> usize {
-    let guest_base = code.as_ptr();
-
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -1198,7 +1245,11 @@ fn run_rv_bytes(cpu: &mut RiscvCpu, code: &[u8]) -> usize {
     backend.init_context(&mut ctx);
 
     let n = count_insns(code);
-    let mut disas = RiscvDisasContext::new(0, guest_base, RiscvCfg::default());
+    let mut disas = RiscvDisasContext::new(
+        0,
+        machina_memory::ram::GuestCodeView::from_bytes(0, code),
+        RiscvCfg::default(),
+    );
     disas.base.max_insns = n;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 
@@ -1221,9 +1272,8 @@ fn run_rvc(cpu: &mut RiscvCpu, insn: u16) -> usize {
 /// Like `run_rvc` but with a custom extension config.
 fn run_rvc_with_cfg(cpu: &mut RiscvCpu, insn: u16, cfg: RiscvCfg) -> usize {
     let code = insn.to_le_bytes();
-    let guest_base = code.as_ptr();
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -1231,7 +1281,11 @@ fn run_rvc_with_cfg(cpu: &mut RiscvCpu, insn: u16, cfg: RiscvCfg) -> usize {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, cfg);
+    let mut disas = RiscvDisasContext::new(
+        0,
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
+        cfg,
+    );
     disas.base.max_insns = 1;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 
@@ -1583,46 +1637,7 @@ fn test_fcvt_fadd_sequence() {
 
 /// Helper: RV64I-only config (no M/A/F/D/C).
 fn cfg_rv64i_only() -> RiscvCfg {
-    RiscvCfg {
-        misa: MisaExt::I,
-        ext_zicsr: false,
-        ext_zifencei: false,
-        ext_zicntr: false,
-        ext_ziccid: false,
-        ext_ziccif: false,
-        ext_zicclsm: false,
-        ext_ziccamoa: false,
-        ext_zicbom: false,
-        ext_zicbop: false,
-        ext_zicboz: false,
-        ext_zba: false,
-        ext_zbb: false,
-        ext_zbc: false,
-        ext_zbkb: false,
-        ext_zbkx: false,
-        ext_zbs: false,
-        ext_zfh: false,
-        ext_zfhmin: false,
-        ext_svpbmt: false,
-        ext_ssvnapot: false,
-        ext_svadu: false,
-        ext_svinval: false,
-        ext_sstc: false,
-        ext_smepmp: false,
-        ext_sscofpmf: false,
-        ext_xtheadba: false,
-        ext_xtheadbb: false,
-        ext_xtheadbs: false,
-        ext_xtheadcmo: false,
-        ext_xtheadcondmov: false,
-        ext_xtheadfmv: false,
-        ext_xtheadfmemidx: false,
-        ext_xtheadmac: false,
-        ext_xtheadmaee: false,
-        ext_xtheadmemidx: false,
-        ext_xtheadmempair: false,
-        ext_xtheadsync: false,
-    }
+    RiscvCfg::RV64I_MIN
 }
 
 #[test]

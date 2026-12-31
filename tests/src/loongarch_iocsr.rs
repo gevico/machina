@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET,
 };
@@ -19,6 +19,7 @@ use machina_hw_core::irq::{InterruptSource, IrqSink};
 use machina_hw_intc::eiointc::Eiointc;
 use machina_hw_intc::ipi::LoongArchIpi;
 use machina_hw_loongarch::iocsr::VirtIocsrBus;
+use machina_memory::ram::GuestCodeView;
 
 const IPI_LINE: u64 = 1 << 12;
 const OP_IOCSRRD_B: u32 = 0b0000011001001000000000;
@@ -77,7 +78,7 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
         code[off..off + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
@@ -86,8 +87,11 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
     let mut ir = Context::new();
     backend.init_context(&mut ir);
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, code.as_ptr(), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        GuestCodeView::from_bytes(0, &code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = insns.len() as u32;
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 

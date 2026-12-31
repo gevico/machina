@@ -39,6 +39,7 @@ pub enum Interrupt {
     MachineTimer = 7,
     SupervisorExternal = 9,
     MachineExternal = 11,
+    LocalCounterOverflow = 13,
 }
 
 /// Interrupt cause has bit 63 set.
@@ -54,19 +55,6 @@ const MSTATUS_SPP: u64 = 1 << 8;
 const MSTATUS_MPP_MASK: u64 = 0x3 << 11;
 const MSTATUS_MPP_SHIFT: u32 = 11;
 const MSTATUS_TSR: u64 = 1 << 22;
-
-// ── Interrupt priority table ────────────────────────────────────
-
-/// Interrupts checked in descending priority order:
-/// MEI > MSI > MTI > SEI > SSI > STI.
-const INT_PRIORITY: [Interrupt; 6] = [
-    Interrupt::MachineExternal,
-    Interrupt::MachineSoftware,
-    Interrupt::MachineTimer,
-    Interrupt::SupervisorExternal,
-    Interrupt::SupervisorSoftware,
-    Interrupt::SupervisorTimer,
-];
 
 // ── tvec helpers ────────────────────────────────────────────────
 
@@ -165,7 +153,8 @@ impl RiscvCpu {
     }
 
     /// Check for pending, enabled interrupts and take the
-    /// highest-priority one if possible.
+    /// highest-priority one if possible, sharing AIA priority selection
+    /// with `mtopi`/`stopi`.
     ///
     /// Returns `true` if an interrupt was taken.
     pub fn handle_interrupt(&mut self) -> bool {
@@ -173,43 +162,17 @@ impl RiscvCpu {
         if pending == 0 {
             return false;
         }
-
-        let cur_priv = self.priv_level as u64;
-
-        for &irq in &INT_PRIORITY {
-            let bit = 1u64 << (irq as u64);
-            if pending & bit == 0 {
-                continue;
-            }
-
-            let delegated = (self.csr.mideleg >> (irq as u64)) & 1 != 0;
-
-            if delegated {
-                // S-mode interrupt: take if cur_priv < S,
-                // or cur_priv == S and SIE is set.
-                let s = PrivLevel::Supervisor as u64;
-                let can_take = cur_priv < s
-                    || (cur_priv == s && self.csr.mstatus & MSTATUS_SIE != 0);
-                if !can_take {
-                    continue;
-                }
-            } else {
-                // M-mode interrupt: take if cur_priv < M,
-                // or cur_priv == M and MIE is set.
-                let m = PrivLevel::Machine as u64;
-                let can_take = cur_priv < m
-                    || (cur_priv == m && self.csr.mstatus & MSTATUS_MIE != 0);
-                if !can_take {
-                    continue;
-                }
-            }
-
-            let cause = INTERRUPT_BIT | (irq as u64);
-            self.do_trap(cause, 0);
-            return true;
-        }
-
-        false
+        let Some(irq) = self.csr.select_deliverable_irq(
+            pending,
+            self.priv_level,
+            self.profile.cfg.ext_smaia,
+            self.profile.cfg.ext_ssaia,
+        ) else {
+            return false;
+        };
+        let cause = INTERRUPT_BIT | irq;
+        self.do_trap(cause, 0);
+        true
     }
 
     /// Execute MRET: return from M-mode trap handler.

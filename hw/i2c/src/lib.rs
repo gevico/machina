@@ -4,8 +4,11 @@
 //! the I2C/SMBus two-wire serial protocol used by RTCs, EEPROMs,
 //! temperature sensors, and other low-speed peripherals.
 
+#![forbid(unsafe_code)]
+
 use std::sync::{Arc, Mutex};
 
+pub mod dt;
 pub mod eeprom_at24c;
 pub mod smbus_eeprom;
 

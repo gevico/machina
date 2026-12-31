@@ -715,7 +715,7 @@ Signed-off-by: Name <email>
 | `difftest` | Difftest client |
 | `tests` | Test suite |
 | `docs` | Documentation |
-| `project` | Cross-cutting changes (CI, Makefile, configs) |
+| `project` | Cross-cutting changes (CI, justfile, configs) |
 
 #### Common verb prefixes
 
@@ -818,9 +818,9 @@ and a new feature is difficult to review.
 
 Ensure all CI checks pass before requesting review:
 
-- `make test` -- all tests pass
-- `make clippy` -- zero warnings
-- `make fmt-check` -- formatting is clean
+- `just test` -- all tests pass
+- `just clippy` -- zero warnings
+- `just fmt-check` -- formatting is clean
 
 #### Reference issues
 
@@ -874,7 +874,7 @@ cargo test -- --test-threads=4    # 4 threads
 #### Pick the Narrowest Filter for Your Change
 
 While iterating, prefer a topic-scoped filter over the full
-`make test`. `cargo test` accepts only a single positional
+`just test`. `cargo test` accepts only a single positional
 `TESTNAME` substring, so each row below gives one filter that
 selects everything under it via substring match (e.g. `cli_` or
 `riscv_` matches every module starting with that prefix). Where

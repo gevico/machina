@@ -27,6 +27,7 @@ const SATP_MODE_SHIFT: u32 = 60;
 const SATP_MODE_BARE: u64 = 0;
 const SATP_MODE_SV39: u64 = 8;
 const SATP_MODE_SV48: u64 = 9;
+const SATP_MODE_SV57: u64 = 10;
 
 /// SATP ASID field: bits [59:44].
 const SATP_ASID_SHIFT: u32 = 44;
@@ -67,6 +68,10 @@ const TLB_INVALID_TAG: u64 = u64::MAX;
 /// invalid.
 pub const TLB_MMIO_ADDEND: usize = usize::MAX;
 
+/// Low-bit tag flag forcing JIT store slow-path for pages containing
+/// translated code (enables zero-store fast-path writes on data pages).
+pub const TLB_NOTDIRTY_BIT: u64 = 1 << 5;
+
 // ── Types ─────────────────────────────────────────────
 
 /// Memory access type for permission checks.
@@ -89,6 +94,7 @@ pub enum AccessType {
 /// `(addr & PAGE_MASK) == entry.addr_read` for a load,
 /// and on match uses `addr + entry.addend` as the host
 /// address.
+// COUPLED: scripts/gdb/helper/constants.py, scripts/gdb/helper/printers.py
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TlbEntry {
@@ -149,7 +155,7 @@ pub struct MmuStats {
     pub tlb_misses: u64,
 }
 
-/// RISC-V Sv39/Sv48 MMU with software TLB.
+/// RISC-V Sv39/Sv48/Sv57 MMU with software TLB.
 pub struct Mmu {
     satp: u64,
     pub tlb: Box<[TlbEntry; TLB_SIZE]>,
@@ -158,6 +164,9 @@ pub struct Mmu {
     ext_svpbmt: bool,
     ext_ssvnapot: bool,
     ext_xtheadmaee: bool,
+    /// When true, hardware updates PTE A/D bits (Svadu).
+    /// When false, missing A/D bits raise page faults (Svade).
+    hw_ad_update: bool,
     /// Reusable buffer for dirty page collection.
     /// Avoids per-call Vec allocation.
     dirty_pages_buf: Vec<u64>,
@@ -203,15 +212,16 @@ pub fn access_fault(access: AccessType) -> Exception {
     }
 }
 
-/// Compute TLB index from a virtual address.
-/// Check canonical-address invariant for Sv39/Sv48.
+/// Check canonical-address invariant for Sv39/Sv48/Sv57.
 ///
 /// For Sv39 (va_bits=39), bits 63:39 must equal bit 38.
 /// For Sv48 (va_bits=48), bits 63:48 must equal bit 47.
+/// For Sv57 (va_bits=57), bits 63:57 must equal bit 56.
 fn is_canonical_sv(gva: u64, satp_mode: u64) -> bool {
     let va_bits = match satp_mode {
         SATP_MODE_SV39 => 39u32,
         SATP_MODE_SV48 => 48u32,
+        SATP_MODE_SV57 => 57u32,
         _ => return true, // BARE / unsupported: no canonical check
     };
     let shift = va_bits - 1;
@@ -237,6 +247,7 @@ impl Mmu {
             ext_svpbmt: false,
             ext_ssvnapot: false,
             ext_xtheadmaee: false,
+            hw_ad_update: true,
             dirty_pages_buf: Vec::with_capacity(16),
         }
     }
@@ -252,6 +263,16 @@ impl Mmu {
         self.ext_svpbmt = ext_svpbmt;
         self.ext_ssvnapot = ext_ssvnapot;
         self.ext_xtheadmaee = ext_xtheadmaee;
+    }
+
+    /// Control hardware A/D bit updates (Svadu) vs faulting (Svade).
+    pub fn set_hw_ad_update(&mut self, enable: bool) {
+        self.hw_ad_update = enable;
+    }
+
+    /// Return whether hardware A/D updates are currently active.
+    pub fn hw_ad_update(&self) -> bool {
+        self.hw_ad_update
     }
 
     pub fn set_satp(&mut self, val: u64) {
@@ -335,7 +356,9 @@ impl Mmu {
         let idx = tlb_index(gva);
         let entry = &self.tlb[idx];
         let tag = gva & PAGE_MASK;
-        if entry.addr_write == tag && entry.addend != TLB_MMIO_ADDEND {
+        if (entry.addr_write & !TLB_NOTDIRTY_BIT) == tag
+            && entry.addend != TLB_MMIO_ADDEND
+        {
             Some(entry.addend)
         } else {
             None
@@ -371,7 +394,10 @@ impl Mmu {
         if mode == SATP_MODE_BARE {
             return Ok(gva);
         }
-        if mode != SATP_MODE_SV39 && mode != SATP_MODE_SV48 {
+        if mode != SATP_MODE_SV39
+            && mode != SATP_MODE_SV48
+            && mode != SATP_MODE_SV57
+        {
             return Err(page_fault(access));
         }
         if mode > self.max_satp_mode {
@@ -439,36 +465,71 @@ impl Mmu {
         mem_read: &impl Fn(u64) -> u64,
         mem_write: &mut impl FnMut(u64, u64),
     ) -> Result<u64, Exception> {
+        self.translate_miss_cas(
+            gva,
+            access,
+            priv_level,
+            mstatus,
+            access_size,
+            pmp,
+            mem_read,
+            &mut |pa, _old, new| {
+                mem_write(pa, new);
+                true
+            },
+        )
+    }
+
+    /// Translate on TLB miss using an atomic compare-and-swap callback for
+    /// hardware A/D updates, retrying the page table walk if a concurrent
+    /// writer modifies the leaf PTE before the update commits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_miss_cas(
+        &mut self,
+        gva: u64,
+        access: AccessType,
+        priv_level: PrivLevel,
+        mstatus: u64,
+        access_size: u64,
+        pmp: Option<&Pmp>,
+        mem_read: &impl Fn(u64) -> u64,
+        mem_cas: &mut impl FnMut(u64, u64, u64) -> bool,
+    ) -> Result<u64, Exception> {
         self.stats.tlb_misses += 1;
-        self.stats.page_walks += 1;
+        let (ppn, pg_size, updated_perm) = loop {
+            self.stats.page_walks += 1;
+            let (ppn, perm, pg_size, pte_addr, pte) =
+                self.walk_page_table(gva, access, pmp, priv_level, mem_read)?;
 
-        let (ppn, perm, pg_size, pte_addr, pte) =
-            self.walk_page_table(gva, access, pmp, priv_level, mem_read)?;
+            self.check_perm(perm, access, priv_level, mstatus)?;
 
-        self.check_perm(perm, access, priv_level, mstatus)?;
-
-        // Hardware A/D bit management (Svadu): set A
-        // unconditionally, set D on writes.  This matches
-        // the default behaviour expected by most OSes
-        // (Linux, rCore) that do not handle A/D page
-        // faults themselves.
-        let mut new_pte = pte | (PTE_A as u64);
-        if access == AccessType::Write {
-            new_pte |= PTE_D as u64;
-        }
-        if new_pte != pte {
-            if let Some(p) = pmp {
-                p.check_access(
-                    pte_addr,
-                    PTE_SIZE,
-                    AccessType::Write,
-                    priv_level,
-                )
-                .map_err(|_| access_fault(access))?;
+            // Hardware A/D bit management (Svadu) vs page fault (Svade).
+            let need_a = (pte & (PTE_A as u64)) == 0;
+            let need_d =
+                access == AccessType::Write && (pte & (PTE_D as u64)) == 0;
+            if !self.hw_ad_update && (need_a || need_d) {
+                return Err(page_fault(access));
             }
-            mem_write(pte_addr, new_pte);
-        }
-        let updated_perm = (new_pte & 0xFF) as u8;
+            let mut new_pte = pte | (PTE_A as u64);
+            if access == AccessType::Write {
+                new_pte |= PTE_D as u64;
+            }
+            if new_pte != pte {
+                if let Some(p) = pmp {
+                    p.check_access(
+                        pte_addr,
+                        PTE_SIZE,
+                        AccessType::Write,
+                        priv_level,
+                    )
+                    .map_err(|_| access_fault(access))?;
+                }
+                if !mem_cas(pte_addr, pte, new_pte) {
+                    continue;
+                }
+            }
+            break (ppn, pg_size, (new_pte & 0xFF) as u8);
+        };
 
         let offset = gva & (pg_size - 1);
         let pa = (ppn << 12) | offset;
@@ -477,8 +538,9 @@ impl Mmu {
             p.check_access(pa, access_size, access, priv_level)?;
         }
 
-        // Refill TLB entry with three-tag format.
-        // Tags are set based on the page's permissions.
+        // Refill TLB entry with three-tag format intersected with uniform
+        // page-level PMP permissions (sub-page PMP splits disable direct
+        // TLB caching so every access enforces exact PMP bounds).
         let tag = gva & PAGE_MASK;
         let r = updated_perm & PTE_R != 0;
         let w = updated_perm & PTE_W != 0;
@@ -486,16 +548,25 @@ impl Mmu {
         let d = updated_perm & PTE_D != 0;
         let mxr = mstatus & MSTATUS_MXR != 0;
         let asid = ((self.satp >> SATP_ASID_SHIFT) & SATP_ASID_MASK) as u16;
+        let pmp_perms = pmp
+            .map(|p| p.check_page_perms(pa & PAGE_MASK, priv_level))
+            .unwrap_or(Some((true, true, true)));
 
         let idx = tlb_index(gva);
         let entry = &mut self.tlb[idx];
-        entry.addr_read = if r || (mxr && x) {
-            tag
+        if let Some((pr, pw, px)) = pmp_perms {
+            entry.addr_read = if (r || (mxr && x)) && pr {
+                tag
+            } else {
+                TLB_INVALID_TAG
+            };
+            entry.addr_write = if w && d && pw { tag } else { TLB_INVALID_TAG };
+            entry.addr_code = if x && px { tag } else { TLB_INVALID_TAG };
         } else {
-            TLB_INVALID_TAG
-        };
-        entry.addr_write = if w && d { tag } else { TLB_INVALID_TAG };
-        entry.addr_code = if x { tag } else { TLB_INVALID_TAG };
+            entry.addr_read = TLB_INVALID_TAG;
+            entry.addr_write = TLB_INVALID_TAG;
+            entry.addr_code = TLB_INVALID_TAG;
+        }
         // Addend will be set by the caller (fill_addend)
         // after checking RAM vs MMIO. Default to 0.
         entry.addend = 0;
@@ -507,6 +578,143 @@ impl Mmu {
         Ok(pa)
     }
 
+    /// Translate and permission-check a cache management operation
+    /// (`cbo.inval` / `cbo.clean` / `cbo.flush`) without mutating `PTE_D`.
+    ///
+    /// Per RISC-V CMO spec, management ops succeed if either Read or Write
+    /// permission is granted by both virtual translation and PMP; faults are
+    /// always reported as Store/AMO page or access faults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_cbo_mgmt(
+        &mut self,
+        gva: u64,
+        priv_level: PrivLevel,
+        mstatus: u64,
+        access_size: u64,
+        pmp: Option<&Pmp>,
+        mem_read: &impl Fn(u64) -> u64,
+        mem_write: &mut impl FnMut(u64, u64),
+    ) -> Result<u64, Exception> {
+        self.translate_cbo_mgmt_cas(
+            gva,
+            priv_level,
+            mstatus,
+            access_size,
+            pmp,
+            mem_read,
+            &mut |pa, _old, new| {
+                mem_write(pa, new);
+                true
+            },
+        )
+    }
+
+    /// Translate and permission-check a cache management operation using an
+    /// atomic compare-and-swap callback for hardware `PTE_A` updates, retrying
+    /// the page table walk if a concurrent writer modifies the leaf PTE first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn translate_cbo_mgmt_cas(
+        &mut self,
+        gva: u64,
+        priv_level: PrivLevel,
+        mstatus: u64,
+        access_size: u64,
+        pmp: Option<&Pmp>,
+        mem_read: &impl Fn(u64) -> u64,
+        mem_cas: &mut impl FnMut(u64, u64, u64) -> bool,
+    ) -> Result<u64, Exception> {
+        let mode = self.satp_mode();
+        if mode == SATP_MODE_BARE || priv_level == PrivLevel::Machine {
+            if let Some(p) = pmp {
+                let r_ok = p
+                    .check_access(
+                        gva,
+                        access_size,
+                        AccessType::Read,
+                        priv_level,
+                    )
+                    .is_ok();
+                let w_ok = p
+                    .check_access(
+                        gva,
+                        access_size,
+                        AccessType::Write,
+                        priv_level,
+                    )
+                    .is_ok();
+                if !r_ok && !w_ok {
+                    return Err(Exception::StoreAccessFault);
+                }
+            }
+            return Ok(gva);
+        }
+        if mode != SATP_MODE_SV39
+            && mode != SATP_MODE_SV48
+            && mode != SATP_MODE_SV57
+        {
+            return Err(Exception::StorePageFault);
+        }
+        if mode > self.max_satp_mode || !is_canonical_sv(gva, mode) {
+            return Err(Exception::StorePageFault);
+        }
+
+        let (ppn, pg_size) = loop {
+            let (ppn, perm, pg_size, pte_addr, pte) = self.walk_page_table(
+                gva,
+                AccessType::Write,
+                pmp,
+                priv_level,
+                mem_read,
+            )?;
+
+            // Check Read OR Write permission on the PTE (never Write-only fault
+            // masking an AccessFault, and never set PTE_D).
+            let read_ok = self
+                .check_perm(perm, AccessType::Read, priv_level, mstatus)
+                .is_ok();
+            let write_ok = self
+                .check_perm(perm, AccessType::Write, priv_level, mstatus)
+                .is_ok();
+            if !read_ok && !write_ok {
+                return Err(Exception::StorePageFault);
+            }
+
+            if (pte & (PTE_A as u64)) == 0 {
+                if !self.hw_ad_update {
+                    return Err(Exception::StorePageFault);
+                }
+                if let Some(p) = pmp {
+                    p.check_access(
+                        pte_addr,
+                        PTE_SIZE,
+                        AccessType::Write,
+                        priv_level,
+                    )
+                    .map_err(|_| Exception::StoreAccessFault)?;
+                }
+                if !mem_cas(pte_addr, pte, pte | (PTE_A as u64)) {
+                    continue;
+                }
+            }
+            break (ppn, pg_size);
+        };
+
+        let offset = gva & (pg_size - 1);
+        let pa = (ppn << 12) | offset;
+        if let Some(p) = pmp {
+            let r_ok = p
+                .check_access(pa, access_size, AccessType::Read, priv_level)
+                .is_ok();
+            let w_ok = p
+                .check_access(pa, access_size, AccessType::Write, priv_level)
+                .is_ok();
+            if !r_ok && !w_ok {
+                return Err(Exception::StoreAccessFault);
+            }
+        }
+        Ok(pa)
+    }
+
     /// Fill the addend field of a TLB entry for the given
     /// VA. Called after translate_miss() succeeds.
     ///
@@ -515,17 +723,59 @@ impl Mmu {
     /// For MMIO: addend = TLB_MMIO_ADDEND (sentinel).
     pub fn fill_addend(&mut self, gva: u64, addend: usize) {
         let idx = tlb_index(gva);
-        self.tlb[idx].addend = addend;
+        let entry = &mut self.tlb[idx];
+        entry.addend = addend;
+        if addend == TLB_MMIO_ADDEND {
+            entry.addr_read = TLB_INVALID_TAG;
+            entry.addr_write = TLB_INVALID_TAG;
+        }
     }
 
-    /// Fill TLB with an identity mapping for M-mode
-    /// (VA == PA, all permissions granted).
-    ///
-    /// For MMIO (addend == TLB_MMIO_ADDEND), tags are set
-    /// to TLB_INVALID_TAG so the JIT fast path always
-    /// misses, forcing the slow path through the MMIO
-    /// dispatch.
-    pub fn fill_identity(&mut self, gva: u64, addend: usize) {
+    /// Mark `addr_write` on `gva`'s TLB entry as not-dirty so stores to
+    /// translated code pages trap to the store helper for SMC tracking.
+    pub fn mark_notdirty(&mut self, gva: u64) {
+        let idx = tlb_index(gva);
+        let entry = &mut self.tlb[idx];
+        if entry.addr_write != TLB_INVALID_TAG {
+            entry.addr_write |= TLB_NOTDIRTY_BIT;
+        }
+    }
+
+    /// Mark every TLB entry backing `phys_page` as not-dirty.
+    pub fn mark_phys_page_notdirty(&mut self, phys_page: u64) {
+        for entry in self.tlb.iter_mut() {
+            if entry.phys_page == phys_page
+                && entry.addr_write != TLB_INVALID_TAG
+            {
+                entry.addr_write |= TLB_NOTDIRTY_BIT;
+            }
+        }
+    }
+
+    /// Clear `addr_write` on the TLB entry for `gva` so writes route through
+    /// the store helper (used when a page holds an active LR reservation).
+    pub fn clear_write_tag(&mut self, gva: u64) {
+        let idx = tlb_index(gva);
+        self.tlb[idx].addr_write = TLB_INVALID_TAG;
+    }
+
+    /// Invalidate all writable TLB tags without discarding read/code entries.
+    pub fn flush_write_tags(&mut self) {
+        for e in self.tlb.iter_mut() {
+            e.addr_write = TLB_INVALID_TAG;
+        }
+    }
+
+    /// Fill TLB with an identity mapping for BARE mode, respecting exact
+    /// page-level read/write/execute permissions.
+    pub fn fill_identity_with_perms(
+        &mut self,
+        gva: u64,
+        addend: usize,
+        allow_r: bool,
+        allow_w: bool,
+        allow_x: bool,
+    ) {
         let tag = gva & PAGE_MASK;
         let idx = tlb_index(gva);
         let entry = &mut self.tlb[idx];
@@ -534,15 +784,24 @@ impl Mmu {
             entry.addr_write = TLB_INVALID_TAG;
             entry.addr_code = TLB_INVALID_TAG;
         } else {
-            entry.addr_read = tag;
-            entry.addr_write = tag;
-            entry.addr_code = tag;
+            entry.addr_read = if allow_r { tag } else { TLB_INVALID_TAG };
+            entry.addr_write = if allow_w { tag } else { TLB_INVALID_TAG };
+            entry.addr_code = if allow_x { tag } else { TLB_INVALID_TAG };
         }
         entry.addend = addend;
         entry.phys_page = gva >> 12;
-        entry.perm = PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+        entry.perm = (if allow_r { PTE_R } else { 0 })
+            | (if allow_w { PTE_W } else { 0 })
+            | (if allow_x { PTE_X } else { 0 })
+            | PTE_A
+            | PTE_D;
         entry.asid = 0;
         entry.page_size = PAGE_SIZE;
+    }
+
+    /// Fill TLB with an identity mapping with full RWX permissions.
+    pub fn fill_identity(&mut self, gva: u64, addend: usize) {
+        self.fill_identity_with_perms(gva, addend, true, true, true);
     }
 
     /// Sv39 or Sv48 page table walk.
@@ -566,7 +825,11 @@ impl Mmu {
         let root_ppn = self.satp & SATP_PPN_MASK;
         let mut a = root_ppn * PAGE_SIZE;
 
-        let levels = if mode == SATP_MODE_SV48 { 4 } else { LEVELS };
+        let levels = match mode {
+            SATP_MODE_SV57 => 5,
+            SATP_MODE_SV48 => 4,
+            _ => LEVELS,
+        };
 
         for level in (0..levels).rev() {
             let idx = vpn_index(gva, level);
@@ -702,7 +965,7 @@ impl Mmu {
         let tag = gva & PAGE_MASK;
         // Check if any tag matches this page.
         if entry.addr_read == tag
-            || entry.addr_write == tag
+            || (entry.addr_write & !TLB_NOTDIRTY_BIT) == tag
             || entry.addr_code == tag
         {
             entry.addr_read = TLB_INVALID_TAG;

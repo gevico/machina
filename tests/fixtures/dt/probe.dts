@@ -1,0 +1,27 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x10000000 0x1000000>;
+
+        dev@100 {
+            compatible = "vendor,probe";
+            reg = <0x100 0x10>, <0x200 0x20>;
+            width = <0x20>;
+            label = "probe-dev";
+            big = <0x11223344 0x55667788>;
+            enabled;
+            fifo-depth = <1 2 3>;
+        };
+
+        plain@0 {
+            compatible = "vendor,plain";
+        };
+    };
+};

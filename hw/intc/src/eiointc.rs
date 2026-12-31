@@ -17,6 +17,12 @@ const ISR_BASE: u64 = 0x0300;
 const CORE_ISR_BASE: u64 = 0x0400;
 const COREMAP_BASE: u64 = 0x0800;
 
+/// Bytes of the register block, up to the end of the coremap.
+pub const MMIO_SIZE: u64 = COREMAP_BASE + NUM_IRQS as u64;
+
+/// Number of interrupt vectors the controller routes.
+pub const VECTOR_COUNT: u32 = NUM_IRQS as u32;
+
 struct EiointcRegs {
     nodemap: [u32; NUM_U32],
     enable: [u32; NUM_U32],

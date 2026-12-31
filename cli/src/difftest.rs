@@ -1,0 +1,542 @@
+// Difftest: instruction-level comparison of Machina (DUT)
+// vs QEMU (REF) via GDB Remote Serial Protocol.
+
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use machina_accel::exec::exec_single_insn;
+use machina_accel::ir::tb::{
+    EXCP_ECALL, EXCP_FENCE_I, EXCP_MRET, EXCP_PRIV_CSR, EXCP_SFENCE_VMA,
+    EXCP_SRET, EXCP_WFI, TB_EXIT_NOCHAIN,
+};
+use machina_accel::GuestCpu;
+use machina_accel::HostCodeGen;
+use machina_difftest::gdb::{GdbClient, RegState};
+use machina_platform::{BiosMode, HwRoot, Machine, MachineOptions};
+use machina_system::cpus::FullSystemCpu;
+
+const GDB_PORT: u16 = 1234;
+
+/// Run difftest: launch QEMU, connect, compare instruction-by-instruction.
+pub fn run_difftest(
+    machine: &Machine,
+    opts: &MachineOptions,
+    root: Option<&HwRoot>,
+    ram_mib: u64,
+) {
+    let stop_flag = machine.stop_signal().running_flag();
+    let mut prepared =
+        match machine.prepare_difftest_riscv_cpu(Arc::clone(&stop_flag)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("difftest: init failed: {e}");
+                std::process::exit(1);
+            }
+        };
+    let ram_base = prepared.ram_base();
+    let (shared, per_cpu, fs_cpu) = prepared.parts_mut();
+
+    // Capture DUT initial PC.
+    let init_pc = fs_cpu.get_pc();
+    eprintln!("difftest: DUT initial PC = {:#x}", init_pc);
+
+    // Launch QEMU as subprocess, keeping any materialized firmware temp file
+    // alive until QEMU exits.
+    let (mut qemu, _fw_temp) = launch_qemu(machine, opts, root, ram_mib);
+    eprintln!("difftest: QEMU launched, pid={}", qemu.id());
+
+    // Connect GDB client.
+    let addr = format!("127.0.0.1:{}", GDB_PORT);
+    let mut gdb = match GdbClient::connect(&addr, 30) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("difftest: GDB connect failed: {}", e);
+            let _ = qemu.kill();
+            std::process::exit(1);
+        }
+    };
+    eprintln!("difftest: GDB connected to {}", addr);
+
+    // Skip MROM boot: let both DUT and REF run through
+    // their own MROM until PC reaches RAM (kernel entry).
+    // Then sync REF to DUT state.
+    eprintln!("difftest: running DUT through MROM...");
+    skip_mrom(&shared, per_cpu, fs_cpu, ram_base);
+    let kernel_pc = fs_cpu.get_pc();
+    eprintln!("difftest: DUT at kernel entry pc={:#x}", kernel_pc);
+
+    // Let QEMU also execute through its MROM to kernel.
+    eprintln!("difftest: running QEMU through MROM...");
+    if let Err(e) = gdb.set_breakpoint(kernel_pc) {
+        eprintln!("difftest: set_breakpoint: {}", e);
+    }
+    match gdb.cont() {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("difftest: QEMU cont: {}", e);
+        }
+    }
+    if let Err(e) = gdb.remove_breakpoint(kernel_pc) {
+        eprintln!("difftest: rm_breakpoint: {}", e);
+    }
+
+    // Sync DUT registers to QEMU at kernel entry.
+    sync_regs_to_ref(fs_cpu, &mut gdb);
+    eprintln!("difftest: synced at kernel entry");
+
+    // Run difftest comparison loop (`stop_flag` is wired to the machine's
+    // `PowerHandle` so SiFive Test shutdown ends the loop cleanly).
+    let result = difftest_loop(&shared, per_cpu, fs_cpu, &mut gdb, &stop_flag);
+
+    // Check QEMU exit status to distinguish clean
+    // shutdown from crash.
+    let qemu_status = match qemu.try_wait() {
+        Ok(Some(s)) => Some(s),
+        _ => {
+            let _ = qemu.kill();
+            qemu.wait().ok()
+        }
+    };
+    let qemu_ok = qemu_status.map(|s| s.success()).unwrap_or(false);
+
+    match result {
+        DifftestResult::Pass(count) => {
+            if qemu_ok {
+                eprintln!(
+                    "DIFFTEST PASS: {} instructions, \
+                     zero divergences (QEMU exited ok)",
+                    count
+                );
+            } else {
+                eprintln!(
+                    "DIFFTEST PASS: {} instructions, \
+                     zero divergences (QEMU exit: {:?})",
+                    count, qemu_status
+                );
+            }
+        }
+        DifftestResult::Divergence {
+            insn_count,
+            pc,
+            detail,
+        } => {
+            eprintln!("DIFFTEST FAIL at insn #{}, pc={:#x}", insn_count, pc);
+            eprintln!("{}", detail);
+        }
+        DifftestResult::Error(e) => {
+            eprintln!("DIFFTEST ERROR: {}", e);
+        }
+    }
+}
+
+enum DifftestResult {
+    Pass(u64),
+    Divergence {
+        insn_count: u64,
+        pc: u64,
+        detail: String,
+    },
+    Error(String),
+}
+
+/// Launch QEMU with GDB stub enabled, stopped at start.
+fn launch_qemu(
+    machine: &Machine,
+    opts: &MachineOptions,
+    root: Option<&HwRoot>,
+    ram_mib: u64,
+) -> (Child, Option<tempfile::NamedTempFile>) {
+    let mut cmd = Command::new("qemu-system-riscv64");
+    cmd.arg("-machine").arg("virt");
+    cmd.arg("-nographic");
+    cmd.arg("-m").arg(format!("{}M", ram_mib));
+    cmd.arg("-smp").arg("1");
+
+    let mut fw_temp: Option<tempfile::NamedTempFile> = None;
+    match &opts.bios {
+        BiosMode::File(path) => {
+            cmd.arg("-bios").arg(path);
+        }
+        BiosMode::Default => {
+            let fw_name = machine
+                .tree()
+                .node_by_path("/chosen")
+                .and_then(|c| {
+                    machine.tree().get_str(c, "machina,firmware").ok()
+                })
+                .unwrap_or(machina_hw_riscv::boot::FW_FILENAME);
+            // Match `load_default_firmware`: prefer the embedded firmware
+            // blob (from `machina-catalog`), falling back to `HwRoot` so
+            // Machina and QEMU always execute identical firmware bytes.
+            if let Some(bytes) =
+                machina_hw_riscv::boot::embedded_firmware(fw_name)
+            {
+                use std::io::Write;
+                let mut tmp =
+                    tempfile::NamedTempFile::new().unwrap_or_else(|e| {
+                        eprintln!("difftest: temp firmware file: {e}");
+                        std::process::exit(1);
+                    });
+                if let Err(e) = tmp.write_all(bytes) {
+                    eprintln!("difftest: write temp firmware: {e}");
+                    std::process::exit(1);
+                }
+                cmd.arg("-bios").arg(tmp.path());
+                fw_temp = Some(tmp);
+            } else if let Some(p) = root
+                .and_then(|r| r.find_firmware(fw_name))
+                .or_else(|| machina_hw_riscv::boot::find_firmware(fw_name))
+            {
+                cmd.arg("-bios").arg(p);
+            } else {
+                cmd.arg("-bios").arg("none");
+            }
+        }
+        BiosMode::None | BiosMode::Builtin => {
+            cmd.arg("-bios").arg("none");
+        }
+    }
+    if let Some(ref kernel) = opts.kernel {
+        cmd.arg("-kernel").arg(Path::new(kernel));
+    }
+
+    cmd.arg("-gdb").arg(format!("tcp::{}", GDB_PORT));
+    cmd.arg("-S"); // Start stopped.
+
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::inherit());
+
+    let child = cmd.spawn().unwrap_or_else(|e| {
+        eprintln!("difftest: failed to launch QEMU: {}", e);
+        std::process::exit(1);
+    });
+    (child, fw_temp)
+}
+
+/// Copy DUT gpr[0..31] + pc to REF via GDB G command.
+fn sync_regs_to_ref(cpu: &FullSystemCpu, gdb: &mut GdbClient) {
+    let mut state = RegState { regs: [0u64; 33] };
+    for i in 0..32 {
+        state.regs[i] = cpu.cpu.gpr[i];
+    }
+    state.regs[32] = cpu.cpu.pc;
+    gdb.write_regs(&state).unwrap_or_else(|e| {
+        eprintln!("difftest: write_regs failed: {}", e);
+        std::process::exit(1);
+    });
+}
+
+/// Execute DUT through MROM until PC reaches RAM.
+fn skip_mrom<B: HostCodeGen>(
+    shared: &machina_accel::exec::SharedState<B>,
+    per_cpu: &mut machina_accel::exec::PerCpuState,
+    cpu: &mut FullSystemCpu,
+    ram_base: u64,
+) {
+    for _ in 0..10000 {
+        if cpu.get_pc() >= ram_base {
+            return;
+        }
+        if cpu.pending_interrupt() {
+            cpu.handle_interrupt();
+        }
+        if !exec_one_insn(shared, per_cpu, cpu) {
+            eprintln!("difftest: MROM exec failed at {:#x}", cpu.get_pc());
+            return;
+        }
+        cpu.check_mem_fault();
+    }
+    eprintln!(
+        "difftest: MROM exceeded 10000 insns, \
+         pc={:#x}",
+        cpu.get_pc()
+    );
+}
+
+/// Read DUT register state for comparison.
+fn read_dut_regs(cpu: &FullSystemCpu) -> RegState {
+    let mut state = RegState { regs: [0u64; 33] };
+    for i in 0..32 {
+        state.regs[i] = cpu.cpu.gpr[i];
+    }
+    state.regs[32] = cpu.cpu.pc;
+    state
+}
+
+/// Check if the instruction at the current PC is a CSR
+/// read of a non-deterministic counter (time/cycle/instret).
+fn is_nondeterministic_csr(cpu: &mut FullSystemCpu) -> bool {
+    let insn = cpu.fetch_insn_at_pc();
+    if insn == 0 {
+        return false;
+    }
+    let opcode = insn & 0x7F;
+    if opcode != 0x73 {
+        return false; // not SYSTEM
+    }
+    let funct3 = (insn >> 12) & 0x7;
+    if funct3 == 0 {
+        return false; // ECALL/EBREAK
+    }
+    let csr_addr = (insn >> 20) & 0xFFF;
+    // CSR_CYCLE=0xC00, CSR_TIME=0xC01, CSR_INSTRET=0xC02
+    matches!(csr_addr, 0xC00..=0xC02)
+}
+
+/// Main difftest comparison loop.
+///
+/// Uses stride comparison: step `stride` instructions on
+/// both DUT and REF, compare registers at checkpoints.
+/// Non-deterministic CSR reads force immediate resync.
+fn difftest_loop<B: HostCodeGen>(
+    shared: &machina_accel::exec::SharedState<B>,
+    per_cpu: &mut machina_accel::exec::PerCpuState,
+    cpu: &mut FullSystemCpu,
+    gdb: &mut GdbClient,
+    stop_flag: &std::sync::atomic::AtomicBool,
+) -> DifftestResult {
+    let mut insn_count: u64 = 0;
+    let max_insns: u64 = 100_000_000;
+    // Stride: compare every N instructions.
+    // Larger stride = faster but less precise divergence.
+    let stride: u64 = 1;
+
+    // Count of non-deterministic CSR resyncs.
+    let mut resync_count: u64 = 0;
+
+    loop {
+        if insn_count >= max_insns {
+            return DifftestResult::Pass(insn_count);
+        }
+        if !stop_flag.load(Ordering::Relaxed) {
+            return DifftestResult::Pass(insn_count);
+        }
+
+        // Execute `stride` instructions on DUT.
+        let mut skip_this_stride = false;
+        let mut actual_steps: u64 = 0;
+        for _ in 0..stride {
+            let pc = cpu.get_pc();
+
+            // Non-deterministic CSR: mark for resync.
+            if is_nondeterministic_csr(cpu) {
+                skip_this_stride = true;
+            }
+
+            if cpu.pending_interrupt() {
+                cpu.handle_interrupt();
+            }
+            if !exec_one_insn(shared, per_cpu, cpu) {
+                return DifftestResult::Error(format!(
+                    "DUT exec failed at pc={:#x}",
+                    pc
+                ));
+            }
+            cpu.check_mem_fault();
+            actual_steps += 1;
+            insn_count += 1;
+
+            if !stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+
+        if skip_this_stride {
+            // Had a non-deterministic CSR in this stride.
+            // Step REF the same number, then resync.
+            match gdb.step_n(actual_steps) {
+                Ok(()) => {}
+                Err(e) if is_conn_reset(&e) && insn_count > 100 => {
+                    return DifftestResult::Pass(insn_count);
+                }
+                Err(e) => {
+                    return DifftestResult::Error(format!("GDB step_n: {}", e));
+                }
+            }
+            let dut = read_dut_regs(cpu);
+            if let Err(e) = gdb.write_regs(&dut) {
+                if is_conn_reset(&e) && insn_count > 100 {
+                    return DifftestResult::Pass(insn_count);
+                }
+                return DifftestResult::Error(format!(
+                    "GDB write_regs (resync): {}",
+                    e
+                ));
+            }
+            resync_count += 1;
+        } else {
+            // Step REF the same number of instructions.
+            match gdb.step_n(actual_steps) {
+                Ok(()) => {}
+                Err(e) if is_conn_reset(&e) && insn_count > 100 => {
+                    return DifftestResult::Pass(insn_count);
+                }
+                Err(e) => {
+                    return DifftestResult::Error(format!("GDB step_n: {}", e));
+                }
+            }
+
+            // Compare registers.
+            let ref_regs = match gdb.read_regs() {
+                Ok(r) => r,
+                Err(e) if is_conn_reset(&e) && insn_count > 100 => {
+                    return DifftestResult::Pass(insn_count);
+                }
+                Err(e) => {
+                    return DifftestResult::Error(format!(
+                        "GDB read_regs: {}",
+                        e
+                    ));
+                }
+            };
+            let dut_regs = read_dut_regs(cpu);
+
+            if let Some(detail) = compare_regs(&dut_regs, &ref_regs) {
+                let pc = cpu.get_pc();
+                return DifftestResult::Divergence {
+                    insn_count,
+                    pc,
+                    detail,
+                };
+            }
+        }
+
+        // Print progress every 100K instructions.
+        if insn_count.is_multiple_of(100_000) {
+            eprintln!(
+                "difftest: {} insns, pc={:#x} \
+                 (resyncs={})",
+                insn_count,
+                cpu.get_pc(),
+                resync_count,
+            );
+        }
+    }
+}
+
+/// Execute exactly one guest instruction on the DUT.
+/// Returns true on success.
+fn exec_one_insn<B: HostCodeGen>(
+    shared: &machina_accel::exec::SharedState<B>,
+    per_cpu: &mut machina_accel::exec::PerCpuState,
+    cpu: &mut FullSystemCpu,
+) -> bool {
+    let Some(exit_code) = exec_single_insn(shared, per_cpu, cpu) else {
+        return cpu.check_mem_fault();
+    };
+
+    // Handle exit codes (same as exec_loop).
+    match exit_code {
+        0..=1 => {
+            cpu.check_mem_fault();
+        }
+        v if v == TB_EXIT_NOCHAIN as usize => {
+            cpu.check_mem_fault();
+        }
+        v if v == EXCP_MRET as usize => {
+            cpu.execute_mret();
+        }
+        v if v == EXCP_SRET as usize && !cpu.execute_sret() => {
+            cpu.handle_exception(2, 0);
+        }
+        v if v == EXCP_SFENCE_VMA as usize => {
+            cpu.tlb_flush();
+            shared
+                .tb_store
+                .invalidate_all(shared.code_buf(), &shared.backend);
+            per_cpu.jump_cache.invalidate();
+        }
+        v if v == EXCP_FENCE_I as usize => {
+            let dirty = cpu.take_dirty_pages();
+            if dirty.is_empty() {
+                shared
+                    .tb_store
+                    .invalidate_all(shared.code_buf(), &shared.backend);
+            } else {
+                for page in &dirty {
+                    shared.notify_code_page_write(*page);
+                }
+            }
+            per_cpu.jump_cache.invalidate();
+        }
+        v if v == EXCP_WFI as usize => {
+            cpu.set_halted(true);
+            if cpu.pending_interrupt() {
+                cpu.set_halted(false);
+                cpu.handle_interrupt();
+            } else {
+                let woken = cpu.wait_for_interrupt();
+                cpu.set_halted(false);
+                if woken && cpu.pending_interrupt() {
+                    cpu.handle_interrupt();
+                }
+            }
+        }
+        v if v == EXCP_PRIV_CSR as usize => {
+            if !cpu.handle_priv_csr() {
+                cpu.handle_exception(2, 0);
+            }
+            if cpu.take_tb_flush_pending() {
+                shared
+                    .tb_store
+                    .invalidate_all(shared.code_buf(), &shared.backend);
+                per_cpu.jump_cache.invalidate();
+            }
+        }
+        v if v == EXCP_ECALL as usize => {
+            let pl = cpu.privilege_level();
+            let cause = match pl {
+                0 => 8,  // EcallFromU
+                1 => 9,  // EcallFromS
+                3 => 11, // EcallFromM
+                _ => 2,
+            };
+            cpu.handle_exception(cause, 0);
+        }
+        _ => {
+            // Unknown exit, treat as exception.
+        }
+    }
+
+    true
+}
+
+/// Check if an IO error is a connection reset.
+fn is_conn_reset(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionReset
+        || e.to_string().contains("Connection reset")
+        || e.kind() == io::ErrorKind::BrokenPipe
+        || e.kind() == io::ErrorKind::UnexpectedEof
+}
+
+/// Compare DUT and REF register states. Returns None if
+/// they match, or a detail string on divergence.
+fn compare_regs(dut: &RegState, ref_: &RegState) -> Option<String> {
+    let mut diffs = Vec::new();
+
+    // x0 is always zero; skip it.
+    for i in 1..32 {
+        if dut.regs[i] != ref_.regs[i] {
+            diffs.push(format!(
+                "  x{:<2}: DUT={:#018x}  REF={:#018x}",
+                i, dut.regs[i], ref_.regs[i]
+            ));
+        }
+    }
+
+    if dut.regs[32] != ref_.regs[32] {
+        diffs.push(format!(
+            "  pc:  DUT={:#018x}  REF={:#018x}",
+            dut.regs[32], ref_.regs[32]
+        ));
+    }
+
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(diffs.join("\n"))
+    }
+}

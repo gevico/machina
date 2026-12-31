@@ -1,16 +1,16 @@
 use machina_accel::code_buffer::CodeBuffer;
 use machina_accel::ir::types::Type;
 use machina_accel::ir::Context;
+use machina_accel::new_host_backend;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::HostCodeGen;
-use machina_accel::X86_64CodeGen;
 
 use super::{setup_riscv_globals, RiscvCpuState, RiscvCpuStateMem};
 
 /// Test: ADDI x1, x0, 42 -> verify cpu.regs[1] == 42
 #[test]
 fn test_addi_x1_x0_42() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
 
     // Emit prologue + epilogue
@@ -55,7 +55,7 @@ fn test_addi_x1_x0_42() {
 /// Test: ADD x3, x1, x2 -> verify x3 == x1 + x2
 #[test]
 fn test_add_x3_x1_x2() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -94,7 +94,8 @@ struct ShiftCpuState {
 
 #[test]
 fn test_shift_out_rcx_count_non_rcx() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
+    backend.set_guest_base_offset(0);
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -102,8 +103,7 @@ fn test_shift_out_rcx_count_non_rcx() {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let env =
-        ctx.new_fixed(Type::I64, machina_accel::x86_64::Reg::Rbp as u8, "env");
+    let env = ctx.new_fixed(Type::I64, ctx.env_reg(), "env");
 
     let c1 = ctx.new_const(Type::I64, 1);
     let cval = ctx.new_const(Type::I64, 0x10);
@@ -141,7 +141,7 @@ fn test_shift_out_rcx_count_non_rcx() {
 /// Test: combine AND/XOR/OR/ADD in one TB (AND, XOR, OR, ADD).
 #[test]
 fn test_alu_mix_and_or_xor_add() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -190,7 +190,7 @@ fn test_alu_mix_and_or_xor_add() {
 /// Test: MUL/ADD/NEG/NOT chain in one TB.
 #[test]
 fn test_mul_add_neg_not_chain() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -240,7 +240,7 @@ fn test_mul_add_neg_not_chain() {
 /// Test: SLT/SLTU using SetCond for signed and unsigned compares.
 #[test]
 fn test_slt_sltu() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -280,7 +280,7 @@ fn test_slt_sltu() {
 /// Test: AUIPC/LUI style sequences using pc + imm and imm << 12.
 #[test]
 fn test_auipc_lui() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -322,7 +322,7 @@ fn test_auipc_lui() {
 /// Test: store/load via env base, then move back to a register.
 #[test]
 fn test_load_store_64() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -363,7 +363,7 @@ fn test_load_store_64() {
 /// Test: signed vs unsigned branches with two compare paths.
 #[test]
 fn test_signed_unsigned_branches() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -442,7 +442,7 @@ fn test_signed_unsigned_branches() {
 /// Test: SUB x3, x1, x2
 #[test]
 fn test_sub_x3_x1_x2() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -477,7 +477,7 @@ fn test_sub_x3_x1_x2() {
 /// Test: BEQ branch taken
 #[test]
 fn test_beq_taken() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -536,7 +536,7 @@ fn test_beq_taken() {
 /// Test: BEQ branch not taken
 #[test]
 fn test_beq_not_taken() {
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);

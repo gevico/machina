@@ -1,0 +1,29 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "machina,registry-test";
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x10000000 0x0 0x100>;
+		};
+
+		plic@c000000 {
+			compatible = "sifive,plic-1.0.0";
+			reg = <0x0 0xc000000 0x0 0x4000000>;
+			riscv,ndev = <95>;
+		};
+
+		unknown@20000000 {
+			compatible = "machina,no-such-device";
+			reg = <0x0 0x20000000 0x0 0x100>;
+		};
+	};
+};

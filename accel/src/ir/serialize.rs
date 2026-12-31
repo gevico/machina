@@ -203,8 +203,8 @@ pub fn serialize(ctx: &Context, w: &mut impl Write) -> io::Result<()> {
         write_u8(w, op.param2)?;
         write_u8(w, op.nargs)?;
         w.write_all(&[0u8; 3])?; // padding
-        for i in 0..op.nargs as usize {
-            write_u32(w, op.args[i].0)?;
+        for arg in &op.args[..op.nargs as usize] {
+            write_u32(w, arg.0)?;
         }
     }
 

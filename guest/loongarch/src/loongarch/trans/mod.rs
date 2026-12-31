@@ -4,8 +4,10 @@ pub mod helpers;
 
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_UNDEF, TB_EXIT_IDX0};
 use machina_accel::ir::{Context, TempIdx, Type};
+use machina_accel::jit_helper;
+use machina_memory::ram::GuestCodeView;
 
-use super::cpu::{gpr_offset, NUM_GPRS, PC_OFFSET};
+use super::cpu::{gpr_offset, LoongArchCpu, NUM_GPRS, PC_OFFSET};
 use super::exception::{ECODE_BRK, ECODE_HVC, ECODE_SYS};
 use super::ext::LoongArchCfg;
 use super::insn_decode;
@@ -21,15 +23,14 @@ pub struct LoongArchDisasContext {
     pub ll_res_addr: TempIdx,
     pub ll_res_val: TempIdx,
     pub opcode: u32,
-    pub guest_base: *const u8,
+    pub code: GuestCodeView,
 }
 
 impl LoongArchDisasContext {
     pub const GLOBAL_COUNT: u32 = 1 + NUM_GPRS as u32 + 1 + 3;
 
     #[must_use]
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn new(pc: u64, guest_base: *const u8, cfg: LoongArchCfg) -> Self {
+    pub fn new(pc: u64, code: GuestCodeView, cfg: LoongArchCfg) -> Self {
         Self {
             base: DisasContextBase {
                 pc_first: pc,
@@ -46,7 +47,7 @@ impl LoongArchDisasContext {
             ll_res_addr: TempIdx(0),
             ll_res_val: TempIdx(0),
             opcode: 0,
-            guest_base,
+            code,
         }
     }
 
@@ -57,8 +58,8 @@ impl LoongArchDisasContext {
             "LoongArch translator global layout changed"
         );
         self.env = TempIdx(0);
-        for i in 0..NUM_GPRS {
-            self.gpr[i] = TempIdx((1 + i) as u32);
+        for (i, slot) in self.gpr.iter_mut().enumerate() {
+            *slot = TempIdx((1 + i) as u32);
         }
         self.pc = TempIdx(1 + NUM_GPRS as u32);
         self.llbctl = TempIdx(2 + NUM_GPRS as u32);
@@ -131,7 +132,7 @@ fn gen_predicate_addr(
     ir: &mut Context,
     rj: u8,
     rk: u8,
-    helper: unsafe extern "sysv64" fn(*mut u8, u64, u64, u64) -> u64,
+    helper: u64,
 ) -> TempIdx {
     gen_fp_predicate_assert(ctx, ir, rj, rk, helper);
     gen_common::gpr_get(&ctx.gpr, ir, rj)
@@ -152,7 +153,7 @@ fn gen_rdtime(
     let time = ir.new_temp(Type::I64);
     ir.gen_call(
         time,
-        helpers::loongarch_helper_rdtime_d as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_rdtime_d, 0),
         &[ctx.env],
     );
     let value = if word {
@@ -175,7 +176,7 @@ fn gen_rdtime(
     let tid = ir.new_temp(Type::I64);
     ir.gen_call(
         tid,
-        helpers::loongarch_helper_tid as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_tid, 0),
         &[ctx.env],
     );
     gen_common::gpr_set(&ctx.gpr, ir, rj, tid);
@@ -186,7 +187,7 @@ fn gen_fp_predicate_assert(
     ir: &mut Context,
     rj: u8,
     rk: u8,
-    helper: unsafe extern "sysv64" fn(*mut u8, u64, u64, u64) -> u64,
+    helper: u64,
 ) {
     use machina_accel::ir::Cond;
 
@@ -194,7 +195,7 @@ fn gen_fp_predicate_assert(
     let src2 = gen_common::gpr_get(&ctx.gpr, ir, rk);
     let pc = ir.new_const(Type::I64, ctx.base.pc_next - 4);
     let trap = ir.new_temp(Type::I64);
-    ir.gen_call(trap, helper as *const () as u64, &[ctx.env, src1, src2, pc]);
+    ir.gen_call(trap, helper, &[ctx.env, src1, src2, pc]);
 
     let zero = ir.new_const(Type::I64, 0);
     let label_ok = ir.new_label();
@@ -212,7 +213,11 @@ fn gen_guest_sensitive_check(
     let chk = ir.new_temp(Type::I64);
     ir.gen_call(
         chk,
-        helpers::loongarch_helper_check_guest_sensitive as *const () as u64,
+        jit_helper!(
+            LoongArchCpu,
+            helpers::loongarch_helper_check_guest_sensitive,
+            0
+        ),
         &[ctx.env],
     );
     let zero = ir.new_const(Type::I64, 0);
@@ -234,7 +239,7 @@ fn gen_guest_csr_check(
     let chk = ir.new_temp(Type::I64);
     ir.gen_call(
         chk,
-        helpers::loongarch_helper_check_guest_csr as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_guest_csr, 1),
         &[ctx.env, csr_num],
     );
     let zero = ir.new_const(Type::I64, 0);
@@ -280,9 +285,9 @@ impl TranslatorOps for LoongArchTranslator {
     type DisasContext = LoongArchDisasContext;
 
     fn init_disas_context(ctx: &mut Self::DisasContext, ir: &mut Context) {
-        ctx.env = ir.new_fixed(Type::I64, 5, "env");
-        for i in 0..NUM_GPRS {
-            ctx.gpr[i] = ir.new_global(
+        ctx.env = ir.new_fixed(Type::I64, ir.env_reg(), "env");
+        for (i, slot) in ctx.gpr.iter_mut().enumerate() {
+            *slot = ir.new_global(
                 Type::I64,
                 ctx.env,
                 i64::try_from(gpr_offset(i)).unwrap(),
@@ -325,13 +330,7 @@ impl TranslatorOps for LoongArchTranslator {
 
     fn translate_insn(ctx: &mut Self::DisasContext, ir: &mut Context) {
         let pc = ctx.base.pc_next;
-        // SAFETY: guest_base + pc must be a valid, readable 4-byte
-        // host address. The caller (system crate or test harness)
-        // ensures this by mapping guest memory before translation.
-        let insn = unsafe {
-            let ptr = ctx.guest_base.add(usize::try_from(pc).unwrap());
-            ptr.cast::<u32>().read_unaligned()
-        };
+        let insn = ctx.code.fetch_u32(pc).unwrap_or(0);
         ctx.opcode = insn;
         ctx.base.pc_next = pc + 4;
 
@@ -708,7 +707,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_div_d as *const () as u64,
+            jit_helper!(pure2_i64, helpers::loongarch_helper_div_d),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -726,7 +725,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_div_du as *const () as u64,
+            jit_helper!(pure2, helpers::loongarch_helper_div_du),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -744,7 +743,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mod_d as *const () as u64,
+            jit_helper!(pure2_i64, helpers::loongarch_helper_mod_d),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -762,7 +761,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mod_du as *const () as u64,
+            jit_helper!(pure2, helpers::loongarch_helper_mod_du),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -780,7 +779,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_div_w as *const () as u64,
+            jit_helper!(pure2_i64, helpers::loongarch_helper_div_w),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -798,7 +797,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_div_wu as *const () as u64,
+            jit_helper!(pure2, helpers::loongarch_helper_div_wu),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -816,7 +815,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mod_w as *const () as u64,
+            jit_helper!(pure2_i64, helpers::loongarch_helper_mod_w),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -834,7 +833,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mod_wu as *const () as u64,
+            jit_helper!(pure2, helpers::loongarch_helper_mod_wu),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1614,7 +1613,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_revb_2h as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_revb_2h),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1631,7 +1630,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_revb_4h as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_revb_4h),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1648,7 +1647,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_revb_2w as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_revb_2w),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1678,7 +1677,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_revh_2w as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_revh_2w),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1695,7 +1694,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_revh_d as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_revh_d),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1712,7 +1711,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_bitrev_4b as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_bitrev_4b),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1729,7 +1728,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_bitrev_8b as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_bitrev_8b),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1746,7 +1745,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_bitrev_w as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_bitrev_w),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1763,7 +1762,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_bitrev_d as *const () as u64,
+            jit_helper!(pure1, helpers::loongarch_helper_bitrev_d),
             &[s],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1783,7 +1782,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mulh_d as *const () as u64,
+            jit_helper!(pure2_i64, helpers::loongarch_helper_mulh_d),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1801,7 +1800,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mulh_du as *const () as u64,
+            jit_helper!(pure2, helpers::loongarch_helper_mulh_du),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1819,7 +1818,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mulh_w as *const () as u64,
+            jit_helper!(pure2_i64, helpers::loongarch_helper_mulh_w),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -1837,7 +1836,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_mulh_wu as *const () as u64,
+            jit_helper!(pure2, helpers::loongarch_helper_mulh_wu),
             &[s1, s2],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -2311,7 +2310,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2333,7 +2332,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2355,7 +2354,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2377,7 +2376,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2399,7 +2398,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2421,7 +2420,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2443,7 +2442,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2465,7 +2464,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gload_addr(
             self,
@@ -2487,7 +2486,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2509,7 +2508,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2531,7 +2530,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2553,7 +2552,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2575,7 +2574,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2597,7 +2596,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2619,7 +2618,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2641,7 +2640,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         gen_gstore_addr(
             self,
@@ -2668,6 +2667,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Eq, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2696,6 +2696,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Ne, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2724,6 +2725,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Lt, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2752,6 +2754,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Ge, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2780,6 +2783,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Ltu, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2808,6 +2812,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let s2 = gpr_get(&self.gpr, ir, a.rd as u8);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, s2, Cond::Geu, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2836,6 +2841,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let zero = ir.new_const(Type::I64, 0);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, zero, Cond::Eq, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2864,6 +2870,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let next_pc = self.base.pc_next;
         let s1 = gpr_get(&self.gpr, ir, a.rj as u8);
         let zero = ir.new_const(Type::I64, 0);
+        maybe_mark_la_self_loop(self, ir, target);
         let label_taken = ir.new_label();
         ir.gen_brcond(Type::I64, s1, zero, Cond::Ne, label_taken);
         let c_next = ir.new_const(Type::I64, next_pc);
@@ -2951,7 +2958,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         ir.gen_mb(0);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_ibar as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_ibar, 0),
             &[self.env],
         );
         self.base.is_jmp = DisasJumpType::TooMany;
@@ -2977,6 +2984,16 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         ir.gen_mov(Type::I64, self.llbctl, one);
         ir.gen_mov(Type::I64, self.ll_res_addr, addr);
         ir.gen_mov(Type::I64, self.ll_res_val, d);
+        let ignored = ir.new_temp(Type::I64);
+        ir.gen_call(
+            ignored,
+            machina_accel::jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ll_reserve,
+                1
+            ),
+            &[self.env, addr],
+        );
         true
     }
 
@@ -2999,6 +3016,16 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         ir.gen_mov(Type::I64, self.llbctl, one);
         ir.gen_mov(Type::I64, self.ll_res_addr, addr);
         ir.gen_mov(Type::I64, self.ll_res_val, d);
+        let ignored = ir.new_temp(Type::I64);
+        ir.gen_call(
+            ignored,
+            machina_accel::jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ll_reserve,
+                1
+            ),
+            &[self.env, addr],
+        );
         true
     }
 
@@ -3020,7 +3047,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let status = ir.new_temp(Type::I64);
         ir.gen_call(
             status,
-            helpers::loongarch_helper_sc_w as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_sc_w, 2),
             &[env_tmp, addr, val],
         );
         let trap_status = ir.new_const(Type::I64, 2);
@@ -3060,7 +3087,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let status = ir.new_temp(Type::I64);
         ir.gen_call(
             status,
-            helpers::loongarch_helper_sc_d as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_sc_d, 2),
             &[env_tmp, addr, val],
         );
         let trap_status = ir.new_const(Type::I64, 2);
@@ -3672,7 +3699,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -3686,7 +3713,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_csrrd as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_csrrd, 1),
             &[env_tmp, csr_num],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3706,7 +3733,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -3721,7 +3748,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_csrwr as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_csrwr, 2),
             &[env_tmp, csr_num, val],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3749,7 +3776,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -3765,7 +3792,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_csrxchg as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_csrxchg, 3),
             &[env_tmp, csr_num, val, mask],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3790,7 +3817,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -3803,7 +3830,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_gcsrrd as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_gcsrrd, 1),
             &[env_tmp, csr_num],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3823,7 +3850,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -3837,7 +3864,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_gcsrwr as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_gcsrwr, 2),
             &[env_tmp, csr_num, val],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3865,7 +3892,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -3880,7 +3907,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_gcsrxchg as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_gcsrxchg, 3),
             &[env_tmp, csr_num, val, mask],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3906,7 +3933,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_cpucfg as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_cpucfg, 1),
             &[env_tmp, idx],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -3926,7 +3953,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_raise_exception as *const () as u64,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_raise_exception,
+                2
+            ),
             &[env_tmp, ecode, esubcode],
         );
         ir.gen_mov(Type::I64, self.pc, d);
@@ -3948,7 +3979,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_raise_exception as *const () as u64,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_raise_exception,
+                2
+            ),
             &[env_tmp, ecode, esubcode],
         );
         ir.gen_mov(Type::I64, self.pc, d);
@@ -3970,7 +4005,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_raise_exception as *const () as u64,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_raise_exception,
+                2
+            ),
             &[env_tmp, ecode, esubcode],
         );
         ir.gen_mov(Type::I64, self.pc, d);
@@ -3991,7 +4030,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4003,7 +4042,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_ertn as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_ertn, 0),
             &[env_tmp],
         );
         ir.gen_mov(Type::I64, self.pc, d);
@@ -4025,7 +4064,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4037,7 +4076,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_idle as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_idle, 0),
             &[env_tmp],
         );
         let pc_next = ir.new_const(Type::I64, self.base.pc_next);
@@ -4059,7 +4098,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4071,7 +4110,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_tlbsrch as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_tlbsrch, 0),
             &[env_tmp],
         );
         true
@@ -4089,7 +4128,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4101,7 +4140,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_tlbrd as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_tlbrd, 0),
             &[env_tmp],
         );
         let pc_next = ir.new_const(Type::I64, self.base.pc_next);
@@ -4124,7 +4163,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4136,7 +4175,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_tlbwr as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_tlbwr, 0),
             &[env_tmp],
         );
         let pc_next = ir.new_const(Type::I64, self.base.pc_next);
@@ -4159,7 +4198,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4171,7 +4210,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_tlbfill as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_tlbfill, 0),
             &[env_tmp],
         );
         let pc_next = ir.new_const(Type::I64, self.base.pc_next);
@@ -4194,7 +4233,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4206,7 +4245,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_tlbclr as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_tlbclr, 0),
             &[env_tmp],
         );
         let pc_next = ir.new_const(Type::I64, self.base.pc_next);
@@ -4229,7 +4268,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4241,7 +4280,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_tlbflush as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_tlbflush, 0),
             &[env_tmp],
         );
         let pc_next = ir.new_const(Type::I64, self.base.pc_next);
@@ -4265,7 +4304,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4290,7 +4329,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4304,7 +4343,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_lddir as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_lddir, 2),
             &[env_tmp, base, level],
         );
         gpr_set(&self.gpr, ir, a.rd as u8, d);
@@ -4324,7 +4363,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4338,7 +4377,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_ldpte as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_ldpte, 2),
             &[env_tmp, base, odd],
         );
         true
@@ -4357,7 +4396,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let chk = ir.new_temp(Type::I64);
         ir.gen_call(
             chk,
-            helpers::loongarch_helper_check_plv as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
             &[env_tmp],
         );
         let zero = ir.new_const(Type::I64, 0);
@@ -4372,7 +4411,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_invtlb as *const () as u64,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_invtlb, 3),
             &[env_tmp, op, asid_val, va],
         );
         let zero2 = ir.new_const(Type::I64, 0);
@@ -4599,7 +4638,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fload_addr(
@@ -4624,7 +4663,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fload_addr(
@@ -4649,7 +4688,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fload_addr(
@@ -4674,7 +4713,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fload_addr(
@@ -4699,7 +4738,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fstore_addr(
@@ -4723,7 +4762,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtgt_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtgt_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fstore_addr(
@@ -4747,7 +4786,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fstore_addr(
@@ -4771,7 +4810,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.rj as u8,
             a.rk as u8,
-            helpers::loongarch_helper_asrtle_d,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_asrtle_d, 3),
         );
         let addr = gen_fp_addr(self, ir, a.rj as u8, a.rk as u8);
         gen_fstore_addr(
@@ -4797,7 +4836,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fadd_s_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fadd_s_fcsr, 4),
         );
         true
     }
@@ -4814,7 +4853,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fadd_d_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fadd_d_fcsr, 4),
         );
         true
     }
@@ -4831,7 +4870,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fsub_s_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fsub_s_fcsr, 4),
         );
         true
     }
@@ -4848,7 +4887,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fsub_d_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fsub_d_fcsr, 4),
         );
         true
     }
@@ -4865,7 +4904,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmul_s_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fmul_s_fcsr, 4),
         );
         true
     }
@@ -4882,7 +4921,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmul_d_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fmul_d_fcsr, 4),
         );
         true
     }
@@ -4899,7 +4938,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fdiv_s_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fdiv_s_fcsr, 4),
         );
         true
     }
@@ -4916,7 +4955,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fdiv_d_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fdiv_d_fcsr, 4),
         );
         true
     }
@@ -4933,7 +4972,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmax_s_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fmax_s_fcsr, 4),
         );
         true
     }
@@ -4950,7 +4989,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmax_d_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fmax_d_fcsr, 4),
         );
         true
     }
@@ -4967,7 +5006,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmin_s_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fmin_s_fcsr, 4),
         );
         true
     }
@@ -4984,7 +5023,7 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmin_d_fcsr,
+            jit_helper!(LoongArchCpu, helpers::loongarch_helper_fmin_d_fcsr, 4),
         );
         true
     }
@@ -5001,7 +5040,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmaxa_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmaxa_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5018,7 +5061,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmaxa_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmaxa_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5035,7 +5082,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmina_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmina_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5052,7 +5103,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fmina_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmina_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5069,7 +5124,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fscaleb_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fscaleb_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5086,7 +5145,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fscaleb_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fscaleb_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5103,7 +5166,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcopysign_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcopysign_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5120,7 +5187,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcopysign_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcopysign_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5136,7 +5207,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_fsqrt_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fsqrt_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5152,7 +5227,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_fsqrt_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fsqrt_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5168,7 +5247,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_frecip_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_frecip_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5184,7 +5267,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_frecip_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_frecip_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5200,7 +5287,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_frsqrt_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_frsqrt_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5216,7 +5307,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_frsqrt_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_frsqrt_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5264,7 +5359,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_flogb_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_flogb_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5280,7 +5379,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_flogb_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_flogb_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5296,7 +5399,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_fclass_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fclass_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5312,7 +5419,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_fclass_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fclass_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5328,7 +5439,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_frint_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_frint_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5344,7 +5459,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_frint_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_frint_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5361,7 +5480,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_fcvt_s_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcvt_s_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5377,7 +5500,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_fcvt_d_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcvt_d_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5393,7 +5520,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ffint_s_w_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ffint_s_w_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5409,7 +5540,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ffint_d_w_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ffint_d_w_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5425,7 +5560,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ffint_s_l_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ffint_s_l_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5441,7 +5580,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ffint_d_l_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ffint_d_l_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5457,7 +5600,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrm_w_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrm_w_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5473,7 +5620,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrm_w_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrm_w_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5489,7 +5640,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrm_l_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrm_l_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5505,7 +5660,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrm_l_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrm_l_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5521,7 +5680,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrp_w_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrp_w_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5537,7 +5700,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrp_w_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrp_w_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5553,7 +5720,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrp_l_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrp_l_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5569,7 +5740,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrp_l_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrp_l_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5585,7 +5760,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrz_w_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrz_w_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5601,7 +5780,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrz_w_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrz_w_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5617,7 +5800,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrz_l_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrz_l_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5633,7 +5820,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrz_l_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrz_l_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5649,7 +5840,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrne_w_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrne_w_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5665,7 +5860,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrne_w_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrne_w_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5681,7 +5880,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrne_l_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrne_l_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5697,7 +5900,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftintrne_l_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftintrne_l_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5713,7 +5920,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftint_w_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftint_w_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5729,7 +5940,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftint_w_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftint_w_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5745,7 +5960,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftint_l_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftint_l_s_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5761,7 +5980,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             ir,
             a.fd as u8,
             a.fj as u8,
-            helpers::loongarch_helper_ftint_l_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ftint_l_d_fcsr,
+                3
+            ),
         );
         true
     }
@@ -5779,7 +6002,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_ceq_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_ceq_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5796,7 +6023,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_ceq_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_ceq_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5813,7 +6044,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_clt_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_clt_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5830,7 +6065,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_clt_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_clt_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5847,7 +6086,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cle_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cle_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5864,7 +6107,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cle_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cle_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5881,7 +6128,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cun_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cun_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -5898,7 +6149,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cun_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cun_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6039,7 +6294,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_movgr2fcsr_idx as *const () as u64,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_movgr2fcsr_idx,
+                2
+            ),
             &[env_tmp, val, fcsrd],
         );
         true
@@ -6057,7 +6316,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         let d = ir.new_temp(Type::I64);
         ir.gen_call(
             d,
-            helpers::loongarch_helper_movfcsr2gr_idx as *const () as u64,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_movfcsr2gr_idx,
+                1
+            ),
             &[env_tmp, fcsrs],
         );
         gpr_set(&self.gpr, ir, a.fd as u8, d);
@@ -6187,7 +6450,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fmadd_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmadd_s_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6205,7 +6472,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fmadd_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmadd_d_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6223,7 +6494,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fmsub_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmsub_s_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6241,7 +6516,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fmsub_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fmsub_d_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6259,7 +6538,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fnmadd_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fnmadd_s_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6277,7 +6560,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fnmadd_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fnmadd_d_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6295,7 +6582,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fnmsub_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fnmsub_s_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6313,7 +6604,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.fj as u8,
             a.fk as u8,
             a.fa as u8,
-            helpers::loongarch_helper_fnmsub_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fnmsub_d_fcsr,
+                5
+            ),
         );
         true
     }
@@ -6402,7 +6697,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_caf_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_caf_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6418,7 +6717,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_caf_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_caf_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6434,7 +6737,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cueq_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cueq_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6450,7 +6757,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cueq_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cueq_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6466,7 +6777,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cult_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cult_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6482,7 +6797,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cult_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cult_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6498,7 +6817,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cule_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cule_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6514,7 +6837,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cule_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cule_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6530,7 +6857,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cne_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cne_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6546,7 +6877,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cne_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cne_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6562,7 +6897,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cor_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cor_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6578,7 +6917,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cor_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cor_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6594,7 +6937,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cune_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cune_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6610,7 +6957,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_cune_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_cune_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6627,7 +6978,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_saf_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_saf_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6643,7 +6998,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_saf_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_saf_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6659,7 +7018,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_seq_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_seq_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6675,7 +7038,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_seq_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_seq_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6691,7 +7058,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_slt_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_slt_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6707,7 +7078,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_slt_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_slt_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6723,7 +7098,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sle_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sle_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6739,7 +7118,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sle_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sle_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6755,7 +7138,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sun_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sun_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6771,7 +7158,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sun_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sun_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6787,7 +7178,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sueq_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sueq_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6803,7 +7198,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sueq_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sueq_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6819,7 +7218,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sult_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sult_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6835,7 +7238,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sult_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sult_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6851,7 +7258,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sule_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sule_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6867,7 +7278,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sule_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sule_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6883,7 +7298,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sne_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sne_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6899,7 +7318,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sne_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sne_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6915,7 +7338,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sor_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sor_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6931,7 +7358,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sor_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sor_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6947,7 +7378,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sune_s_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sune_s_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6963,7 +7398,11 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
             a.cd as u8,
             a.fj as u8,
             a.fk as u8,
-            helpers::loongarch_helper_fcmp_sune_d_fcsr,
+            jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_fcmp_sune_d_fcsr,
+                4
+            ),
         );
         true
     }
@@ -6985,7 +7424,7 @@ fn gen_iocsr_rd(
     let chk = ir.new_temp(Type::I64);
     ir.gen_call(
         chk,
-        helpers::loongarch_helper_check_plv as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
         &[env_tmp],
     );
     let zero = ir.new_const(Type::I64, 0);
@@ -6999,7 +7438,7 @@ fn gen_iocsr_rd(
     let d = ir.new_temp(Type::I64);
     ir.gen_call(
         d,
-        helpers::loongarch_helper_iocsrrd as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_iocsrrd, 2),
         &[env_tmp, addr, w],
     );
     gpr_set(&ctx.gpr, ir, a.rd as u8, d);
@@ -7022,7 +7461,7 @@ fn gen_iocsr_wr(
     let chk = ir.new_temp(Type::I64);
     ir.gen_call(
         chk,
-        helpers::loongarch_helper_check_plv as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_check_plv, 0),
         &[env_tmp],
     );
     let zero = ir.new_const(Type::I64, 0);
@@ -7037,10 +7476,36 @@ fn gen_iocsr_wr(
     let d = ir.new_temp(Type::I64);
     ir.gen_call(
         d,
-        helpers::loongarch_helper_iocsrwr as *const () as u64,
+        jit_helper!(LoongArchCpu, helpers::loongarch_helper_iocsrwr, 3),
         &[env_tmp, addr, val, w],
     );
     true
+}
+
+fn maybe_mark_la_self_loop(
+    ctx: &LoongArchDisasContext,
+    ir: &mut Context,
+    target: u64,
+) {
+    if target == ctx.base.pc_first
+        && ctx.base.num_insns >= 2
+        && ctx.base.max_insns > 1
+        && !ir.contains_atomic
+        && ir.ops().iter().all(|o| {
+            !matches!(
+                o.opc,
+                machina_accel::ir::Opcode::SetLabel
+                    | machina_accel::ir::Opcode::Br
+                    | machina_accel::ir::Opcode::BrCond
+                    | machina_accel::ir::Opcode::Call
+                    | machina_accel::ir::Opcode::GotoTb
+                    | machina_accel::ir::Opcode::GotoPtr
+                    | machina_accel::ir::Opcode::ExitTb
+            )
+        })
+    {
+        ir.self_loop = true;
+    }
 }
 
 fn decode_insn(

@@ -30,6 +30,7 @@ impl TbJmpState {
 /// translation under translate_lock). The `jmp` mutex protects
 /// mutable chaining state. `invalid` is atomic for lock-free
 /// checking.
+// COUPLED: scripts/gdb/helper/printers.py, scripts/gdb/helper/runtime.py
 pub struct TranslationBlock {
     // -- Immutable after creation --
     pub pc: u64,
@@ -39,18 +40,24 @@ pub struct TranslationBlock {
     pub size: u32,
     pub icount: u16,
     pub instret_discarded: u16,
-    pub host_offset: usize,
+    pub host_offset: AtomicUsize,
     pub host_size: usize,
     pub jmp_insn_offset: [Option<u32>; 2],
     pub jmp_reset_offset: [Option<u32>; 2],
     pub phys_pc: u64,
+    /// Optional second physical address when a TB spans a second 4 KiB page
+    /// (for example a cross-page 32-bit RISC-V instruction).
+    pub phys_pc2: Option<u64>,
+    /// Guest RAM allocation identity `(ram_block_id, ram_base)` active when
+    /// this TB was translated (`0` when no `RamBlock` identity is tracked).
+    pub ram_id: u64,
+    pub ram_base: u64,
     /// Protected by TbStore hash lock.
     pub hash_next: Option<usize>,
-    /// Next TB on the same physical code page.
-    /// Singly-linked list per page for O(k) invalidation.
-    /// Protected by translate_lock (prepend) and
-    /// page_heads lock (unlink during invalidation).
+    /// Next TB on the primary physical code page.
     pub page_next: Option<usize>,
+    /// Next TB on the secondary physical code page (`phys_pc2`).
+    pub page_next2: Option<usize>,
 
     // -- Per-TB lock for chaining state --
     pub jmp: Mutex<TbJmpState>,
@@ -84,7 +91,7 @@ impl std::fmt::Debug for TranslationBlock {
             .field("pc", &self.pc)
             .field("flags", &self.flags)
             .field("size", &self.size)
-            .field("host_offset", &self.host_offset)
+            .field("host_offset", &self.host_offset.load(Ordering::Relaxed))
             .field("host_size", &self.host_size)
             .field("invalid", &self.invalid.load(Ordering::Relaxed))
             .finish()
@@ -101,13 +108,17 @@ impl TranslationBlock {
             size: 0,
             icount: 0,
             instret_discarded: 0,
-            host_offset: 0,
+            host_offset: AtomicUsize::new(0),
             host_size: 0,
             jmp_insn_offset: [None; 2],
             jmp_reset_offset: [None; 2],
             phys_pc: 0,
+            phys_pc2: None,
+            ram_id: 0,
+            ram_base: 0,
             hash_next: None,
             page_next: None,
+            page_next2: None,
             jmp: Mutex::new(TbJmpState::new()),
             contains_atomic: false,
             invalid: AtomicBool::new(false),

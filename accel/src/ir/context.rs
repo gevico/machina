@@ -37,6 +37,12 @@ pub struct Context {
     /// Registers reserved by the backend (not available for allocation).
     pub reserved_regs: RegSet,
 
+    // -- Backend-provided register assignments --
+    /// Host register holding the env (CPU state) pointer. Set by
+    /// `HostCodeGen::init_context`; frontends place their fixed
+    /// env temp there via `env_reg()`.
+    env_reg: Option<u8>,
+
     // -- Constant deduplication --
     /// Per-type hash map from constant value to TempIdx,
     /// avoiding duplicate const temps.
@@ -53,7 +59,11 @@ pub struct Context {
     /// chaining.
     pub tb_idx: u32,
     pub contains_atomic: bool,
+    pub self_loop: bool,
+    pub uses_native_fp: bool,
     pub instret_discarded: u16,
+    pub tb_icount: u32,
+    pub tb_size: u32,
 }
 
 impl Context {
@@ -68,11 +78,16 @@ impl Context {
             frame_end: 0,
             frame_alloc_end: 0,
             reserved_regs: RegSet::EMPTY,
+            env_reg: None,
             const_table: Default::default(),
             gen_insn_end_off: Vec::with_capacity(MAX_INSNS),
             tb_idx: 0,
             contains_atomic: false,
+            self_loop: false,
+            uses_native_fp: false,
             instret_discarded: 0,
+            tb_icount: 0,
+            tb_size: 0,
         }
     }
 
@@ -104,7 +119,11 @@ impl Context {
         self.gen_insn_end_off.clear();
         self.frame_alloc_end = self.frame_start;
         self.contains_atomic = false;
+        self.self_loop = false;
+        self.uses_native_fp = false;
         self.instret_discarded = 0;
+        self.tb_icount = 0;
+        self.tb_size = 0;
     }
 
     // -- Temp allocation --
@@ -298,12 +317,34 @@ impl Context {
             frame_end: 0,
             frame_alloc_end: 0,
             reserved_regs: RegSet::EMPTY,
+            env_reg: None,
             const_table: Default::default(),
             gen_insn_end_off: Vec::new(),
             tb_idx: 0,
             contains_atomic: false,
+            self_loop: false,
+            uses_native_fp: false,
             instret_discarded: 0,
+            tb_icount: 0,
+            tb_size: 0,
         }
+    }
+
+    // -- Backend register assignments --
+
+    /// Host register holding the env (CPU state) pointer.
+    ///
+    /// Set by `HostCodeGen::init_context`. Frontends use it to
+    /// place the fixed env temp in the backend's env register
+    /// instead of hard-coding one.
+    pub fn env_reg(&self) -> u8 {
+        self.env_reg
+            .expect("env_reg read before HostCodeGen::init_context")
+    }
+
+    /// Set the env register. Called by `HostCodeGen::init_context`.
+    pub(crate) fn set_env_reg(&mut self, reg: u8) {
+        self.env_reg = Some(reg);
     }
 }
 

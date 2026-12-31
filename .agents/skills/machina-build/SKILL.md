@@ -6,26 +6,26 @@ license: MIT
 
 # Machina Build
 
-Use the repository `Makefile` before inventing ad hoc commands.
+Use the repository `justfile` before inventing ad hoc commands.
 
 ## Quick Commands
 
 | Task | Command |
 |------|---------|
-| Debug build | `make build` |
-| Release build | `make release` |
+| Debug build | `just build` |
+| Release build | `just release` |
 | Fast type check | `cargo check --workspace` |
-| Format check | `make fmt-check` |
-| Lint | `make clippy` |
-| Docs | `make docs` |
+| Format check | `just fmt-check` |
+| Lint | `just clippy` |
+| Docs | `just docs` |
 
 ## Workflow
 
 1. Confirm the working tree and branch with `git status -sb`.
 2. Prefer `cargo check --workspace` while iterating on Rust changes.
-3. Use `make build` when generated binaries or integration behavior matter.
-4. Run `make fmt-check` before committing any Rust change.
-5. Run `make clippy` before PR submission when Rust files changed.
+3. Use `just build` when generated binaries or integration behavior matter.
+4. Run `just fmt-check` before committing any Rust change.
+5. Run `just clippy` before PR submission when Rust files changed.
 
 ## Failure Handling
 

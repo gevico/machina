@@ -3,7 +3,9 @@ use machina_accel::exec::{cpu_exec_loop_env, ExecEnv, ExitReason};
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{ArchExitAction, GuestCpu, HostCodeGen, X86_64CodeGen};
+use machina_accel::{
+    new_host_backend, ArchExitAction, GuestCpu, HostBackend, HostCodeGen,
+};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, GUEST_BASE_CPU_OFFSET,
 };
@@ -19,6 +21,7 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const OP_FADD_S: u32 = 0b00000001000000001;
 const OP_FADD_D: u32 = 0b00000001000000010;
@@ -208,7 +211,7 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
         insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
 
     let mut codebuf = CodeBuffer::new(16 * 1024).unwrap();
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.emit_prologue(&mut codebuf);
     backend.emit_epilogue(&mut codebuf);
@@ -216,8 +219,11 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
     let mut ir = Context::new();
     backend.init_context(&mut ir);
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, code.as_ptr(), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        GuestCodeView::from_bytes(0, &code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = insns.len() as u32;
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 
@@ -229,16 +235,22 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
 struct FpuExecLoopCpu {
     cpu: LoongArchCpu,
     code: Vec<u8>,
+    code_view: GuestCodeView,
 }
 
 impl FpuExecLoopCpu {
     fn new(insns: &[u32]) -> Self {
         let code: Vec<u8> =
             insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
+        let code_view = GuestCodeView::from_bytes(0, &code);
         let mut cpu = LoongArchCpu::new();
         cpu.set_guest_base(code.as_ptr() as u64);
         cpu.csr_write(CSR_EUEN, EUEN_FPE);
-        Self { cpu, code }
+        Self {
+            cpu,
+            code,
+            code_view,
+        }
     }
 
     fn reset_for_fbranch(&mut self, cj: usize, fcc: u8) {
@@ -254,6 +266,8 @@ impl FpuExecLoopCpu {
 
 impl GuestCpu for FpuExecLoopCpu {
     type IrContext = Context;
+    type Env = LoongArchCpu;
+    type BaseEnv = LoongArchCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc()
@@ -272,7 +286,7 @@ impl GuestCpu for FpuExecLoopCpu {
         let limit = max_insns.min(avail as u32);
         let mut ctx = LoongArchDisasContext::new(
             pc,
-            self.code.as_ptr(),
+            self.code_view.clone(),
             LoongArchCfg::default(),
         );
         ctx.base.max_insns = limit;
@@ -300,8 +314,11 @@ impl GuestCpu for FpuExecLoopCpu {
         ctx.base.num_insns * 4
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        self.cpu.env_ptr()
+    fn env_mut(&mut self) -> &mut Self::Env {
+        &mut self.cpu
+    }
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
     }
 
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {
@@ -329,11 +346,8 @@ impl GuestCpu for FpuExecLoopCpu {
     }
 }
 
-fn run_fpu_exec_loop(
-    env: &mut ExecEnv<X86_64CodeGen>,
-    cpu: &mut FpuExecLoopCpu,
-) {
-    let r = unsafe { cpu_exec_loop_env(env, cpu) };
+fn run_fpu_exec_loop(env: &mut ExecEnv<HostBackend>, cpu: &mut FpuExecLoopCpu) {
+    let r = cpu_exec_loop_env(env, cpu);
     assert_eq!(r, ExitReason::Halted);
 }
 
@@ -1812,7 +1826,7 @@ fn task30_exec_loop_fbranches_patch_taken_and_fallthrough_paths() {
         code15(OP_IDLE, 0),           // pc 24: halt through exec loop
     ];
     let mut cpu = FpuExecLoopCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_fbranch(3, 1);
     run_fpu_exec_loop(&mut env, &mut cpu);
@@ -1832,7 +1846,7 @@ fn task30_exec_loop_fbranches_patch_taken_and_fallthrough_paths() {
         code15(OP_IDLE, 0),           // pc 24: halt through exec loop
     ];
     let mut cpu = FpuExecLoopCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_fbranch(4, 1);
     run_fpu_exec_loop(&mut env, &mut cpu);
@@ -2187,7 +2201,7 @@ fn check_fpe_disabled_raises_fpd() {
     cpu.set_pc(0x1000);
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let status = unsafe { helpers::loongarch_helper_check_fpe(cpu.env_ptr()) };
+    let status = helpers::loongarch_helper_check_fpe(&mut cpu);
 
     assert_eq!(status, 1);
     assert_eq!(cpu.pc(), 0x9000_0000);
@@ -2203,7 +2217,7 @@ fn check_fpe_enabled_returns_zero() {
     cpu.csr_write(CSR_EUEN, EUEN_FPE);
     cpu.set_pc(0x2000);
 
-    let vec = unsafe { helpers::loongarch_helper_check_fpe(cpu.env_ptr()) };
+    let vec = helpers::loongarch_helper_check_fpe(&mut cpu);
     assert_eq!(vec, 0);
 }
 
@@ -2277,10 +2291,8 @@ fn fcsr_helper_roundtrip() {
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_EUEN, EUEN_FPE);
 
-    unsafe {
-        helpers::loongarch_helper_movgr2fcsr(cpu.env_ptr(), 0x0200);
-    }
-    let val = unsafe { helpers::loongarch_helper_movfcsr2gr(cpu.env_ptr()) };
+    helpers::loongarch_helper_movgr2fcsr(&mut cpu, 0x0200);
+    let val = helpers::loongarch_helper_movfcsr2gr(&mut cpu);
     assert_eq!(val, 0x0200);
 }
 

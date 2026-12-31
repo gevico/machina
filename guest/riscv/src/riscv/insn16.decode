@@ -33,6 +33,8 @@
 
 %imm_addi16sp  12:s1 3:2 5:1 2:1 6:1 !function=ex_shift_4
 %imm_lui       12:s1 2:5             !function=ex_shift_12
+%uimm_zcb_b    5:1 6:1
+%uimm_zcb_h    5:1                   !function=ex_shift_1
 
 # Argument sets imported from insn32.decode:
 &empty                  !extern
@@ -40,6 +42,7 @@
 &i    imm rs1 rd        !extern
 &j    imm rd            !extern
 &r    rd rs1 rs2        !extern
+&r2   rd rs1            !extern
 &s    imm rs1 rs2       !extern
 &u    imm rd            !extern
 &shift     shamt rs1 rd !extern
@@ -49,9 +52,14 @@
 @ci        ... . ..... .....  .. &i      imm=%imm_ci      rs1=%rd     %rd
 @cl_d      ... ... ... .. ... .. &i      imm=%uimm_cl_d   rs1=%rs1_3  rd=%rs2_3
 @cl_w      ... ... ... .. ... .. &i      imm=%uimm_cl_w   rs1=%rs1_3  rd=%rs2_3
+@cl_b      ... ... ... .. ... .. &i      imm=%uimm_zcb_b  rs1=%rs1_3  rd=%rs2_3
+@cl_h      ... ... ... .. ... .. &i      imm=%uimm_zcb_h  rs1=%rs1_3  rd=%rs2_3
 @cs_2      ... ... ... .. ... .. &r      rs2=%rs2_3       rs1=%rs1_3  rd=%rs1_3
 @cs_d      ... ... ... .. ... .. &s      imm=%uimm_cl_d   rs1=%rs1_3  rs2=%rs2_3
 @cs_w      ... ... ... .. ... .. &s      imm=%uimm_cl_w   rs1=%rs1_3  rs2=%rs2_3
+@cs_b      ... ... ... .. ... .. &s      imm=%uimm_zcb_b  rs1=%rs1_3  rs2=%rs2_3
+@cs_h      ... ... ... .. ... .. &s      imm=%uimm_zcb_h  rs1=%rs1_3  rs2=%rs2_3
+@cs_unary  ... ... ... .. ... .. &r2     rs1=%rs1_3       rd=%rs1_3
 @cj        ...    ........... .. &j      imm=%imm_cj
 @cb_z      ... ... ... .. ... .. &b      imm=%imm_cb      rs1=%rs1_3  rs2=0
 
@@ -96,10 +104,18 @@ sw                110  ... ... .. ... 00 @cs_w
   c_fsw           111  ... ... .. ... 00 @cs_w
 }
 
+# *** Zcb Extension (Quadrant 0) ***
+c_lbu             100  000 ... .. ... 00 @cl_b
+c_lhu             100  001 ... 0. ... 00 @cl_h
+c_lh              100  001 ... 1. ... 00 @cl_h
+c_sb              100  010 ... .. ... 00 @cs_b
+c_sh              100  011 ... 0. ... 00 @cs_h
+
 # *** RV32/64C Standard Extension (Quadrant 1) ***
 addi              000 .  .....  ..... 01 @ci
 addi              010 .  .....  ..... 01 @c_li
 {
+  c_mop           011 0  0---1  00000 01
   illegal         011 0  -----  00000 01
   addi            011 .  00010  ..... 01 @c_addi16sp
   lui             011 .  .....  ..... 01 @c_lui
@@ -122,6 +138,15 @@ bne               111  ... ...  ..... 01 @cb_z
 }
 subw              100 1 11 ... 00 ... 01 @cs_2
 addw              100 1 11 ... 01 ... 01 @cs_2
+
+# *** Zcb Extension (Quadrant 1) ***
+c_mul             100 1 11 ... 10 ... 01 @cs_2
+c_zext_b          100 1 11 ... 11 000 01 @cs_unary
+c_sext_b          100 1 11 ... 11 001 01 @cs_unary
+c_zext_h          100 1 11 ... 11 010 01 @cs_unary
+c_sext_h          100 1 11 ... 11 011 01 @cs_unary
+c_zext_w          100 1 11 ... 11 100 01 @cs_unary
+c_not             100 1 11 ... 11 101 01 @cs_unary
 
 # *** RV32/64C Standard Extension (Quadrant 2) ***
 slli              000 .  .....  ..... 10 @c_shift2

@@ -5,13 +5,16 @@ use machina_accel::ir::tb::{
 };
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{ArchExitAction, GuestCpu, HostCodeGen, X86_64CodeGen};
+use machina_accel::{
+    new_host_backend, ArchExitAction, GuestCpu, HostBackend, HostCodeGen,
+};
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
 use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const OP_BEQ: u32 = 0b010110;
 const OP_BNE: u32 = 0b010111;
@@ -57,7 +60,7 @@ fn run_one_tb(cpu: &mut LoongArchCpu, start_pc: u64, insn: u32) -> usize {
     code[start_pc as usize..start_pc as usize + 4]
         .copy_from_slice(&insn.to_le_bytes());
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -67,7 +70,7 @@ fn run_one_tb(cpu: &mut LoongArchCpu, start_pc: u64, insn: u32) -> usize {
 
     let mut ctx = LoongArchDisasContext::new(
         start_pc,
-        code.as_ptr(),
+        GuestCodeView::from_bytes(0, &code),
         LoongArchCfg::default(),
     );
     ctx.base.max_insns = 1;
@@ -79,15 +82,21 @@ fn run_one_tb(cpu: &mut LoongArchCpu, start_pc: u64, insn: u32) -> usize {
 struct ExecLoopLoongArchCpu {
     cpu: LoongArchCpu,
     code: Vec<u8>,
+    code_view: GuestCodeView,
 }
 
 impl ExecLoopLoongArchCpu {
     fn new(insns: &[u32]) -> Self {
         let code: Vec<u8> =
             insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
+        let code_view = GuestCodeView::from_bytes(0, &code);
         let mut cpu = LoongArchCpu::new();
         cpu.set_guest_base(code.as_ptr() as u64);
-        Self { cpu, code }
+        Self {
+            cpu,
+            code,
+            code_view,
+        }
     }
 
     fn reset_for_branch(&mut self, rj: u64, rd: u64) {
@@ -105,6 +114,8 @@ impl ExecLoopLoongArchCpu {
 
 impl GuestCpu for ExecLoopLoongArchCpu {
     type IrContext = Context;
+    type Env = LoongArchCpu;
+    type BaseEnv = LoongArchCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc()
@@ -123,7 +134,7 @@ impl GuestCpu for ExecLoopLoongArchCpu {
         let limit = max_insns.min(avail as u32);
         let mut ctx = LoongArchDisasContext::new(
             pc,
-            self.code.as_ptr(),
+            self.code_view.clone(),
             LoongArchCfg::default(),
         );
         ctx.base.max_insns = limit;
@@ -151,8 +162,11 @@ impl GuestCpu for ExecLoopLoongArchCpu {
         ctx.base.num_insns * 4
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        self.cpu.env_ptr()
+    fn env_mut(&mut self) -> &mut Self::Env {
+        &mut self.cpu
+    }
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
     }
 
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {
@@ -181,10 +195,10 @@ impl GuestCpu for ExecLoopLoongArchCpu {
 }
 
 fn run_exec_loop(
-    env: &mut ExecEnv<X86_64CodeGen>,
+    env: &mut ExecEnv<HostBackend>,
     cpu: &mut ExecLoopLoongArchCpu,
 ) {
-    let r = unsafe { cpu_exec_loop_env(env, cpu) };
+    let r = cpu_exec_loop_env(env, cpu);
     assert_eq!(r, ExitReason::Halted);
 }
 
@@ -319,7 +333,7 @@ fn loongarch_conditional_branch_chaining_uses_explicit_goto_tb_slots() {
     ];
 
     let mut cpu = ExecLoopLoongArchCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_branch(1, 2);
     run_exec_loop(&mut env, &mut cpu);
@@ -330,7 +344,7 @@ fn loongarch_conditional_branch_chaining_uses_explicit_goto_tb_slots() {
     assert_eq!(cpu.branch_result(), 22);
 
     let mut cpu = ExecLoopLoongArchCpu::new(&program);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     cpu.reset_for_branch(3, 3);
     run_exec_loop(&mut env, &mut cpu);

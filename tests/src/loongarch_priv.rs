@@ -6,9 +6,9 @@ use machina_accel::exec::{cpu_exec_loop_env, ExecEnv, ExitReason};
 use machina_accel::ir::tb::EXCP_LOONGARCH_DONE;
 use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
-use machina_accel::{GuestCpu, HostCodeGen, X86_64CodeGen};
+use machina_accel::{new_host_backend, GuestCpu, HostBackend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET, NUM_SAVE,
+    LoongArchCpu, EXIT_FLAG_PTR_CPU_OFFSET, GUEST_BASE_CPU_OFFSET, NUM_SAVE,
 };
 use machina_guest_loongarch::loongarch::csr::*;
 use machina_guest_loongarch::loongarch::exception::*;
@@ -18,6 +18,7 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::translator_loop;
+use machina_memory::ram::{GuestCodeView, RamBlock};
 use machina_system::loongarch_cpu::{
     loongarch_mem_read, loongarch_soft_mmu_config, LoongArchFullSystemCpu,
     LOONGARCH_TB_FLAG_DA, LOONGARCH_TB_FLAG_FPE, LOONGARCH_TB_FLAG_PG,
@@ -220,7 +221,7 @@ fn run_priv_la_at(cpu: &mut LoongArchCpu, insns: &[u32], pc: u64) -> usize {
         code[off..off + 4].copy_from_slice(&insn.to_le_bytes());
     }
 
-    let mut backend = X86_64CodeGen::new();
+    let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
     backend.emit_epilogue(&mut buf);
@@ -228,8 +229,11 @@ fn run_priv_la_at(cpu: &mut LoongArchCpu, insns: &[u32], pc: u64) -> usize {
     let mut ir = Context::new();
     backend.init_context(&mut ir);
 
-    let mut ctx =
-        LoongArchDisasContext::new(pc, code.as_ptr(), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        pc,
+        GuestCodeView::from_bytes(0, &code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = insns.len() as u32;
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 
@@ -238,49 +242,46 @@ fn run_priv_la_at(cpu: &mut LoongArchCpu, insns: &[u32], pc: u64) -> usize {
 
 fn enter_guest_mode_for_test(cpu: &mut LoongArchCpu) {
     cpu.csr_xchg(CSR_GSTAT, GSTAT_PVM, GSTAT_PVM);
-    let _ = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let _ = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(cpu);
     assert_ne!(cpu.csr_read(CSR_GSTAT) & GSTAT_VM, 0);
     assert_eq!(cpu.csr_read(CSR_GSTAT) & GSTAT_PVM, 0);
 }
 
+fn ram_from_words(code: &[u32]) -> Arc<RamBlock> {
+    let bytes: Vec<u8> =
+        code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let ram = Arc::new(RamBlock::new(bytes.len().max(1) as u64));
+    assert!(ram.write_bytes(0, &bytes));
+    ram
+}
+
 fn full_system_cpu(cpu: LoongArchCpu) -> LoongArchFullSystemCpu {
     let stop = Arc::new(AtomicBool::new(true));
-    unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            NOP_CODE.as_ptr().cast::<u8>(),
-            0,
-            (NOP_CODE.len() * 4) as u64,
-            0,
-            stop,
-        )
-    }
+    let ram = ram_from_words(&NOP_CODE);
+    LoongArchFullSystemCpu::new(cpu, ram, 0, None, stop)
+}
+
+fn full_system_cpu_with_ram(
+    cpu: LoongArchCpu,
+    ram: Arc<RamBlock>,
+) -> LoongArchFullSystemCpu {
+    let stop = Arc::new(AtomicBool::new(true));
+    LoongArchFullSystemCpu::new(cpu, ram, 0, None, stop)
 }
 
 fn full_system_cpu_with_code(
     cpu: LoongArchCpu,
     code: &[u32],
 ) -> LoongArchFullSystemCpu {
-    let stop = Arc::new(AtomicBool::new(true));
-    unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            code.as_ptr().cast::<u8>(),
-            0,
-            (code.len() * 4) as u64,
-            0,
-            stop,
-        )
-    }
+    full_system_cpu_with_ram(cpu, ram_from_words(code))
 }
 
-fn loongarch_soft_mmu_env() -> ExecEnv<X86_64CodeGen> {
-    let mut backend = X86_64CodeGen::new();
+fn loongarch_soft_mmu_env() -> ExecEnv<HostBackend> {
+    let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     backend.mmio = Some(loongarch_soft_mmu_config());
     ExecEnv::new(backend)
 }
@@ -309,9 +310,9 @@ fn pwch(dir3_base: u8, dir3_width: u8, dir4_base: u8, dir4_width: u8) -> u64 {
 }
 
 fn attach_page_walk_ram(cpu: &mut LoongArchCpu, ram: &[u8]) {
-    cpu.set_guest_base(ram.as_ptr() as u64);
-    cpu.set_ram_base(0);
-    cpu.set_ram_end(ram.len() as u64);
+    let block = Arc::new(RamBlock::new(ram.len().max(1) as u64));
+    assert!(block.write_bytes(0, ram));
+    cpu.set_ram(block, 0);
 }
 
 fn write_ram_u64(ram: &mut [u8], pa: u64, val: u64) {
@@ -835,14 +836,12 @@ fn exception_entry_saves_state() {
     cpu.set_pc(0x8000_0100);
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception(
-                cpu.env_ptr(),
-                0x0B, // SYS
-                0,
-            );
-    }
+    machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception(
+            &mut cpu,
+            0x0B, // SYS
+            0,
+        );
 
     assert_eq!(cpu.csr_read(CSR_ERA), 0x8000_0100);
     assert_eq!(cpu.csr_read(CSR_PRMD), 0x07);
@@ -859,10 +858,8 @@ fn ertn_restores_state() {
     cpu.csr_write(CSR_ERA, 0x8000_0200);
     cpu.csr_write(CSR_TLBRERA, 0);
 
-    let pc = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let pc = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(&mut cpu);
 
     assert_eq!(pc, 0x8000_0200);
     assert_eq!(cpu.csr_read(CSR_CRMD) & 0x7, 0x07);
@@ -875,14 +872,12 @@ fn exception_tlbr_uses_tlbr_csrs() {
     cpu.set_pc(0x1234_5678);
     cpu.csr_write(CSR_TLBRENTRY, 0x9000_1000);
 
-    unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception(
-                cpu.env_ptr(),
-                0x3F, // TLBR
-                0,
-            );
-    }
+    machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception(
+            &mut cpu,
+            0x3F, // TLBR
+            0,
+        );
 
     let tlbrera = cpu.csr_read(CSR_TLBRERA);
     assert_eq!(tlbrera & 1, 1);
@@ -899,10 +894,8 @@ fn ertn_from_tlbr_clears_istlbr() {
     cpu.csr_write(CSR_TLBRERA, 0x1234_5678 | 1);
     cpu.csr_write(CSR_TLBRPRMD, 0x07);
 
-    let pc = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let pc = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(&mut cpu);
 
     assert_eq!(pc, 0x1234_5678);
     assert_eq!(cpu.csr_read(CSR_TLBRERA) & 1, 0);
@@ -1068,10 +1061,8 @@ fn plv3_csr_write_raises_ipe() {
     cpu.set_pc(0x1000);
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_check_plv(cpu.env_ptr())
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_check_plv(&mut cpu);
 
     assert_ne!(vec, 0);
     assert_eq!(vec, 0x9000_0000);
@@ -1085,10 +1076,8 @@ fn plv0_passes_privilege_check() {
     cpu.csr_write(CSR_CRMD, 0x00); // PLV=0
     cpu.set_pc(0x2000);
 
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_check_plv(cpu.env_ptr())
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_check_plv(&mut cpu);
 
     assert_eq!(vec, 0);
 }
@@ -1100,10 +1089,8 @@ fn task19_plv1_and_plv2_pass_privilege_check() {
         cpu.csr_write(CSR_CRMD, CRMD_DA | plv);
         cpu.set_pc(0x2000 + plv * 4);
 
-        let vec = unsafe {
-            machina_guest_loongarch::loongarch::trans::helpers
-                ::loongarch_helper_check_plv(cpu.env_ptr())
-        };
+        let vec = machina_guest_loongarch::loongarch::trans::helpers
+            ::loongarch_helper_check_plv(&mut cpu);
 
         assert_eq!(vec, 0, "PLV{plv} should execute privileged operations");
         assert_eq!(cpu.csr_read(CSR_CRMD) & CRMD_PLV_MASK, u64::from(plv));
@@ -1120,10 +1107,8 @@ fn ertn_from_tlbr_restores_paged_mode() {
     // Pre-refill state was: PLV=0, IE=1, DA=0, PG=1
     cpu.csr_write(CSR_TLBRPRMD, 0x04); // IE=1, PLV=0
 
-    let pc = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let pc = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(&mut cpu);
 
     assert_eq!(pc, 0xABC0);
     let crmd = cpu.csr_read(CSR_CRMD);
@@ -1135,20 +1120,16 @@ fn ertn_from_tlbr_restores_paged_mode() {
 #[test]
 fn cpucfg_returns_la464_prid() {
     let mut cpu = LoongArchCpu::new();
-    let result = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 0)
-    };
+    let result = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 0);
     assert_eq!(result, 0x0014_C010);
 }
 
 #[test]
 fn cpucfg_index1_reports_la64() {
     let mut cpu = LoongArchCpu::new();
-    let result = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 1)
-    };
+    let result = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 1);
     assert_eq!(result, 0x03F2_F2FE);
     assert_eq!(result & 0x3, 2); // ARCH=2 (LA64)
     assert_ne!(result & (1 << 2), 0); // PGMMU
@@ -1163,10 +1144,8 @@ fn cpucfg_index2_reports_fp_no_lsx() {
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
 
     let mut cpu = LoongArchCpu::new();
-    let result = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 2)
-    };
+    let result = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 2);
     assert_eq!(result, LoongArchCfg::default().cpucfg2());
     assert_eq!(result, 0x0060_CC0F);
     assert_ne!(result & 1, 0); // FP_SP
@@ -1189,10 +1168,8 @@ fn cpucfg_index2_derives_lsx_lasx_from_cpu_config() {
         has_lasx: true,
         ..LoongArchCfg::default()
     });
-    let result = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 2)
-    };
+    let result = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 2);
     assert_eq!(result, 0x0060_CCCF);
     assert_ne!(result & (1 << 6), 0);
     assert_ne!(result & (1 << 7), 0);
@@ -1244,10 +1221,8 @@ fn lvz_ertn_with_previous_guest_mode_enters_guest_mode() {
     cpu.csr_write(CSR_ERA, 0x8020_0000);
     cpu.csr_xchg(CSR_GSTAT, 0x2, 0x2);
 
-    let pc = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let pc = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(&mut cpu);
 
     assert_eq!(pc, 0x8020_0000);
     assert_ne!(cpu.csr_read(CSR_GSTAT) & 1, 0);
@@ -1264,10 +1239,8 @@ fn lvz_guest_ertn_restores_guest_prmd_and_era() {
     cpu.gcsr_write(CSR_TLBRERA, 0);
     enter_guest_mode_for_test(&mut cpu);
 
-    let pc = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let pc = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(&mut cpu);
 
     assert_eq!(pc, 0x8000_2000);
     assert_ne!(cpu.csr_read(CSR_GSTAT) & GSTAT_VM, 0);
@@ -1287,10 +1260,8 @@ fn lvz_guest_tlbr_ertn_restores_guest_tlbrprmd() {
     cpu.gcsr_write(CSR_TLBRERA, 0x8000_3000 | 1);
     enter_guest_mode_for_test(&mut cpu);
 
-    let pc = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_ertn(cpu.env_ptr())
-    };
+    let pc = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_ertn(&mut cpu);
 
     assert_eq!(pc, 0x8000_3000);
     assert_eq!(cpu.gcsr_read(CSR_TLBRERA) & 1, 0);
@@ -1527,10 +1498,8 @@ fn lvz_guest_interrupt_uses_guest_pending_and_vector_state() {
     cpu.set_hwi_interrupt_pending(3, true);
 
     assert_eq!(cpu.pending_interrupt_line(), Some(5));
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception(cpu.env_ptr(), u64::from(ECODE_INT), 0)
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception(&mut cpu, u64::from(ECODE_INT), 0);
     assert_eq!(cpu.external_interrupt_vector(5, vec), 0x8000_0000);
     assert_ne!(cpu.csr_read(CSR_GSTAT) & GSTAT_VM, 0);
     assert_eq!(
@@ -1830,21 +1799,22 @@ fn task97_helper_load_stage2_miss_exits_to_host_gcm() {
     );
     cpu.set_memory_fault_pending(fault_pc);
 
-    let value = unsafe { loongarch_mem_read(cpu.env_ptr(), gva, 8) };
+    let mut sys = full_system_cpu(cpu);
+    let value = loongarch_mem_read(&mut sys, gva, 8);
 
     assert_eq!(value, 0);
-    assert_eq!(cpu.pc(), eentry);
-    assert_eq!(cpu.csr_read(CSR_GSTAT) & GSTAT_VM, 0);
-    assert_ne!(cpu.csr_read(CSR_GSTAT) & GSTAT_PVM, 0);
-    assert_eq!(cpu.csr_read(CSR_ERA), fault_pc);
-    assert_eq!(cpu.csr_read(CSR_BADV), gpa);
-    let estat = cpu.csr_read(CSR_ESTAT);
+    assert_eq!(sys.cpu.pc(), eentry);
+    assert_eq!(sys.cpu.csr_read(CSR_GSTAT) & GSTAT_VM, 0);
+    assert_ne!(sys.cpu.csr_read(CSR_GSTAT) & GSTAT_PVM, 0);
+    assert_eq!(sys.cpu.csr_read(CSR_ERA), fault_pc);
+    assert_eq!(sys.cpu.csr_read(CSR_BADV), gpa);
+    let estat = sys.cpu.csr_read(CSR_ESTAT);
     assert_eq!((estat >> 16) & 0x3F, u64::from(ECODE_GCM));
     assert_eq!((estat >> 22) & 0x1FF, u64::from(ESUBCODE_GCHC));
-    assert_eq!(cpu.csr_read(CSR_TLBRERA) & 1, 0);
-    assert_eq!(cpu.csr_read(CSR_TLBRBADV), 0);
-    assert_eq!(cpu.csr_read(CSR_TLBREHI), old_tlbrehi);
-    assert_eq!(cpu.gcsr_read(CSR_TLBRBADV), 0);
+    assert_eq!(sys.cpu.csr_read(CSR_TLBRERA) & 1, 0);
+    assert_eq!(sys.cpu.csr_read(CSR_TLBRBADV), 0);
+    assert_eq!(sys.cpu.csr_read(CSR_TLBREHI), old_tlbrehi);
+    assert_eq!(sys.cpu.gcsr_read(CSR_TLBRBADV), 0);
 }
 
 #[test]
@@ -1982,14 +1952,10 @@ fn lvz_guest_asid_change_flushes_fast_translation_cache() {
 #[test]
 fn cpucfg_index4_and_5_report_la464_cache_and_timer() {
     let mut cpu = LoongArchCpu::new();
-    let cache = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 4)
-    };
-    let timer = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 5)
-    };
+    let cache = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 4);
+    let timer = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 5);
 
     assert_eq!(cache, 0x05F5_E100);
     assert_eq!(timer, 0x0001_0001);
@@ -1998,9 +1964,9 @@ fn cpucfg_index4_and_5_report_la464_cache_and_timer() {
 #[test]
 fn task48_cpucfg_reports_linux_cache_topology() {
     let mut cpu = LoongArchCpu::new();
-    let mut cpucfg = |index| unsafe {
+    let mut cpucfg = |index| {
         machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), index)
+            ::loongarch_helper_cpucfg(&mut cpu, index)
     };
 
     assert_eq!(cpucfg(0x10), 0x0000_2c3d);
@@ -2013,10 +1979,8 @@ fn task48_cpucfg_reports_linux_cache_topology() {
 #[test]
 fn cpucfg_unknown_index_returns_zero() {
     let mut cpu = LoongArchCpu::new();
-    let result = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_cpucfg(cpu.env_ptr(), 0x100)
-    };
+    let result = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_cpucfg(&mut cpu, 0x100);
     assert_eq!(result, 0);
 }
 
@@ -2057,12 +2021,8 @@ fn exception_syscall_sets_pc_to_eentry() {
     cpu.set_pc(0x4000);
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception(
-                cpu.env_ptr(), 0x0B, 0,
-            )
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception(&mut cpu, 0x0B, 0);
 
     assert_eq!(vec, 0x9000_0000);
     assert_eq!(cpu.csr_read(CSR_ERA), 0x4000);
@@ -2077,15 +2037,13 @@ fn task16_generic_exception_entry_uses_vs_vector_and_captures_badv() {
     cpu.set_pc(0x8000_0100);
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception_with_badv(
-                cpu.env_ptr(),
-                u64::from(ECODE_ADE),
-                u64::from(ESUBCODE_ADEM),
-                0xFFFF_FFFF_8000_1234,
-            )
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception_with_badv(
+            &mut cpu,
+            u64::from(ECODE_ADE),
+            u64::from(ESUBCODE_ADEM),
+            0xFFFF_FFFF_8000_1234,
+        );
 
     assert_eq!(vec, exception_vector(0x9000_0000, ECODE_ADE, 1));
     assert_eq!(cpu.csr_read(CSR_ERA), 0x8000_0100);
@@ -2112,15 +2070,13 @@ fn task16_tlbr_exception_entry_uses_tlbrentry_and_captures_tlbrbadv() {
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
     cpu.csr_write(CSR_ESTAT, 0x3);
 
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception_with_badv(
-                cpu.env_ptr(),
-                u64::from(ECODE_TLBR),
-                0,
-                0xFFFF_FFFF_8123_4000,
-            )
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception_with_badv(
+            &mut cpu,
+            u64::from(ECODE_TLBR),
+            0,
+            0xFFFF_FFFF_8123_4000,
+        );
 
     assert_eq!(vec, 0x9000_1000);
     assert_eq!(cpu.csr_read(CSR_TLBRERA) & 1, 1);
@@ -2262,6 +2218,7 @@ fn task17_translated_idle_at_plv3_raises_ipe_without_halting() {
 #[test]
 fn translated_csrrd_under_plv3_sets_noreturn() {
     use machina_accel::ir::Context;
+    use machina_accel::{new_host_backend, HostCodeGen};
     use machina_guest_loongarch::loongarch::ext::LoongArchCfg;
     use machina_guest_loongarch::loongarch::trans::{
         LoongArchDisasContext, LoongArchTranslator,
@@ -2270,11 +2227,10 @@ fn translated_csrrd_under_plv3_sets_noreturn() {
 
     // CSRRD r1, CRMD(0x0): 00000100 00000000000000 00000 00001
     let insn: u32 = 0x0400_0001;
-    let code: [u32; 1] = [insn];
-    let guest_base = code.as_ptr().cast::<u8>();
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let view = GuestCodeView::from_bytes(0, &insn.to_le_bytes());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
+    new_host_backend().init_context(&mut ir);
 
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
     LoongArchTranslator::insn_start(&mut ctx, &mut ir);
@@ -2367,15 +2323,13 @@ fn task19_tlbr_entry_saves_plv1_plv2_plv3_to_tlbrprmd() {
         cpu.set_estat_hw(0x123);
         cpu.set_pc(0x1234_5600 + plv * 4);
 
-        let vec = unsafe {
-            machina_guest_loongarch::loongarch::trans::helpers
-                ::loongarch_helper_raise_exception_with_badv(
-                    cpu.env_ptr(),
-                    u64::from(ECODE_TLBR),
-                    0,
-                    0xFFFF_FFFF_8123_4000,
-                )
-        };
+        let vec = machina_guest_loongarch::loongarch::trans::helpers
+            ::loongarch_helper_raise_exception_with_badv(
+                &mut cpu,
+                u64::from(ECODE_TLBR),
+                0,
+                0xFFFF_FFFF_8123_4000,
+            );
 
         assert_eq!(vec, 0x9000_1000);
         assert_eq!(cpu.csr_read(CSR_TLBRPRMD), expected_prmd, "PLV{plv}");
@@ -2590,15 +2544,13 @@ fn task20_tlbr_entry_preserves_pending_bits_and_ertn_restores_pg_mode() {
     cpu.csr_write(CSR_TLBRENTRY, 0x9000_1000);
     cpu.set_estat_hw(pending);
 
-    let vec = unsafe {
-        machina_guest_loongarch::loongarch::trans::helpers
-            ::loongarch_helper_raise_exception_with_badv(
-                cpu.env_ptr(),
-                u64::from(ECODE_TLBR),
-                0,
-                0xFFFF_FFFF_8123_4000,
-            )
-    };
+    let vec = machina_guest_loongarch::loongarch::trans::helpers
+        ::loongarch_helper_raise_exception_with_badv(
+            &mut cpu,
+            u64::from(ECODE_TLBR),
+            0,
+            0xFFFF_FFFF_8123_4000,
+        );
 
     assert_eq!(vec, 0x9000_1000);
     assert_eq!(cpu.csr_read(CSR_TLBRERA) & 1, 1);
@@ -2776,14 +2728,14 @@ fn task21_exec_loop_flushes_stale_dmw_tb_after_translated_csrwr() {
     assert!(cpu.take_tb_flush());
 
     let mut sys = full_system_cpu_with_code(cpu, &code);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
     sys.cpu.set_pc(4);
-    let warm = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let warm = cpu_exec_loop_env(&mut env, &mut sys);
     assert_eq!(warm, ExitReason::Halted);
 
     sys.cpu.set_pc(0);
-    let after_dmw_disable = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let after_dmw_disable = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(sys.cpu.csr_read(CSR_DMW0), 0);
     assert_eq!(after_dmw_disable, ExitReason::Halted);
@@ -3719,9 +3671,9 @@ fn task24_exec_loop_fetch_miss_enters_tlbrentry_and_continues() {
     cpu.csr_write(CSR_CRMD, CRMD_PLV_MASK | CRMD_IE | CRMD_PG);
     cpu.csr_write(CSR_TLBRENTRY, 0);
     let mut sys = full_system_cpu_with_code(cpu, &code);
-    let mut env = ExecEnv::new(X86_64CodeGen::new());
+    let mut env = ExecEnv::new(new_host_backend());
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.csr_read(CSR_TLBRERA) & 1, 1);
@@ -3773,10 +3725,11 @@ fn task24_exec_loop_translated_load_store_misses_enter_tlbrentry() {
         cpu.csr_write(CSR_TLBRENTRY, tlbrentry);
         assert_eq!(cpu.csr_read(CSR_TLBRENTRY), tlbrentry);
         cpu.csr_write(CSR_TLBREHI, 0xFEED_0000_0000_003F);
-        let mut sys = full_system_cpu_with_code(cpu, &code);
+        let ram = ram_from_words(&code);
+        let mut sys = full_system_cpu_with_ram(cpu, Arc::clone(&ram));
         let mut env = loongarch_soft_mmu_env();
 
-        let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+        let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
         assert_eq!(exit, ExitReason::Halted, "{name}");
         assert_eq!(sys.cpu.csr_read(CSR_TLBRERA) & 1, 1, "{name}");
@@ -3798,9 +3751,7 @@ fn task24_exec_loop_translated_load_store_misses_enter_tlbrentry() {
         if name == "load" {
             assert_eq!(sys.cpu.read_gpr(6), load_sentinel, "{name}");
         } else {
-            let data_word = data_pa / 4;
-            let data = u64::from(code[data_word])
-                | (u64::from(code[data_word + 1]) << 32);
+            let data = ram.read_atomic(data_pa as u64, 8).unwrap();
             assert_eq!(data, store_sentinel, "{name}");
         }
     }
@@ -3836,7 +3787,7 @@ fn task24_exec_loop_translated_load_read_inhibit_sets_generic_fault() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.csr_read(CSR_ERA), code_va);
@@ -4498,7 +4449,7 @@ fn task25_exec_loop_invtlb_invalidates_fast_tlb_before_next_lookup() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(6), data_value);
@@ -4547,12 +4498,12 @@ fn task25_exec_loop_tlb_maintenance_flushes_stale_fetch_tb() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let warm = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let warm = cpu_exec_loop_env(&mut env, &mut sys);
     assert_eq!(warm, ExitReason::Halted);
     assert_eq!(sys.cpu.pc(), target_va + 4);
 
     sys.cpu.set_pc(control_va);
-    let after_invtlb = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let after_invtlb = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(after_invtlb, ExitReason::Halted);
     assert!(!sys.cpu.mmu().mtlb[6].valid);
@@ -4579,10 +4530,11 @@ fn task82_ibar_flushes_stale_translations_after_self_modifying_store() {
     cpu.csr_write(CSR_CRMD, CRMD_DA);
     cpu.set_pc(target as u64);
 
-    let mut sys = full_system_cpu_with_code(cpu, &code);
+    let ram = ram_from_words(&code);
+    let mut sys = full_system_cpu_with_ram(cpu, Arc::clone(&ram));
     let mut env = loongarch_soft_mmu_env();
 
-    let warm = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let warm = cpu_exec_loop_env(&mut env, &mut sys);
     assert_eq!(warm, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(4), 1);
 
@@ -4593,10 +4545,13 @@ fn task82_ibar_flushes_stale_translations_after_self_modifying_store() {
     sys.cpu.write_gpr(11, u64::from(new_target_insn));
     sys.cpu.write_gpr(12, target as u64);
 
-    let after_ibar = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let after_ibar = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(after_ibar, ExitReason::Halted);
-    assert_eq!(code[target / 4], new_target_insn);
+    assert_eq!(
+        ram.read_atomic(target as u64, 4).unwrap() as u32,
+        new_target_insn
+    );
     assert_eq!(sys.cpu.read_gpr(4), 2);
 }
 
@@ -4804,7 +4759,7 @@ fn task26_exec_loop_refill_handler_walks_page_table_and_retries_load() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(6), data_value);
@@ -5186,7 +5141,7 @@ fn task27_translated_tlbrd_asid_change_stops_before_stale_same_tb_fetch() {
 
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.csr_read(CSR_ASID) & 0x3FF, u64::from(asid_b));
     assert_eq!(sys.cpu.read_gpr(11), 42);
@@ -5237,7 +5192,7 @@ fn task27_translated_tlbrd_asid_change_breaks_prepatched_chain() {
 
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.csr_read(CSR_ASID) & 0x3FF, u64::from(asid_a));
     assert_eq!(sys.cpu.read_gpr(11), 77);
@@ -5249,7 +5204,7 @@ fn task27_translated_tlbrd_asid_change_breaks_prepatched_chain() {
     sys.cpu.write_gpr(11, 0);
     sys.cpu.csr_write(CSR_TLBIDX, idx_b as u64);
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.csr_read(CSR_ASID) & 0x3FF, u64::from(asid_b));
     assert_eq!(sys.cpu.read_gpr(11), 42);
@@ -5315,7 +5270,7 @@ fn task27_translated_refill_sanitizes_pte_and_enforces_rplv() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(6), data_value);
@@ -5370,7 +5325,7 @@ fn task27_cross_page_fetch_translates_next_page_at_tb_boundary() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(11), 0);
@@ -5409,7 +5364,7 @@ fn task27_cross_page_fetch_faults_on_unmapped_next_page() {
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(11), 0);
@@ -5466,7 +5421,7 @@ fn task27_cross_page_load_uses_second_page_translation_on_slow_and_fast_paths()
     let mut sys = full_system_cpu_with_code(cpu, &code);
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.read_gpr(6), expected);
@@ -5507,10 +5462,11 @@ fn task27_cross_page_store_fault_has_no_partial_side_effect() {
         tlbelo_test(0, false, false, 0, 0, false, false),
         tlbelo_test((page0_pa >> 12) as u64, true, true, 0, 0, false, false),
     );
-    let mut sys = full_system_cpu_with_code(cpu, &code);
+    let ram = ram_from_words(&code);
+    let mut sys = full_system_cpu_with_ram(cpu, Arc::clone(&ram));
     let mut env = loongarch_soft_mmu_env();
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(sys.cpu.csr_read(CSR_TLBRERA) & 1, 1);
@@ -5518,8 +5474,14 @@ fn task27_cross_page_store_fault_has_no_partial_side_effect() {
     assert_eq!(sys.cpu.csr_read(CSR_TLBRBADV), data_va + 4);
     assert_eq!(sys.cpu.pc(), code_va + handler_off as u64 + 4);
     assert_eq!(sys.cpu.read_gpr(6), store_value);
-    assert_eq!(code[(page0_pa + 0xFFC) / 4], low_sentinel);
-    assert_eq!(code[wrong_contiguous_pa / 4], wrong_sentinel);
+    assert_eq!(
+        ram.read_atomic((page0_pa + 0xFFC) as u64, 4).unwrap() as u32,
+        low_sentinel
+    );
+    assert_eq!(
+        ram.read_atomic(wrong_contiguous_pa as u64, 4).unwrap() as u32,
+        wrong_sentinel
+    );
 }
 
 #[test]

@@ -127,6 +127,7 @@ run_ch() {
         else
             echo "FAIL (machina exit ${st})"
         fi
+        tail -n 20 "${log}" | sed 's/^/  /' || true
         return 1
     fi
 

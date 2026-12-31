@@ -1,0 +1,28 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "loongarch,la464";
+            reg = <0>;
+        };
+    };
+
+    /* The target is a node no CPU driver probed. */
+    scratch: scratch {
+    };
+
+    cpuic {
+        compatible = "loongson,cpu-interrupt-controller";
+        cpus = <&scratch>;
+        interrupt-controller;
+        #interrupt-cells = <1>;
+    };
+};

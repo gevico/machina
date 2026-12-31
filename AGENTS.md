@@ -44,53 +44,77 @@ Use these specialized skills for common tasks:
 Validate skill metadata with:
 
 ```bash
-make check-agent-skills
+just check-agent-skills
 ```
 
 ## Source Code Layout
 
-- **`accel/`**: Execution loop, DBT control, CPU run state.
-- **`core/`**: Core traits and shared emulator interfaces.
-- **`decode/`**: Guest instruction decoding.
-- **`disas/`**: Disassembly helpers.
-- **`gdbstub/`**: GDB remote protocol support.
-- **`guest/`**: Guest architecture support code.
-- **`hw/`**: Device models and machine-specific hardware.
-- **`memory/`**: Address spaces, regions, and memory transactions.
+Machina is a pure virtual Cargo workspace (`default-members = ["cli"]`) with no
+top-level `src/` directory:
+
+- **`cli/`**: `machina` CLI executable, difftest runner, and argument handling.
+- **`catalog/`**: Embedded & installable hardware catalog (`boards/`, `socs/`,
+  `include/`, `snippets/`, `firmware/`).
+- **`platform/`**: Devicetree-driven board discovery, fixups, boot protocols,
+  and machine assembly (`Machine`, `HwRoot`).
+- **`accel/`**: Execution loop, DBT compiler (AArch64 and x86_64 backends),
+  IR optimizer, register allocator, and CPU run state.
+- **`guest/`**: Guest architecture decoders, translators, MMU, and CPU state
+  (`riscv/`, `loongarch/`).
+- **`hw/`**: Device models and devicetree drivers (`core/`, `char/`, `intc/`,
+  `virtio/`, `riscv/`, `loongarch/`, `dma/`, `firmware/`, `gpio/`, `i2c/`,
+  `misc/`, `rtc/`, `sd/`, `sensor/`, `ssi/`, `storage/`, `timer/`, `watchdog/`).
+- **`memory/`**: Address spaces, memory regions, and transactions.
+- **`system/`**: Multi-vCPU execution, power state, GDB/monitor hooks, and
+  SMP orchestration.
 - **`monitor/`**: QMP/HMP monitor handling.
-- **`softfloat/`**: Floating-point helpers.
-- **`system/`**: Machine assembly and CPU orchestration.
-- **`tests/`**: Centralized `machina-tests` crate.
+- **`gdbstub/`**: GDB remote protocol support.
+- **`libs/`**: Foundational low-level libraries (`core/`, `util/`, `decode/`,
+  `disas/`, `softfloat/`, `dt/`).
+- **`firmware/`**: Boot firmware sources (RustSBI) and build scripts.
+- **`tests/`**: Centralized `machina-tests` crate, `tests/mtest`, and
+  `tests/images/`.
 - **`tools/`**: Developer and oracle tooling.
-- **`util/`**: Shared low-level utilities.
+- **`scripts/`**: CI, smoke test, and release scripts.
 
 ## Quick Start
 
 ```bash
-make build          # build all crates (debug)
-make release        # build all crates (release)
-make test           # run all tests
-make clippy         # lint with -D warnings
-make fmt            # auto-format
-make fmt-check      # check formatting
-make docs           # generate rustdocs
-make clean          # clean build artifacts
+just build          # build all crates (debug)
+just release        # build all crates (release)
+just test           # run all tests
+just clippy         # lint with -D warnings
+just fmt            # auto-format
+just fmt-check      # check formatting
+just docs           # generate rustdocs
+just clean          # clean build artifacts
 ```
 
 ## Boundary Constraints
 
 ### Unsafe Rust
 
-`unsafe` is only permitted in these scenarios:
+Machina follows a strict three-crate Trusted Computing Base (TCB) for `unsafe`
+Rust:
 
-- JIT code buffer allocation and execution (`mmap` plus `mprotect` RWX).
-- Calling generated host code.
-- Raw pointer access for guest memory emulation.
-- Inline assembly in the backend code emitter.
-- FFI interfaces to external libraries.
+- **`accel/`**: JIT `W^X` code buffer emission/execution, `cpu_exec_loop`,
+  inline backend assembly, and monomorphized `#[jit_abi]` helper trampolines.
+- **`memory/`**: Host `mmap` guest RAM allocation, safe uniform byte-atomic
+  `RamBlock` / `AddressSpace` primitives, and `GuestCodeView`.
+- **`libs/os/`**: Host OS FFI shims (`termios`, Linux TAP / Unix pipes /
+  `poll`, POSIX `SIGSEGV`/`SIGBUS` diagnostics, `SIGTERM`, and `MmapMut`
+  file backing).
 
-Everything else must be safe Rust. Every `unsafe` block requires a short
-justification comment and must remain narrowly scoped.
+Every other workspace crate (`cli`, `platform`, `system`, `guest/*`, `hw/*`,
+`catalog`, `monitor`, `gdbstub`, `libs/{core,util,decode,disas,softfloat,dt}`,
+`tools/*`, `accel/macros`, `hw/core/macros`, `tests/mtest`) enforces
+`#![forbid(unsafe_code)]`, verified by
+`source_cleanliness::workspace_crates_outside_tcb_forbid_unsafe_code`. Every
+`unsafe` block inside the 3-crate TCB requires a concise `// SAFETY:` comment
+and must remain narrowly scoped.
+
+Role-specific coding and review guidelines live in `docs/en/guidelines/` and
+`docs/zh/guidelines/`.
 
 ### Test Centralization
 
@@ -161,8 +185,8 @@ Full testing guide:
 
 Before submitting any change:
 
-1. `make fmt-check` passes.
-2. `make clippy` passes.
-3. `make test` passes.
-4. `make check-agent-skills` passes when `.agents/` changes.
+1. `just fmt-check` passes.
+2. `just clippy` passes.
+3. `just test` passes.
+4. `just check-agent-skills` passes when `.agents/` changes.
 5. Relevant documentation is updated.

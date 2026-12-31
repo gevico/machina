@@ -5,12 +5,16 @@
 //! data items. IO and DMA access follow the fw_cfg ABI (selector/data
 //! register pair and big-endian DMA descriptor protocol).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use machina_core::device_cell::DeviceRefCell;
 use machina_hw_core::bus::SysBusDeviceState;
 use machina_memory::region::MmioOps;
+
+pub mod dt;
 
 /// Well-known fw_cfg selector keys.
 pub mod keys {

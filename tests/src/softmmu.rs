@@ -321,9 +321,12 @@ fn test_cross_page_insn_scoped_by_pc() {
     use machina_guest_riscv::riscv::ext::RiscvCfg;
     use machina_guest_riscv::riscv::RiscvDisasContext;
 
-    let base = std::ptr::null::<u8>();
     let cfg = RiscvCfg::default();
-    let mut d = RiscvDisasContext::new(0x8000_0000, base, cfg);
+    let mut d = RiscvDisasContext::new(
+        0x8000_0000,
+        machina_memory::ram::GuestCodeView::from_bytes(0x8000_0000, &[0; 4]),
+        cfg,
+    );
     d.cross_page_insn = 0xDEADBEEF;
     d.cross_page_pc = 0x8000_0FFE;
 
@@ -704,8 +707,6 @@ fn test_sv39_store_readonly_produces_page_fault() {
 #[test]
 fn test_fence_i_invalidates_dirty_page_tbs() {
     use machina_accel::exec::tb_store::TbStore;
-    use std::sync::atomic::Ordering;
-
     let store = TbStore::new();
     let idx = unsafe { store.alloc(0x8000_1000, 0, 0).unwrap() };
     unsafe {
@@ -717,19 +718,20 @@ fn test_fence_i_invalidates_dirty_page_tbs() {
     store.mark_code_page(0x8000_1000 >> 12, idx);
     store.insert(idx);
 
-    assert!(!store.get(idx).invalid.load(Ordering::Acquire));
+    assert_eq!(store.is_invalid(idx), Some(false));
 
     use machina_accel::code_buffer::CodeBuffer;
-    use machina_accel::X86_64CodeGen;
+    use machina_accel::new_host_backend;
     let buf = CodeBuffer::new(4096).unwrap();
-    let backend = X86_64CodeGen::new();
+    let backend = new_host_backend();
 
     // phys_pc >> 12 = 0x8000_1000 >> 12 = 0x8_0001
     store.invalidate_phys_page(0x8000_1000 >> 12, &buf, &backend);
 
     // TB should now be invalid.
-    assert!(
-        store.get(idx).invalid.load(Ordering::Acquire),
+    assert_eq!(
+        store.is_invalid(idx),
+        Some(true),
         "TB at phys page 0x8001 should be invalidated",
     );
 }
@@ -770,9 +772,12 @@ fn test_cross_page_fetch_guard_behavior() {
     use machina_guest_riscv::riscv::ext::RiscvCfg;
     use machina_guest_riscv::riscv::RiscvDisasContext;
 
-    let base = 0x1000 as *const u8; // non-null dummy
     let cfg = RiscvCfg::default();
-    let mut d = RiscvDisasContext::new(0x8000_0000, base, cfg);
+    let mut d = RiscvDisasContext::new(
+        0x8000_0000,
+        machina_memory::ram::GuestCodeView::from_bytes(0x8000_0000, &[0; 4]),
+        cfg,
+    );
 
     // Set up cross-page instruction.
     d.cross_page_insn = 0xAABBCCDD;
