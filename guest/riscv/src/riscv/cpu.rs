@@ -17,8 +17,8 @@ pub const NUM_FPRS: usize = 32;
 /// Default RISC-V virt/ref ACLINT mtime MMIO address.
 pub const DEFAULT_TIME_MMIO_ADDR: u64 = 0x0200_BFF8;
 
-/// Number of entries in the per-vCPU inline JIT indirect-branch cache.
-pub const JMP_CACHE_SIZE: usize = 64;
+/// Number of entries in the per-vCPU inline JIT indirect/cross-page cache.
+pub const JMP_CACHE_SIZE: usize = 256;
 /// Index bitmask for the per-vCPU inline JIT indirect-branch cache.
 pub const JMP_CACHE_MASK: u64 = (JMP_CACHE_SIZE as u64) - 1;
 
@@ -339,6 +339,14 @@ impl RiscvCpu {
     #[must_use]
     pub fn exit_slot(&self) -> &ExitFlagSlot {
         &self.exit_slot
+    }
+
+    /// Clear the inline indirect-branch jump cache.
+    pub fn invalidate_jmp_cache(&mut self) {
+        for entry in &mut self.jmp_cache {
+            entry.guest_pc = u64::MAX;
+            entry.host_ptr = 0;
+        }
     }
 
     /// Attach a safe backing [`RamBlock`] mapped at `[base, base + block.size())`

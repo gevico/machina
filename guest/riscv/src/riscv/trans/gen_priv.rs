@@ -24,8 +24,22 @@ const CSR_UCAUSE: i64 = 0x042;
 const CSR_UTVAL: i64 = 0x043;
 const CSR_UIP: i64 = 0x044;
 const CSR_SSTATUS: i64 = 0x100;
-const CSR_SATP: i64 = 0x180;
+const CSR_SIE: i64 = 0x104;
+const CSR_STVEC: i64 = 0x105;
+const CSR_SCOUNTEREN: i64 = 0x106;
+const CSR_SSCRATCH: i64 = 0x140;
+const CSR_SEPC: i64 = 0x141;
+const CSR_SCAUSE: i64 = 0x142;
+const CSR_STVAL: i64 = 0x143;
+const CSR_SIP: i64 = 0x144;
 const CSR_MSTATUS: i64 = 0x300;
+const CSR_MIE: i64 = 0x304;
+const CSR_MTVEC: i64 = 0x305;
+const CSR_MSCRATCH: i64 = 0x340;
+const CSR_MEPC: i64 = 0x341;
+const CSR_MCAUSE: i64 = 0x342;
+const CSR_MTVAL: i64 = 0x343;
+const CSR_MIP: i64 = 0x344;
 const CSR_MINSTRET: i64 = 0xB02;
 const CSR_MINSTRETH: i64 = 0xB82;
 const CSR_CYCLE: i64 = 0xC00;
@@ -45,11 +59,9 @@ impl RiscvDisasContext {
         self.base.is_jmp = crate::DisasJumpType::NoReturn;
     }
 
-    /// Generate a helper call for the full CSR operation.
-    /// The helper does read-modify-write and returns old
-    /// value. On illegal access, it raises the exception and
-    /// returns a non-zero status; the TB then exits before rd
-    /// or the PC are updated.
+    /// Generate a helper call for a known-legal hot CSR operation.
+    /// Returns `true` if emitted inline, or `false` if delegated to
+    /// `gen_priv_csr_exit` (for rare, trapping, or counter/PMP/SATP CSRs).
     pub(super) fn gen_csr_helper(
         &mut self,
         ir: &mut Context,
@@ -58,10 +70,21 @@ impl RiscvDisasContext {
         rs1_idx: i64,
         funct3: u32,
         rd: i64,
-    ) {
-        if csr == CSR_SATP {
+    ) -> bool {
+        let writes = csr_op_writes(funct3, rs1_idx);
+        let inline_ok = match csr {
+            CSR_SSTATUS | CSR_SIE | CSR_STVEC | CSR_SCOUNTEREN
+            | CSR_SSCRATCH | CSR_SEPC | CSR_SCAUSE | CSR_STVAL | CSR_SIP => {
+                self.tb_priv >= 1
+            }
+            CSR_MSTATUS | CSR_MIE | CSR_MTVEC | CSR_MSCRATCH | CSR_MEPC
+            | CSR_MCAUSE | CSR_MTVAL | CSR_MIP => self.tb_priv >= 3,
+            CSR_TIME => !writes && self.tb_priv >= 1,
+            _ => false,
+        };
+        if !inline_ok {
             self.gen_priv_csr_exit(ir);
-            return;
+            return false;
         }
         // Sync PC so raise_exception has correct mepc.
         let cur_pc = self.base.pc_next;
@@ -85,12 +108,25 @@ impl RiscvDisasContext {
         let next = ir.new_const(Type::I64, next_pc);
         ir.gen_mov(Type::I64, self.pc, next);
 
-        // Writes to vstart, sstatus, or mstatus can invalidate TB-cached
-        // native RVV/FP assumptions (`tb_rvv_fast_sew`, `tb_vs`, `tb_fs`);
-        // invalidate them and end the TB so subsequent instructions re-probe
-        // live CSR state.
-        if csr_op_writes(funct3, rs1_idx)
-            && matches!(csr, CSR_VSTART | CSR_SSTATUS | CSR_MSTATUS)
+        // Writes to vstart, sstatus, mstatus, or interrupt enable/pending CSRs
+        // can invalidate TB-cached native RVV/FP assumptions or unmask pending
+        // interrupts; end the TB so the exec loop re-probes live CSR state.
+        // Clearing only SIE/SPIE via CSRRCI cannot unmask interrupts or change
+        // FS/VS/SUM/MXR, so `local_irq_disable()` stays inside the TB.
+        let sstatus_irq_disable_only =
+            csr == CSR_SSTATUS && funct3 == 7 && (rs1_idx & !0x22) == 0;
+        if writes
+            && !sstatus_irq_disable_only
+            && matches!(
+                csr,
+                CSR_VSTART
+                    | CSR_SSTATUS
+                    | CSR_MSTATUS
+                    | CSR_SIE
+                    | CSR_MIE
+                    | CSR_SIP
+                    | CSR_MIP
+            )
         {
             self.tb_rvv_fast_sew = 0;
             if matches!(csr, CSR_SSTATUS | CSR_MSTATUS) {
@@ -100,6 +136,7 @@ impl RiscvDisasContext {
             ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
             self.base.is_jmp = crate::DisasJumpType::NoReturn;
         }
+        true
     }
 
     pub(super) fn gen_csr_read(

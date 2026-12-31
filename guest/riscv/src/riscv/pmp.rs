@@ -64,6 +64,9 @@ pub struct Pmp {
     entries: [PmpEntry; PMP_COUNT],
     mseccfg: u64,
     enforced: bool,
+    /// When non-zero, entry 0 is an unlocked full-RWX region covering
+    /// `[0, all_rwx_end)` with `MML=0, MMWP=0`, allowing an O(1) check.
+    all_rwx_end: u128,
 }
 
 const MSECCFG_MML: u64 = 1 << 0;
@@ -76,15 +79,31 @@ impl Pmp {
             entries: [PmpEntry::default(); PMP_COUNT],
             mseccfg: 0,
             enforced: false,
+            all_rwx_end: 0,
         }
     }
 
     fn refresh_enforced(&mut self) {
-        self.enforced = (self.mseccfg & (MSECCFG_MML | MSECCFG_MMWP)) != 0
-            || self
-                .entries
-                .iter()
-                .any(|e| PmpAddrMatch::from_cfg(e.cfg) != PmpAddrMatch::Off);
+        let mml = (self.mseccfg & MSECCFG_MML) != 0;
+        let mmwp = (self.mseccfg & MSECCFG_MMWP) != 0;
+        self.enforced =
+            mml || mmwp
+                || self.entries.iter().any(|e| {
+                    PmpAddrMatch::from_cfg(e.cfg) != PmpAddrMatch::Off
+                });
+        self.all_rwx_end = 0;
+        if !mml && !mmwp {
+            let e0 = self.entries[0];
+            if (e0.cfg & PMP_L) == 0
+                && (e0.cfg & (PMP_R | PMP_W | PMP_X)) == (PMP_R | PMP_W | PMP_X)
+            {
+                if let Some((base, end)) = self.entry_range_u128(0) {
+                    if base == 0 && end > 0 {
+                        self.all_rwx_end = end;
+                    }
+                }
+            }
+        }
     }
 
     /// Return true if any PMP rule or Smepmp lockdown bit is active.
@@ -110,6 +129,7 @@ impl Pmp {
     pub fn set_addr(&mut self, idx: usize, addr: u64) {
         assert!(idx < PMP_COUNT);
         self.entries[idx].addr = addr;
+        self.refresh_enforced();
     }
 
     /// Read the pmpcfg byte for entry `idx`.
@@ -148,6 +168,7 @@ impl Pmp {
     /// `addr` and `size` describe the byte range being accessed.
     /// Returns `Ok(())` on success or the appropriate access-
     /// fault `Exception` on denial.
+    #[inline]
     pub fn check_access(
         &self,
         addr: u64,
@@ -155,6 +176,15 @@ impl Pmp {
         access: AccessType,
         priv_level: PrivLevel,
     ) -> Result<(), Exception> {
+        if size == 0 {
+            return Ok(());
+        }
+        let access_start = u128::from(addr);
+        let access_end = access_start + u128::from(size);
+        if self.all_rwx_end != 0 && access_end <= self.all_rwx_end {
+            return Ok(());
+        }
+
         let mml = (self.mseccfg & MSECCFG_MML) != 0;
         let mmwp = (self.mseccfg & MSECCFG_MMWP) != 0;
 
@@ -176,12 +206,6 @@ impl Pmp {
                 return Ok(());
             }
         }
-
-        if size == 0 {
-            return Ok(());
-        }
-        let access_start = u128::from(addr);
-        let access_end = access_start + u128::from(size);
 
         for i in 0..PMP_COUNT {
             let entry = &self.entries[i];
@@ -250,11 +274,17 @@ impl Pmp {
     /// Returns `None` if any active PMP entry partially overlaps the page
     /// (sub-page granularity), signalling that the TLB must not install a
     /// direct fast-path tag for this page.
+    #[inline]
     pub fn check_page_perms(
         &self,
         page_pa: u64,
         priv_level: PrivLevel,
     ) -> Option<(bool, bool, bool)> {
+        let page_start = u128::from(page_pa & !0xfffu64);
+        let page_end = page_start + 4096u128;
+        if self.all_rwx_end != 0 && page_end <= self.all_rwx_end {
+            return Some((true, true, true));
+        }
         let mml = (self.mseccfg & MSECCFG_MML) != 0;
         let mmwp = (self.mseccfg & MSECCFG_MMWP) != 0;
         if !self.enforced {
@@ -270,8 +300,6 @@ impl Pmp {
                 return Some((true, true, true));
             }
         }
-        let page_start = u128::from(page_pa & !0xfffu64);
-        let page_end = page_start + 4096u128;
 
         for i in 0..PMP_COUNT {
             let Some((base, end)) = self.entry_range_u128(i) else {

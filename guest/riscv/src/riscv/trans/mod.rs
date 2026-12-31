@@ -198,8 +198,12 @@ impl Decode<Context> for RiscvDisasContext {
         let target = (self.base.pc_next as i64 + a.imm) as u64;
         let c = ir.new_const(Type::I64, target);
         ir.gen_mov(Type::I64, self.pc, c);
-        ir.gen_goto_tb(0);
-        ir.gen_exit_tb(TB_EXIT_IDX0);
+        if (target >> 12) == (self.base.pc_first >> 12) {
+            ir.gen_goto_tb(0);
+            ir.gen_exit_tb(TB_EXIT_IDX0);
+        } else {
+            self.gen_const_jmp_cache_exit(ir, target);
+        }
         self.base.is_jmp = DisasJumpType::NoReturn;
         true
     }
@@ -626,8 +630,11 @@ impl Decode<Context> for RiscvDisasContext {
             None => {
                 if self.csr_helper != 0 {
                     let rs1 = self.gpr_or_zero(ir, a.rs1);
-                    self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 1, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 1, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 1, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 1, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -637,8 +644,9 @@ impl Decode<Context> for RiscvDisasContext {
         let rs1 = self.gpr_or_zero(ir, a.rs1);
         if !self.gen_csr_write(ir, a.csr, rs1) {
             if self.csr_helper != 0 {
-                self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 1, a.rd);
-                self.suppress_instret_write_increment(ir, a.csr, 1, a.rs1);
+                if self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 1, a.rd) {
+                    self.suppress_instret_write_increment(ir, a.csr, 1, a.rs1);
+                }
                 return true;
             }
             self.gen_priv_csr_exit(ir);
@@ -659,8 +667,11 @@ impl Decode<Context> for RiscvDisasContext {
             None => {
                 if self.csr_helper != 0 {
                     let rs1 = self.gpr_or_zero(ir, a.rs1);
-                    self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 2, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 2, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 2, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 2, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -673,8 +684,11 @@ impl Decode<Context> for RiscvDisasContext {
             ir.gen_or(Type::I64, new, old, rs1);
             if !self.gen_csr_write(ir, a.csr, new) {
                 if self.csr_helper != 0 {
-                    self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 2, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 2, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 2, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 2, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -696,8 +710,11 @@ impl Decode<Context> for RiscvDisasContext {
             None => {
                 if self.csr_helper != 0 {
                     let rs1 = self.gpr_or_zero(ir, a.rs1);
-                    self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 3, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 3, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 3, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 3, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -712,8 +729,11 @@ impl Decode<Context> for RiscvDisasContext {
             ir.gen_and(Type::I64, new, old, inv);
             if !self.gen_csr_write(ir, a.csr, new) {
                 if self.csr_helper != 0 {
-                    self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 3, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 3, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, rs1, a.rs1, 3, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 3, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -735,8 +755,11 @@ impl Decode<Context> for RiscvDisasContext {
             None => {
                 if self.csr_helper != 0 {
                     let z = ir.new_const(Type::I64, a.rs1 as u64);
-                    self.gen_csr_helper(ir, a.csr, z, a.rs1, 5, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 5, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, z, a.rs1, 5, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 5, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -746,8 +769,9 @@ impl Decode<Context> for RiscvDisasContext {
         let zimm = ir.new_const(Type::I64, a.rs1 as u64);
         if !self.gen_csr_write(ir, a.csr, zimm) {
             if self.csr_helper != 0 {
-                self.gen_csr_helper(ir, a.csr, zimm, a.rs1, 5, a.rd);
-                self.suppress_instret_write_increment(ir, a.csr, 5, a.rs1);
+                if self.gen_csr_helper(ir, a.csr, zimm, a.rs1, 5, a.rd) {
+                    self.suppress_instret_write_increment(ir, a.csr, 5, a.rs1);
+                }
                 return true;
             }
             self.gen_priv_csr_exit(ir);
@@ -768,8 +792,11 @@ impl Decode<Context> for RiscvDisasContext {
             None => {
                 if self.csr_helper != 0 {
                     let z = ir.new_const(Type::I64, a.rs1 as u64);
-                    self.gen_csr_helper(ir, a.csr, z, a.rs1, 6, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 6, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, z, a.rs1, 6, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 6, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -782,8 +809,11 @@ impl Decode<Context> for RiscvDisasContext {
             ir.gen_or(Type::I64, new, old, zimm);
             if !self.gen_csr_write(ir, a.csr, new) {
                 if self.csr_helper != 0 {
-                    self.gen_csr_helper(ir, a.csr, zimm, a.rs1, 6, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 6, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, zimm, a.rs1, 6, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 6, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -805,8 +835,11 @@ impl Decode<Context> for RiscvDisasContext {
             None => {
                 if self.csr_helper != 0 {
                     let z = ir.new_const(Type::I64, a.rs1 as u64);
-                    self.gen_csr_helper(ir, a.csr, z, a.rs1, 7, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 7, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, z, a.rs1, 7, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 7, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
@@ -821,8 +854,11 @@ impl Decode<Context> for RiscvDisasContext {
             ir.gen_and(Type::I64, new, old, inv);
             if !self.gen_csr_write(ir, a.csr, new) {
                 if self.csr_helper != 0 {
-                    self.gen_csr_helper(ir, a.csr, zimm, a.rs1, 7, a.rd);
-                    self.suppress_instret_write_increment(ir, a.csr, 7, a.rs1);
+                    if self.gen_csr_helper(ir, a.csr, zimm, a.rs1, 7, a.rd) {
+                        self.suppress_instret_write_increment(
+                            ir, a.csr, 7, a.rs1,
+                        );
+                    }
                     return true;
                 }
                 self.gen_priv_csr_exit(ir);
