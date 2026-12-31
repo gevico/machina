@@ -2191,3 +2191,243 @@ pub fn eor_v128(buf: &mut CodeBuffer, vd: u8, vn: u8, vm: u8) {
             | u32::from(vd),
     );
 }
+
+/// MOV `Vd.16B, Vn.16B` (encoded as `ORR Vd.16B, Vn.16B, Vn.16B`).
+pub fn mov_v128(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    orr_v128(buf, vd, vn, vn);
+}
+
+/// FMINNM scalar: `minNum(vn, vm)` (`is_f64`: `D` vs `S`).
+pub fn fminnm(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_7800
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FMAXNM scalar: `maxNum(vn, vm)` (`is_f64`: `D` vs `S`).
+pub fn fmaxnm(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_6800
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FCMPE scalar: signaling compare `vn` vs `vm` (raises NV on any NaN).
+pub fn fcmpe(buf: &mut CodeBuffer, is_f64: bool, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x1e20_2010
+            | fp_ftype(is_f64)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5),
+    );
+}
+
+/// FCVT `Dd, Sn`: convert f32 to f64.
+pub fn fcvt_d_s(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    buf.emit_u32(0x1e22_c000 | (u32::from(vn) << 5) | u32::from(vd));
+}
+
+/// FCVT `Sd, Dn`: convert f64 to f32.
+pub fn fcvt_s_d(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    buf.emit_u32(0x1e62_4000 | (u32::from(vn) << 5) | u32::from(vd));
+}
+
+/// SCVTF scalar: convert signed GPR (`sf`: X vs W) to FP (`is_f64`: D vs S).
+pub fn scvtf(buf: &mut CodeBuffer, sf: bool, is_f64: bool, vd: u8, rn: u8) {
+    buf.emit_u32(
+        0x1e22_0000
+            | (u32::from(sf) << 31)
+            | fp_ftype(is_f64)
+            | (u32::from(rn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// UCVTF scalar: convert unsigned GPR (`sf`: X vs W) to FP (`is_f64`: D vs S).
+pub fn ucvtf(buf: &mut CodeBuffer, sf: bool, is_f64: bool, vd: u8, rn: u8) {
+    buf.emit_u32(
+        0x1e23_0000
+            | (u32::from(sf) << 31)
+            | fp_ftype(is_f64)
+            | (u32::from(rn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FCVTNS / FCVTNU / FCVTZS / FCVTZU scalar float-to-integer conversion.
+pub fn fcvt_to_int(
+    buf: &mut CodeBuffer,
+    sf: bool,
+    is_f64: bool,
+    unsigned: bool,
+    rtz: bool,
+    rd: u8,
+    vn: u8,
+) {
+    let base = match (rtz, unsigned) {
+        (false, false) => 0x1e20_0000u32, // FCVTNS
+        (false, true) => 0x1e21_0000u32,  // FCVTNU
+        (true, false) => 0x1e38_0000u32,  // FCVTZS
+        (true, true) => 0x1e39_0000u32,   // FCVTZU
+    };
+    buf.emit_u32(
+        base | (u32::from(sf) << 31)
+            | fp_ftype(is_f64)
+            | (u32::from(vn) << 5)
+            | u32::from(rd),
+    );
+}
+
+/// FADD `Vd.{4S,2D}, Vn, Vm`.
+pub fn fadd_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4e20_d400
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FSUB `Vd.{4S,2D}, Vn, Vm`.
+pub fn fsub_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4ea0_d400
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FMUL `Vd.{4S,2D}, Vn, Vm`.
+pub fn fmul_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x6e20_dc00
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FDIV `Vd.{4S,2D}, Vn, Vm`.
+pub fn fdiv_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x6e20_fc00
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FSQRT `Vd.{4S,2D}, Vn`.
+pub fn fsqrt_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8) {
+    buf.emit_u32(
+        0x6ea1_f800
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FMLA `Vd.{4S,2D}, Vn, Vm`: `Vd += Vn * Vm`.
+pub fn fmla_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4e20_cc00
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FMLS `Vd.{4S,2D}, Vn, Vm`: `Vd -= Vn * Vm`.
+pub fn fmls_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4ea0_cc00
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FNEG `Vd.{4S,2D}, Vn`.
+pub fn fneg_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8) {
+    buf.emit_u32(
+        0x6ea0_f800
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FABS `Vd.{4S,2D}, Vn`.
+pub fn fabs_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8) {
+    buf.emit_u32(
+        0x4ea0_f800
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// FCMEQ `Vd.{4S,2D}, Vn, Vm`.
+pub fn fcmeq_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x4e20_e400
+            | (u32::from(is_f64) << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// CMHS `Vd.{4S,2D}, Vn, Vm`: unsigned `Vn >= Vm`.
+pub fn cmhs_v128(buf: &mut CodeBuffer, is_f64: bool, vd: u8, vn: u8, vm: u8) {
+    let sz = if is_f64 { 3u32 } else { 2u32 };
+    buf.emit_u32(
+        0x6e20_3c00
+            | (sz << 22)
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// BSL `Vd.16B, Vn.16B, Vm.16B`: bitwise select `(Vn & Vd) | (Vm & !Vd)`.
+pub fn bsl_v128(buf: &mut CodeBuffer, vd: u8, vn: u8, vm: u8) {
+    buf.emit_u32(
+        0x6e60_1c00
+            | (u32::from(vm) << 16)
+            | (u32::from(vn) << 5)
+            | u32::from(vd),
+    );
+}
+
+/// DUP `Vd.{4S,2D}, rn`: broadcast W/X register to all lanes.
+pub fn dup_v128_gpr(buf: &mut CodeBuffer, is_f64: bool, vd: u8, rn: u8) {
+    let imm5 = if is_f64 { 0x08u32 } else { 0x04u32 };
+    buf.emit_u32(
+        0x4e00_0c00 | (imm5 << 16) | (u32::from(rn) << 5) | u32::from(vd),
+    );
+}
+
+/// UMAXV `Sd, Vn.4S`: horizontal unsigned max across four 32-bit lanes.
+pub fn umaxv_4s(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    buf.emit_u32(0x6eb0_a800 | (u32::from(vn) << 5) | u32::from(vd));
+}
+
+/// ADDP `Dd, Vn.2D`: pairwise add of two 64-bit lanes into scalar `Dd`.
+pub fn addp_2d(buf: &mut CodeBuffer, vd: u8, vn: u8) {
+    buf.emit_u32(0x5ef1_b800 | (u32::from(vn) << 5) | u32::from(vd));
+}

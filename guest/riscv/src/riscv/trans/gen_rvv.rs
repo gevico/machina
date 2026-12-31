@@ -12,7 +12,7 @@ use super::super::vector::{
 use super::super::RiscvDisasContext;
 use crate::DisasJumpType;
 use machina_accel::ir::context::Context;
-use machina_accel::ir::opcode::vec128_op;
+use machina_accel::ir::opcode::{vec128_op, vec_fp128_op};
 use machina_accel::ir::tb::{EXCP_UNDEF, TB_EXIT_NOCHAIN};
 use machina_accel::ir::types::{Cond, Type};
 
@@ -121,6 +121,31 @@ fn fast_vec128_kind(op: VecOpInsn, sz: u32) -> Option<u32> {
     }
 }
 
+fn fast_vec_fp128_kind(op: VecOpInsn) -> Option<u32> {
+    if op.kind != VecOpKind::Float || !op.vm || op.writes_gpr {
+        return None;
+    }
+    if op.funct3 != 0b001 {
+        return None;
+    }
+    match op.funct6 {
+        0x00 => Some(vec_fp128_op::KIND_FADD),
+        0x02 => Some(vec_fp128_op::KIND_FSUB),
+        0x24 => Some(vec_fp128_op::KIND_FMUL),
+        0x20 => Some(vec_fp128_op::KIND_FDIV),
+        0x13 if op.rs1 == 0 => Some(vec_fp128_op::KIND_FSQRT),
+        0x2c => Some(vec_fp128_op::KIND_FMACC),
+        0x2d => Some(vec_fp128_op::KIND_FNMACC),
+        0x2e => Some(vec_fp128_op::KIND_FMSAC),
+        0x2f => Some(vec_fp128_op::KIND_FNMSAC),
+        0x28 => Some(vec_fp128_op::KIND_FMADD),
+        0x29 => Some(vec_fp128_op::KIND_FNMADD),
+        0x2a => Some(vec_fp128_op::KIND_FMSUB),
+        0x2b => Some(vec_fp128_op::KIND_FNMSUB),
+        _ => None,
+    }
+}
+
 fn emit_vec_op(
     ctx: &mut RiscvDisasContext,
     ir: &mut Context,
@@ -139,6 +164,27 @@ fn emit_vec_op(
                 VEC_OFFSET as u32,
             );
             return;
+        }
+        let fp_ok = ctx.tb_fs.is_some_and(|fs| fs != 0)
+            && ctx.tb_frm == Some(0)
+            && ctx.vmem_helper != 0
+            && ((sz == 2 && ctx.cfg.has_vec_fp32())
+                || (sz == 3 && ctx.cfg.has_vec_fp64()));
+        if fp_ok {
+            if let Some(kind) = fast_vec_fp128_kind(op) {
+                gen_set_vs_dirty(ctx, ir);
+                ctx.gen_set_fs_dirty(ir);
+                ir.gen_vec_fp128(
+                    vec_fp128_op::encode(kind, sz == 3),
+                    op.vd as u32,
+                    op.vs2 as u32,
+                    op.rs1 as u32,
+                    VEC_OFFSET as u32,
+                    insn,
+                    helper_rvv_op as *const () as u64,
+                );
+                return;
+            }
         }
     }
 

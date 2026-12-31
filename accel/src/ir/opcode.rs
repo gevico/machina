@@ -191,6 +191,7 @@ pub enum Opcode {
 
     // -- 128-bit SIMD vector fast-path (VLEN=128, LMUL=1, unmasked) --
     VecAlu128,
+    VecFp128,
     QemuLd128,
     QemuSt128,
 
@@ -227,6 +228,45 @@ pub mod vec128_op {
     }
 }
 
+/// Sub-opcodes for [`Opcode::VecFp128`] (RNE, canonical NaN, 4x f32 or 2x f64).
+/// Bit 0 encodes precision (`0 = f32/4S`, `1 = f64/2D`); bits `[7:1]` encode
+/// the floating-point operation kind.
+pub mod vec_fp128_op {
+    pub const KIND_FADD: u32 = 0;
+    pub const KIND_FSUB: u32 = 1;
+    pub const KIND_FMUL: u32 = 2;
+    pub const KIND_FDIV: u32 = 3;
+    pub const KIND_FSQRT: u32 = 4;
+    pub const KIND_FMACC: u32 = 5;
+    pub const KIND_FNMACC: u32 = 6;
+    pub const KIND_FMSAC: u32 = 7;
+    pub const KIND_FNMSAC: u32 = 8;
+    pub const KIND_FMADD: u32 = 9;
+    pub const KIND_FNMADD: u32 = 10;
+    pub const KIND_FMSUB: u32 = 11;
+    pub const KIND_FNMSUB: u32 = 12;
+
+    #[inline]
+    pub const fn encode(kind: u32, is_f64: bool) -> u32 {
+        (kind << 1) | (is_f64 as u32)
+    }
+
+    #[inline]
+    pub const fn kind(subop: u32) -> u32 {
+        subop >> 1
+    }
+
+    #[inline]
+    pub const fn is_f64(subop: u32) -> bool {
+        (subop & 1) != 0
+    }
+
+    #[inline]
+    pub const fn pack_regs(vd: u32, vs2: u32, vs1: u32) -> u32 {
+        (vd & 0x1f) | ((vs2 & 0x1f) << 8) | ((vs1 & 0x1f) << 16)
+    }
+}
+
 /// Sub-opcodes for [`Opcode::FpBinOp`] (round-to-nearest-even, canonical NaN).
 pub mod fp_op {
     pub const ADD_D: u32 = 0;
@@ -239,6 +279,43 @@ pub mod fp_op {
     pub const MUL_S: u32 = 7;
     pub const DIV_S: u32 = 8;
     pub const SQRT_S: u32 = 9;
+
+    pub const MIN_D: u32 = 10;
+    pub const MAX_D: u32 = 11;
+    pub const MIN_S: u32 = 12;
+    pub const MAX_S: u32 = 13;
+    pub const FEQ_D: u32 = 14;
+    pub const FLT_D: u32 = 15;
+    pub const FLE_D: u32 = 16;
+    pub const FEQ_S: u32 = 17;
+    pub const FLT_S: u32 = 18;
+    pub const FLE_S: u32 = 19;
+    pub const CVT_D_S: u32 = 20;
+    pub const CVT_S_D: u32 = 21;
+    pub const CVT_D_W: u32 = 22;
+    pub const CVT_D_WU: u32 = 23;
+    pub const CVT_D_L: u32 = 24;
+    pub const CVT_D_LU: u32 = 25;
+    pub const CVT_S_W: u32 = 26;
+    pub const CVT_S_WU: u32 = 27;
+    pub const CVT_S_L: u32 = 28;
+    pub const CVT_S_LU: u32 = 29;
+    pub const CVT_W_D_RNE: u32 = 30;
+    pub const CVT_WU_D_RNE: u32 = 31;
+    pub const CVT_L_D_RNE: u32 = 32;
+    pub const CVT_LU_D_RNE: u32 = 33;
+    pub const CVT_W_D_RTZ: u32 = 34;
+    pub const CVT_WU_D_RTZ: u32 = 35;
+    pub const CVT_L_D_RTZ: u32 = 36;
+    pub const CVT_LU_D_RTZ: u32 = 37;
+    pub const CVT_W_S_RNE: u32 = 38;
+    pub const CVT_WU_S_RNE: u32 = 39;
+    pub const CVT_L_S_RNE: u32 = 40;
+    pub const CVT_LU_S_RNE: u32 = 41;
+    pub const CVT_W_S_RTZ: u32 = 42;
+    pub const CVT_WU_S_RTZ: u32 = 43;
+    pub const CVT_L_S_RTZ: u32 = 44;
+    pub const CVT_LU_S_RTZ: u32 = 45;
 
     pub const MADD_D: u32 = 0;
     pub const MSUB_D: u32 = 1;
@@ -1385,6 +1462,14 @@ pub static OPCODE_DEFS: [OpDef; Opcode::Count as usize] = [
         nb_iargs: 0,
         nb_cargs: 5,
         flags: SE,
+    },
+    // VecFp128 (c6: subop, regs_packed, vreg_offset, insn, helper_lo, helper_hi)
+    OpDef {
+        name: "vec_fp128",
+        nb_oargs: 0,
+        nb_iargs: 0,
+        nb_cargs: 6,
+        flags: OpFlags::CALL_CLOBBER.union(OpFlags::SIDE_EFFECTS),
     },
     // QemuLd128 (i1: addr, c5: vd, insn, helper_lo, helper_hi, vreg_offset)
     OpDef {

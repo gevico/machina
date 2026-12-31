@@ -653,6 +653,7 @@ fn plan_self_loop(
                     | Opcode::QemuSt
                     | Opcode::QemuLd128
                     | Opcode::QemuSt128
+                    | Opcode::VecFp128
             ) {
                 if !backend.supports_lazy_sync() {
                     return None;
@@ -860,7 +861,11 @@ fn regalloc_op(
     // and evictions so evicted globals are never written back with stale regs.
     let use_lazy_sync = matches!(
         op.opc,
-        Opcode::QemuLd | Opcode::QemuSt | Opcode::QemuLd128 | Opcode::QemuSt128
+        Opcode::QemuLd
+            | Opcode::QemuSt
+            | Opcode::QemuLd128
+            | Opcode::QemuSt128
+            | Opcode::VecFp128
     ) && backend.supports_lazy_sync();
     let pre_dirty: Vec<(TempIdx, crate::ir::Type, u8, i64)> = if use_lazy_sync {
         // Sync a non-pinned dirty destination global before output allocation
@@ -1579,6 +1584,7 @@ pub fn regalloc_and_codegen(
                             | Opcode::QemuSt
                             | Opcode::QemuLd128
                             | Opcode::QemuSt128
+                            | Opcode::VecFp128
                     ) && backend.supports_lazy_sync())
                 {
                     sync_globals(ctx, backend, buf);
@@ -1601,6 +1607,7 @@ pub fn regalloc_and_codegen(
                             | Opcode::QemuSt
                             | Opcode::QemuLd128
                             | Opcode::QemuSt128
+                            | Opcode::VecFp128
                     )
                 {
                     let def = op.opc.def();

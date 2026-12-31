@@ -404,6 +404,7 @@ fn opcode_def_full_coverage() {
     assert_group(&mut seen, &[Opcode::FpFma], 1, 3, 1, se);
     assert_group(&mut seen, &[Opcode::FpSync], 0, 0, 0, se);
     assert_group(&mut seen, &[Opcode::VecAlu128], 0, 0, 5, se);
+    assert_group(&mut seen, &[Opcode::VecFp128], 0, 0, 6, cc_se);
     assert_group(
         &mut seen,
         &[Opcode::QemuLd128, Opcode::QemuSt128],

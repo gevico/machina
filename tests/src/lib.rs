@@ -33,6 +33,8 @@ mod core_address;
 #[cfg(test)]
 mod dbt_round7;
 #[cfg(test)]
+mod dbt_round8;
+#[cfg(test)]
 mod decode;
 #[cfg(test)]
 mod disas_bitmanip;

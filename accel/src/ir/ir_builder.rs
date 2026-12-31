@@ -1113,6 +1113,37 @@ impl Context {
         self.emit_op(op);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gen_vec_fp128(
+        &mut self,
+        subop: u32,
+        vd: u32,
+        vs2: u32,
+        vs1: u32,
+        vreg_offset: u32,
+        insn: u32,
+        helper: u64,
+    ) {
+        self.uses_native_fp = true;
+        let idx = self.next_op_idx();
+        let regs_packed =
+            crate::ir::opcode::vec_fp128_op::pack_regs(vd, vs2, vs1);
+        let op = Op::with_args(
+            idx,
+            Opcode::VecFp128,
+            Type::I64,
+            &[
+                carg(subop),
+                carg(regs_packed),
+                carg(vreg_offset),
+                carg(insn),
+                carg(helper as u32),
+                carg((helper >> 32) as u32),
+            ],
+        );
+        self.emit_op(op);
+    }
+
     pub fn gen_qemu_ld128(
         &mut self,
         addr: TempIdx,

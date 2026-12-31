@@ -885,6 +885,19 @@ struct FpUnderflowPath {
     is_f64: bool,
 }
 
+/// Deferred out-of-line stub for `VecFp128` when any lane has
+/// `|result| <= min_normal`: fast-stores the NEON vector when `FPSR.UF == 0`
+/// (e.g. exact `0.0` lanes), or falls back to `helper(env, insn)` when
+/// `FPSR.UF == 1` so IEEE-754-2008 after-rounding underflow is exact.
+struct VecFpSlowPath {
+    branch_off: usize,
+    resume_off: usize,
+    vd_off: u32,
+    insn: u32,
+    helper: u64,
+    lazy_sync: Vec<(Type, u8, i64)>,
+}
+
 /// Tracked constant shift result currently held in a host GPR inside one BB:
 /// `(src_reg, sf, shift_kind, amount)`.
 type ShiftTrack = Option<(u8, bool, emitter::ShiftKind, u32)>;
@@ -927,6 +940,8 @@ pub struct Aarch64CodeGen {
     slow_paths: Mutex<Vec<SoftMmuSlowPath>>,
     /// Deferred out-of-line FP underflow boundary stubs for the current TB.
     fp_underflow_paths: Mutex<Vec<FpUnderflowPath>>,
+    /// Deferred out-of-line `VecFp128` underflow stubs for the current TB.
+    vec_fp_slow_paths: Mutex<Vec<VecFpSlowPath>>,
     /// Loop-scoped SoftMMU register TLB cache `(read_pair, write_pair)`.
     loop_tlb_cache: Mutex<LoopTlbCache>,
     /// Active pinned self-loop iteration state `(iter_reg, icount, tb_size)`.
@@ -953,6 +968,7 @@ impl Aarch64CodeGen {
             lazy_sync: Mutex::new(Vec::new()),
             slow_paths: Mutex::new(Vec::new()),
             fp_underflow_paths: Mutex::new(Vec::new()),
+            vec_fp_slow_paths: Mutex::new(Vec::new()),
             loop_tlb_cache: Mutex::new((None, None)),
             loop_iter_state: Mutex::new(None),
             recent_shifts: Mutex::new([None; 32]),
@@ -1768,14 +1784,15 @@ impl Aarch64CodeGen {
 
     /// Finalize scalar FP result in `vreg`: canonicalize NaN (branchless
     /// `FCMP` + `CSEL VC`), NaN-box f32 outputs into 64-bit GPR `dst`, and
-    /// branch to an out-of-line stub when `exp <= 1` so after-rounding
-    /// underflow matches RISC-V IEEE-754-2008 exactly.
+    /// optionally branch to an out-of-line stub when `exp <= 1` so
+    /// after-rounding underflow matches RISC-V IEEE-754-2008 exactly.
     fn emit_finalize_fp(
         &self,
         buf: &mut CodeBuffer,
         is_f64: bool,
         dst: u8,
         vreg: u8,
+        check_underflow: bool,
     ) {
         emitter::fcmp(buf, is_f64, vreg, vreg);
         if is_f64 {
@@ -1809,7 +1826,7 @@ impl Aarch64CodeGen {
             );
             debug_assert!(ok);
         }
-        if self.fflags_offset != 0 {
+        if check_underflow && self.fflags_offset != 0 {
             if is_f64 {
                 emitter::ubfx(buf, true, regs::TMP0, dst, 52, 11);
             } else {
@@ -1829,6 +1846,50 @@ impl Aarch64CodeGen {
                     is_f64,
                 });
         }
+    }
+
+    fn emit_one_vec_fp_slow_path(
+        &self,
+        buf: &mut CodeBuffer,
+        sp: VecFpSlowPath,
+    ) {
+        const VRES: u8 = regs::VTMP0; // V31 holds canonicalized result
+        let stub_off = buf.offset();
+        emitter::patch_branch(buf, sp.branch_off, BranchKind::Imm19, stub_off);
+
+        // Fast sub-case: no underflow occurred (e.g. exact 0.0 lane).
+        emitter::mrs_fpsr(buf, regs::TMP0);
+        let helper_br = buf.offset();
+        emitter::tbnz(buf, regs::TMP0, 3, 0);
+        let ok = emitter::str_q(buf, VRES, regs::ENV, sp.vd_off);
+        debug_assert!(ok);
+        self.emit_br(buf, sp.resume_off);
+
+        // Slow sub-case: UF=1 on a lane with |result| <= min_normal.
+        // Flush prior non-UF flags, restore FPCR, and run exact softfloat
+        // helper while `[ENV + vd_off]` is still untouched.
+        let helper_off = buf.offset();
+        emitter::patch_branch(buf, helper_br, BranchKind::Imm14, helper_off);
+        self.emit_fpsr_flush_to_fflags(buf, true);
+        emit_load_offset(
+            buf,
+            emitter::MemSize::X,
+            regs::TMP0,
+            regs::SP,
+            FPCR_SAVE_OFF,
+        );
+        emitter::msr_fpcr(buf, regs::TMP0);
+        for (ty, reg, off) in sp.lazy_sync {
+            self.tcg_out_st(buf, ty, reg, regs::ENV, off);
+        }
+        emit_save_caller_regs(buf);
+        emitter::mov_reg(buf, true, regs::X0, regs::ENV);
+        emitter::mov_imm(buf, true, regs::X1, u64::from(sp.insn));
+        emitter::mov_imm(buf, true, regs::TMP0, sp.helper);
+        emitter::blr(buf, regs::TMP0);
+        emit_restore_caller_regs(buf);
+        self.emit_fp_begin(buf);
+        self.emit_br(buf, sp.resume_off);
     }
 
     fn emit_one_fp_underflow_path(
@@ -2122,6 +2183,7 @@ impl HostCodeGen for Aarch64CodeGen {
     fn clear_slow_paths(&self) {
         self.slow_paths.lock().unwrap().clear();
         self.fp_underflow_paths.lock().unwrap().clear();
+        self.vec_fp_slow_paths.lock().unwrap().clear();
         self.lazy_sync.lock().unwrap().clear();
         *self.loop_tlb_cache.lock().unwrap() = (None, None);
         *self.loop_iter_state.lock().unwrap() = None;
@@ -2184,6 +2246,12 @@ impl HostCodeGen for Aarch64CodeGen {
         for fp in fp_jobs {
             buf.check_highwater()?;
             self.emit_one_fp_underflow_path(buf, fp);
+        }
+        let vfp_jobs =
+            std::mem::take(&mut *self.vec_fp_slow_paths.lock().unwrap());
+        for sp in vfp_jobs {
+            buf.check_highwater()?;
+            self.emit_one_vec_fp_slow_path(buf, sp);
         }
         let jobs = std::mem::take(&mut *self.slow_paths.lock().unwrap());
         if jobs.is_empty() {
@@ -2974,38 +3042,188 @@ impl HostCodeGen for Aarch64CodeGen {
                 const V0: u8 = regs::VTMP0; // V31
                 const V1: u8 = 30;
                 let subop = cargs[0];
-                let is_f64 = subop <= fp_op::SQRT_D;
-                let is_sqrt = matches!(subop, fp_op::SQRT_D | fp_op::SQRT_S);
-                if is_f64 {
-                    emitter::fmov_x_to_d(buf, V0, iregs[0]);
-                    if !is_sqrt {
-                        emitter::fmov_x_to_d(buf, V1, iregs[1]);
-                    }
-                } else {
-                    Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
-                    if !is_sqrt {
-                        Self::emit_unbox_f32_to_s(buf, V1, iregs[1]);
-                    }
-                }
                 match subop {
-                    fp_op::ADD_D | fp_op::ADD_S => {
-                        emitter::fadd(buf, is_f64, V0, V0, V1);
+                    fp_op::ADD_D..=fp_op::SQRT_S => {
+                        let is_f64 = subop <= fp_op::SQRT_D;
+                        let is_sqrt =
+                            matches!(subop, fp_op::SQRT_D | fp_op::SQRT_S);
+                        if is_f64 {
+                            emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                            if !is_sqrt {
+                                emitter::fmov_x_to_d(buf, V1, iregs[1]);
+                            }
+                        } else {
+                            Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                            if !is_sqrt {
+                                Self::emit_unbox_f32_to_s(buf, V1, iregs[1]);
+                            }
+                        }
+                        match subop {
+                            fp_op::ADD_D | fp_op::ADD_S => {
+                                emitter::fadd(buf, is_f64, V0, V0, V1);
+                            }
+                            fp_op::SUB_D | fp_op::SUB_S => {
+                                emitter::fsub(buf, is_f64, V0, V0, V1);
+                            }
+                            fp_op::MUL_D | fp_op::MUL_S => {
+                                emitter::fmul(buf, is_f64, V0, V0, V1);
+                            }
+                            fp_op::DIV_D | fp_op::DIV_S => {
+                                emitter::fdiv(buf, is_f64, V0, V0, V1);
+                            }
+                            fp_op::SQRT_D | fp_op::SQRT_S => {
+                                emitter::fsqrt(buf, is_f64, V0, V0);
+                            }
+                            _ => unreachable!(),
+                        }
+                        self.emit_finalize_fp(buf, is_f64, oregs[0], V0, true);
                     }
-                    fp_op::SUB_D | fp_op::SUB_S => {
-                        emitter::fsub(buf, is_f64, V0, V0, V1);
+                    fp_op::MIN_D..=fp_op::MAX_S => {
+                        const V2: u8 = 29;
+                        let is_f64 =
+                            matches!(subop, fp_op::MIN_D | fp_op::MAX_D);
+                        let is_min =
+                            matches!(subop, fp_op::MIN_D | fp_op::MIN_S);
+                        if is_f64 {
+                            emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                            emitter::fmov_x_to_d(buf, V1, iregs[1]);
+                        } else {
+                            Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                            Self::emit_unbox_f32_to_s(buf, V1, iregs[1]);
+                        }
+                        if is_min {
+                            emitter::fminnm(buf, is_f64, V2, V0, V1);
+                        } else {
+                            emitter::fmaxnm(buf, is_f64, V2, V0, V1);
+                        }
+                        // ARMv8 FMINNM/FMAXNM returns qNaN on (num, sNaN),
+                        // whereas RISC-V minNum/maxNum returns `num` + NV.
+                        emitter::fcmp(buf, is_f64, V2, V2);
+                        let done_br = buf.offset();
+                        emitter::b_cond(buf, emitter::Cond::Vc, 0);
+                        emitter::fcmp(buf, is_f64, V0, V0);
+                        emitter::b_cond(buf, emitter::Cond::Vs, 2);
+                        emitter::mov_v128(buf, V2, V0);
+                        emitter::fcmp(buf, is_f64, V1, V1);
+                        emitter::b_cond(buf, emitter::Cond::Vs, 2);
+                        emitter::mov_v128(buf, V2, V1);
+                        let done_off = buf.offset();
+                        emitter::patch_branch(
+                            buf,
+                            done_br,
+                            BranchKind::Imm19,
+                            done_off,
+                        );
+                        self.emit_finalize_fp(buf, is_f64, oregs[0], V2, false);
                     }
-                    fp_op::MUL_D | fp_op::MUL_S => {
-                        emitter::fmul(buf, is_f64, V0, V0, V1);
+                    fp_op::FEQ_D..=fp_op::FLE_S => {
+                        let is_f64 = subop <= fp_op::FLE_D;
+                        if is_f64 {
+                            emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                            emitter::fmov_x_to_d(buf, V1, iregs[1]);
+                        } else {
+                            Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                            Self::emit_unbox_f32_to_s(buf, V1, iregs[1]);
+                        }
+                        let cond = match subop {
+                            fp_op::FEQ_D | fp_op::FEQ_S => {
+                                emitter::fcmp(buf, is_f64, V0, V1);
+                                emitter::Cond::Eq
+                            }
+                            fp_op::FLT_D | fp_op::FLT_S => {
+                                emitter::fcmpe(buf, is_f64, V0, V1);
+                                emitter::Cond::Mi
+                            }
+                            fp_op::FLE_D | fp_op::FLE_S => {
+                                emitter::fcmpe(buf, is_f64, V0, V1);
+                                emitter::Cond::Ls
+                            }
+                            _ => unreachable!(),
+                        };
+                        emitter::cset(buf, true, oregs[0], cond);
                     }
-                    fp_op::DIV_D | fp_op::DIV_S => {
-                        emitter::fdiv(buf, is_f64, V0, V0, V1);
+                    fp_op::CVT_D_S => {
+                        Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                        emitter::fcvt_d_s(buf, V0, V0);
+                        self.emit_finalize_fp(buf, true, oregs[0], V0, false);
                     }
-                    fp_op::SQRT_D | fp_op::SQRT_S => {
-                        emitter::fsqrt(buf, is_f64, V0, V0);
+                    fp_op::CVT_S_D => {
+                        emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                        emitter::fcvt_s_d(buf, V0, V0);
+                        self.emit_finalize_fp(buf, false, oregs[0], V0, true);
+                    }
+                    fp_op::CVT_D_W..=fp_op::CVT_S_LU => {
+                        let is_f64 = subop <= fp_op::CVT_D_LU;
+                        let is_i64 = matches!(
+                            subop,
+                            fp_op::CVT_D_L
+                                | fp_op::CVT_D_LU
+                                | fp_op::CVT_S_L
+                                | fp_op::CVT_S_LU
+                        );
+                        let is_signed = matches!(
+                            subop,
+                            fp_op::CVT_D_W
+                                | fp_op::CVT_D_L
+                                | fp_op::CVT_S_W
+                                | fp_op::CVT_S_L
+                        );
+                        if is_signed {
+                            emitter::scvtf(buf, is_i64, is_f64, V0, iregs[0]);
+                        } else {
+                            emitter::ucvtf(buf, is_i64, is_f64, V0, iregs[0]);
+                        }
+                        self.emit_finalize_fp(buf, is_f64, oregs[0], V0, false);
+                    }
+                    fp_op::CVT_W_D_RNE..=fp_op::CVT_LU_S_RTZ => {
+                        let is_f64 = subop <= fp_op::CVT_LU_D_RTZ;
+                        let base = if is_f64 {
+                            subop - fp_op::CVT_W_D_RNE
+                        } else {
+                            subop - fp_op::CVT_W_S_RNE
+                        };
+                        let is_rtz = base >= 4;
+                        let kind = base & 3; // 0=W, 1=WU, 2=L, 3=LU
+                        let is_i64 = kind >= 2;
+                        let is_signed = (kind & 1) == 0;
+                        if is_f64 {
+                            emitter::fmov_x_to_d(buf, V0, iregs[0]);
+                        } else {
+                            Self::emit_unbox_f32_to_s(buf, V0, iregs[0]);
+                        }
+                        // ARMv8 FCVT{N,Z}{S,U} yields 0 on NaN, whereas RISC-V
+                        // returns the maximum representable integer.
+                        emitter::fcmp(buf, is_f64, V0, V0);
+                        emitter::fcvt_to_int(
+                            buf,
+                            is_i64,
+                            is_f64,
+                            !is_signed,
+                            is_rtz,
+                            regs::TMP0,
+                            V0,
+                        );
+                        let nan_val = match kind {
+                            0 => i32::MAX as u64,
+                            1 => u32::MAX as u64,
+                            2 => i64::MAX as u64,
+                            _ => u64::MAX,
+                        };
+                        emitter::mov_imm(buf, is_i64, regs::TMP1, nan_val);
+                        emitter::csel(
+                            buf,
+                            is_i64,
+                            oregs[0],
+                            regs::TMP0,
+                            regs::TMP1,
+                            emitter::Cond::Vc,
+                        );
+                        if !is_i64 {
+                            emitter::sxtw(buf, oregs[0], oregs[0]);
+                        }
                     }
                     _ => unreachable!("unknown FpBinOp subop {subop}"),
                 }
-                self.emit_finalize_fp(buf, is_f64, oregs[0], V0);
             }
             Opcode::FpFma => {
                 use crate::ir::opcode::fp_op;
@@ -3044,7 +3262,7 @@ impl HostCodeGen for Aarch64CodeGen {
                     }
                     _ => unreachable!("unknown FpFma subop {subop}"),
                 }
-                self.emit_finalize_fp(buf, is_f64, oregs[0], V0);
+                self.emit_finalize_fp(buf, is_f64, oregs[0], V0, true);
             }
             Opcode::FpSync => {
                 if ctx.uses_native_fp {
@@ -3113,6 +3331,140 @@ impl HostCodeGen for Aarch64CodeGen {
                         debug_assert!(ok);
                     }
                     _ => unreachable!("unknown VecAlu128 kind {kind}"),
+                }
+            }
+            Opcode::VecFp128 => {
+                use crate::ir::opcode::vec_fp128_op;
+                const VRES: u8 = regs::VTMP0; // V31: final canonicalized result
+                const V1: u8 = 30; // vs1
+                const V2: u8 = 29; // vs2
+                const VD: u8 = 28; // vd input (for FMA)
+                const VCONST: u8 = 27; // canonical NaN / min_normal scratch
+
+                let subop = cargs[0];
+                let kind = vec_fp128_op::kind(subop);
+                let is_f64 = vec_fp128_op::is_f64(subop);
+                let packed = cargs[1];
+                let vd = packed & 0x1f;
+                let vs2 = (packed >> 8) & 0x1f;
+                let vs1 = (packed >> 16) & 0x1f;
+                let vbase = cargs[2];
+                let vd_off = vbase + vd * 32;
+                let vs2_off = vbase + vs2 * 32;
+                let vs1_off = vbase + vs1 * 32;
+                let insn = cargs[3];
+                let helper = u64::from(cargs[4]) | (u64::from(cargs[5]) << 32);
+
+                let ok = emitter::ldr_q(buf, V2, regs::ENV, vs2_off);
+                debug_assert!(ok);
+                if kind != vec_fp128_op::KIND_FSQRT {
+                    let ok = emitter::ldr_q(buf, V1, regs::ENV, vs1_off);
+                    debug_assert!(ok);
+                }
+                if kind >= vec_fp128_op::KIND_FMACC {
+                    let ok = emitter::ldr_q(buf, VD, regs::ENV, vd_off);
+                    debug_assert!(ok);
+                }
+
+                match kind {
+                    vec_fp128_op::KIND_FADD => {
+                        emitter::fadd_v128(buf, is_f64, VCONST, V2, V1);
+                    }
+                    vec_fp128_op::KIND_FSUB => {
+                        emitter::fsub_v128(buf, is_f64, VCONST, V2, V1);
+                    }
+                    vec_fp128_op::KIND_FMUL => {
+                        emitter::fmul_v128(buf, is_f64, VCONST, V2, V1);
+                    }
+                    vec_fp128_op::KIND_FDIV => {
+                        emitter::fdiv_v128(buf, is_f64, VCONST, V2, V1);
+                    }
+                    vec_fp128_op::KIND_FSQRT => {
+                        emitter::fsqrt_v128(buf, is_f64, VCONST, V2);
+                    }
+                    vec_fp128_op::KIND_FMACC => {
+                        emitter::mov_v128(buf, VCONST, VD);
+                        emitter::fmla_v128(buf, is_f64, VCONST, V1, V2);
+                    }
+                    vec_fp128_op::KIND_FNMACC => {
+                        emitter::fneg_v128(buf, is_f64, VCONST, VD);
+                        emitter::fmls_v128(buf, is_f64, VCONST, V1, V2);
+                    }
+                    vec_fp128_op::KIND_FMSAC => {
+                        emitter::fneg_v128(buf, is_f64, VCONST, VD);
+                        emitter::fmla_v128(buf, is_f64, VCONST, V1, V2);
+                    }
+                    vec_fp128_op::KIND_FNMSAC => {
+                        emitter::mov_v128(buf, VCONST, VD);
+                        emitter::fmls_v128(buf, is_f64, VCONST, V1, V2);
+                    }
+                    vec_fp128_op::KIND_FMADD => {
+                        emitter::mov_v128(buf, VCONST, V2);
+                        emitter::fmla_v128(buf, is_f64, VCONST, V1, VD);
+                    }
+                    vec_fp128_op::KIND_FNMADD => {
+                        emitter::fneg_v128(buf, is_f64, VCONST, V2);
+                        emitter::fmls_v128(buf, is_f64, VCONST, V1, VD);
+                    }
+                    vec_fp128_op::KIND_FMSUB => {
+                        emitter::fneg_v128(buf, is_f64, VCONST, V2);
+                        emitter::fmla_v128(buf, is_f64, VCONST, V1, VD);
+                    }
+                    vec_fp128_op::KIND_FNMSUB => {
+                        emitter::mov_v128(buf, VCONST, V2);
+                        emitter::fmls_v128(buf, is_f64, VCONST, V1, VD);
+                    }
+                    _ => unreachable!("unknown VecFp128 kind {kind}"),
+                }
+
+                // Canonicalize NaN lanes: VRES = (VCONST == VCONST) ? VCONST : qNaN.
+                emitter::fcmeq_v128(buf, is_f64, VRES, VCONST, VCONST);
+                if is_f64 {
+                    emitter::movz(buf, true, regs::TMP0, 0x7ff8, 48);
+                } else {
+                    emitter::movz(buf, false, regs::TMP0, 0x7fc0, 16);
+                }
+                emitter::dup_v128_gpr(buf, is_f64, V1, regs::TMP0);
+                emitter::bsl_v128(buf, VRES, VCONST, V1);
+
+                if self.fflags_offset != 0 {
+                    // Intercept any lane with |lane| <= min_normal before
+                    // overwriting `[ENV + vd_off]`.
+                    emitter::fabs_v128(buf, is_f64, V1, VRES);
+                    if is_f64 {
+                        emitter::movz(buf, true, regs::TMP0, 0x0010, 48);
+                    } else {
+                        emitter::movz(buf, false, regs::TMP0, 0x0080, 16);
+                    }
+                    emitter::dup_v128_gpr(buf, is_f64, V2, regs::TMP0);
+                    emitter::cmhs_v128(buf, is_f64, V1, V2, V1);
+                    if is_f64 {
+                        emitter::addp_2d(buf, V1, V1);
+                        emitter::fmov_d_to_x(buf, regs::TMP0, V1);
+                    } else {
+                        emitter::umaxv_4s(buf, V1, V1);
+                        emitter::fmov_s_to_w(buf, regs::TMP0, V1);
+                    }
+                    let branch_off = buf.offset();
+                    emitter::cbnz(buf, is_f64, regs::TMP0, 0);
+                    let ok = emitter::str_q(buf, VRES, regs::ENV, vd_off);
+                    debug_assert!(ok);
+                    let resume_off = buf.offset();
+                    let lazy_sync =
+                        std::mem::take(&mut *self.lazy_sync.lock().unwrap());
+                    self.vec_fp_slow_paths.lock().unwrap().push(
+                        VecFpSlowPath {
+                            branch_off,
+                            resume_off,
+                            vd_off,
+                            insn,
+                            helper,
+                            lazy_sync,
+                        },
+                    );
+                } else {
+                    let ok = emitter::str_q(buf, VRES, regs::ENV, vd_off);
+                    debug_assert!(ok);
                 }
             }
             Opcode::QemuLd128 | Opcode::QemuSt128 => {

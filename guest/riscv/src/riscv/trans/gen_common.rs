@@ -91,6 +91,120 @@ impl RiscvDisasContext {
         rm == 0 || (rm == 7 && self.tb_frm == Some(0))
     }
 
+    /// Return `Some(is_rtz)` when `rm` resolves statically to RNE (`false`)
+    /// or RTZ (`true`) and native scalar FP lowering is enabled.
+    pub(super) fn native_fp_rm_rne_or_rtz(&self, rm: i64) -> Option<bool> {
+        if !self.use_native_fp {
+            return None;
+        }
+        let eff = if rm == 7 { i64::from(self.tb_frm?) } else { rm };
+        match eff {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Pure-IR IEEE-754 sign-injection for f64 (`mode`: 0=j, 1=jn, 2=jx).
+    pub(super) fn gen_fsgnj_f64(
+        &self,
+        ir: &mut Context,
+        rs1: TempIdx,
+        rs2: TempIdx,
+        mode: u8,
+    ) -> TempIdx {
+        let sign_bit = ir.new_const(Type::I64, 1u64 << 63);
+        let mag_mask = ir.new_const(Type::I64, !(1u64 << 63));
+        let dst = ir.new_temp(Type::I64);
+        match mode {
+            0 => {
+                let mag = ir.new_temp(Type::I64);
+                let sgn = ir.new_temp(Type::I64);
+                ir.gen_and(Type::I64, mag, rs1, mag_mask);
+                ir.gen_and(Type::I64, sgn, rs2, sign_bit);
+                ir.gen_or(Type::I64, dst, mag, sgn);
+            }
+            1 => {
+                let mag = ir.new_temp(Type::I64);
+                let sgn = ir.new_temp(Type::I64);
+                let inv = ir.new_temp(Type::I64);
+                ir.gen_and(Type::I64, mag, rs1, mag_mask);
+                ir.gen_xor(Type::I64, inv, rs2, sign_bit);
+                ir.gen_and(Type::I64, sgn, inv, sign_bit);
+                ir.gen_or(Type::I64, dst, mag, sgn);
+            }
+            _ => {
+                let sgn = ir.new_temp(Type::I64);
+                ir.gen_and(Type::I64, sgn, rs2, sign_bit);
+                ir.gen_xor(Type::I64, dst, rs1, sgn);
+            }
+        }
+        dst
+    }
+
+    /// Pure-IR IEEE-754 sign-injection for NaN-boxed f32 (`mode`: 0=j, 1=jn, 2=jx).
+    pub(super) fn gen_fsgnj_f32(
+        &self,
+        ir: &mut Context,
+        rs1: TempIdx,
+        rs2: TempIdx,
+        mode: u8,
+    ) -> TempIdx {
+        let unbox = |ir: &mut Context, v: TempIdx| -> TempIdx {
+            let hi = ir.new_temp(Type::I64);
+            let s32 = ir.new_const(Type::I64, 32);
+            ir.gen_shr(Type::I64, hi, v, s32);
+            let all_ones = ir.new_const(Type::I64, 0xffff_ffff);
+            let qnan = ir.new_const(Type::I64, 0x7fc0_0000);
+            let out = ir.new_temp(Type::I64);
+            ir.gen_movcond(
+                Type::I64,
+                out,
+                hi,
+                all_ones,
+                v,
+                qnan,
+                machina_accel::ir::Cond::Eq,
+            );
+            out
+        };
+        let a = unbox(ir, rs1);
+        let b = unbox(ir, rs2);
+        let sign_bit = ir.new_const(Type::I64, 1u64 << 31);
+        let mag_mask = ir.new_const(Type::I64, 0x7fff_ffffu64);
+        let box_mask = ir.new_const(Type::I64, 0xffff_ffff_0000_0000u64);
+        let raw = ir.new_temp(Type::I64);
+        match mode {
+            0 => {
+                let mag = ir.new_temp(Type::I64);
+                let sgn = ir.new_temp(Type::I64);
+                ir.gen_and(Type::I64, mag, a, mag_mask);
+                ir.gen_and(Type::I64, sgn, b, sign_bit);
+                ir.gen_or(Type::I64, raw, mag, sgn);
+            }
+            1 => {
+                let mag = ir.new_temp(Type::I64);
+                let inv = ir.new_temp(Type::I64);
+                let sgn = ir.new_temp(Type::I64);
+                ir.gen_and(Type::I64, mag, a, mag_mask);
+                ir.gen_xor(Type::I64, inv, b, sign_bit);
+                ir.gen_and(Type::I64, sgn, inv, sign_bit);
+                ir.gen_or(Type::I64, raw, mag, sgn);
+            }
+            _ => {
+                let sgn = ir.new_temp(Type::I64);
+                let lo_mask = ir.new_const(Type::I64, 0xffff_ffffu64);
+                let lo = ir.new_temp(Type::I64);
+                ir.gen_and(Type::I64, lo, a, lo_mask);
+                ir.gen_and(Type::I64, sgn, b, sign_bit);
+                ir.gen_xor(Type::I64, raw, lo, sgn);
+            }
+        }
+        let dst = ir.new_temp(Type::I64);
+        ir.gen_or(Type::I64, dst, raw, box_mask);
+        dst
+    }
+
     // -- FP state helpers -----------------------------------
 
     pub(super) fn gen_fp_check(&mut self, ir: &mut Context) -> bool {

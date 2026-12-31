@@ -327,9 +327,11 @@ pub fn pack<F: FloatFormat>(parts: &mut FloatParts, env: &mut FloatEnv) -> F {
     parts.frac =
         apply_rounding(parts.frac, remainder, half, round_mask, rm, parts.sign);
 
-    // Check if rounding caused the integer bit to overflow
-    // (e.g., frac was all-ones in the fraction field).
-    if parts.frac >> (INT_BIT + 1) != 0 {
+    // Check if a subnormal rounded up to minimum normal or a normal mantissa
+    // overflowed into bit INT_BIT + 1.
+    if biased_exp == 0 && (parts.frac >> INT_BIT) != 0 {
+        biased_exp = 1;
+    } else if parts.frac >> (INT_BIT + 1) != 0 {
         parts.frac >>= 1;
         biased_exp += 1;
     }
