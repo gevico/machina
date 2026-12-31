@@ -121,9 +121,19 @@ impl RamBlock {
         let atom = unsafe {
             &*self.mmap.as_mut_ptr().add(word_off).cast::<AtomicU64>()
         };
-        let _ = atom.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            Some((cur & !mask) | (bits & mask))
-        });
+        let mut cur = atom.load(Ordering::Acquire);
+        loop {
+            let next = (cur & !mask) | (bits & mask);
+            match atom.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Atomically load 1, 2, 4, or 8 little-endian bytes at `offset` using
