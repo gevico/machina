@@ -301,6 +301,7 @@ where
         } else {
             cpu.reset_exit_request();
         }
+        flush_pending_tbs(shared, per_cpu, cpu, &mut next_tb_hint);
 
         let pc = cpu.get_pc();
         let flags = cpu.get_flags();
