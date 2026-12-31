@@ -900,3 +900,50 @@ fn test_rvv_round6b_review_regressions() {
     assert_eq!(fc.cpu.csr.mstatus & MSTATUS_VS, MSTATUS_VS);
     assert_eq!(aspace.read(GPA::new(0x8ffe), 2), 0xbeef); // untouched!
 }
+
+#[test]
+fn test_rvv_scalar_to_vector_move_honors_nonzero_vstart() {
+    use machina_guest_riscv::riscv::vector::helper_rvv_op;
+
+    let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::Rva23);
+    cpu.csr.mstatus |= MSTATUS_VS | (3 << 13); // VS=Dirty, FS=Dirty
+    cpu.csr.vtype = 0x10; // SEW=32, LMUL=1
+    cpu.csr.vl = 4;
+
+    // 1. vmv.s.x with 0 < vstart < vl must write element 0 and clear vstart.
+    cpu.vec.set_elem_u64(4, 0, 4, 16, 0x1111_2222);
+    cpu.vec.set_elem_u64(4, 1, 4, 16, 0x3333_4444);
+    cpu.gpr[5] = 0xdead_beef;
+    cpu.csr.vstart = 1;
+    let vmv_s_x = enc_opv(0x10, 1, 0, 5, 0b110, 4);
+    assert_eq!(helper_rvv_op(&mut cpu, u64::from(vmv_s_x)), 0);
+    assert_eq!(cpu.vec.get_elem_u64(4, 0, 4, 16), 0xdead_beef);
+    assert_eq!(cpu.vec.get_elem_u64(4, 1, 4, 16), 0x3333_4444);
+    assert_eq!(cpu.csr.vstart, 0);
+
+    // 2. vmv.s.x with vstart >= vl must leave element 0 unchanged and clear
+    //    vstart.
+    cpu.gpr[5] = 0xaaaa_bbbb;
+    cpu.csr.vstart = 4;
+    assert_eq!(helper_rvv_op(&mut cpu, u64::from(vmv_s_x)), 0);
+    assert_eq!(cpu.vec.get_elem_u64(4, 0, 4, 16), 0xdead_beef);
+    assert_eq!(cpu.csr.vstart, 0);
+
+    // 3. vfmv.s.f with 0 < vstart < vl must write element 0 and clear vstart.
+    let f32_val = 2.5f32.to_bits();
+    cpu.vec.set_elem_u64(6, 0, 4, 16, 0x1234_5678);
+    cpu.fpr[2] = 0xffff_ffff_0000_0000 | u64::from(f32_val);
+    cpu.csr.vstart = 2;
+    let vfmv_s_f = enc_opv(0x10, 1, 0, 2, 0b101, 6);
+    assert_eq!(helper_rvv_op(&mut cpu, u64::from(vfmv_s_f)), 0);
+    assert_eq!(cpu.vec.get_elem_u64(6, 0, 4, 16), u64::from(f32_val));
+    assert_eq!(cpu.csr.vstart, 0);
+
+    // 4. vfmv.s.f with vstart >= vl must leave element 0 unchanged and clear
+    //    vstart.
+    cpu.fpr[2] = 0xffff_ffff_0000_0000 | u64::from(9.0f32.to_bits());
+    cpu.csr.vstart = 4;
+    assert_eq!(helper_rvv_op(&mut cpu, u64::from(vfmv_s_f)), 0);
+    assert_eq!(cpu.vec.get_elem_u64(6, 0, 4, 16), u64::from(f32_val));
+    assert_eq!(cpu.csr.vstart, 0);
+}
