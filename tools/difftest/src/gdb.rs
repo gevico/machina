@@ -256,10 +256,10 @@ fn parse_regs_hex(hex: &str) -> io::Result<RegState> {
     let mut state = RegState {
         regs: [0u64; GDB_NUM_REGS],
     };
-    for i in 0..GDB_NUM_REGS {
+    for (i, slot) in state.regs.iter_mut().enumerate() {
         let off = i * REG_BYTES * 2;
         let s = &hex[off..off + REG_BYTES * 2];
-        state.regs[i] = parse_le_hex_u64(s)?;
+        *slot = parse_le_hex_u64(s)?;
     }
     Ok(state)
 }
@@ -273,8 +273,8 @@ fn parse_le_hex_u64(s: &str) -> io::Result<u64> {
         ));
     }
     let mut bytes = [0u8; 8];
-    for i in 0..8 {
-        bytes[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     }
     Ok(u64::from_le_bytes(bytes))
