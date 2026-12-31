@@ -139,3 +139,39 @@ fn ranges_size_cells_come_from_child_bus() {
         }],
     );
 }
+
+#[test]
+fn omitted_address_cells_defaults_to_two_and_size_cells_to_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dts = dir.path().join("defaults.dts");
+    std::fs::write(
+        &dts,
+        "/dts-v1/;\n\
+         / {\n\
+             memory@80000000 {\n\
+                 device_type = \"memory\";\n\
+                 reg = <0x0 0x80000000 0x1000>;\n\
+             };\n\
+         };\n",
+    )
+    .expect("write defaults.dts");
+    let input = DtsInput {
+        file: &dts,
+        fragments: &[],
+        include_dirs: &[],
+        defines: &[],
+    };
+    let dtb = compile(&input).expect("compile defaults.dts");
+    let tree = DeviceTree::from_dtb(&dtb).expect("parse defaults.dtb");
+
+    assert_eq!(tree.address_cells(tree.root()), 2);
+    assert_eq!(tree.size_cells(tree.root()), 1);
+    let mem = tree.node_by_path("/memory@80000000").expect("memory node");
+    assert_eq!(
+        tree.reg(mem).unwrap(),
+        [RegEntry {
+            addr: 0x8000_0000,
+            size: 0x1000,
+        }],
+    );
+}
