@@ -140,9 +140,9 @@ pub struct RiscvCpu {
     /// Exit flag for breaking goto_tb chains (used by inline tests).
     pub neg_align: AtomicI32,
     /// Pointer to the heap-pinned cross-thread `ExitFlagSlot` (`*const AtomicI32`).
-    /// Full-system JIT `goto_tb` and inline `jalr` hops read through this
-    /// pointer so cross-thread exit requests never alias `&mut RiscvCpu`.
-    pub exit_flag_ptr: u64,
+    /// Private and initialized once from `exit_slot.as_addr()` so safe code
+    /// cannot replace it with an arbitrary address.
+    exit_flag_ptr: u64,
 
     /// Physical pages written since last fence.i. Used
     /// for page-granularity TB invalidation.
@@ -343,6 +343,13 @@ impl RiscvCpu {
     /// Attach a safe backing [`RamBlock`] mapped at `[base, base + block.size())`
     /// and synchronize `guest_base`, `ram_base`, and `ram_end`.
     pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let rebinding = self.ram_window.is_some();
+        if rebinding {
+            // Bump the target block's version so re-attaching a block edited
+            // offline cannot match pre-detach cached TBs on any engine.
+            block.bump_version();
+            self.tb_flush_pending = true;
+        }
         let size = block.size();
         self.guest_base = block.host_addr().wrapping_sub(base as usize) as u64;
         self.ram_base = base;
