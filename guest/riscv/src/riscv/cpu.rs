@@ -111,10 +111,11 @@ pub struct RiscvCpu {
     /// End of the RAM window (ram_base + ram_size).
     pub ram_end: u64,
 
-    /// Set by handle_priv_csr when satp is written.
-    /// The exec loop checks this flag and performs
-    /// TB invalidation when set.
+    /// Set when a global TB invalidation is pending (e.g. PMP / RAM rebind).
     pub tb_flush_pending: bool,
+    /// Set when per-CPU jump caches and dispatch hints must be dropped without
+    /// wiping `TbStore` (e.g. `satp` write or remote `sfence.vma`).
+    pub jmp_cache_flush_pending: bool,
 
     /// Physical PC from the last gen_code() translation.
     /// Used by the exec loop to record phys_pc in TB.
@@ -315,6 +316,7 @@ impl RiscvCpu {
             ram_base: 0,
             ram_end: 0,
             tb_flush_pending: false,
+            jmp_cache_flush_pending: false,
             last_phys_pc: 0,
             last_phys_pc2: None,
             fault_pc: 0,
@@ -341,12 +343,14 @@ impl RiscvCpu {
         &self.exit_slot
     }
 
-    /// Clear the inline indirect-branch jump cache.
+    /// Clear the inline indirect-branch jump cache and request exec-loop
+    /// jump-cache / dispatch-hint invalidation.
     pub fn invalidate_jmp_cache(&mut self) {
         for entry in &mut self.jmp_cache {
             entry.guest_pc = u64::MAX;
             entry.host_ptr = 0;
         }
+        self.jmp_cache_flush_pending = true;
     }
 
     /// Attach a safe backing [`RamBlock`] mapped at `[base, base + block.size())`
