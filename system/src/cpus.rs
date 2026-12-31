@@ -462,10 +462,10 @@ impl FullSystemCpu {
             }
         }
         let mut mip = self.cpu.csr.mip | dev_mip;
-        if self.cpu.csr.stimecmp != u64::MAX
-            && self.cpu.csr.sstc_active(self.cpu.profile())
-        {
-            if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+        if self.cpu.csr.sstc_active(self.cpu.profile()) {
+            if self.cpu.csr.stimecmp != u64::MAX
+                && self.read_time_mmio() >= self.cpu.csr.stimecmp
+            {
                 mip |= 1u64 << 5;
             } else {
                 mip &= !(1u64 << 5);
