@@ -14,9 +14,6 @@ jobs:
           - os: ubuntu-latest
             name: linux
             shell: bash
-          - os: macos-15
-            name: macos-arm64
-            shell: bash
           - os: windows-latest
             name: msys2
             shell: msys2 {0}

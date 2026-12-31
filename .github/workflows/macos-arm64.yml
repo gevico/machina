@@ -1,0 +1,73 @@
+name: macos-arm64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-arm64:
+    name: macos-arm64
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 60
+    outputs:
+      ran: ${{ steps.acquired.outputs.ran }}
+      clippy: ${{ steps.clippy.outcome }}
+      tests: ${{ steps.tests.outcome }}
+
+    steps:
+      - name: Mark runner acquired
+        id: acquired
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout machina
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install just
+        uses: extractions/setup-just@v3
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install test dependencies
+        run: brew install dtc
+
+      - name: Run Clippy
+        id: clippy
+        run: just clippy
+
+      - name: Run all tests
+        id: tests
+        run: cargo test -p machina-tests
+
+  macos-arm64-gate:
+    name: macos-arm64 (gate)
+    needs: macos-arm64
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Evaluate macOS arm64 result
+        run: |
+          if [ "${{ needs.macos-arm64.outputs.ran }}" != "true" ]; then
+            echo "::notice::macOS arm64 runner was not acquired; skipping."
+            exit 0
+          fi
+          if [ "${{ needs.macos-arm64.outputs.clippy }}" != "success" ] \
+             || [ "${{ needs.macos-arm64.outputs.tests }}" != "success" ]; then
+            echo "::error::macOS arm64 check failed (clippy=${{ needs.macos-arm64.outputs.clippy }}, tests=${{ needs.macos-arm64.outputs.tests }})."
+            exit 1
+          fi
+          echo "macOS arm64 clippy and tests passed."

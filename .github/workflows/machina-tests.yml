@@ -14,8 +14,6 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux
-          - os: macos-15
-            name: macos-arm64
           - os: windows-latest
             name: msys2
     runs-on: ${{ matrix.os }}
@@ -68,16 +66,8 @@ jobs:
             gcc-riscv64-linux-gnu \
             qemu-user
 
-      - name: Install test dependencies (macOS)
-        if: matrix.name == 'macos-arm64'
-        run: brew install dtc
-
       - name: Run all tests (Linux)
         if: matrix.name == 'linux'
-        run: cargo test -p machina-tests
-
-      - name: Run all tests (macOS arm64)
-        if: matrix.name == 'macos-arm64'
         run: cargo test -p machina-tests
 
       - name: Run all tests (Windows)
