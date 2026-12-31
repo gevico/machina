@@ -73,7 +73,6 @@ impl GuestCpu for TestCpu {
     fn env_mut(&mut self) -> &mut Self::Env {
         &mut self.cpu
     }
-
     fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
         &mut self.cpu
     }
@@ -322,12 +321,12 @@ fn test_concurrent_translation() {
 #[test]
 fn test_concurrent_chain_and_invalidate() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
     use std::time::Duration;
 
     const VCPUS: usize = 4;
     const INVALIDATORS: usize = 2;
-    const ITERATIONS: u64 = 25_000_000;
+    const ITERATIONS: u64 = 80_000_000;
     // Every invalidation can cost one new TB; stay far below the
     // TB store capacity.
     const MAX_ROUNDS: usize = 8000;
@@ -355,15 +354,17 @@ fn test_concurrent_chain_and_invalidate() {
     // Invalidating one TB from two threads at once is not part of
     // the protocol under test; the invalidators take turns.
     let turn = Arc::new(Mutex::new(()));
+    let start_barrier = Arc::new(Barrier::new(VCPUS + INVALIDATORS));
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
     let mut vcpus = Vec::new();
     for _ in 0..VCPUS {
-        let (c, s, p, tx) = (
+        let (c, s, p, tx, barrier) = (
             code.clone(),
             shared.clone(),
             patched.clone(),
             done_tx.clone(),
+            start_barrier.clone(),
         );
         vcpus.push(thread::spawn(move || {
             let mut cpu = TestCpu {
@@ -372,6 +373,7 @@ fn test_concurrent_chain_and_invalidate() {
             };
             cpu.cpu.gpr[3] = ITERATIONS;
             let mut per_cpu = new_per_cpu();
+            barrier.wait();
             let r = cpu_exec_loop(&s, &mut per_cpu, &mut cpu);
             p.fetch_add(per_cpu.stats.chain_patched, Ordering::Relaxed);
             tx.send(()).unwrap();
@@ -383,13 +385,15 @@ fn test_concurrent_chain_and_invalidate() {
 
     let mut invalidators = Vec::new();
     for _ in 0..INVALIDATORS {
-        let (s, stop, n, turn) = (
+        let (s, stop, n, turn, barrier) = (
             shared.clone(),
             stop.clone(),
             invalidations.clone(),
             turn.clone(),
+            start_barrier.clone(),
         );
         invalidators.push(thread::spawn(move || {
+            barrier.wait();
             while !stop.load(Ordering::Acquire)
                 && (n.load(Ordering::Relaxed) as usize) < MAX_ROUNDS
             {
@@ -402,7 +406,7 @@ fn test_concurrent_chain_and_invalidate() {
                         hit = true;
                     }
                 }
-                if !hit {
+                if !hit || n.load(Ordering::Relaxed) <= 200 {
                     thread::yield_now();
                 } else {
                     thread::sleep(Duration::from_micros(20));

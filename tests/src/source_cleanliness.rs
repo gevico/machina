@@ -300,7 +300,7 @@ fn workspace_crates_outside_tcb_forbid_unsafe_code() {
             );
             let content = std::fs::read_to_string(src_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
-            let stripped = strip_rust_comments(&content);
+            let stripped = strip_rust_comments_and_strings(&content);
             let has_forbid = stripped
                 .lines()
                 .any(|l| l.trim() == "#![forbid(unsafe_code)]");
@@ -327,7 +327,7 @@ fn workspace_crates_outside_tcb_forbid_unsafe_code() {
                     stack.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let src = std::fs::read_to_string(&path).unwrap();
-                    let stripped = strip_rust_comments(&src);
+                    let stripped = strip_rust_comments_and_strings(&src);
                     if contains_token(&stripped, "unsafe") {
                         let rel = path.strip_prefix(repo).unwrap_or(&path);
                         violations.push(format!(
@@ -347,15 +347,15 @@ fn workspace_crates_outside_tcb_forbid_unsafe_code() {
     );
 }
 
-/// Remove `//` line comments and nested `/* ... */` block comments from Rust
-/// source while keeping string literals intact so comment text does not create
-/// false positives or hide real `unsafe` tokens.
-fn strip_rust_comments(src: &str) -> String {
+/// Remove `//` line comments, nested `/* ... */` block comments, and string
+/// literal bodies (standard `"..."`, byte/C strings, and raw `r#"..."#`
+/// strings) from Rust source while preserving newlines so comment or string
+/// contents can neither trigger false positives nor spoof `#![forbid]`.
+fn strip_rust_comments_and_strings(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
     let mut block_depth = 0usize;
-    let mut in_string = false;
     while i < bytes.len() {
         if block_depth > 0 {
             if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
@@ -375,22 +375,6 @@ fn strip_rust_comments(src: &str) -> String {
             }
             continue;
         }
-        if in_string {
-            let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
-            if ch == '\\' && i + 1 < bytes.len() {
-                i += ch.len_utf8();
-                let next = src[i..].chars().next().unwrap();
-                out.push(next);
-                i += next.len_utf8();
-            } else {
-                if ch == '"' {
-                    in_string = false;
-                }
-                i += ch.len_utf8();
-            }
-            continue;
-        }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -402,10 +386,97 @@ fn strip_rust_comments(src: &str) -> String {
             i += 2;
             continue;
         }
-        let ch = src[i..].chars().next().unwrap();
-        if ch == '"' {
-            in_string = true;
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        let raw_r_pos = if bytes[i] == b'r' {
+            Some(i)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = r_pos + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let hashes = j - (r_pos + 1);
+                    j += 1;
+                    out.push_str("\"\"");
+                    while j < bytes.len() {
+                        if bytes[j] == b'\n' {
+                            out.push('\n');
+                        }
+                        if bytes[j] == b'"' {
+                            let mut k = 0;
+                            while k < hashes
+                                && j + 1 + k < bytes.len()
+                                && bytes[j + 1 + k] == b'#'
+                            {
+                                k += 1;
+                            }
+                            if k == hashes {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
         }
+        // Standard string literal: "..." (also covers b"..." / c"...").
+        if bytes[i] == b'"' {
+            out.push_str("\"\"");
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char literal so '"' does not look like a string start.
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len()
+                && bytes[i + 1] != b'\\'
+                && bytes[i + 2] == b'\''
+            {
+                out.push_str("' '");
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len()
+                && bytes[i + 1] == b'\\'
+                && bytes[i + 3] == b'\''
+            {
+                out.push_str("' '");
+                i += 4;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
