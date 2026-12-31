@@ -868,9 +868,14 @@ fn exec_fp_convert(
                                 Float32::from_bits(v as u32),
                                 &mut elem_fe,
                             );
-                            if elem_fe.flags().contains(ExcFlags::INVALID)
-                                || u > u32::from(u16::MAX)
-                            {
+                            if elem_fe.flags().contains(ExcFlags::INVALID) {
+                                fe.raise(ExcFlags::INVALID);
+                                if u == 0 {
+                                    0
+                                } else {
+                                    u64::from(u16::MAX)
+                                }
+                            } else if u > u32::from(u16::MAX) {
                                 fe.raise(ExcFlags::INVALID);
                                 u64::from(u16::MAX)
                             } else {
