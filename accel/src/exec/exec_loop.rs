@@ -51,7 +51,7 @@ fn sync_jump_cache<B: HostCodeGen>(
 /// physical page (`phys_pc2`).
 #[inline]
 fn tb_phys_matches<C: GuestCpu>(
-    cpu: &C,
+    cpu: &mut C,
     tb: &TranslationBlock,
     pc: u64,
     cur_phys: u64,
@@ -63,7 +63,7 @@ fn tb_phys_matches<C: GuestCpu>(
     }
     if let Some(expected_p2) = tb.phys_pc2 {
         let next_page_va = (pc & !0xFFF).wrapping_add(0x1000);
-        if cpu.translate_pc(next_page_va) != expected_p2 {
+        if cpu.translate_pc_fill(next_page_va) != expected_p2 {
             return false;
         }
     }
@@ -595,21 +595,33 @@ where
                             .tb_store
                             .invalidate_all(shared.code_buf(), &shared.backend);
                         per_cpu.jump_cache.invalidate();
+                        cpu.invalidate_inline_jmp_cache();
+                        next_tb_hint = None;
+                    }
+                    ArchExitAction::FlushJumpCache => {
+                        per_cpu.jump_cache.invalidate();
+                        cpu.invalidate_inline_jmp_cache();
                         next_tb_hint = None;
                     }
                     ArchExitAction::FlushDirtyTbPages(dirty) => {
                         if dirty.is_empty() {
-                            shared.tb_store.invalidate_all(
-                                shared.code_buf(),
-                                &shared.backend,
-                            );
+                            if !cpu.tracks_code_page_writes() {
+                                shared.tb_store.invalidate_all(
+                                    shared.code_buf(),
+                                    &shared.backend,
+                                );
+                                per_cpu.jump_cache.invalidate();
+                                cpu.invalidate_inline_jmp_cache();
+                                next_tb_hint = None;
+                            }
                         } else {
                             for page in &dirty {
                                 shared.notify_code_page_write(*page);
                             }
+                            per_cpu.jump_cache.invalidate();
+                            cpu.invalidate_inline_jmp_cache();
+                            next_tb_hint = None;
                         }
-                        per_cpu.jump_cache.invalidate();
-                        next_tb_hint = None;
                     }
                     ArchExitAction::FlushPendingTb
                     | ArchExitAction::FlushPendingTbInstretDiscarded
@@ -709,7 +721,7 @@ where
     // have changed after sfence.vma/satp activity.
     sync_jump_cache(shared, per_cpu);
 
-    let cur_phys = cpu.translate_pc(pc);
+    let cur_phys = cpu.translate_pc_fill(pc);
     if cur_phys == u64::MAX {
         per_cpu.stats.translate += 1;
         return tb_gen_code(shared, per_cpu, cpu, pc, flags, 0);
@@ -730,11 +742,11 @@ where
         }
     }
 
-    // Slow path: hash table.
+    // Slow path: hash table (keyed on virtual PC, flags, RAM, and phys_pc).
     let (ram_id, ram_base) = cpu.ram_identity();
     if let Some(idx) = shared
         .tb_store
-        .lookup_with_cflags_and_ram(pc, flags, 0, ram_id, ram_base)
+        .lookup_with_cflags_and_ram(pc, flags, 0, ram_id, ram_base, cur_phys)
     {
         let tb = shared.tb_store.get(idx);
         if tb_phys_matches(cpu, tb, pc, cur_phys) {
@@ -782,15 +794,16 @@ where
     // Double-check: another thread may have translated this
     // PC while we waited for the lock.
     if !ephemeral {
-        if let Some(idx) = shared
-            .tb_store
-            .lookup_with_cflags_and_ram(pc, flags, 0, ram_id, ram_base)
-        {
-            let cur_phys = cpu.translate_pc(pc);
-            let tb = shared.tb_store.get(idx);
-            if cur_phys != u64::MAX && tb_phys_matches(cpu, tb, pc, cur_phys) {
-                per_cpu.jump_cache.insert(pc, idx);
-                return Some(idx);
+        let cur_phys = cpu.translate_pc_fill(pc);
+        if cur_phys != u64::MAX {
+            if let Some(idx) = shared.tb_store.lookup_with_cflags_and_ram(
+                pc, flags, 0, ram_id, ram_base, cur_phys,
+            ) {
+                let tb = shared.tb_store.get(idx);
+                if tb_phys_matches(cpu, tb, pc, cur_phys) {
+                    per_cpu.jump_cache.insert(pc, idx);
+                    return Some(idx);
+                }
             }
         }
     }
@@ -951,7 +964,7 @@ where
 {
     sync_jump_cache(shared, per_cpu);
 
-    let cur_phys = cpu.translate_pc(pc);
+    let cur_phys = cpu.translate_pc_fill(pc);
     if cur_phys == u64::MAX {
         return tb_gen_single(shared, per_cpu, cpu, pc, flags);
     }
@@ -975,6 +988,7 @@ where
         SINGLE_STEP_CFLAGS,
         ram_id,
         ram_base,
+        cur_phys,
     ) {
         let tb = shared.tb_store.get(idx);
         if tb_phys_matches(cpu, tb, pc, cur_phys) {
@@ -1003,18 +1017,21 @@ where
     }
 
     let (ram_id, ram_base) = cpu.ram_identity();
-    if let Some(idx) = shared.tb_store.lookup_with_cflags_and_ram(
-        pc,
-        flags,
-        SINGLE_STEP_CFLAGS,
-        ram_id,
-        ram_base,
-    ) {
-        let cur_phys = cpu.translate_pc(pc);
-        let tb = shared.tb_store.get(idx);
-        if cur_phys != u64::MAX && tb_phys_matches(cpu, tb, pc, cur_phys) {
-            per_cpu.jump_cache.insert(pc, idx);
-            return Some(idx);
+    let cur_phys = cpu.translate_pc_fill(pc);
+    if cur_phys != u64::MAX {
+        if let Some(idx) = shared.tb_store.lookup_with_cflags_and_ram(
+            pc,
+            flags,
+            SINGLE_STEP_CFLAGS,
+            ram_id,
+            ram_base,
+            cur_phys,
+        ) {
+            let tb = shared.tb_store.get(idx);
+            if tb_phys_matches(cpu, tb, pc, cur_phys) {
+                per_cpu.jump_cache.insert(pc, idx);
+                return Some(idx);
+            }
         }
     }
 

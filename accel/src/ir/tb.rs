@@ -129,8 +129,9 @@ impl TranslationBlock {
 
     /// Compute hash bucket index for TB lookup.
     pub fn hash(pc: u64, flags: u32) -> usize {
-        let h = pc.wrapping_mul(0x9e3779b97f4a7c15) ^ (flags as u64);
-        (h as usize) & (TB_HASH_SIZE - 1)
+        let mixed = pc ^ (u64::from(flags).wrapping_mul(0x517c_c1b7_2722_0a95));
+        let h = mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h >> (64 - 15)) as usize) & (TB_HASH_SIZE - 1)
     }
 
     /// Record the offset of a `goto_tb` jump instruction for exit slot `n`.

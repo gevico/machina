@@ -189,12 +189,19 @@ impl TbStore {
         let dst_tb = self.get(dst);
         // Atomic and single-step TBs must enter and exit through
         // cpu_exec_loop so locking and single-step isolation hold.
+        // Direct goto_tb chains stay within one 4 KiB page (matching QEMU
+        // TCG's use_goto_tb rule) so sfence.vma / satp remappings only need
+        // to flush virtual jump caches rather than the entire TB store.
         if src_tb.contains_atomic
             || dst_tb.contains_atomic
             || src_tb.cflags != 0
             || dst_tb.cflags != 0
             || src_tb.ram_id != dst_tb.ram_id
             || src_tb.ram_base != dst_tb.ram_base
+            || (src_tb.pc >> 12) != (dst_tb.pc >> 12)
+            || (src_tb.phys_pc >> 12) != (dst_tb.phys_pc >> 12)
+            || src_tb.phys_pc2.is_some()
+            || dst_tb.phys_pc2.is_some()
         {
             return ChainOutcome::Skipped;
         }
@@ -395,11 +402,11 @@ impl TbStore {
         flags: u32,
         cflags: u32,
     ) -> Option<usize> {
-        self.lookup_inner(pc, flags, cflags, None)
+        self.lookup_inner(pc, flags, cflags, None, None)
     }
 
     /// Lookup a valid TB by `(pc, flags, cflags)` that also matches exact
-    /// guest RAM identity `(ram_id, ram_base)`.
+    /// guest RAM identity `(ram_id, ram_base)` and physical PC.
     pub(crate) fn lookup_with_cflags_and_ram(
         &self,
         pc: u64,
@@ -407,8 +414,15 @@ impl TbStore {
         cflags: u32,
         ram_id: u64,
         ram_base: u64,
+        phys_pc: u64,
     ) -> Option<usize> {
-        self.lookup_inner(pc, flags, cflags, Some((ram_id, ram_base)))
+        self.lookup_inner(
+            pc,
+            flags,
+            cflags,
+            Some((ram_id, ram_base)),
+            Some(phys_pc),
+        )
     }
 
     fn lookup_inner(
@@ -417,6 +431,7 @@ impl TbStore {
         flags: u32,
         cflags: u32,
         ram_identity: Option<(u64, u64)>,
+        phys_pc: Option<u64>,
     ) -> Option<usize> {
         let _flush = self.flush_lock.read().unwrap();
         let gen = self.global_gen.load(Ordering::Acquire);
@@ -428,12 +443,14 @@ impl TbStore {
             let ram_ok = ram_identity.is_none_or(|(rid, rbase)| {
                 tb.ram_id == rid && tb.ram_base == rbase
             });
+            let phys_ok = phys_pc.is_none_or(|p| tb.phys_pc == p);
             if tb.gen.load(Ordering::Acquire) == gen
                 && !tb.invalid.load(Ordering::Acquire)
                 && tb.pc == pc
                 && tb.flags == flags
                 && tb.cflags == cflags
                 && ram_ok
+                && phys_ok
             {
                 return Some(idx);
             }
