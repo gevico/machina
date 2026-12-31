@@ -374,9 +374,13 @@ impl SbiBackend {
         slot.service(|ops| {
             if ops.sfence_vma {
                 cpu.mmu.flush();
+                cpu.invalidate_jmp_cache();
             }
-            if ops.fence_i || ops.sfence_vma {
-                cpu.tb_flush_pending = true;
+            if ops.fence_i {
+                cpu.invalidate_jmp_cache();
+                if self.tb_flush_cb.is_none() {
+                    cpu.tb_flush_pending = true;
+                }
             }
         });
     }
@@ -426,8 +430,14 @@ impl SbiBackend {
             if Some(target) == caller_hart {
                 if ops.sfence_vma {
                     cpu.mmu.flush();
+                    cpu.invalidate_jmp_cache();
                 }
-                cpu.tb_flush_pending = true;
+                if ops.fence_i {
+                    cpu.invalidate_jmp_cache();
+                    if self.tb_flush_cb.is_none() {
+                        cpu.tb_flush_pending = true;
+                    }
+                }
                 continue;
             }
             let slot = Arc::clone(&self.rfence_slots[&target]);
