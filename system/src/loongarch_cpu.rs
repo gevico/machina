@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::power::CpuPowerState;
 
-use machina_accel::exec::consistency::CodePageRegistry;
+use machina_accel::exec::consistency::{CodePageRegistry, SharedAtomicLock};
 use machina_accel::exec::ExitFlagSlot;
 use machina_accel::ir::context::Context;
 use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
@@ -83,6 +83,8 @@ pub struct LoongArchFullSystemCpu {
     power_state: Arc<CpuPowerState>,
     interrupts: Option<Arc<LoongArchCpuInterruptState>>,
     exit_slot: ExitFlagSlot,
+    last_res_epoch: u64,
+    peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl LoongArchFullSystemCpu {
@@ -105,6 +107,8 @@ impl LoongArchFullSystemCpu {
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: None,
             exit_slot,
+            last_res_epoch: 0,
+            peer_waker_handle: None,
         }
     }
 
@@ -128,6 +132,8 @@ impl LoongArchFullSystemCpu {
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: Some(interrupts),
             exit_slot,
+            last_res_epoch: 0,
+            peer_waker_handle: None,
         }
     }
 
@@ -168,6 +174,52 @@ impl LoongArchFullSystemCpu {
     /// Attach the shared platform [`CodePageRegistry`] for SMC dirty tracking.
     pub fn set_code_pages_registry(&mut self, registry: Arc<CodePageRegistry>) {
         self.code_pages = Some(registry);
+    }
+
+    /// Attach the shared platform [`SharedAtomicLock`] for cross-core/GDB
+    /// LL/SC reservation tracking.
+    pub fn set_atomic_lock(&mut self, lock: SharedAtomicLock) {
+        self.last_res_epoch = lock.reservation_epoch();
+        let waker = self.exit_request_handle();
+        lock.register_peer_waker(self.cpu.owner_id(), Arc::downgrade(&waker));
+        self.peer_waker_handle = Some(waker);
+        self.cpu.set_atomic_lock(lock);
+    }
+
+    /// Flush writable fast-TLB tags whenever any hart has installed a new
+    /// LL/LR reservation or marked a code page.
+    fn sync_reservation_tlb(&mut self) {
+        if let Some(lock) = self.cpu.atomic_lock() {
+            let epoch = lock.reservation_epoch();
+            if epoch != self.last_res_epoch {
+                self.last_res_epoch = epoch;
+                self.cpu.flush_fast_tlb_writes();
+            }
+        }
+    }
+
+    /// Replace the backing guest RAM window, flushing fast TLB, cached
+    /// translation blocks overlapping the old or new RAM window, and LL/SC
+    /// reservation state.
+    pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let old_base = self.cpu.ram_base_val();
+        let old_end = self.cpu.ram_end_val();
+        let new_end = base.saturating_add(block.size());
+        self.ram_block = Arc::clone(&block);
+        self.cpu.set_ram(block, base);
+        self.cpu.request_tb_flush();
+        if let Some(ref reg) = self.code_pages {
+            reg.invalidate_phys_range(old_base, old_end);
+            reg.invalidate_phys_range(base, new_end);
+        }
+    }
+
+    #[inline]
+    fn active_ram_block(&self) -> &Arc<RamBlock> {
+        self.cpu
+            .ram_window
+            .as_ref()
+            .map_or(&self.ram_block, |(b, _)| b)
     }
 
     fn run_gate_open(&self) -> bool {
@@ -243,6 +295,7 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
+        self.sync_reservation_tlb();
         self.apply_async_interrupts();
         loongarch_gen_code(self, ir, pc, max_insns)
     }
@@ -308,10 +361,12 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn set_exit_request(&mut self) {
+        self.sync_reservation_tlb();
         self.exit_slot.request_exit();
     }
 
     fn reset_exit_request(&mut self) {
+        self.sync_reservation_tlb();
         self.apply_async_interrupts();
         if self.cpu.masked_interrupt_line().is_some()
             || self.async_has_pending_irq()
@@ -321,12 +376,22 @@ impl GuestCpu for LoongArchFullSystemCpu {
             self.exit_slot.request_exit();
         } else {
             self.exit_slot.reset();
-            // Re-check after clearing the exit flag (Dekker's protocol) so an
-            // asynchronous stop, run_gate pause, or power_off cannot be lost.
+            // Re-check after clearing the exit flag (Dekker's protocol) so a
+            // concurrent LL reservation, newly marked code page, stop,
+            // run_gate pause, or power_off cannot be missed.
+            self.sync_reservation_tlb();
             if self.should_exit() {
                 self.exit_slot.request_exit();
             }
         }
+    }
+
+    fn sync_reservation_tlb(&mut self) {
+        LoongArchFullSystemCpu::sync_reservation_tlb(self);
+    }
+
+    fn ram_identity(&self) -> (u64, u64) {
+        (self.active_ram_block().version(), self.cpu.ram_base_val())
     }
 
     fn last_phys_pc(&self) -> u64 {
@@ -391,13 +456,14 @@ fn resolve_loongarch_fetch_window(
     fs: &LoongArchFullSystemCpu,
     phys_pc: u64,
 ) -> Option<(Arc<RamBlock>, u64, u64, u64)> {
+    let ram_block = fs.active_ram_block();
     let ram_base = fs.cpu.ram_base_val();
-    let ram_size = fs.ram_block.size();
+    let ram_size = ram_block.size();
     let ram_end = ram_base.saturating_add(ram_size);
     if phys_pc >= ram_base
         && phys_pc.checked_add(4).is_some_and(|end| end <= ram_end)
     {
-        return Some((Arc::clone(&fs.ram_block), 0, ram_base, ram_size));
+        return Some((Arc::clone(ram_block), 0, ram_base, ram_size));
     }
     if let Some(ref as_) = fs.address_space {
         return as_.code_window(GPA::new(phys_pc), 4);
@@ -522,6 +588,18 @@ fn translate_for_helper(
     let addend = helper_fast_tlb_addend(fs, gva, pa, size);
     fs.cpu
         .fill_fast_tlb_for_translation(gva, access, pa, addend);
+    let phys_page = pa >> 12;
+    let must_trap_writes = fs
+        .cpu
+        .atomic_lock()
+        .is_some_and(|lock| lock.is_page_reserved(phys_page))
+        || fs
+            .code_pages
+            .as_ref()
+            .is_some_and(|reg| reg.is_code_page(phys_page));
+    if must_trap_writes {
+        fs.cpu.clear_fast_tlb_write_tag(gva);
+    }
     Some(pa)
 }
 
@@ -529,24 +607,25 @@ fn helper_fast_tlb_addend(
     fs: &LoongArchFullSystemCpu,
     gva: u64,
     pa: u64,
-    size: u32,
+    _size: u32,
 ) -> usize {
+    let pa_page = pa & mmu::FAST_TLB_PAGE_MASK;
     if let Some(ref as_) = fs.address_space {
-        if as_.is_mapped(GPA::new(pa), size) {
+        if as_.has_non_ram_in_range(GPA::new(pa_page), TARGET_PAGE_SIZE) {
             return mmu::FAST_TLB_MMIO_ADDEND;
         }
     }
     let ram_base = fs.cpu.ram_base_val();
     let ram_end = fs.cpu.ram_end_val();
-    if pa >= ram_base
-        && pa
-            .checked_add(u64::from(size))
+    if pa_page >= ram_base
+        && pa_page
+            .checked_add(TARGET_PAGE_SIZE)
             .is_some_and(|end| end <= ram_end)
     {
         return fs
             .cpu
             .guest_base_val()
-            .wrapping_add(pa & mmu::FAST_TLB_PAGE_MASK)
+            .wrapping_add(pa_page)
             .wrapping_sub(gva & mmu::FAST_TLB_PAGE_MASK)
             as usize;
     }
@@ -554,8 +633,13 @@ fn helper_fast_tlb_addend(
 }
 
 fn read_phys_sized(fs: &LoongArchFullSystemCpu, pa: u64, size: u32) -> u64 {
+    let _guard = fs
+        .cpu
+        .atomic_lock()
+        .filter(|lock| lock.has_active_reservations())
+        .and_then(|lock| lock.lock_if_not_held());
     if let Some(ref as_) = fs.address_space {
-        if as_.is_mapped(GPA::new(pa), size) {
+        if as_.is_non_ram_mapped(GPA::new(pa), size) {
             return as_.read(GPA::new(pa), size);
         }
     }
@@ -566,7 +650,9 @@ fn read_phys_sized(fs: &LoongArchFullSystemCpu, pa: u64, size: u32) -> u64 {
             .checked_add(u64::from(size))
             .is_some_and(|end| end <= ram_end)
     {
-        fs.ram_block.read_atomic(pa - ram_base, size).unwrap_or(0)
+        fs.active_ram_block()
+            .read_atomic(pa - ram_base, size)
+            .unwrap_or(0)
     } else if let Some(ref as_) = fs.address_space {
         as_.read(GPA::new(pa), size)
     } else {
@@ -600,10 +686,18 @@ fn write_phys_sized(
     val: u64,
     size: u32,
 ) {
+    let atomic_lock = fs.cpu.atomic_lock().cloned();
+    let _guard = atomic_lock
+        .as_deref()
+        .filter(|lock| lock.has_active_reservations())
+        .and_then(|lock| lock.lock_if_not_held());
     if let Some(ref as_) = fs.address_space {
-        if as_.is_mapped(GPA::new(pa), size) {
+        if as_.is_non_ram_mapped(GPA::new(pa), size) {
             as_.write(GPA::new(pa), size, val);
             record_code_page_write(fs, pa);
+            if let Some(ref lock) = atomic_lock {
+                lock.invalidate_range(pa, size as usize);
+            }
             return;
         }
     }
@@ -614,11 +708,14 @@ fn write_phys_sized(
             .checked_add(u64::from(size))
             .is_some_and(|end| end <= ram_end)
     {
-        let _ = fs.ram_block.write_atomic(pa - ram_base, size, val);
+        let _ = fs.active_ram_block().write_atomic(pa - ram_base, size, val);
         record_code_page_write(fs, pa);
     } else if let Some(ref as_) = fs.address_space {
         as_.write(GPA::new(pa), size, val);
         record_code_page_write(fs, pa);
+    }
+    if let Some(ref lock) = atomic_lock {
+        lock.invalidate_range(pa, size as usize);
     }
 }
 
