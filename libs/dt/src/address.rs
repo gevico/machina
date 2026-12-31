@@ -26,8 +26,8 @@ const fn cell_bytes(cells: u32) -> usize {
 impl DeviceTree {
     /// Returns the `reg` windows of a node in bus-local addresses.
     ///
-    /// The cell widths come from the parent bus's `#address-cells` and
-    /// `#size-cells`, both defaulting to one when absent. A parent with
+    /// The cell widths come from the parent bus's `#address-cells` (defaulting
+    /// to two) and `#size-cells` (defaulting to one) when absent. A parent with
     /// `#size-cells = <0>` gives its children windows of implicit size 0.
     ///
     /// # Errors

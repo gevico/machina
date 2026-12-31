@@ -338,10 +338,11 @@ impl DeviceTree {
             .map_or(true, |status| matches!(status, "okay" | "ok"))
     }
 
-    /// Returns the `#address-cells` of a node, defaulting to one.
+    /// Returns the `#address-cells` of a node, defaulting to two per the
+    /// Devicetree specification.
     #[must_use]
     pub fn address_cells(&self, node: NodeId) -> u32 {
-        self.get_u32(node, "#address-cells").unwrap_or(1)
+        self.get_u32(node, "#address-cells").unwrap_or(2)
     }
 
     /// Returns the `#size-cells` of a node, defaulting to one.
