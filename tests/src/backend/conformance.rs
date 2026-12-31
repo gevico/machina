@@ -1861,12 +1861,12 @@ impl TbHarness {
     }
 
     fn tb_host_ptr(&self, tb_idx: usize) -> u64 {
-        let off = self.tb_store.get(tb_idx).host_offset;
+        let off = self.tb_store.host_offset(tb_idx).unwrap();
         self.buf.ptr_at(off) as usize as u64
     }
 
     fn exec_tb(&self, tb_idx: usize, env: &mut Env) -> (Option<usize>, usize) {
-        let off = self.tb_store.get(tb_idx).host_offset;
+        let off = self.tb_store.host_offset(tb_idx).unwrap();
         let tb_ptr = self.buf.ptr_at(off);
         // SAFETY: `buf.base_ptr()` holds the emitted prologue, `tb_ptr`
         // points to a valid translated TB in `buf`, and `env.ptr()`

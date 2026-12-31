@@ -25,7 +25,7 @@ use machina_guest_riscv::riscv::csr::{
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
 use machina_system::cpus::{
-    neg_align_offset, riscv_soft_mmu_config, FullSystemCpu,
+    exit_flag_ptr_offset, riscv_soft_mmu_config, FullSystemCpu,
 };
 
 const RAM_BASE: u64 = 0x8000_0000;
@@ -97,7 +97,7 @@ fn setup_fullsys(
         JIT_EXTRA_BYTES_OFFSET as usize,
     );
     backend.mmio = Some(riscv_soft_mmu_config());
-    backend.neg_align_off = neg_align_offset();
+    backend.exit_flag_ptr_off = exit_flag_ptr_offset();
     let env = ExecEnv::new(backend);
 
     let mut rv = RiscvCpu::new_with_model(model);

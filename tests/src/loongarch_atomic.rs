@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use machina_accel::code_buffer::CodeBuffer;
@@ -20,6 +21,9 @@ use machina_guest_loongarch::loongarch::trans::{
 };
 use machina_guest_loongarch::translator_loop;
 use machina_memory::ram::{GuestCodeView, RamBlock};
+use machina_system::loongarch_cpu::{
+    loongarch_soft_mmu_config, LoongArchFullSystemCpu,
+};
 
 const OP_ADD_D: u32 = 0b00000000000100001;
 const OP_ADDI_D: u32 = 0b0000001011;
@@ -241,11 +245,10 @@ fn task83_store_conditional_dirty_fault_traps_instead_of_failing() {
 
     for (name, size, ll_op, sc_op, initial, replacement) in cases {
         let va = 0x4000_u64;
-        let ram = Arc::new(RamBlock::new(64));
+        let ram = Arc::new(RamBlock::new(0x1000));
         assert!(ram.write_bytes(0, &initial.to_le_bytes()[..size]));
 
         let mut cpu = LoongArchCpu::new();
-        cpu.set_ram(Arc::clone(&ram), 0);
         cpu.csr_write(CSR_CRMD, CRMD_PG);
         cpu.write_gpr(2, va);
 
@@ -259,17 +262,46 @@ fn task83_store_conditional_dirty_fault_traps_instead_of_failing() {
             tlbelo_test(1, true, true, 0),
         );
 
-        let exit = run_la(
-            &mut cpu,
-            &[
-                r2_si14(ll_op, 0, 2, 5),
-                r2_si12(OP_ADDI_D, replacement as i16, 0, 5),
-                r2_si14(sc_op, 0, 2, 5),
-            ],
+        let mut sys = LoongArchFullSystemCpu::new(
+            cpu,
+            Arc::clone(&ram),
+            0,
+            None,
+            Arc::new(AtomicBool::new(true)),
         );
+        let insns = [
+            r2_si14(ll_op, 0, 2, 5),
+            r2_si12(OP_ADDI_D, replacement as i16, 0, 5),
+            r2_si14(sc_op, 0, 2, 5),
+        ];
+        let code: Vec<u8> =
+            insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
+        let mut backend = new_host_backend();
+        backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
+        backend.mmio = Some(loongarch_soft_mmu_config());
+        let mut buf = CodeBuffer::new(4096).unwrap();
+        backend.emit_prologue(&mut buf);
+        backend.emit_epilogue(&mut buf);
+        let mut ir = Context::new();
+        backend.init_context(&mut ir);
+        let mut ctx = LoongArchDisasContext::new(
+            0,
+            GuestCodeView::from_bytes(0, &code),
+            LoongArchCfg::default(),
+        );
+        ctx.base.max_insns = insns.len() as u32;
+        translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
+        let exit = unsafe {
+            translate_and_execute(
+                &mut ir,
+                &backend,
+                &mut buf,
+                std::ptr::from_mut(&mut sys).cast::<u8>(),
+            )
+        };
 
         assert_eq!(exit, EXCP_LOONGARCH_DONE as usize, "{name}");
-        assert_eq!(cpu.read_gpr(5), replacement, "{name}");
+        assert_eq!(sys.cpu.read_gpr(5), replacement, "{name}");
         let mut actual = vec![0u8; size];
         assert!(ram.read_bytes(0, &mut actual));
         assert_eq!(
@@ -277,9 +309,9 @@ fn task83_store_conditional_dirty_fault_traps_instead_of_failing() {
             &initial.to_le_bytes()[..size],
             "{name} must not write dirty page"
         );
-        assert_eq!(cpu.csr_read(CSR_BADV), va, "{name}");
+        assert_eq!(sys.cpu.csr_read(CSR_BADV), va, "{name}");
         assert_eq!(
-            (cpu.csr_read(CSR_ESTAT) >> 16) & 0x3F,
+            (sys.cpu.csr_read(CSR_ESTAT) >> 16) & 0x3F,
             u64::from(ECODE_PME),
             "{name}"
         );

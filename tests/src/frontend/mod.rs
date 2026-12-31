@@ -270,7 +270,6 @@ fn run_rv_insns_with_cfg(
         cpu.csr.mstatus |= 0x3 << 13;
     }
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let guest_base = code.as_ptr();
 
     let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
@@ -282,7 +281,7 @@ fn run_rv_insns_with_cfg(
 
     let mut disas = RiscvDisasContext::new(
         0,
-        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
         cfg,
     );
     disas.base.max_insns = insns.len() as u32;
@@ -1237,8 +1236,6 @@ fn count_insns(code: &[u8]) -> u32 {
 /// Translate and execute a raw byte stream of RISC-V
 /// instructions (supports mixed 16/32-bit).
 fn run_rv_bytes(cpu: &mut RiscvCpu, code: &[u8]) -> usize {
-    let guest_base = code.as_ptr();
-
     let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
     backend.emit_prologue(&mut buf);
@@ -1250,7 +1247,7 @@ fn run_rv_bytes(cpu: &mut RiscvCpu, code: &[u8]) -> usize {
     let n = count_insns(code);
     let mut disas = RiscvDisasContext::new(
         0,
-        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        machina_memory::ram::GuestCodeView::from_bytes(0, code),
         RiscvCfg::default(),
     );
     disas.base.max_insns = n;
@@ -1275,7 +1272,6 @@ fn run_rvc(cpu: &mut RiscvCpu, insn: u16) -> usize {
 /// Like `run_rvc` but with a custom extension config.
 fn run_rvc_with_cfg(cpu: &mut RiscvCpu, insn: u16, cfg: RiscvCfg) -> usize {
     let code = insn.to_le_bytes();
-    let guest_base = code.as_ptr();
 
     let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
@@ -1287,7 +1283,7 @@ fn run_rvc_with_cfg(cpu: &mut RiscvCpu, insn: u16, cfg: RiscvCfg) -> usize {
 
     let mut disas = RiscvDisasContext::new(
         0,
-        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
         cfg,
     );
     disas.base.max_insns = 1;

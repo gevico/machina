@@ -266,6 +266,8 @@ impl FpuExecLoopCpu {
 
 impl GuestCpu for FpuExecLoopCpu {
     type IrContext = Context;
+    type Env = LoongArchCpu;
+    type BaseEnv = LoongArchCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc()
@@ -312,8 +314,8 @@ impl GuestCpu for FpuExecLoopCpu {
         ctx.base.num_insns * 4
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        self.cpu.env_ptr()
+    fn env_mut(&mut self) -> &mut Self::Env {
+        &mut self.cpu
     }
 
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {

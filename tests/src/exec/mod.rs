@@ -43,6 +43,8 @@ const NUM_GPRS: usize = 32;
 
 impl GuestCpu for TestCpu {
     type IrContext = Context;
+    type Env = RiscvCpu;
+    type BaseEnv = RiscvCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc
@@ -95,8 +97,8 @@ impl GuestCpu for TestCpu {
         }
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        &mut self.cpu as *mut RiscvCpu as *mut u8
+    fn env_mut(&mut self) -> &mut Self::Env {
+        &mut self.cpu
     }
 
     fn handle_exception(&mut self, excp: u64, tval: u64) {
@@ -927,6 +929,8 @@ struct PrivTestCpu {
 
 impl GuestCpu for PrivTestCpu {
     type IrContext = Context;
+    type Env = RiscvCpu;
+    type BaseEnv = RiscvCpu;
 
     fn get_pc(&self) -> u64 {
         self.inner.get_pc()
@@ -937,8 +941,8 @@ impl GuestCpu for PrivTestCpu {
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
         self.inner.gen_code(ir, pc, max_insns)
     }
-    fn env_ptr(&mut self) -> *mut u8 {
-        self.inner.env_ptr()
+    fn env_mut(&mut self) -> &mut Self::Env {
+        self.inner.env_mut()
     }
     fn privilege_level(&self) -> u8 {
         self.priv_level

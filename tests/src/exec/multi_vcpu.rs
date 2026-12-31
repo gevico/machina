@@ -23,6 +23,8 @@ struct TestCpu {
 
 impl GuestCpu for TestCpu {
     type IrContext = Context;
+    type Env = RiscvCpu;
+    type BaseEnv = RiscvCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc
@@ -68,8 +70,8 @@ impl GuestCpu for TestCpu {
         }
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        &mut self.cpu as *mut RiscvCpu as *mut u8
+    fn env_mut(&mut self) -> &mut Self::Env {
+        &mut self.cpu
     }
 
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {

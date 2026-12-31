@@ -376,7 +376,6 @@ fn run_qemu(asm_src: &str) -> [u64; 32] {
 /// full CPU state.
 fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
     let code: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let guest_base = code.as_ptr();
 
     let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
@@ -388,7 +387,7 @@ fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
 
     let mut disas = RiscvDisasContext::new(
         0,
-        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
         RiscvCfg::default(),
     );
     disas.base.max_insns = insns.len() as u32;

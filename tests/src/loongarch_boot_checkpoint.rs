@@ -12,7 +12,7 @@ use machina_accel::ir::tb::EXCP_LOONGARCH_WFI;
 use machina_accel::{new_host_backend, ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET,
+    LoongArchCpu, EXIT_FLAG_PTR_CPU_OFFSET, GUEST_BASE_CPU_OFFSET,
 };
 use machina_guest_loongarch::loongarch::csr::{
     CRMD_DA, CRMD_IE, CSR_CRMD, CSR_ECFG, CSR_EENTRY, CSR_ESTAT, CSR_TCFG,
@@ -269,7 +269,8 @@ fn task85_timer_advances_once_from_executed_tb_not_fault_polling() {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     let mut env = ExecEnv::new(backend);
 
     let exit = cpu_exec_loop_env(&mut env, &mut sys);
@@ -332,7 +333,8 @@ fn task47_long_kernel_tb_does_not_overflow_spill_area_for_cp3() {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     let env = ExecEnv::new(backend);
     let shared = env.shared.clone();
 

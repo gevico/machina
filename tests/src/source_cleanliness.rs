@@ -250,64 +250,70 @@ fn translated_devices_use_mom_accessor_helpers() {
     );
 }
 
-const TRUSTED_UNSAFE_CRATES: &[&str] = &["accel", "memory", "libs/os", "tests"];
+const TRUSTED_UNSAFE_PACKAGES: &[&str] = &[
+    "machina-accel",
+    "machina-memory",
+    "machina-os",
+    "machina-tests",
+];
 
 #[test]
 fn workspace_crates_outside_tcb_forbid_unsafe_code() {
     let repo = repo_root();
-    let manifest = std::fs::read_to_string(repo.join("Cargo.toml"))
-        .expect("read workspace Cargo.toml");
-
-    let mut in_members = false;
-    let mut members = Vec::new();
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("members = [") {
-            in_members = true;
-            continue;
-        }
-        if in_members {
-            if trimmed == "]" {
-                break;
-            }
-            if let Some(rest) = trimmed.strip_prefix('"') {
-                if let Some(end) = rest.find('"') {
-                    members.push(rest[..end].to_string());
-                }
-            }
-        }
-    }
+    let cargo =
+        std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
+    let output = std::process::Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(repo)
+        .output()
+        .expect("run cargo metadata");
     assert!(
-        !members.is_empty(),
-        "failed to parse workspace members from Cargo.toml"
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("metadata.packages array");
+    assert!(!packages.is_empty(), "workspace has no packages");
 
     let mut violations = Vec::new();
-    for member in &members {
-        if TRUSTED_UNSAFE_CRATES.contains(&member.as_str()) {
+    for pkg in packages {
+        let name = pkg["name"].as_str().expect("package.name");
+        if TRUSTED_UNSAFE_PACKAGES.contains(&name) {
             continue;
         }
-        let crate_dir = repo.join(member);
-        let root_file = if crate_dir.join("src/lib.rs").exists() {
-            crate_dir.join("src/lib.rs")
-        } else if crate_dir.join("src/main.rs").exists() {
-            crate_dir.join("src/main.rs")
-        } else {
-            violations.push(format!("{member}: missing src/lib.rs or main.rs"));
-            continue;
-        };
-        let root_content = std::fs::read_to_string(&root_file)
-            .unwrap_or_else(|e| panic!("read {}: {e}", root_file.display()));
-        let has_forbid = root_content
-            .lines()
-            .any(|l| l.trim() == "#![forbid(unsafe_code)]");
-        if !has_forbid {
-            violations.push(format!(
-                "{member}: crate root must declare #![forbid(unsafe_code)]"
-            ));
+        let manifest_path =
+            Path::new(pkg["manifest_path"].as_str().expect("manifest_path"));
+        let crate_dir = manifest_path.parent().expect("manifest parent dir");
+        let targets = pkg["targets"].as_array().expect("package.targets");
+        assert!(
+            !targets.is_empty(),
+            "package {name} has no targets in cargo metadata"
+        );
+
+        for target in targets {
+            let src_path = Path::new(
+                target["src_path"].as_str().expect("target.src_path"),
+            );
+            let content = std::fs::read_to_string(src_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
+            let stripped = strip_rust_comments(&content);
+            let has_forbid = stripped
+                .lines()
+                .any(|l| l.trim() == "#![forbid(unsafe_code)]");
+            if !has_forbid {
+                let rel = src_path.strip_prefix(repo).unwrap_or(src_path);
+                violations.push(format!(
+                    "{name} ({}): target root must declare #![forbid(unsafe_code)]",
+                    rel.display()
+                ));
+            }
         }
 
-        let mut stack = vec![crate_dir.join("src")];
+        let mut stack = vec![crate_dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -315,10 +321,14 @@ fn workspace_crates_outside_tcb_forbid_unsafe_code() {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n == "target") {
+                        continue;
+                    }
                     stack.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let src = std::fs::read_to_string(&path).unwrap();
-                    if contains_token(&src, "unsafe") {
+                    let stripped = strip_rust_comments(&src);
+                    if contains_token(&stripped, "unsafe") {
                         let rel = path.strip_prefix(repo).unwrap_or(&path);
                         violations.push(format!(
                             "{}: contains `unsafe` outside the 3-crate TCB",
@@ -335,6 +345,71 @@ fn workspace_crates_outside_tcb_forbid_unsafe_code() {
         "unsafe code escaped the 3-crate TCB (accel, memory, libs/os):\n{}",
         violations.join("\n")
     );
+}
+
+/// Remove `//` line comments and nested `/* ... */` block comments from Rust
+/// source while keeping string literals intact so comment text does not create
+/// false positives or hide real `unsafe` tokens.
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len()
+                && bytes[i] == b'*'
+                && bytes[i + 1] == b'/'
+            {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '\\' && i + 1 < bytes.len() {
+                i += ch.len_utf8();
+                let next = src[i..].chars().next().unwrap();
+                out.push(next);
+                i += next.len_utf8();
+            } else {
+                if ch == '"' {
+                    in_string = false;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn repo_root() -> &'static Path {

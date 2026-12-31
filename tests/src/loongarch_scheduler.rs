@@ -8,7 +8,7 @@ use machina_accel::new_host_backend;
 use machina_accel::GuestCpu;
 use machina_core::address::GPA;
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET,
+    LoongArchCpu, EXIT_FLAG_PTR_CPU_OFFSET, GUEST_BASE_CPU_OFFSET,
 };
 use machina_guest_loongarch::loongarch::csr::{
     CRMD_DA, CRMD_IE, CSR_CRMD, CSR_ECFG, CSR_EENTRY,
@@ -88,7 +88,8 @@ fn task45_loongarch_virt_cpu_runs_under_cpu_manager() {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     let env = ExecEnv::new(backend);
     let shared = env.shared.clone();
 
@@ -130,14 +131,14 @@ fn task83_runtime_cpu_owns_jit_state_and_receives_async_uart_irq() {
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
     let runtime_cpu = prepared.cpu_mut();
-    let runtime_env = runtime_cpu.env_ptr();
+    let runtime_env = std::ptr::from_mut(runtime_cpu.env_mut()).cast::<u8>();
     let board_env = {
         let mut board_cpu = board_cpu.lock().unwrap();
         std::ptr::from_mut(&mut *board_cpu).cast::<u8>()
     };
     assert_ne!(runtime_env, board_env);
     runtime_cpu.reset_exit_request();
-    assert_eq!(runtime_cpu.cpu.neg_align_val(), 0);
+    assert!(!runtime_cpu.exit_slot().is_pending());
 
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA | CRMD_IE);
     runtime_cpu
@@ -291,7 +292,8 @@ fn task97_cpu_manager_runs_secondary_loongarch_cpus() {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     let env = ExecEnv::new(backend);
     let shared = env.shared.clone();
 
@@ -345,7 +347,8 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     let env = ExecEnv::with_code_buffer_size(backend, 4096);
     let shared = env.shared.clone();
 
@@ -374,7 +377,8 @@ fn task84_loongarch_idle_waits_for_async_irq_instead_of_exiting_vm() {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     let env = ExecEnv::new(backend);
     let shared = env.shared.clone();
 

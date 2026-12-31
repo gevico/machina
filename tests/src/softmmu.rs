@@ -707,8 +707,6 @@ fn test_sv39_store_readonly_produces_page_fault() {
 #[test]
 fn test_fence_i_invalidates_dirty_page_tbs() {
     use machina_accel::exec::tb_store::TbStore;
-    use std::sync::atomic::Ordering;
-
     let store = TbStore::new();
     let idx = unsafe { store.alloc(0x8000_1000, 0, 0).unwrap() };
     unsafe {
@@ -720,7 +718,7 @@ fn test_fence_i_invalidates_dirty_page_tbs() {
     store.mark_code_page(0x8000_1000 >> 12, idx);
     store.insert(idx);
 
-    assert!(!store.get(idx).invalid.load(Ordering::Acquire));
+    assert_eq!(store.is_invalid(idx), Some(false));
 
     use machina_accel::code_buffer::CodeBuffer;
     use machina_accel::new_host_backend;
@@ -731,8 +729,9 @@ fn test_fence_i_invalidates_dirty_page_tbs() {
     store.invalidate_phys_page(0x8000_1000 >> 12, &buf, &backend);
 
     // TB should now be invalid.
-    assert!(
-        store.get(idx).invalid.load(Ordering::Acquire),
+    assert_eq!(
+        store.is_invalid(idx),
+        Some(true),
         "TB at phys page 0x8001 should be invalidated",
     );
 }

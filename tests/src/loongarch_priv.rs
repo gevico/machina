@@ -8,7 +8,7 @@ use machina_accel::ir::Context;
 use machina_accel::translate::translate_and_execute;
 use machina_accel::{new_host_backend, GuestCpu, HostBackend, HostCodeGen};
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET, NUM_SAVE,
+    LoongArchCpu, EXIT_FLAG_PTR_CPU_OFFSET, GUEST_BASE_CPU_OFFSET, NUM_SAVE,
 };
 use machina_guest_loongarch::loongarch::csr::*;
 use machina_guest_loongarch::loongarch::exception::*;
@@ -280,7 +280,8 @@ fn full_system_cpu_with_code(
 fn loongarch_soft_mmu_env() -> ExecEnv<HostBackend> {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     backend.mmio = Some(loongarch_soft_mmu_config());
     ExecEnv::new(backend)
 }

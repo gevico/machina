@@ -63,7 +63,6 @@ fn run_zba(cpu: &mut RiscvCpu, insn: u32) -> usize {
 
 fn run_zba_cfg(cpu: &mut RiscvCpu, insn: u32, cfg: RiscvCfg) -> usize {
     let code = insn.to_le_bytes();
-    let guest_base = code.as_ptr();
 
     let mut backend = new_host_backend();
     let mut buf = CodeBuffer::new(4096).unwrap();
@@ -75,7 +74,7 @@ fn run_zba_cfg(cpu: &mut RiscvCpu, insn: u32, cfg: RiscvCfg) -> usize {
 
     let mut disas = RiscvDisasContext::new(
         0,
-        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        machina_memory::ram::GuestCodeView::from_bytes(0, &code),
         cfg,
     );
     disas.base.max_insns = 1;

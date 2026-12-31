@@ -14,7 +14,7 @@ use machina_accel::{new_host_backend, GuestCpu};
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, GUEST_BASE_CPU_OFFSET, NEG_ALIGN_CPU_OFFSET,
+    LoongArchCpu, EXIT_FLAG_PTR_CPU_OFFSET, GUEST_BASE_CPU_OFFSET,
 };
 use machina_guest_loongarch::loongarch::csr::{CRMD_DA, CSR_CRMD};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
@@ -22,7 +22,7 @@ use machina_memory::address_space::AddressSpace;
 use machina_memory::ram::RamBlock;
 use machina_memory::region::MemoryRegion;
 use machina_system::cpus::{
-    neg_align_offset, new_shared_mip, riscv_soft_mmu_config, FullSystemCpu,
+    exit_flag_ptr_offset, new_shared_mip, riscv_soft_mmu_config, FullSystemCpu,
 };
 use machina_system::loongarch_cpu::{
     loongarch_soft_mmu_config, LoongArchFullSystemCpu,
@@ -103,7 +103,7 @@ fn make_riscv_env(
 ) -> ExecEnv<machina_accel::HostBackend> {
     let mut backend = new_host_backend();
     backend.mmio = Some(riscv_soft_mmu_config());
-    backend.neg_align_off = neg_align_offset();
+    backend.exit_flag_ptr_off = exit_flag_ptr_offset();
     ExecEnv::with_consistency(backend, 1024 * 1024, consistency)
 }
 
@@ -113,7 +113,8 @@ fn make_loongarch_env(
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
+    backend.exit_flag_ptr_off =
+        i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET).unwrap();
     ExecEnv::with_consistency(backend, 1024 * 1024, consistency)
 }
 
