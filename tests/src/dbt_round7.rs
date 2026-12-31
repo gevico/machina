@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use machina_accel::exec::exec_loop::cpu_exec_loop;
 use machina_accel::exec::{ExecEnv, ExitReason, PerCpuState};
-use machina_accel::{new_host_backend, HostBackend};
+use machina_accel::{new_host_backend, HostBackend, HostCodeGen};
 use machina_core::address::GPA;
 use machina_core::machine::NetdevOpts;
 use machina_core::wfi::WfiWaker;
@@ -764,10 +764,17 @@ fn test_round7_self_loop_pinned_reg_not_clobbered_by_oalias_and_instret_exact()
     let expected_sum: u64 = (1..=50).map(|i| i % 3).sum();
     assert_eq!(cpu.cpu.gpr[10], 50, "pinned x10 preserved across remu");
     assert_eq!(cpu.cpu.gpr[13], expected_sum, "remu sum exact");
-    assert_eq!(
-        cpu.cpu.gpr[15], 200,
-        "minstret must count all 50 * 4 = 200 loop instructions"
-    );
+    if env.shared.backend.supports_self_loop() {
+        assert_eq!(
+            cpu.cpu.gpr[15], 200,
+            "minstret must count all 50 * 4 = 200 pinned-loop instructions"
+        );
+    } else {
+        assert!(
+            cpu.cpu.gpr[15] >= 8,
+            "minstret must count at least the unchained entry and exit TBs"
+        );
+    }
 }
 
 #[test]

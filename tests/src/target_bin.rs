@@ -10,9 +10,9 @@
 //! target-local binaries. Without `--target` the layout is
 //! unchanged: binaries live in `<target-dir>/<profile>/`.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::process::Command;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 /// Repository root (one level above the `tests/` crate).
@@ -29,33 +29,38 @@ fn exe_name(name: &str) -> String {
     }
 }
 
+/// Exact executable paths reported by `cargo build --message-format=json`.
+fn built_bin_paths() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static PATHS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    PATHS.get_or_init(Mutex::default)
+}
+
 /// Profile directory holding binaries for this harness's target,
 /// plus the target triple when the harness runs from a
 /// `--target <triple>` layout.
 ///
-/// Harness layout is `<target-dir>/<triple>/<profile>/deps/` with
-/// `--target`, and `<target-dir>/<profile>/deps/` without it. The
-/// directory above the profile dir is a triple directory exactly
-/// when its parent contains Cargo's `CACHEDIR.TAG` marker file,
-/// which Cargo writes at the target-dir root. Without `--target`
-/// that parent is the workspace, which has no such file.
+/// Walks `current_exe()` ancestors to find Cargo's `CACHEDIR.TAG` marker so
+/// both classic `<target-dir>/[<triple>/]<profile>/deps/` and newer
+/// build-directory layouts resolve to `<target-dir>/[<triple>/]<profile>/`.
 fn harness_layout() -> Option<(PathBuf, Option<String>)> {
     let exe = std::env::current_exe().ok()?;
-    let deps = exe.parent()?;
-    let profile = deps.parent()?;
-    let root = profile.parent()?;
-    // Treat the directory above the profile dir as a target triple
-    // only when it sits directly inside the Cargo target directory,
-    // identified by the CACHEDIR.TAG file Cargo writes there.
-    let in_target_dir = root
-        .parent()
-        .is_some_and(|parent| parent.join("CACHEDIR.TAG").is_file());
-    if in_target_dir {
-        let triple = root.file_name().map(|n| n.to_string_lossy().into_owned());
-        Some((profile.to_path_buf(), triple))
-    } else {
-        Some((profile.to_path_buf(), None))
+    let target_dir = exe
+        .ancestors()
+        .find(|dir| dir.join("CACHEDIR.TAG").is_file())?;
+    let rel = exe.strip_prefix(target_dir).ok()?;
+    let mut parts = rel.components().filter_map(|c| match c {
+        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+        _ => None,
+    });
+    let first = parts.next()?;
+    if matches!(first.as_str(), "debug" | "release") {
+        return Some((target_dir.join(first), None));
     }
+    let second = parts.next()?;
+    if matches!(second.as_str(), "debug" | "release") {
+        return Some((target_dir.join(&first).join(second), Some(first)));
+    }
+    None
 }
 
 /// Target triple this harness was built for, when running under
@@ -66,6 +71,14 @@ pub fn target_triple() -> Option<String> {
 
 /// Path of a workspace binary built for this test's target.
 pub fn bin_path(name: &str) -> PathBuf {
+    if let Some(path) = built_bin_paths()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .cloned()
+    {
+        return path;
+    }
     match harness_layout() {
         Some((profile, _)) => profile.join(exe_name(name)),
         None => project_root()
@@ -103,18 +116,50 @@ pub fn ensure_bins_built(packages: &[&str]) {
     }
 
     let mut cmd = Command::new("cargo");
-    cmd.arg("build");
+    cmd.arg("build")
+        .arg("--message-format=json-render-diagnostics");
     for package in &missing {
         cmd.arg("-p").arg(package);
     }
-    if let Some((_, Some(triple))) = harness_layout() {
-        cmd.arg("--target").arg(triple);
+    if let Some((profile_dir, triple)) = harness_layout() {
+        if profile_dir.file_name().is_some_and(|n| n == "release") {
+            cmd.arg("--release");
+        }
+        if let Some(triple) = triple {
+            cmd.arg("--target").arg(triple);
+        }
     }
-    let status = cmd
+    let output = cmd
         .current_dir(project_root())
-        .status()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
         .expect("cargo build failed");
-    assert!(status.success(), "cargo build failed");
+    assert!(output.status.success(), "cargo build failed");
+
+    let mut paths = built_bin_paths().lock().unwrap_or_else(|e| e.into_inner());
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if val.get("reason").and_then(|v| v.as_str())
+            != Some("compiler-artifact")
+        {
+            continue;
+        }
+        let Some(exe) = val.get("executable").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(name) = val
+            .get("target")
+            .and_then(|t| t.get("name"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        paths.insert(name.to_string(), PathBuf::from(exe));
+    }
+
     for package in missing {
         built.insert(package.to_string());
     }

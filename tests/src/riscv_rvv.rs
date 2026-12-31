@@ -745,6 +745,44 @@ fn test_rvv_round6b_review_regressions() {
     assert_eq!(cpu.vec.get_elem_u64(1, 0, 2, 16), 0x7fff);
     assert_eq!(cpu.fflags, 1 << 4); // NV only!
 
+    // 4b. Narrowing vfncvt.xu.f.w and vfncvt.rtz.xu.f.w at SEW=16 clip
+    //     negative out-of-range inputs (-1.0, -inf) to 0 with NV, while
+    //     positive overflow (+inf, 70000.0) and NaN clip to u16::MAX with NV.
+    for rs1 in [16u32, 22u32] {
+        for &(input, expected, expected_flags) in &[
+            (-1.0f32, 0u64, 1u64 << 4),
+            (f32::NEG_INFINITY, 0u64, 1u64 << 4),
+            (f32::INFINITY, u64::from(u16::MAX), 1u64 << 4),
+            (f32::NAN, u64::from(u16::MAX), 1u64 << 4),
+            (70000.0f32, u64::from(u16::MAX), 1u64 << 4),
+            (-0.25f32, 0u64, 1u64), // rounds to 0 -> NX only
+        ] {
+            cpu.frm = 0; // RNE
+            cpu.fflags = 0;
+            cpu.csr.vtype = 0x08; // SEW=16, LMUL=1
+            cpu.csr.vl = 1;
+            cpu.vec
+                .set_elem_u64(2, 0, 4, 16, u64::from(input.to_bits()));
+            assert_eq!(
+                run_rvv_tb(
+                    &mut cpu,
+                    &[enc_opv(0x12, 1, 2, rs1, 0b001, 1)],
+                    &mut mem
+                ),
+                0
+            );
+            assert_eq!(
+                cpu.vec.get_elem_u64(1, 0, 2, 16),
+                expected,
+                "vfncvt rs1={rs1} input={input}"
+            );
+            assert_eq!(
+                cpu.fflags, expected_flags,
+                "vfncvt rs1={rs1} fflags for input={input}"
+            );
+        }
+    }
+
     // 5. Zvfhmin must NOT allow vfmv.f.s at SEW=16.
     assert_eq!(
         run_rvv_tb(&mut cpu, &[enc_opv(0x10, 1, 1, 0, 0b001, 1)], &mut mem),
