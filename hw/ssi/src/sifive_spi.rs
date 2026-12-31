@@ -122,12 +122,7 @@ fn is_bad_reg(addr: u64, allow_reserved: bool) -> bool {
     match addr {
         0x08 | 0x0C | 0x1C | 0x20 | 0x24 | 0x30 | 0x34 | 0x38 | 0x3C | 0x44
         | 0x58 | 0x5C | 0x68 | 0x6C => allow_reserved,
-        _ => {
-            if addr >= (SIFIVE_SPI_REG_NUM as u64) << 2 {
-                return true;
-            }
-            false
-        }
+        _ => addr >= (SIFIVE_SPI_REG_NUM as u64) << 2,
     }
 }
 
