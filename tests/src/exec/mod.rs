@@ -100,6 +100,9 @@ impl GuestCpu for TestCpu {
     fn env_mut(&mut self) -> &mut Self::Env {
         &mut self.cpu
     }
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
+    }
 
     fn handle_exception(&mut self, excp: u64, tval: u64) {
         let e = match excp {
@@ -943,6 +946,9 @@ impl GuestCpu for PrivTestCpu {
     }
     fn env_mut(&mut self) -> &mut Self::Env {
         self.inner.env_mut()
+    }
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        self.inner.base_env_mut()
     }
     fn privilege_level(&self) -> u8 {
         self.priv_level

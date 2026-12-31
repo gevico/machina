@@ -74,6 +74,10 @@ impl GuestCpu for TestCpu {
         &mut self.cpu
     }
 
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
+    }
+
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {
         machina_accel::exec::handle_riscv_arch_exit(self, code)
     }

@@ -37,6 +37,10 @@ pub trait GuestCpu {
         max_insns: u32,
     ) -> u32;
     fn env_mut(&mut self) -> &mut Self::Env;
+    /// Return a mutable reference to the `#[repr(C)]` prefix state at offset 0
+    /// of `Self::Env`, proving at runtime that `BaseEnv` shares the exact same
+    /// base address as `Env`.
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv;
 
     // -- Full-system methods (default no-op) --
 
@@ -102,6 +106,36 @@ pub trait GuestCpu {
     /// goto_tb chains are not immediately broken. Called
     /// at the start of each exec loop iteration.
     fn reset_exit_request(&mut self) {}
+
+    /// Synchronize writable TLB tags with the shared reservation/code-page
+    /// epoch before executing cached TBs (including single-step execution).
+    fn sync_reservation_tlb(&mut self) {}
+
+    /// Return the active guest RAM backing identity `(ram_block_id, ram_base)`,
+    /// or `(0, 0)` when the CPU does not track a backing `RamBlock`.
+    ///
+    /// Used by `SharedState` to invalidate cached TBs whenever a CPU swaps its
+    /// backing RAM (even without a bound `CodePageRegistry` or across engines).
+    fn ram_identity(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    /// Validate any CPU-resident inline jump cache against `(engine_id,
+    /// tb_gen, invalidate_epoch, tb_flags)`.
+    ///
+    /// Implementations that maintain an inline jump cache MUST invalidate it
+    /// whenever any tuple element differs from the tuple last validated on
+    /// this CPU (protecting both A->B->A engine switches and two CPUs
+    /// alternating on one `ExecEnv` across `reset_code_cache`).
+    fn sync_inline_jmp_cache(
+        &mut self,
+        _engine_id: u64,
+        _tb_gen: usize,
+        _invalidate_epoch: u64,
+        _tb_flags: u32,
+    ) {
+        self.invalidate_inline_jmp_cache();
+    }
 
     /// Check whether the execution loop should exit.
     /// Called after each TB to allow external stop.

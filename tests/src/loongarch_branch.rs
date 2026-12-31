@@ -165,6 +165,9 @@ impl GuestCpu for ExecLoopLoongArchCpu {
     fn env_mut(&mut self) -> &mut Self::Env {
         &mut self.cpu
     }
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
+    }
 
     fn handle_arch_exit(&mut self, code: u64) -> ArchExitAction {
         match code {

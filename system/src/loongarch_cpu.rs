@@ -251,6 +251,10 @@ impl GuestCpu for LoongArchFullSystemCpu {
         self
     }
 
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
+    }
+
     fn pending_interrupt(&self) -> bool {
         self.cpu.pending_interrupt() || self.async_pending_interrupt()
     }

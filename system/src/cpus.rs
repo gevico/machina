@@ -1064,6 +1064,10 @@ impl GuestCpu for FullSystemCpu {
         self
     }
 
+    fn base_env_mut(&mut self) -> &mut Self::BaseEnv {
+        &mut self.cpu
+    }
+
     // -- Full-system hooks --
 
     fn pending_interrupt(&self) -> bool {
