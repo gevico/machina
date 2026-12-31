@@ -338,7 +338,17 @@ where
             }
         } else {
             // Normal TB lookup (hint or hash table).
-            let idx = match next_tb_hint.take() {
+            let idx = match next_tb_hint.take().filter(|&idx| {
+                let tb = shared.tb_store.get(idx);
+                let cur_phys = cpu.translate_pc_fill(pc);
+                cur_phys != u64::MAX
+                    && !tb.invalid.load(Ordering::Acquire)
+                    && tb.gen.load(Ordering::Acquire) == cur_gen
+                    && tb.pc == pc
+                    && tb.flags == flags
+                    && tb.cflags == 0
+                    && tb_phys_matches(cpu, tb, pc, cur_phys)
+            }) {
                 Some(idx) => {
                     per_cpu.stats.hint_used += 1;
                     idx
@@ -688,15 +698,23 @@ where
     B: HostCodeGen,
     C: GuestCpu<IrContext = Context>,
 {
-    if !cpu.take_tb_flush_pending() {
-        return false;
+    let mut flushed = false;
+    if cpu.take_tb_flush_pending() {
+        shared
+            .tb_store
+            .invalidate_all(shared.code_buf(), &shared.backend);
+        per_cpu.jump_cache.invalidate();
+        cpu.invalidate_inline_jmp_cache();
+        *next_tb_hint = None;
+        flushed = true;
     }
-    shared
-        .tb_store
-        .invalidate_all(shared.code_buf(), &shared.backend);
-    per_cpu.jump_cache.invalidate();
-    *next_tb_hint = None;
-    true
+    if cpu.take_jump_cache_flush_pending() {
+        per_cpu.jump_cache.invalidate();
+        cpu.invalidate_inline_jmp_cache();
+        *next_tb_hint = None;
+        flushed = true;
+    }
+    flushed
 }
 
 /// Find a TB for the given (pc, flags), translating if needed.
