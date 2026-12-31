@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -717,11 +717,19 @@ fn source_dir(source: &Source) -> Result<&Path, PlatformError> {
     }
 }
 
-/// Reserved catalog subdirectory names skipped when auto-discovering
-/// standalone DTS project folders under a `--board-root` directory.
-const CATALOG_DIRS: &[&str] = &[
-    "boards", "socs", "soc", "include", "dts", "snippets", "firmware",
+/// Directory names skipped during recursive board / DTS project discovery.
+const SKIP_SCAN_DIRS: &[&str] = &[
+    "socs",
+    "soc",
+    "include",
+    "dts",
+    "snippets",
+    "firmware",
     "overlays",
+    "target",
+    "build",
+    "node_modules",
+    "__pycache__",
 ];
 
 fn synthetic_dts_board(name: String, dir: PathBuf) -> BoardEntry {
@@ -747,27 +755,22 @@ fn synthetic_dts_board(name: String, dir: PathBuf) -> BoardEntry {
     }
 }
 
-fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
-    let mut out = load_all(root, "boards", "board.yml", 2, |dir, file| {
-        BoardEntry { dir, file }
-    })?;
-
-    // Track names already found within this root so intra-root collisions
-    // (such as `foo.dts` and `foo/foo.dts`) fail immediately instead of
-    // silently shadowing one entry.
-    let mut seen: HashMap<String, PathBuf> = HashMap::new();
-    for entry in &out {
-        let name = entry.file.board.name.clone();
-        if let Some(first) = seen.insert(name.clone(), entry.dir.clone()) {
-            return Err(PlatformError::DuplicateName {
-                kind: "board",
-                name,
-                first,
-                second: entry.dir.clone(),
-            });
-        }
+fn scan_boards_recursive(
+    dir: &Path,
+    is_root: bool,
+    visited: &mut HashSet<PathBuf>,
+    seen: &mut HashMap<String, PathBuf>,
+    out: &mut Vec<BoardEntry>,
+) -> Result<(), PlatformError> {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
     }
-    let mut push_unique = |entry: BoardEntry| -> Result<(), PlatformError> {
+
+    let push_unique = |entry: BoardEntry,
+                       seen: &mut HashMap<String, PathBuf>,
+                       out: &mut Vec<BoardEntry>|
+     -> Result<(), PlatformError> {
         let name = entry.file.board.name.clone();
         if let Some(first) = seen.insert(name.clone(), entry.dir.clone()) {
             return Err(PlatformError::DuplicateName {
@@ -781,28 +784,46 @@ fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
         Ok(())
     };
 
-    // 1. `<root>/board.yml` (root itself is a single board project).
-    let root_yml = root.join("board.yml");
-    let mut root_board_name: Option<String> = None;
-    if root_yml.is_file() {
-        let file: BoardFile = load_yaml(&root_yml)?;
-        root_board_name = Some(file.board.name.clone());
-        push_unique(BoardEntry {
-            dir: root.to_path_buf(),
-            file,
-        })?;
+    // 1. A directory containing `board.yml` is a board project leaf.
+    let yml = dir.join("board.yml");
+    if yml.is_file() {
+        let file: BoardFile = load_yaml(&yml)?;
+        push_unique(
+            BoardEntry {
+                dir: dir.to_path_buf(),
+                file,
+            },
+            seen,
+            out,
+        )?;
+        return Ok(());
     }
 
-    // 2. Flat project folders and top-level `.dts` files directly inside
-    // `<root>` (bound via `--board-root`).
-    let mut entries: Vec<PathBuf> = fs::read_dir(root)
+    // 2. A subdirectory `<name>/<name>.dts` is a standalone DTS project leaf.
+    if !is_root {
+        if let Some(fname) = dir.file_name().and_then(|n| n.to_str()) {
+            let dts = dir.join(format!("{fname}.dts"));
+            if dts.is_file() {
+                push_unique(
+                    synthetic_dts_board(fname.to_string(), dir.to_path_buf()),
+                    seen,
+                    out,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+
+    // 3. Otherwise inspect sorted entries: register top-level `.dts` files
+    //    and recursively traverse non-skipped subdirectories.
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|source| PlatformError::Io {
-            path: root.to_path_buf(),
+            path: dir.to_path_buf(),
             source,
         })?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| PlatformError::Io {
-            path: root.to_path_buf(),
+            path: dir.to_path_buf(),
             source,
         })?
         .into_iter()
@@ -818,34 +839,31 @@ fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
             continue;
         }
         if path.is_dir() {
-            if CATALOG_DIRS.contains(&fname) {
+            if SKIP_SCAN_DIRS.contains(&fname) {
                 continue;
             }
-            let yml = path.join("board.yml");
-            if yml.is_file() {
-                let file = load_yaml(&yml)?;
-                push_unique(BoardEntry { dir: path, file })?;
-                continue;
-            }
-            let dts = path.join(format!("{fname}.dts"));
-            if dts.is_file() {
-                push_unique(synthetic_dts_board(fname.to_string(), path))?;
-            }
+            scan_boards_recursive(&path, false, visited, seen, out)?;
         } else if path.is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("dts")
         {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                // Skip if a `board.yml` at `<root>` already owns `<stem>.dts`.
-                if root_board_name.as_deref() != Some(stem) {
-                    push_unique(synthetic_dts_board(
-                        stem.to_string(),
-                        root.to_path_buf(),
-                    ))?;
-                }
+                push_unique(
+                    synthetic_dts_board(stem.to_string(), dir.to_path_buf()),
+                    seen,
+                    out,
+                )?;
             }
         }
     }
 
+    Ok(())
+}
+
+fn boards_in(root: &Path) -> Result<Vec<BoardEntry>, PlatformError> {
+    let mut out = Vec::new();
+    let mut seen = HashMap::new();
+    let mut visited = HashSet::new();
+    scan_boards_recursive(root, true, &mut visited, &mut seen, &mut out)?;
     Ok(out)
 }
 

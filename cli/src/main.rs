@@ -29,10 +29,13 @@ fn usage() {
     eprintln!("Usage: machina [options]");
     eprintln!("Options:");
     eprintln!(
-        "  -M target     Board name (<board>[/<soc>[/<variant>]]), \
-         .dts/.dtb file, project dir, or '?' to list"
+        "  -M board      Board name (<board>[/<soc>[/<variant>]]), or '?' \
+         to list"
     );
-    eprintln!("  --board-root dir  Add external board / DTS project root");
+    eprintln!(
+        "  -B, --board-root paths  Project dir or PATH-separated dirs \
+         (searched recursively)"
+    );
     eprintln!("  --isolated        Ignore env, user, and system board roots");
     eprintln!(
         "  --overlay file    Apply .dts/.dtsi/.overlay/.dtbo overlay \
@@ -226,10 +229,21 @@ fn parse_args() -> Result<CliArgs, String> {
                 let s = args.get(i).ok_or("-cpu requires argument")?;
                 cli.cpu_model = Some(s.clone());
             }
-            "--board-root" => {
+            "-B" | "--board-root" => {
                 i += 1;
                 let s = args.get(i).ok_or("--board-root requires argument")?;
-                cli.board_roots.push(PathBuf::from(s));
+                let mut added = 0usize;
+                for dir in env::split_paths(s) {
+                    if !dir.as_os_str().is_empty() {
+                        cli.board_roots.push(dir);
+                        added += 1;
+                    }
+                }
+                if added == 0 {
+                    return Err(
+                        "--board-root requires at least one path".to_string()
+                    );
+                }
             }
             "--isolated" => {
                 cli.isolated = true;
@@ -854,15 +868,7 @@ fn run_platform_cli(
     };
 
     let path = Path::new(&cli.machine);
-    let target = if path.is_dir() {
-        match resolve_dir_target(path, root) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("machina: {e}");
-                return 1;
-            }
-        }
-    } else if cli.machine.ends_with(".dts") {
+    let target = if cli.machine.ends_with(".dts") {
         PlatformTarget::Dts {
             path: path.to_path_buf(),
             auto_overlays: Vec::new(),
@@ -884,6 +890,13 @@ fn run_platform_cli(
                     auto_overlays,
                 }
             }
+            Err(_) if path.is_dir() => match resolve_dir_target(path, root) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("machina: {e}");
+                    return 1;
+                }
+            },
             Err(err) => {
                 eprintln!("machina: unknown machine: {} ({err})", cli.machine);
                 return 1;

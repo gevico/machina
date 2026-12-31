@@ -652,6 +652,118 @@ fn board_root_auto_discovers_flat_dts_projects() {
 }
 
 #[test]
+fn board_root_recursively_discovers_nested_projects_and_path_lists() {
+    ensure_machina_built();
+    let ws1 = tempfile::tempdir().expect("ws1");
+    let ws2 = tempfile::tempdir().expect("ws2");
+
+    // Nested `board.yml` project inside ws1/samples/riscv/nested_yml_board
+    let yml_dir = ws1.path().join("samples/riscv/nested_yml_board");
+    fs::create_dir_all(&yml_dir).expect("mkdir yml_dir");
+    fs::write(
+        yml_dir.join("board.yml"),
+        "board:\n  name: nested_yml_board\n  full_name: Nested YAML Board\n  \
+         vendor: acme\n  socs:\n    - name: acme_rv64\n",
+    )
+    .expect("write board.yml");
+    fs::write(yml_dir.join("nested_yml_board.dts"), CUSTOM_RV_DTS)
+        .expect("write nested_yml_board.dts");
+    // Extra DTS under overlays/ or target/ or .hidden/ must be skipped.
+    fs::create_dir_all(yml_dir.join("overlays")).expect("mkdir overlays");
+    fs::write(yml_dir.join("overlays/ignored.dts"), CUSTOM_RV_DTS)
+        .expect("write overlay dts");
+    fs::create_dir_all(ws1.path().join("target/debug")).expect("mkdir target");
+    fs::write(
+        ws1.path().join("target/debug/skip_target.dts"),
+        CUSTOM_RV_DTS,
+    )
+    .expect("write target dts");
+    fs::create_dir_all(ws1.path().join(".hidden")).expect("mkdir hidden");
+    fs::write(ws1.path().join(".hidden/skip_hidden.dts"), CUSTOM_RV_DTS)
+        .expect("write hidden dts");
+
+    // Deeply nested `<name>/<name>.dts` project inside ws2/teams/ai/deep_demo
+    let deep_dir = ws2.path().join("teams/ai/deep_demo");
+    fs::create_dir_all(&deep_dir).expect("mkdir deep_dir");
+    fs::write(deep_dir.join("deep_demo.dts"), CUSTOM_RV_DTS)
+        .expect("write deep_demo.dts");
+    // Loose DTS inside a nested container folder ws2/misc/loose_la.dts
+    let misc_dir = ws2.path().join("misc");
+    fs::create_dir_all(&misc_dir).expect("mkdir misc_dir");
+    fs::write(misc_dir.join("loose_la.dts"), CUSTOM_LA_DTS)
+        .expect("write loose_la.dts");
+
+    let joined = std::env::join_paths([ws1.path(), ws2.path()])
+        .expect("join_paths")
+        .into_string()
+        .expect("utf8 path list");
+
+    // 1. `-B ws1:ws2 -M ?` lists all recursively discovered boards and skips
+    //    hidden/target/overlay files.
+    let list_out = run_cli_with_timeout(
+        &["-B", &joined, "-M", "?"],
+        Duration::from_secs(10),
+    );
+    assert!(
+        list_out.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_stderr = String::from_utf8_lossy(&list_out.stderr);
+    assert!(list_stderr.contains("nested_yml_board"), "{list_stderr}");
+    assert!(list_stderr.contains("deep_demo"), "{list_stderr}");
+    assert!(list_stderr.contains("loose_la"), "{list_stderr}");
+    assert!(!list_stderr.contains("ignored"), "{list_stderr}");
+    assert!(!list_stderr.contains("skip_target"), "{list_stderr}");
+    assert!(!list_stderr.contains("skip_hidden"), "{list_stderr}");
+
+    // 2. Launch a deeply nested board from the second path in `-B ws1:ws2`
+    //    strictly by board name `-M deep_demo`.
+    let code = rv_uart_and_pass(0x2000_0000, 0x2001_0000, b"DEEP OK!\n");
+    let elf = make_elf64(243, 0x8000_0000, &code);
+    let kernel = write_file(ws1.path(), "prog.elf", &elf);
+    let serial_out = ws1.path().join("deep_uart.log");
+    let serial_arg = format!("file:{}", serial_out.display());
+
+    let run_out = run_cli_with_timeout(
+        &[
+            "-B",
+            &joined,
+            "-M",
+            "deep_demo",
+            "-kernel",
+            kernel.to_str().unwrap(),
+            "-serial",
+            &serial_arg,
+            "-nographic",
+        ],
+        Duration::from_secs(15),
+    );
+    assert!(
+        run_out.status.success(),
+        "deep_demo run failed: stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&serial_out).expect("read serial"),
+        "DEEP OK!\n"
+    );
+
+    // 3. Launch the nested `board.yml` project by name `-M nested_yml_board`.
+    let dump_out = run_cli_with_timeout(
+        &["-B", &joined, "-M", "nested_yml_board", "--dump-dts"],
+        Duration::from_secs(10),
+    );
+    assert!(
+        dump_out.status.success(),
+        "nested_yml_board dump failed: {}",
+        String::from_utf8_lossy(&dump_out.stderr)
+    );
+    let dts = String::from_utf8_lossy(&dump_out.stdout);
+    assert!(dts.contains("acme,custom-rv64"), "{dts}");
+}
+
+#[test]
 fn cli_runs_dts_file_and_board_root_project_and_lists_compatibles() {
     ensure_machina_built();
 

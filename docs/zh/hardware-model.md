@@ -28,38 +28,43 @@ catalog/ (或 $PREFIX/share/machina/)
 
 ```mermaid
 flowchart LR
-    P["1. 工程目录 (-M ./dir)"] --> C["2. --board-root"]
-    C --> E["3. MACHINA_BOARD_ROOT"]
-    E --> U["4. 用户数据目录"]
-    U --> S["5. 系统 share/machina (校验 VERSION)"]
-    S --> B["6. 内嵌 machina-catalog"]
+    C["1. -B / --board-root (递归搜索)"] --> E["2. MACHINA_BOARD_ROOT (递归搜索)"]
+    E --> U["3. 用户数据目录"]
+    U --> S["4. 系统 share/machina (校验 VERSION)"]
+    S --> B["5. 内嵌 machina-catalog"]
 ```
 
+- 通过 `-B <path[:path...]>` / `--board-root <path[:path...]>`（可重复指定，
+  支持与宿主 `PATH` 相同的分隔符）传入单个工程目录或一组工程目录。Machina
+  会自动递归遍历目录树，识别 `board.yml` 工程、`<name>/<name>.dts` 工程目录
+  及独立 `.dts` 文件，并全部注册到 `-M` 板卡列表中。
 - 传入 `--isolated` 可忽略环境变量、用户目录与系统目录，仅使用显式
-  `--board-root` 与内嵌目录。
+  `-B` / `--board-root` 与内嵌目录。
 - 当系统目录的 `VERSION` 与当前二进制的 `machina --catalog-version` 不一致时，
   会自动跳过旧版系统目录并回退到内嵌目录。
 
 ## 板卡工程用法
 
-任意包含 `board.yml` 的目录或单个 `.dts` 文件都可以直接传入 `-M` 启动：
+通过 `-B` / `--board-root`（或 `MACHINA_BOARD_ROOT`）指定一个或多个工程搜索
+路径，使用 `-M ?` 列出已识别的板卡名称，再使用 `-M <board>` 按名称启动：
 
 ```bash
-# 直接启动自定义板卡工程目录
-machina -M ./my-board -kernel app.elf
+# 递归扫描单个或一组工程路径并列出板卡名称
+machina -B ./my-projects -M ?
+machina -B ./samples:./vendor-boards -M ?
 
-# 直接启动单个独立 .dts 文件
-machina -M ./custom.dts -kernel app.elf
+# 按板卡名称直接启动
+machina -B ./samples:./vendor-boards -M my-board -kernel app.elf
 
 # 导出内置板卡作为定制模板
-machina --export-board riscv64-ref ./my-board
+machina --export-board riscv64-ref ./my-projects/my-board
 
 # 查看生效的搜索路径与已注册板卡
-machina --list-roots
-machina --list-boards
+machina -B ./my-projects --list-roots
+machina -B ./my-projects --list-boards
 ```
 
-当 `-M` 指向工程目录时，Machina 会自动识别并按顺序叠加：
+当选中工程目录中的板卡时，Machina 会自动识别并按顺序叠加：
 1. `project.overlay`（存在时优先叠加）
 2. `overlays/`（回退至 `boards/`）下最精确匹配的一份目标 overlay：
    - `<board>_<soc>_<variant>.overlay`
