@@ -233,6 +233,44 @@ impl AddressSpace {
             .is_some_and(|end| end <= fr.addr.0 + fr.size)
     }
 
+    /// Return whether `[addr, addr + size)` hits a non-RAM mapped region
+    /// (MMIO or ROM) rather than plain RAM.
+    pub fn is_non_ram_mapped(&self, addr: GPA, size: u32) -> bool {
+        debug_assert!(
+            matches!(size, 1 | 2 | 4 | 8),
+            "unsupported access size {size}"
+        );
+        let fv = self.flat_view.read().unwrap();
+        let Some(fr) = fv.lookup(addr) else {
+            return false;
+        };
+        !matches!(fr.kind, FlatRangeKind::Ram { .. })
+            && addr
+                .0
+                .checked_add(size as u64)
+                .is_some_and(|end| end <= fr.addr.0 + fr.size)
+    }
+
+    /// Return whether any flat range overlapping `[addr, addr + size)` is a
+    /// non-RAM region (MMIO or ROM). Used before installing a whole-page fast
+    /// TLB RAM mapping so mixed RAM/MMIO pages always trap to slow helpers.
+    pub fn has_non_ram_in_range(&self, addr: GPA, size: u64) -> bool {
+        let Some(end) = addr.0.checked_add(size) else {
+            return true;
+        };
+        if size == 0 {
+            return false;
+        }
+        let fv = self.flat_view.read().unwrap();
+        fv.ranges.iter().any(|fr| {
+            let fr_start = fr.addr.0;
+            let fr_end = fr_start.saturating_add(fr.size);
+            fr_start < end
+                && fr_end > addr.0
+                && !matches!(fr.kind, FlatRangeKind::Ram { .. })
+        })
+    }
+
     /// Write raw bytes into guest RAM or ROM starting at `addr`,
     /// bypassing ROM write protection.
     ///
