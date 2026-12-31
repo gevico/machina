@@ -650,6 +650,7 @@ fn prepare_loongarch_cluster(
         cleanup.reset_slots.push(Arc::clone(la_dt.reset_slot()));
         fs_cpu.set_power_state(power_state);
         fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
+        fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
         mgr.add_loongarch_cpu(fs_cpu);
         irq_states.push(interrupts);
     }
