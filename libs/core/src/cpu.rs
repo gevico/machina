@@ -170,8 +170,14 @@ pub trait GuestCpu {
     fn on_tb_executed(&mut self, _guest_size: u32, _guest_insns: u16) {}
 
     /// Returns true if all TBs should be invalidated
-    /// (e.g. after satp write). Clears the flag.
+    /// (e.g. after PMP / RAM rebind). Clears the flag.
     fn take_tb_flush_pending(&mut self) -> bool {
+        false
+    }
+
+    /// Returns true if per-CPU jump caches and dispatch hints must be cleared
+    /// without wiping `TbStore` (e.g. after `satp` write or remote SFENCE).
+    fn take_jump_cache_flush_pending(&mut self) -> bool {
         false
     }
 
