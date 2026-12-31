@@ -204,6 +204,22 @@ impl AtomicTbLock {
             .store(table.len() as u64, Ordering::Release);
     }
 
+    /// Invalidate all 64-byte reservation granules overlapping `[pa, pa + len)`.
+    pub fn invalidate_range(&self, pa: u64, len: usize) {
+        if len == 0 || !self.has_active_reservations() {
+            return;
+        }
+        let first = pa & RESERVATION_GRANULE_MASK;
+        let last =
+            pa.saturating_add((len - 1) as u64) & RESERVATION_GRANULE_MASK;
+        let mut table = self.reservations.lock().unwrap();
+        table.retain(|&(_, reserved_line)| {
+            reserved_line < first || reserved_line > last
+        });
+        self.active_reservations
+            .store(table.len() as u64, Ordering::Release);
+    }
+
     /// Acquire the lock exclusively. Non-reentrant.
     pub fn lock(&self) -> AtomicTbLockGuard<'_> {
         let tid = current_thread_id();

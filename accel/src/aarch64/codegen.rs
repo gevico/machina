@@ -920,6 +920,10 @@ pub struct Aarch64CodeGen {
     /// When non-zero, emit_goto_tb checks `[X19 + neg_align_off]`
     /// before the direct jump.
     pub neg_align_off: i32,
+    /// Byte offset of the heap-pinned `*const AtomicI32` exit flag pointer
+    /// from env (X19). When non-zero, emit_goto_tb loads `[X19 + off]` and
+    /// checks the pointed-to `i32` before the direct jump.
+    pub exit_flag_ptr_off: i32,
     /// Byte offset of RISC-V `fflags` from env (X19). Non-zero enables
     /// `FPSR` -> `fflags` accrual for native scalar FP fast-path ops.
     pub fflags_offset: i32,
@@ -960,6 +964,7 @@ impl Aarch64CodeGen {
             mmio: None,
             guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
+            exit_flag_ptr_off: 0,
             fflags_offset: 544,
             instret_insns_offset: 0,
             instret_bytes_offset: 0,
@@ -1078,11 +1083,29 @@ impl Aarch64CodeGen {
         }
     }
 
-    /// Emit `goto_tb`: optional `neg_align_off` exit-request check
-    /// followed by a 4-byte-aligned patchable `B reset` instruction.
+    /// Emit `goto_tb`: optional `exit_flag_ptr_off` or `neg_align_off`
+    /// exit-request check followed by a 4-byte-aligned patchable `B reset`.
     /// Returns `(jmp_offset, reset_offset)`.
     fn emit_goto_tb(&self, buf: &mut CodeBuffer) -> (usize, usize) {
-        let tbnz_off = if self.neg_align_off != 0 {
+        let tbnz_off = if self.exit_flag_ptr_off != 0 {
+            emit_load_offset(
+                buf,
+                emitter::MemSize::X,
+                regs::TMP0,
+                regs::ENV,
+                i64::from(self.exit_flag_ptr_off),
+            );
+            emit_load_offset(
+                buf,
+                emitter::MemSize::W,
+                regs::TMP0,
+                regs::TMP0,
+                0,
+            );
+            let off = buf.offset();
+            emitter::tbnz(buf, regs::TMP0, 31, 0);
+            Some(off)
+        } else if self.neg_align_off != 0 {
             emit_load_offset(
                 buf,
                 emitter::MemSize::W,
@@ -2081,14 +2104,33 @@ impl HostCodeGen for Aarch64CodeGen {
     ) -> bool {
         self.clear_shift_track();
         let iter_reg = self.loop_iter_state.lock().unwrap().map(|(r, _, _)| r);
-        if self.neg_align_off != 0 {
-            emit_load_offset(
-                buf,
-                emitter::MemSize::W,
-                regs::TMP0,
-                regs::ENV,
-                i64::from(self.neg_align_off),
-            );
+        let has_exit_check =
+            self.exit_flag_ptr_off != 0 || self.neg_align_off != 0;
+        if has_exit_check {
+            if self.exit_flag_ptr_off != 0 {
+                emit_load_offset(
+                    buf,
+                    emitter::MemSize::X,
+                    regs::TMP0,
+                    regs::ENV,
+                    i64::from(self.exit_flag_ptr_off),
+                );
+                emit_load_offset(
+                    buf,
+                    emitter::MemSize::W,
+                    regs::TMP0,
+                    regs::TMP0,
+                    0,
+                );
+            } else {
+                emit_load_offset(
+                    buf,
+                    emitter::MemSize::W,
+                    regs::TMP0,
+                    regs::ENV,
+                    i64::from(self.neg_align_off),
+                );
+            }
             if let Some(ireg) = iter_reg {
                 let exit_br = buf.offset();
                 emitter::tbnz(buf, regs::TMP0, 31, 0);
@@ -3610,6 +3652,14 @@ impl HostCodeGen for Aarch64CodeGen {
 
     fn neg_align_offset(&self) -> i32 {
         self.neg_align_off
+    }
+
+    fn exit_flag_ptr_offset(&self) -> i32 {
+        self.exit_flag_ptr_off
+    }
+
+    fn soft_mmu_config(&self) -> Option<&SoftMmuConfig> {
+        self.mmio.as_ref()
     }
 
     fn goto_tb_offsets(&self) -> [Option<(usize, usize)>; 2] {

@@ -8,7 +8,48 @@
 //! `#![forbid(unsafe_code)]` while keeping zero runtime overhead and sound
 //! Rust APIs.
 
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
 use crate::jit_abi;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelperEnvKind {
+    Pure,
+    Typed(TypeId),
+}
+
+fn helper_registry() -> &'static RwLock<HashMap<u64, HelperEnvKind>> {
+    static REG: OnceLock<RwLock<HashMap<u64, HelperEnvKind>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register_helper(addr: u64, kind: HelperEnvKind) -> u64 {
+    let reg = helper_registry();
+    if reg.read().unwrap().get(&addr).copied() == Some(kind) {
+        return addr;
+    }
+    reg.write().unwrap().insert(addr, kind);
+    addr
+}
+
+/// Verify that `addr` was produced by `accel::helper` for either a pure
+/// numeric helper or a typed helper matching `Env` or its `#[repr(C)]`
+/// `BaseEnv` prefix.
+#[must_use]
+pub(crate) fn is_registered_helper<Env: 'static, BaseEnv: 'static>(
+    addr: u64,
+) -> bool {
+    let reg = helper_registry().read().unwrap();
+    match reg.get(&addr).copied() {
+        Some(HelperEnvKind::Pure) => true,
+        Some(HelperEnvKind::Typed(tid)) => {
+            tid == TypeId::of::<Env>() || tid == TypeId::of::<BaseEnv>()
+        }
+        None => false,
+    }
+}
 
 /// Safe JIT helper taking `(&mut Env) -> u64`.
 pub trait JitHelper0<Env> {
@@ -178,63 +219,99 @@ fn trampoline_pure_2_i64<H: JitPure2I64>(a0: i64, a1: i64) -> i64 {
 }
 
 #[must_use]
-pub fn addr_0<Env, H: JitHelper0<Env>>() -> u64 {
-    trampoline_0::<Env, H> as *const () as u64
+pub fn addr_0<Env: 'static, H: JitHelper0<Env>>() -> u64 {
+    register_helper(
+        trampoline_0::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_1<Env, H: JitHelper1<Env>>() -> u64 {
-    trampoline_1::<Env, H> as *const () as u64
+pub fn addr_1<Env: 'static, H: JitHelper1<Env>>() -> u64 {
+    register_helper(
+        trampoline_1::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_2<Env, H: JitHelper2<Env>>() -> u64 {
-    trampoline_2::<Env, H> as *const () as u64
+pub fn addr_2<Env: 'static, H: JitHelper2<Env>>() -> u64 {
+    register_helper(
+        trampoline_2::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_3<Env, H: JitHelper3<Env>>() -> u64 {
-    trampoline_3::<Env, H> as *const () as u64
+pub fn addr_3<Env: 'static, H: JitHelper3<Env>>() -> u64 {
+    register_helper(
+        trampoline_3::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_4<Env, H: JitHelper4<Env>>() -> u64 {
-    trampoline_4::<Env, H> as *const () as u64
+pub fn addr_4<Env: 'static, H: JitHelper4<Env>>() -> u64 {
+    register_helper(
+        trampoline_4::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_5<Env, H: JitHelper5<Env>>() -> u64 {
-    trampoline_5::<Env, H> as *const () as u64
+pub fn addr_5<Env: 'static, H: JitHelper5<Env>>() -> u64 {
+    register_helper(
+        trampoline_5::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_load<Env, H: JitLoadHelper<Env>>() -> u64 {
-    trampoline_load::<Env, H> as *const () as u64
+pub fn addr_load<Env: 'static, H: JitLoadHelper<Env>>() -> u64 {
+    register_helper(
+        trampoline_load::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
-pub fn addr_store<Env, H: JitStoreHelper<Env>>() -> u64 {
-    trampoline_store::<Env, H> as *const () as u64
+pub fn addr_store<Env: 'static, H: JitStoreHelper<Env>>() -> u64 {
+    register_helper(
+        trampoline_store::<Env, H> as *const () as u64,
+        HelperEnvKind::Typed(TypeId::of::<Env>()),
+    )
 }
 
 #[must_use]
 pub fn addr_pure_1<H: JitPure1>() -> u64 {
-    trampoline_pure_1::<H> as *const () as u64
+    register_helper(
+        trampoline_pure_1::<H> as *const () as u64,
+        HelperEnvKind::Pure,
+    )
 }
 
 #[must_use]
 pub fn addr_pure_2<H: JitPure2>() -> u64 {
-    trampoline_pure_2::<H> as *const () as u64
+    register_helper(
+        trampoline_pure_2::<H> as *const () as u64,
+        HelperEnvKind::Pure,
+    )
 }
 
 #[must_use]
 pub fn addr_pure_3<H: JitPure3>() -> u64 {
-    trampoline_pure_3::<H> as *const () as u64
+    register_helper(
+        trampoline_pure_3::<H> as *const () as u64,
+        HelperEnvKind::Pure,
+    )
 }
 
 #[must_use]
 pub fn addr_pure_2_i64<H: JitPure2I64>() -> u64 {
-    trampoline_pure_2_i64::<H> as *const () as u64
+    register_helper(
+        trampoline_pure_2_i64::<H> as *const () as u64,
+        HelperEnvKind::Pure,
+    )
 }
 
 /// Obtain the JIT-callable host function address (`u64`) for a safe Rust

@@ -20,16 +20,16 @@ pub use consistency::{
     PlatformConsistency, SharedAtomicLock, CODE_REFCOUNT_PAGES,
 };
 pub use exec_loop::{
-    cpu_exec_loop, cpu_exec_loop_env, cpu_exec_loop_with_exit,
-    exec_single_insn, ExitReason,
+    cpu_exec_loop, cpu_exec_loop_env, exec_single_insn, ExitReason,
 };
 pub use exit_flag::ExitFlagSlot;
 pub use tb_store::{ChainOutcome, TbStore};
 
+use std::any::TypeId;
 use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use crate::code_buffer::CodeBuffer;
 use crate::ir::tb::JumpCache;
@@ -125,8 +125,12 @@ pub struct SharedState<B: HostCodeGen> {
     /// Monotonically incremented whenever any TB is invalidated so vCPUs
     /// drop stale inline indirect-branch cache entries.
     pub invalidate_epoch: AtomicU64,
-    /// Number of threads currently inside an execution loop for this engine.
-    pub(crate) active_exec_threads: AtomicUsize,
+    /// Read-write lock separating concurrent execution/invalidation (`read`)
+    /// from destructive code-cache reset (`write`).
+    pub(crate) code_cache_lock: RwLock<()>,
+    /// Concrete `GuestCpu::Env` type bound to this engine on first execution
+    /// so mismatched CPU types can never share one `SharedState`.
+    bound_env_type: OnceLock<TypeId>,
 }
 
 // SAFETY: code_buf emit is serialized by translate_lock;
@@ -173,20 +177,28 @@ impl<B: HostCodeGen> SharedState<B> {
         self.code_pages.notify_write(phys_page);
     }
 
+    /// Verify or bind the `GuestCpu::Env` type executed on this `SharedState`.
+    pub(crate) fn bind_env_type<Env: 'static>(&self) {
+        let tid = TypeId::of::<Env>();
+        let bound = *self.bound_env_type.get_or_init(|| tid);
+        assert_eq!(
+            bound, tid,
+            "SharedState cannot execute mismatched GuestCpu::Env types"
+        );
+    }
+
     /// Flush all cached TBs and rewind the JIT code buffer to `code_gen_start`.
     ///
-    /// Panics if any vCPU thread is currently executing inside `cpu_exec_loop`
-    /// or `exec_single_insn` on this `SharedState`.
+    /// Acquires exclusive `code_cache_lock` and `translate_lock` so no vCPU
+    /// thread or cross-engine `CodePageInvalidator` callback can observe the
+    /// cache while it is being cleared.
     pub fn reset_code_cache(&self) {
+        let _cache_write = self.code_cache_lock.write().unwrap();
         let _guard = self.translate_lock.lock().unwrap();
-        assert_eq!(
-            self.active_exec_threads.load(Ordering::Acquire),
-            0,
-            "reset_code_cache called while vCPU threads are still executing"
-        );
         self.tb_store.invalidate_all(self.code_buf(), &self.backend);
-        // SAFETY: `translate_lock` is held and `active_exec_threads == 0`,
-        // so no thread is reading, patching, or executing code in `code_buf`.
+        // SAFETY: `code_cache_lock` write lock and `translate_lock` are both
+        // held, guaranteeing zero concurrent readers, patchers, invalidators,
+        // or executing vCPU threads.
         unsafe {
             self.tb_store.flush();
             self.code_buf_mut().set_offset(self.code_gen_start);
@@ -197,6 +209,7 @@ impl<B: HostCodeGen> SharedState<B> {
 
 impl<B: HostCodeGen + Send + Sync> CodePageInvalidator for SharedState<B> {
     fn invalidate_code_page(&self, phys_page: u64) {
+        let _cache_read = self.code_cache_lock.read().unwrap();
         if self.tb_store.is_code_page(phys_page) {
             self.tb_store.invalidate_phys_page(
                 phys_page,
@@ -216,6 +229,7 @@ pub struct PerCpuState {
     pub last_inline_flags: u32,
     pub last_inline_epoch: u64,
     pub last_inline_gen: usize,
+    pub last_flush_gen: usize,
 }
 
 impl PerCpuState {
@@ -226,6 +240,7 @@ impl PerCpuState {
             last_inline_flags: u32::MAX,
             last_inline_epoch: u64::MAX,
             last_inline_gen: usize::MAX,
+            last_flush_gen: usize::MAX,
         }
     }
 }
@@ -295,7 +310,8 @@ impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
             atomic_lock: consistency.atomic_lock,
             code_pages: consistency.code_pages,
             invalidate_epoch: AtomicU64::new(0),
-            active_exec_threads: AtomicUsize::new(0),
+            code_cache_lock: RwLock::new(()),
+            bound_env_type: OnceLock::new(),
         });
         shared
             .code_pages

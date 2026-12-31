@@ -302,9 +302,20 @@ pub trait HostCodeGen {
     /// `TCG_BAR_*` values).
     fn emit_mb(&self, buf: &mut CodeBuffer, bar: u32);
 
-    /// Byte offset of the exit-request flag (neg_align)
+    /// Byte offset of the inline exit-request flag (neg_align)
     /// within the CPU struct, or 0 if not configured.
     fn neg_align_offset(&self) -> i32;
+
+    /// Byte offset of the heap-pinned exit-flag pointer (`*const AtomicI32`)
+    /// within the CPU struct, or 0 if not configured.
+    fn exit_flag_ptr_offset(&self) -> i32 {
+        0
+    }
+
+    /// Optional SoftMMU configuration attached to this backend.
+    fn soft_mmu_config(&self) -> Option<&softmmu::SoftMmuConfig> {
+        None
+    }
 
     /// Return goto_tb (jmp_offset, reset_offset) pairs
     /// recorded by explicit TB slot during the last codegen pass.

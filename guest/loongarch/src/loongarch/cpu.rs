@@ -2,6 +2,7 @@ use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use machina_accel::exec::ExitFlagSlot;
 use machina_memory::ram::RamBlock;
 
 use super::csr::{
@@ -113,6 +114,7 @@ pub struct LoongArchCpu {
     pub(crate) interrupt_request: AtomicU32,
     pub(crate) halted: AtomicBool,
     pub(crate) neg_align: AtomicI32,
+    pub(crate) exit_flag_ptr: u64,
     pub(crate) last_phys_pc: u64,
 
     pub(crate) mmu: LoongArchMmu,
@@ -123,11 +125,8 @@ pub struct LoongArchCpu {
     pub(crate) ipi_mailbox: [u64; 4],
     pub(crate) iocsr_dispatcher: IocsrDispatcher,
 
-    pub(crate) as_ptr: u64,
     pub(crate) ram_base: u64,
     pub(crate) ram_end: u64,
-    pub(crate) code_pages_ptr: u64,
-    pub(crate) code_pages_len: u64,
     pub(crate) dirty_pages: Vec<u64>,
     pub(crate) tb_flush_pending: bool,
     pub(crate) translation_fault_pending: bool,
@@ -135,6 +134,7 @@ pub struct LoongArchCpu {
     pub(crate) fault_pc: u64,
     pub(crate) cfg: LoongArchCfg,
     pub ram_window: Option<(Arc<RamBlock>, u64)>,
+    exit_slot: ExitFlagSlot,
 }
 
 pub struct LoongArchCpuInterruptState {
@@ -286,6 +286,8 @@ pub const RAM_BASE_OFFSET: usize = offset_of!(LoongArchCpu, ram_base);
 pub const RAM_END_OFFSET: usize = offset_of!(LoongArchCpu, ram_end);
 pub const GUEST_BASE_CPU_OFFSET: usize = offset_of!(LoongArchCpu, guest_base);
 pub const NEG_ALIGN_CPU_OFFSET: usize = offset_of!(LoongArchCpu, neg_align);
+pub const EXIT_FLAG_PTR_CPU_OFFSET: usize =
+    offset_of!(LoongArchCpu, exit_flag_ptr);
 pub const FAST_TLB_PTR_OFFSET: usize =
     offset_of!(LoongArchCpu, mmu) + offset_of!(LoongArchMmu, fast_tlb);
 pub const MEM_FAULT_CAUSE_OFFSET: usize =
@@ -434,6 +436,8 @@ impl LoongArchCpu {
         gcsr[super::csr::CSR_PRCFG1 as usize] = 0x72F8;
         gcsr[super::csr::CSR_PRCFG2 as usize] = 0x4020_5000;
         gcsr[super::csr::CSR_PRCFG3 as usize] = 0x0080_73F2;
+        let exit_slot = ExitFlagSlot::new();
+        let exit_flag_ptr = exit_slot.as_addr();
 
         Self {
             gpr: [0; NUM_GPRS],
@@ -495,6 +499,7 @@ impl LoongArchCpu {
             interrupt_request: AtomicU32::new(0),
             halted: AtomicBool::new(false),
             neg_align: AtomicI32::new(0),
+            exit_flag_ptr,
             last_phys_pc: 0,
             mmu: LoongArchMmu::new(),
             guest_mmu: Box::new(LoongArchMmu::new()),
@@ -502,11 +507,8 @@ impl LoongArchCpu {
             ipi_enable: 0,
             ipi_mailbox: [0; 4],
             iocsr_dispatcher: IocsrDispatcher::none(),
-            as_ptr: 0,
             ram_base: 0,
             ram_end: 0,
-            code_pages_ptr: 0,
-            code_pages_len: 0,
             dirty_pages: Vec::new(),
             tb_flush_pending: false,
             translation_fault_pending: false,
@@ -514,6 +516,7 @@ impl LoongArchCpu {
             fault_pc: 0,
             cfg,
             ram_window: None,
+            exit_slot,
         }
     }
 
@@ -1882,36 +1885,17 @@ impl LoongArchCpu {
     pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
         self.guest_base = block.host_addr().wrapping_sub(base as usize) as u64;
         self.ram_base = base;
-        self.ram_end = base + block.size();
+        self.ram_end = base.saturating_add(block.size());
         self.ram_window = Some((block, base));
+        // Flush cached fast-TLB addends and LL/SC reservations from prior RAM.
+        self.flush_fast_tlb();
+        self.llbctl = 0;
+        self.ll_res_addr = u64::MAX;
+        self.ll_res_val = 0;
     }
 
-    #[must_use]
-    pub fn address_space_ptr(&self) -> u64 {
-        self.as_ptr
-    }
-
-    pub fn set_address_space_ptr(&mut self, ptr: u64) {
-        self.as_ptr = ptr;
-    }
-
-    pub fn set_code_pages(
-        &mut self,
-        ptr: *const std::sync::atomic::AtomicU8,
-        len: usize,
-    ) {
-        self.code_pages_ptr = ptr as u64;
-        self.code_pages_len = len as u64;
-    }
-
-    #[must_use]
-    pub fn code_pages_ptr(&self) -> u64 {
-        self.code_pages_ptr
-    }
-
-    #[must_use]
-    pub fn code_pages_len(&self) -> u64 {
-        self.code_pages_len
+    pub fn set_exit_flag_ptr(&mut self, ptr: u64) {
+        self.exit_flag_ptr = ptr;
     }
 
     pub fn record_dirty_page(&mut self, phys_page: u64) {
@@ -1935,11 +1919,18 @@ impl LoongArchCpu {
         self.fault_pc
     }
 
+    #[must_use]
+    pub fn exit_slot(&self) -> &ExitFlagSlot {
+        &self.exit_slot
+    }
+
     pub fn set_exit_request(&mut self) {
+        self.exit_slot.request_exit();
         self.neg_align.store(-1, Ordering::SeqCst);
     }
 
     pub fn reset_exit_request(&mut self) {
+        self.exit_slot.reset();
         self.neg_align.store(0, Ordering::SeqCst);
     }
 

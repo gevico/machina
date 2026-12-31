@@ -8,6 +8,54 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 static CRASH_PC_PTR: AtomicPtr<AtomicU64> =
     AtomicPtr::new(std::ptr::null_mut());
 
+#[cfg(unix)]
+struct StackWriter {
+    buf: [u8; 256],
+    len: usize,
+}
+
+#[cfg(unix)]
+impl StackWriter {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 256],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+
+    fn push_hex(&mut self, val: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.push_bytes(b"0x");
+        let mut started = false;
+        for shift in (0..64).step_by(4).rev() {
+            let nibble = ((val >> shift) & 0xf) as usize;
+            if nibble != 0 || started || shift == 0 {
+                started = true;
+                self.push_bytes(&[HEX[nibble]]);
+            }
+        }
+    }
+
+    fn write_stderr(&self) {
+        // SAFETY: `write(2)` is async-signal-safe and `self.buf[..self.len]`
+        // is a valid byte slice on the signal handler frame.
+        unsafe {
+            let _ = libc::write(
+                libc::STDERR_FILENO,
+                self.buf.as_ptr().cast::<libc::c_void>(),
+                self.len,
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[cfg(target_arch = "x86_64")]
 unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
@@ -30,7 +78,9 @@ unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
 #[cfg(target_os = "macos")]
 #[cfg(target_arch = "x86_64")]
 unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
-    // SAFETY: signal handler receives a valid kernel-populated `ucontext_t`.
+    // SAFETY: the signal handler contract guarantees ctx points
+    // at a valid ucontext_t whose mcontext is populated by the
+    // kernel for the faulting frame.
     let mctx = &*(*ctx).uc_mcontext;
     (mctx.__ss.__rip, mctx.__ss.__rbp)
 }
@@ -38,7 +88,9 @@ unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
 #[cfg(target_os = "macos")]
 #[cfg(target_arch = "aarch64")]
 unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
-    // SAFETY: signal handler receives a valid kernel-populated `ucontext_t`.
+    // SAFETY: the signal handler contract guarantees ctx points
+    // at a valid ucontext_t whose mcontext is populated by the
+    // kernel for the faulting frame.
     let mctx = &*(*ctx).uc_mcontext;
     (mctx.__ss.__pc, mctx.__ss.__fp)
 }
@@ -62,7 +114,7 @@ unsafe fn crash_regs(_ctx: *const libc::ucontext_t) -> (u64, u64) {
 
 #[cfg(unix)]
 extern "C" fn crash_handler(
-    _sig: libc::c_int,
+    sig: libc::c_int,
     info: *mut libc::siginfo_t,
     ctx: *mut libc::c_void,
 ) {
@@ -74,30 +126,51 @@ extern "C" fn crash_handler(
         unsafe { (*pc_ptr).load(Ordering::Relaxed) }
     };
     // SAFETY: `info` is supplied by the kernel for `SA_SIGINFO`.
-    let fault_addr = unsafe { (*info).si_addr() };
-    // SAFETY: `ctx` is a valid `ucontext_t` supplied by the kernel.
-    let (rip, rbp) = unsafe { crash_regs(ctx.cast::<libc::ucontext_t>()) };
-    crate::term::restore_terminal();
-    if rip != 0 || rbp != 0 {
-        eprintln!(
-            "\nmachina: SIGSEGV at host {:#x}\n\
-             rip={:#x} rbp={:#x}\n\
-             last TB pc={:#x}",
-            fault_addr as u64, rip, rbp, pc,
-        );
+    let fault_addr = if info.is_null() {
+        0u64
     } else {
-        eprintln!(
-            "\nmachina: SIGSEGV at host {:#x}\n\
-             last TB pc={:#x}",
-            fault_addr as u64, pc,
-        );
-    }
+        unsafe { (*info).si_addr() as u64 }
+    };
+    // SAFETY: `ctx` is a valid `ucontext_t` supplied by the kernel.
+    let (rip, rbp) = if ctx.is_null() {
+        (0, 0)
+    } else {
+        unsafe { crash_regs(ctx.cast::<libc::ucontext_t>()) }
+    };
     crate::term::restore_terminal();
-    std::process::exit(139);
+
+    let sig_name: &[u8] = if sig == libc::SIGBUS {
+        b"SIGBUS"
+    } else {
+        b"SIGSEGV"
+    };
+    let mut out = StackWriter::new();
+    out.push_bytes(b"\nmachina: ");
+    out.push_bytes(sig_name);
+    out.push_bytes(b" at host ");
+    out.push_hex(fault_addr);
+    out.push_bytes(b"\n");
+    if rip != 0 || rbp != 0 {
+        out.push_bytes(b"rip=");
+        out.push_hex(rip);
+        out.push_bytes(b" rbp=");
+        out.push_hex(rbp);
+        out.push_bytes(b"\n");
+    }
+    out.push_bytes(b"last TB pc=");
+    out.push_hex(pc);
+    out.push_bytes(b"\n");
+    out.write_stderr();
+
+    crate::term::restore_terminal();
+    // SAFETY: `_exit(2)` is async-signal-safe and avoids running non-reentrant
+    // stdio/atexit handlers from signal context.
+    unsafe { libc::_exit(128 + sig) };
 }
 
-/// Install a `SIGSEGV`/`SIGBUS` diagnostic handler that reports `last_tb_pc`
-/// and restores terminal mode before exiting. No-op on non-Unix hosts.
+/// Install an async-signal-safe `SIGSEGV`/`SIGBUS` diagnostic handler that
+/// reports `last_tb_pc` and restores terminal mode before exiting. No-op on
+/// non-Unix hosts.
 pub fn install_crash_handler(last_tb_pc: &'static AtomicU64) {
     #[cfg(unix)]
     {

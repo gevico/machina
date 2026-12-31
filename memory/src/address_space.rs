@@ -1,10 +1,12 @@
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use machina_core::address::GPA;
 
 use crate::flat_view::{FlatRangeKind, FlatView};
 use crate::region::MemoryRegion;
+
+/// Observer notified after RAM/ROM writes (`(guest_phys_addr, byte_len)`).
+pub type WriteObserver = Arc<dyn Fn(u64, usize) + Send + Sync>;
 
 /// Top-level address space built from a `MemoryRegion` tree.
 ///
@@ -14,6 +16,7 @@ use crate::region::MemoryRegion;
 pub struct AddressSpace {
     root: MemoryRegion,
     flat_view: RwLock<FlatView>,
+    write_observer: Arc<RwLock<Option<WriteObserver>>>,
 }
 
 impl AddressSpace {
@@ -22,6 +25,29 @@ impl AddressSpace {
         Self {
             root,
             flat_view: RwLock::new(flat_view),
+            write_observer: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Install a callback invoked after RAM/ROM writes through this address
+    /// space (and any DMA address space derived via [`Self::dma_memory_space`]).
+    pub fn set_write_observer(&self, observer: WriteObserver) {
+        *self.write_observer.write().unwrap() = Some(observer);
+    }
+
+    /// Remove any active write observer.
+    pub fn clear_write_observer(&self) {
+        *self.write_observer.write().unwrap() = None;
+    }
+
+    #[inline]
+    fn notify_write(&self, gpa: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let obs = self.write_observer.read().unwrap().clone();
+        if let Some(cb) = obs {
+            cb(gpa, len);
         }
     }
 
@@ -52,74 +78,6 @@ impl AddressSpace {
         removed
     }
 
-    /// Atomically load 1/2/4/8 bytes from `ptr` so concurrent vCPU threads
-    /// sharing guest RAM/SRAM do not incur Rust non-atomic data races.
-    ///
-    /// # Safety
-    /// `ptr` must point to `size` readable bytes of backing RAM/ROM memory.
-    unsafe fn atomic_read_bytes(ptr: *const u8, size: u32) -> u64 {
-        let addr = ptr as usize;
-        match size {
-            1 => u64::from(unsafe {
-                (&*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed)
-            }),
-            2 if addr.is_multiple_of(2) => u64::from(unsafe {
-                (&*ptr.cast::<AtomicU16>()).load(Ordering::Relaxed)
-            }),
-            4 if addr.is_multiple_of(4) => u64::from(unsafe {
-                (&*ptr.cast::<AtomicU32>()).load(Ordering::Relaxed)
-            }),
-            8 if addr.is_multiple_of(8) => unsafe {
-                (&*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed)
-            },
-            _ => {
-                let mut buf = [0u8; 8];
-                for (i, slot) in buf.iter_mut().take(size as usize).enumerate()
-                {
-                    *slot = unsafe {
-                        (&*ptr.add(i).cast::<AtomicU8>())
-                            .load(Ordering::Relaxed)
-                    };
-                }
-                u64::from_le_bytes(buf)
-            }
-        }
-    }
-
-    /// Atomically store 1/2/4/8 bytes to `ptr` so concurrent vCPU threads
-    /// sharing guest RAM/SRAM do not incur Rust non-atomic data races.
-    ///
-    /// # Safety
-    /// `ptr` must point to `size` writable bytes of backing RAM memory.
-    unsafe fn atomic_write_bytes(ptr: *mut u8, size: u32, val: u64) {
-        let addr = ptr as usize;
-        match size {
-            1 => unsafe {
-                (&*ptr.cast::<AtomicU8>()).store(val as u8, Ordering::Relaxed);
-            },
-            2 if addr.is_multiple_of(2) => unsafe {
-                (&*ptr.cast::<AtomicU16>())
-                    .store(val as u16, Ordering::Relaxed);
-            },
-            4 if addr.is_multiple_of(4) => unsafe {
-                (&*ptr.cast::<AtomicU32>())
-                    .store(val as u32, Ordering::Relaxed);
-            },
-            8 if addr.is_multiple_of(8) => unsafe {
-                (&*ptr.cast::<AtomicU64>()).store(val, Ordering::Relaxed);
-            },
-            _ => {
-                let bytes = val.to_le_bytes();
-                for (i, &b) in bytes.iter().take(size as usize).enumerate() {
-                    unsafe {
-                        (&*ptr.add(i).cast::<AtomicU8>())
-                            .store(b, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-    }
-
     // ----- sized read / write -----
 
     /// Read 1/2/4/8 bytes from guest physical address `addr`.
@@ -146,11 +104,7 @@ impl AddressSpace {
                 {
                     return 0;
                 }
-                // SAFETY: range_off + size <= fr.size lies within the
-                // mmap'd backing block; atomic access avoids Rust data
-                // races across concurrent vCPU threads.
-                let src = unsafe { block.as_ptr().add(region_off as usize) };
-                unsafe { Self::atomic_read_bytes(src, size) }
+                block.read_atomic(region_off, size).unwrap_or(0)
             }
             FlatRangeKind::Io { ops } => {
                 let val = ops.read(region_off, size);
@@ -167,36 +121,39 @@ impl AddressSpace {
             matches!(size, 1 | 2 | 4 | 8),
             "unsupported write size {size}"
         );
-        let fv = self.flat_view.read().unwrap();
-        let fr = match fv.lookup(addr) {
-            Some(fr) => fr,
-            None => return, // Silently drop unmapped writes.
-        };
+        let wrote_ram = {
+            let fv = self.flat_view.read().unwrap();
+            let fr = match fv.lookup(addr) {
+                Some(fr) => fr,
+                None => return, // Silently drop unmapped writes.
+            };
 
-        let range_off = addr.0 - fr.addr.0;
-        let region_off = fr.offset_in_region + range_off;
+            let range_off = addr.0 - fr.addr.0;
+            let region_off = fr.offset_in_region + range_off;
 
-        match &fr.kind {
-            FlatRangeKind::Ram { block } => {
-                if range_off
-                    .checked_add(u64::from(size))
-                    .is_none_or(|end| end > fr.size)
-                {
-                    return;
+            match &fr.kind {
+                FlatRangeKind::Ram { block } => {
+                    if range_off
+                        .checked_add(u64::from(size))
+                        .is_none_or(|end| end > fr.size)
+                    {
+                        return;
+                    }
+                    block.write_atomic(region_off, size, val)
                 }
-                // SAFETY: range_off + size <= fr.size lies within the
-                // mmap'd backing block; atomic access avoids Rust data
-                // races across concurrent vCPU threads.
-                let dst = unsafe { block.as_ptr().add(region_off as usize) };
-                unsafe { Self::atomic_write_bytes(dst, size, val) };
+                FlatRangeKind::Rom { .. } => {
+                    // Writes to ROM are silently dropped.
+                    false
+                }
+                FlatRangeKind::Io { ops } => {
+                    machina_util::trace::trace_mmio(addr.0, size, val, true);
+                    ops.write(region_off, size, val);
+                    false
+                }
             }
-            FlatRangeKind::Rom { .. } => {
-                // Writes to ROM are silently dropped.
-            }
-            FlatRangeKind::Io { ops } => {
-                machina_util::trace::trace_mmio(addr.0, size, val, true);
-                ops.write(region_off, size, val);
-            }
+        };
+        if wrote_ram {
+            self.notify_write(addr.0, size as usize);
         }
     }
 
@@ -324,30 +281,25 @@ impl AddressSpace {
                 }
                 FlatRangeKind::Io { .. } => unreachable!("validated RAM/ROM"),
             };
-            // SAFETY: Pass 1 verified [cur, cur + step) lies within `fr`,
-            // so `region_off + step` is within the mmap'd `block`.
-            unsafe {
-                let dst = block.as_ptr().add(region_off as usize);
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(offset),
-                    dst,
-                    step,
-                );
+            if !block.write_bytes(region_off, &data[offset..offset + step]) {
+                return false;
             }
             cur += step as u64;
             offset += step;
         }
+        drop(fv);
+        self.notify_write(addr.0, data.len());
         true
     }
 
     /// Return a standalone `Arc<AddressSpace>` containing only the RAM and ROM
     /// windows of this address space (no MMIO regions), sharing the exact same
-    /// backing `RamBlock` allocations.
+    /// backing `RamBlock` allocations and write observer slot.
     ///
     /// Because MMIO regions are excluded, DMA devices can hold the returned
     /// `Arc<AddressSpace>` without creating reference cycles back into device
     /// models.
-    pub fn dma_memory_space(&self) -> std::sync::Arc<AddressSpace> {
+    pub fn dma_memory_space(&self) -> Arc<AddressSpace> {
         let mut root = MemoryRegion::container("dma", u64::MAX);
         let fv = self.flat_view.read().unwrap();
         for (idx, fr) in fv.ranges.iter().enumerate() {
@@ -355,7 +307,7 @@ impl AddressSpace {
                 FlatRangeKind::Ram { block } => {
                     let base = MemoryRegion::ram_from_block(
                         &format!("dma.ram{idx}"),
-                        std::sync::Arc::clone(block),
+                        Arc::clone(block),
                     );
                     if fr.offset_in_region == 0 && fr.size == block.size() {
                         base
@@ -371,7 +323,7 @@ impl AddressSpace {
                 FlatRangeKind::Rom { block } => {
                     let base = MemoryRegion::rom_from_block(
                         &format!("dma.rom{idx}"),
-                        std::sync::Arc::clone(block),
+                        Arc::clone(block),
                     );
                     if fr.offset_in_region == 0 && fr.size == block.size() {
                         base
@@ -388,7 +340,12 @@ impl AddressSpace {
             };
             root.add_subregion(region, fr.addr);
         }
-        std::sync::Arc::new(AddressSpace::new(root))
+        let dma_fv = FlatView::from_region(&root);
+        Arc::new(AddressSpace {
+            root,
+            flat_view: RwLock::new(dma_fv),
+            write_observer: Arc::clone(&self.write_observer),
+        })
     }
 
     /// Read a contiguous byte slice from RAM or ROM ranges starting at `addr`
@@ -433,22 +390,8 @@ impl AddressSpace {
                 }
                 FlatRangeKind::Io { .. } => unreachable!("validated RAM/ROM"),
             };
-            if region_off
-                .checked_add(step as u64)
-                .is_none_or(|end| end > block.size())
-            {
+            if !block.read_bytes(region_off, &mut dst[offset..offset + step]) {
                 return false;
-            }
-            // SAFETY: Both flat-range bounds and `block.size()` were verified
-            // above, so `[region_off, region_off + step)` lies within `block`.
-            unsafe {
-                let src_ptr = block.as_ptr().add(region_off as usize);
-                for (i, slot) in
-                    dst[offset..offset + step].iter_mut().enumerate()
-                {
-                    *slot = (&*src_ptr.add(i).cast::<AtomicU8>())
-                        .load(Ordering::Relaxed);
-                }
             }
             cur += step as u64;
             offset += step;
@@ -457,8 +400,8 @@ impl AddressSpace {
     }
 
     /// Write a contiguous byte slice into writable RAM ranges starting at
-    /// `addr` using atomic byte stores. Returns `false` without writing if any
-    /// byte lies outside writable RAM.
+    /// `addr` using uniform byte-atomic stores. Returns `false` without
+    /// writing if any byte lies outside writable RAM.
     pub fn write_bytes(&self, addr: GPA, src: &[u8]) -> bool {
         if src.is_empty() {
             return true;
@@ -470,11 +413,19 @@ impl AddressSpace {
             let Some(fr) = fv.lookup(GPA::new(cur)) else {
                 return false;
             };
-            if !matches!(fr.kind, FlatRangeKind::Ram { .. }) {
+            let FlatRangeKind::Ram { block } = &fr.kind else {
+                return false;
+            };
+            let range_off = cur - fr.addr.0;
+            let avail = fr.size - range_off;
+            let step = remaining.min(avail);
+            let region_off = fr.offset_in_region + range_off;
+            if region_off
+                .checked_add(step)
+                .is_none_or(|end| end > block.size())
+            {
                 return false;
             }
-            let avail = (fr.addr.0 + fr.size) - cur;
-            let step = remaining.min(avail);
             let Some(next) = cur.checked_add(step) else {
                 return false;
             };
@@ -492,25 +443,14 @@ impl AddressSpace {
             let FlatRangeKind::Ram { block } = &fr.kind else {
                 unreachable!("validated RAM");
             };
-            if region_off
-                .checked_add(step as u64)
-                .is_none_or(|end| end > block.size())
-            {
+            if !block.write_bytes(region_off, &src[offset..offset + step]) {
                 return false;
-            }
-            // SAFETY: Both flat-range bounds and `block.size()` were verified
-            // above, so `[region_off, region_off + step)` lies within `block`.
-            unsafe {
-                let dst_ptr = block.as_ptr().add(region_off as usize);
-                for (i, &byte) in src[offset..offset + step].iter().enumerate()
-                {
-                    (&*dst_ptr.add(i).cast::<AtomicU8>())
-                        .store(byte, Ordering::Relaxed);
-                }
             }
             cur += step as u64;
             offset += step;
         }
+        drop(fv);
+        self.notify_write(addr.0, src.len());
         true
     }
 
@@ -521,7 +461,7 @@ impl AddressSpace {
         &self,
         addr: GPA,
         min_size: u64,
-    ) -> Option<(std::sync::Arc<crate::ram::RamBlock>, u64, u64, u64)> {
+    ) -> Option<(Arc<crate::ram::RamBlock>, u64, u64, u64)> {
         let fv = self.flat_view.read().unwrap();
         let fr = fv.lookup(addr)?;
         let end = addr.0.checked_add(min_size)?;
@@ -531,7 +471,7 @@ impl AddressSpace {
         match &fr.kind {
             FlatRangeKind::Ram { block } | FlatRangeKind::Rom { block } => {
                 Some((
-                    std::sync::Arc::clone(block),
+                    Arc::clone(block),
                     fr.offset_in_region,
                     fr.addr.0,
                     fr.size,
@@ -542,25 +482,58 @@ impl AddressSpace {
     }
 
     /// Atomically zero `len` bytes in writable RAM starting at `addr`.
-    /// Returns `false` without writing if any byte lies outside writable RAM.
+    /// Validates the full range under a single flat-view lock and returns
+    /// `false` without modifying any byte if any part lies outside writable
+    /// RAM.
     pub fn zero_bytes(&self, addr: GPA, len: usize) -> bool {
         if len == 0 {
             return true;
         }
-        let zeros = vec![0u8; len.min(4096)];
+        let fv = self.flat_view.read().unwrap();
+        let mut cur = addr.0;
+        let mut remaining = len as u64;
+        while remaining > 0 {
+            let Some(fr) = fv.lookup(GPA::new(cur)) else {
+                return false;
+            };
+            let FlatRangeKind::Ram { block } = &fr.kind else {
+                return false;
+            };
+            let range_off = cur - fr.addr.0;
+            let avail = fr.size - range_off;
+            let step = remaining.min(avail);
+            let region_off = fr.offset_in_region + range_off;
+            if region_off
+                .checked_add(step)
+                .is_none_or(|end| end > block.size())
+            {
+                return false;
+            }
+            let Some(next) = cur.checked_add(step) else {
+                return false;
+            };
+            cur = next;
+            remaining -= step;
+        }
+
         let mut cur = addr.0;
         let mut remaining = len;
         while remaining > 0 {
-            let step = remaining.min(zeros.len());
-            if !self.write_bytes(GPA::new(cur), &zeros[..step]) {
+            let fr = fv.lookup(GPA::new(cur)).expect("validated range");
+            let region_off = fr.offset_in_region + (cur - fr.addr.0);
+            let avail = ((fr.addr.0 + fr.size) - cur) as usize;
+            let step = remaining.min(avail);
+            let FlatRangeKind::Ram { block } = &fr.kind else {
+                unreachable!("validated RAM");
+            };
+            if !block.zero_range(region_off, step) {
                 return false;
             }
-            cur = match cur.checked_add(step as u64) {
-                Some(n) => n,
-                None => return false,
-            };
+            cur += step as u64;
             remaining -= step;
         }
+        drop(fv);
+        self.notify_write(addr.0, len);
         true
     }
 

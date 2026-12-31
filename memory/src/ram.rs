@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use memmap2::MmapMut;
+use memmap2::{MmapMut, MmapRaw};
 
 /// Anonymous memory allocation backed by the OS.
 ///
@@ -9,31 +9,34 @@ use memmap2::MmapMut;
 /// On Windows uses `VirtualAlloc`.
 /// Both paths are handled transparently by `memmap2`.
 ///
-/// Together with `AddressSpace`, this type encapsulates guest RAM raw-pointer
-/// access inside `machina-memory` so upper-layer crates enforce
-/// `#![forbid(unsafe_code)]`.
+/// Stores [`MmapRaw`] rather than `MmapMut` so every shared guest-RAM pointer
+/// originates from a raw mutable mapping pointer (`MmapRaw::as_mut_ptr`)
+/// without creating `&[u8]` slices over concurrently mutated memory.
 pub struct RamBlock {
-    mmap: MmapMut,
+    mmap: MmapRaw,
 }
 
 impl RamBlock {
     pub fn new(size: u64) -> Self {
-        let mmap = MmapMut::map_anon(size as usize).unwrap_or_else(|e| {
+        let len = usize::try_from(size)
+            .unwrap_or_else(|_| panic!("RAM size {size} exceeds usize"));
+        let anon = MmapMut::map_anon(len).unwrap_or_else(|e| {
             panic!("failed to allocate {size} bytes of RAM: {e}")
         });
-        Self { mmap }
+        Self {
+            mmap: MmapRaw::from(anon),
+        }
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
-        self.mmap.as_ptr() as *mut u8
+        self.mmap.as_mut_ptr()
     }
 
     #[must_use]
     pub fn host_addr(&self) -> usize {
-        self.mmap.as_ptr() as usize
+        self.mmap.as_mut_ptr() as usize
     }
 
-    #[must_use]
     pub fn size(&self) -> u64 {
         self.mmap.len() as u64
     }
@@ -55,10 +58,10 @@ impl RamBlock {
             return None;
         }
         let off = self.check_range(offset, len)?;
-        // SAFETY: `[off, off + len)` is within `self.mmap` and uses uniform
-        // `AtomicU8` loads so concurrent mixed-width vCPU/DMA accesses stay
-        // free of Rust data races.
-        let ptr = unsafe { self.mmap.as_ptr().add(off) };
+        // SAFETY: `[off, off + len)` is within `self.mmap`, derived from
+        // `MmapRaw::as_mut_ptr`, and uses uniform `AtomicU8` loads so
+        // concurrent mixed-width vCPU/DMA accesses stay race-free.
+        let ptr = unsafe { self.mmap.as_mut_ptr().add(off) };
         let mut val = 0u64;
         for i in 0..len {
             let b = unsafe {
@@ -82,10 +85,9 @@ impl RamBlock {
         let Some(off) = self.check_range(offset, len) else {
             return false;
         };
-        // SAFETY: `[off, off + len)` is within `self.mmap` and uses uniform
-        // `AtomicU8` stores so concurrent mixed-width vCPU/DMA accesses stay
-        // free of Rust data races.
-        let ptr = unsafe { self.as_ptr().add(off) };
+        // SAFETY: `[off, off + len)` is within `self.mmap`, derived from
+        // `MmapRaw::as_mut_ptr`, and uses uniform `AtomicU8` stores.
+        let ptr = unsafe { self.mmap.as_mut_ptr().add(off) };
         for i in 0..len {
             let b = ((val >> (i * 8)) & 0xff) as u8;
             unsafe {
@@ -101,8 +103,9 @@ impl RamBlock {
         let Some(off) = self.check_range(offset, dst.len()) else {
             return false;
         };
-        // SAFETY: `[off, off + dst.len())` is within `self.mmap`.
-        let ptr = unsafe { self.mmap.as_ptr().add(off) };
+        // SAFETY: `[off, off + dst.len())` is within `self.mmap` and uses
+        // uniform `AtomicU8` loads from `MmapRaw::as_mut_ptr`.
+        let ptr = unsafe { self.mmap.as_mut_ptr().add(off) };
         for (i, slot) in dst.iter_mut().enumerate() {
             *slot = unsafe {
                 (&*ptr.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed)
@@ -117,11 +120,12 @@ impl RamBlock {
         let Some(off) = self.check_range(offset, src.len()) else {
             return false;
         };
-        // SAFETY: `[off, off + src.len())` is within `self.mmap`.
-        let ptr = unsafe { self.as_ptr().add(off) };
+        // SAFETY: `[off, off + src.len())` is within `self.mmap` and uses
+        // uniform `AtomicU8` stores from `MmapRaw::as_mut_ptr`.
+        let ptr = unsafe { self.mmap.as_mut_ptr().add(off) };
         for (i, &b) in src.iter().enumerate() {
             unsafe {
-                (&*ptr.add(i).cast::<AtomicU8>()).store(b, Ordering::Relaxed);
+                (&*ptr.add(i).cast::<AtomicU8>()).store(b, Ordering::Release);
             }
         }
         true
@@ -133,11 +137,12 @@ impl RamBlock {
         let Some(off) = self.check_range(offset, len) else {
             return false;
         };
-        // SAFETY: `[off, off + len)` is within `self.mmap`.
-        let ptr = unsafe { self.as_ptr().add(off) };
+        // SAFETY: `[off, off + len)` is within `self.mmap` and uses uniform
+        // `AtomicU8` stores from `MmapRaw::as_mut_ptr`.
+        let ptr = unsafe { self.mmap.as_mut_ptr().add(off) };
         for i in 0..len {
             unsafe {
-                (&*ptr.add(i).cast::<AtomicU8>()).store(0, Ordering::Relaxed);
+                (&*ptr.add(i).cast::<AtomicU8>()).store(0, Ordering::Release);
             }
         }
         true
@@ -158,28 +163,24 @@ impl RamBlock {
     }
 }
 
-/// Safe guest-code memory view used by architecture translators during TB
-/// decoding without raw-pointer dereferences outside `machina-memory`.
+/// Safe guest-code memory view backed by an owned [`Arc<RamBlock>`].
+///
+/// Maps guest addresses `[base, base + len)` onto
+/// `block[block_offset .. block_offset + len]` using bounds-checked atomic
+/// loads without exposing any raw-pointer constructors.
 #[derive(Clone)]
-pub enum GuestCodeView {
-    /// Contiguous RAM/ROM slice `[block_offset, block_offset + len)` mapped
-    /// starting at guest virtual/physical address `base`.
-    Ram {
-        block: Arc<RamBlock>,
-        block_offset: u64,
-        base: u64,
-        len: u64,
-    },
-    /// Raw host-pointer window for legacy unit tests that translate directly
-    /// from stack/Vec byte buffers without a `RamBlock`.
-    Raw { guest_base: usize },
+pub struct GuestCodeView {
+    block: Arc<RamBlock>,
+    block_offset: u64,
+    base: u64,
+    len: u64,
 }
 
 impl GuestCodeView {
     #[must_use]
     pub fn from_ram(block: Arc<RamBlock>, base: u64) -> Self {
         let len = block.size();
-        Self::Ram {
+        Self {
             block,
             block_offset: 0,
             base,
@@ -197,23 +198,11 @@ impl GuestCodeView {
         len: u64,
     ) -> Self {
         let clamped_len = block.size().saturating_sub(block_offset).min(len);
-        Self::Ram {
+        Self {
             block,
             block_offset,
             base,
             len: clamped_len,
-        }
-    }
-
-    /// Construct a view over an existing guest-base pointer (`ptr.wrapping_sub(base)`).
-    ///
-    /// # Safety
-    /// Every `pc` later passed to [`Self::fetch_u16`] / [`Self::fetch_u32`]
-    /// must map to readable memory at `guest_base + pc`.
-    #[must_use]
-    pub unsafe fn from_raw(guest_base: *const u8) -> Self {
-        Self::Raw {
-            guest_base: guest_base as usize,
         }
     }
 
@@ -223,7 +212,7 @@ impl GuestCodeView {
         let len = bytes.len() as u64;
         let block = Arc::new(RamBlock::new(bytes.len().max(1) as u64));
         let _ = block.write_bytes(0, bytes);
-        Self::Ram {
+        Self {
             block,
             block_offset: 0,
             base,
@@ -235,54 +224,27 @@ impl GuestCodeView {
     #[inline]
     #[must_use]
     pub fn fetch_u16(&self, pc: u64) -> Option<u16> {
-        match self {
-            Self::Ram {
-                block,
-                block_offset,
-                base,
-                len,
-            } => {
-                let rel = pc.checked_sub(*base)?;
-                if rel.checked_add(2)? > *len {
-                    return None;
-                }
-                block.read_u16_le(block_offset.checked_add(rel)?)
-            }
-            Self::Raw { guest_base } => {
-                let ptr = (*guest_base).wrapping_add(pc as usize) as *const u16;
-                // SAFETY: caller upheld `from_raw` readability contract.
-                Some(unsafe { ptr.read_unaligned() })
-            }
+        let rel = pc.checked_sub(self.base)?;
+        if rel.checked_add(2)? > self.len {
+            return None;
         }
+        self.block.read_u16_le(self.block_offset.checked_add(rel)?)
     }
 
     /// Fetch a little-endian 32-bit instruction word at guest address `pc`.
     #[inline]
     #[must_use]
     pub fn fetch_u32(&self, pc: u64) -> Option<u32> {
-        match self {
-            Self::Ram {
-                block,
-                block_offset,
-                base,
-                len,
-            } => {
-                let rel = pc.checked_sub(*base)?;
-                if rel.checked_add(4)? > *len {
-                    return None;
-                }
-                block.read_u32_le(block_offset.checked_add(rel)?)
-            }
-            Self::Raw { guest_base } => {
-                let ptr = (*guest_base).wrapping_add(pc as usize) as *const u32;
-                // SAFETY: caller upheld `from_raw` readability contract.
-                Some(unsafe { ptr.read_unaligned() })
-            }
+        let rel = pc.checked_sub(self.base)?;
+        if rel.checked_add(4)? > self.len {
+            return None;
         }
+        self.block.read_u32_le(self.block_offset.checked_add(rel)?)
     }
 }
 
-// SAFETY: The anonymous mapping is exclusively owned by this
-// RamBlock; concurrent accesses go through atomic operations.
+// SAFETY: The anonymous `MmapRaw` mapping is exclusively owned by this
+// `RamBlock` and every concurrent access goes through uniform `AtomicU8`
+// operations.
 unsafe impl Send for RamBlock {}
 unsafe impl Sync for RamBlock {}

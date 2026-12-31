@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
-use machina_accel::exec::exec_loop::{cpu_exec_loop_with_exit, ExitReason};
+use machina_accel::exec::exec_loop::{cpu_exec_loop, ExitReason};
 use machina_accel::exec::{PerCpuState, SharedState};
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
@@ -248,6 +248,10 @@ impl CpuManager {
 
     /// Add a CPU to be managed. Ownership is transferred.
     pub fn add_cpu(&mut self, cpu: FullSystemCpu) {
+        assert!(
+            self.cpus.iter().all(|c| matches!(c, ManagedCpu::Riscv(_))),
+            "CpuManager cannot mix RISC-V and LoongArch CPUs in one cluster"
+        );
         let mut boxed = Box::new(cpu);
         boxed.register_atomic_peer_waker();
         self.cpus.push(ManagedCpu::Riscv(boxed));
@@ -255,6 +259,12 @@ impl CpuManager {
 
     /// Add a LoongArch CPU to be managed. Ownership is transferred.
     pub fn add_loongarch_cpu(&mut self, cpu: LoongArchFullSystemCpu) {
+        assert!(
+            self.cpus
+                .iter()
+                .all(|c| matches!(c, ManagedCpu::LoongArch(_))),
+            "CpuManager cannot mix RISC-V and LoongArch CPUs in one cluster"
+        );
         self.cpus.push(ManagedCpu::LoongArch(Box::new(cpu)));
     }
 
@@ -547,22 +557,10 @@ impl CpuManager {
 
             let exit = match cpu {
                 ManagedCpu::Riscv(rv) => {
-                    let slot = rv.exit_slot().clone();
-                    cpu_exec_loop_with_exit(
-                        shared,
-                        &mut per_cpu,
-                        rv.as_mut(),
-                        Some(&slot),
-                    )
+                    cpu_exec_loop(shared, &mut per_cpu, rv.as_mut())
                 }
                 ManagedCpu::LoongArch(la) => {
-                    let slot = la.exit_slot().clone();
-                    cpu_exec_loop_with_exit(
-                        shared,
-                        &mut per_cpu,
-                        la.as_mut(),
-                        Some(&slot),
-                    )
+                    cpu_exec_loop(shared, &mut per_cpu, la.as_mut())
                 }
             };
 

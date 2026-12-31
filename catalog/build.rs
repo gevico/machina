@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Rebuilds `machina-catalog` when any embedded board, SoC, binding,
 //! snippet, or firmware file changes.
 

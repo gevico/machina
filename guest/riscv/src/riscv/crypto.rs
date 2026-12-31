@@ -1,7 +1,5 @@
 //! RISC-V scalar cryptography helpers (Zkne, Zknd, Zknh, Zksed, Zksh).
 
-use machina_accel::jit_abi;
-
 const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b,
     0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
@@ -135,7 +133,6 @@ fn byte_at(val: u64, idx: u32) -> u8 {
     ((val >> (idx * 8)) & 0xff) as u8
 }
 
-#[jit_abi]
 pub fn helper_aes64ks1i(rs1: u64, rnum: u64) -> u64 {
     let rnum = rnum as usize;
     let mut temp = (rs1 >> 32) as u32;
@@ -150,14 +147,12 @@ pub fn helper_aes64ks1i(rs1: u64, rnum: u64) -> u64 {
     ((temp as u64) << 32) | (temp as u64)
 }
 
-#[jit_abi]
 pub fn helper_aes64ks2(rs1: u64, rs2: u64) -> u64 {
     let w0 = ((rs1 >> 32) as u32) ^ (rs2 as u32);
     let w1 = ((rs2 >> 32) as u32) ^ w0;
     ((w1 as u64) << 32) | (w0 as u64)
 }
 
-#[jit_abi]
 pub fn helper_aes64es(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
         AES_SBOX[byte_at(rs1, 0) as usize],
@@ -176,7 +171,6 @@ pub fn helper_aes64es(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[jit_abi]
 pub fn helper_aes64esm(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
         AES_SBOX[byte_at(rs1, 0) as usize],
@@ -195,7 +189,6 @@ pub fn helper_aes64esm(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[jit_abi]
 pub fn helper_aes64ds(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
         AES_INV_SBOX[byte_at(rs1, 0) as usize],
@@ -214,7 +207,6 @@ pub fn helper_aes64ds(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[jit_abi]
 pub fn helper_aes64dsm(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
         AES_INV_SBOX[byte_at(rs1, 0) as usize],
@@ -233,7 +225,6 @@ pub fn helper_aes64dsm(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[jit_abi]
 pub fn helper_aes64im(rs1: u64) -> u64 {
     let c0 = (rs1 as u32).to_le_bytes();
     let c1 = ((rs1 >> 32) as u32).to_le_bytes();
@@ -242,55 +233,46 @@ pub fn helper_aes64im(rs1: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[jit_abi]
 pub fn helper_sha256sum0(rs1: u64) -> u64 {
     let x = rs1 as u32;
     let r = x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22);
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sha256sum1(rs1: u64) -> u64 {
     let x = rs1 as u32;
     let r = x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25);
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sha256sig0(rs1: u64) -> u64 {
     let x = rs1 as u32;
     let r = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sha256sig1(rs1: u64) -> u64 {
     let x = rs1 as u32;
     let r = x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sha512sum0(x: u64) -> u64 {
     x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
 }
 
-#[jit_abi]
 pub fn helper_sha512sum1(x: u64) -> u64 {
     x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
 }
 
-#[jit_abi]
 pub fn helper_sha512sig0(x: u64) -> u64 {
     x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7)
 }
 
-#[jit_abi]
 pub fn helper_sha512sig1(x: u64) -> u64 {
     x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6)
 }
 
-#[jit_abi]
 pub fn helper_sm4ed(rs1: u64, rs2: u64, bs: u64) -> u64 {
     let shamt = ((bs & 3) * 8) as u32;
     let sb = ((rs2 >> shamt) & 0xff) as usize;
@@ -306,7 +288,6 @@ pub fn helper_sm4ed(rs1: u64, rs2: u64, bs: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sm4ks(rs1: u64, rs2: u64, bs: u64) -> u64 {
     let shamt = ((bs & 3) * 8) as u32;
     let sb = ((rs2 >> shamt) & 0xff) as usize;
@@ -318,14 +299,12 @@ pub fn helper_sm4ks(rs1: u64, rs2: u64, bs: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sm3p0(rs1: u64) -> u64 {
     let x = rs1 as u32;
     let r = x ^ x.rotate_left(9) ^ x.rotate_left(17);
     (r as i32) as i64 as u64
 }
 
-#[jit_abi]
 pub fn helper_sm3p1(rs1: u64) -> u64 {
     let x = rs1 as u32;
     let r = x ^ x.rotate_left(15) ^ x.rotate_left(23);

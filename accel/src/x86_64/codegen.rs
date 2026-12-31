@@ -834,6 +834,14 @@ impl HostCodeGen for X86_64CodeGen {
         self.neg_align_off
     }
 
+    fn exit_flag_ptr_offset(&self) -> i32 {
+        self.exit_flag_ptr_off
+    }
+
+    fn soft_mmu_config(&self) -> Option<&crate::softmmu::SoftMmuConfig> {
+        self.mmio.as_ref()
+    }
+
     fn goto_tb_offsets(&self) -> [Option<(usize, usize)>; 2] {
         *self.goto_tb_info.lock().unwrap()
     }

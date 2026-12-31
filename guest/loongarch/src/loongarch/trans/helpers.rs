@@ -2514,6 +2514,7 @@ pub fn loongarch_helper_sc_w(
     if !block.write_atomic(offset, 4, u64::from(val as u32)) {
         return 0;
     }
+    cpu.record_dirty_page(pa >> 12);
     1
 }
 
@@ -2550,5 +2551,6 @@ pub fn loongarch_helper_sc_d(
     if !block.write_atomic(offset, 8, val) {
         return 0;
     }
+    cpu.record_dirty_page(pa >> 12);
     1
 }

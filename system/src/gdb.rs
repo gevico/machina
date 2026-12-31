@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
+use machina_accel::exec::consistency::PlatformConsistency;
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
 use machina_memory::address_space::AddressSpace;
@@ -77,6 +78,7 @@ impl Default for GdbCpuSnapshot {
 struct GdbMemAccess {
     ram: Option<(Arc<RamBlock>, u64)>,
     address_space: Option<Arc<AddressSpace>>,
+    consistency: Option<PlatformConsistency>,
 }
 
 /// Shared GDB debug state between the server and exec loop.
@@ -280,11 +282,27 @@ impl GdbState {
         ram: Option<(Arc<RamBlock>, u64)>,
         address_space: Option<Arc<AddressSpace>>,
     ) {
+        self.set_mem_access_with_consistency(ram, address_space, None);
+    }
+
+    /// Attach guest RAM, `AddressSpace`, and platform consistency handles so
+    /// GDB writes invalidate cached translated code pages and LR/SC
+    /// reservations.
+    pub fn set_mem_access_with_consistency(
+        &self,
+        ram: Option<(Arc<RamBlock>, u64)>,
+        address_space: Option<Arc<AddressSpace>>,
+        consistency: Option<PlatformConsistency>,
+    ) {
         let mut guard = self.mem_access.write().unwrap();
         *guard = if ram.is_none() && address_space.is_none() {
             None
         } else {
-            Some(GdbMemAccess { ram, address_space })
+            Some(GdbMemAccess {
+                ram,
+                address_space,
+                consistency,
+            })
         };
     }
 
@@ -333,7 +351,8 @@ impl GdbState {
     }
 
     /// Write guest memory at physical address using atomic byte stores so
-    /// concurrent vCPUs or DMA do not cause Rust data races.
+    /// concurrent vCPUs or DMA do not cause Rust data races, and notify
+    /// platform consistency (LR/SC reservations and translated code pages).
     pub fn write_memory(&self, addr: u64, data: &[u8]) -> bool {
         let guard = self.mem_access.read().unwrap();
         let Some(ref mem) = *guard else {
@@ -342,7 +361,7 @@ impl GdbState {
         if data.is_empty() {
             return false;
         }
-        if let Some((ref ram, ram_base)) = mem.ram {
+        let wrote = if let Some((ref ram, ram_base)) = mem.ram {
             let ram_end = ram_base.saturating_add(ram.size());
             if addr >= ram_base
                 && addr
@@ -350,20 +369,47 @@ impl GdbState {
                     .is_some_and(|end| end <= ram_end)
             {
                 let off = addr - ram_base;
-                return ram.write_bytes(off, data);
+                ram.write_bytes(off, data)
+            } else if let Some(ref as_) = mem.address_space {
+                let mut ok = true;
+                for (i, &byte) in data.iter().enumerate() {
+                    let Some(pa) = addr.checked_add(i as u64) else {
+                        ok = false;
+                        break;
+                    };
+                    as_.write(GPA::new(pa), 1, byte as u64);
+                }
+                ok
+            } else {
+                false
             }
-        }
-        if let Some(ref as_) = mem.address_space {
+        } else if let Some(ref as_) = mem.address_space {
+            let mut ok = true;
             for (i, &byte) in data.iter().enumerate() {
                 let Some(pa) = addr.checked_add(i as u64) else {
-                    return false;
+                    ok = false;
+                    break;
                 };
                 as_.write(GPA::new(pa), 1, byte as u64);
             }
-            true
+            ok
         } else {
             false
+        };
+        if wrote {
+            if let Some(ref consistency) = mem.consistency {
+                consistency.atomic_lock.invalidate_range(addr, data.len());
+                let first_page = addr >> 12;
+                let last_page =
+                    addr.saturating_add((data.len() - 1) as u64) >> 12;
+                for page in first_page..=last_page {
+                    if consistency.code_pages.is_code_page(page) {
+                        consistency.code_pages.notify_write(page);
+                    }
+                }
+            }
         }
+        wrote
     }
 
     // -- Register snapshot --

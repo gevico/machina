@@ -44,13 +44,15 @@ pub struct TranslationBlock {
     pub jmp_insn_offset: [Option<u32>; 2],
     pub jmp_reset_offset: [Option<u32>; 2],
     pub phys_pc: u64,
+    /// Optional second physical address when a TB spans a second 4 KiB page
+    /// (for example a cross-page 32-bit RISC-V instruction).
+    pub phys_pc2: Option<u64>,
     /// Protected by TbStore hash lock.
     pub hash_next: Option<usize>,
-    /// Next TB on the same physical code page.
-    /// Singly-linked list per page for O(k) invalidation.
-    /// Protected by translate_lock (prepend) and
-    /// page_heads lock (unlink during invalidation).
+    /// Next TB on the primary physical code page.
     pub page_next: Option<usize>,
+    /// Next TB on the secondary physical code page (`phys_pc2`).
+    pub page_next2: Option<usize>,
 
     // -- Per-TB lock for chaining state --
     pub jmp: Mutex<TbJmpState>,
@@ -106,8 +108,10 @@ impl TranslationBlock {
             jmp_insn_offset: [None; 2],
             jmp_reset_offset: [None; 2],
             phys_pc: 0,
+            phys_pc2: None,
             hash_next: None,
             page_next: None,
+            page_next2: None,
             jmp: Mutex::new(TbJmpState::new()),
             contains_atomic: false,
             invalid: AtomicBool::new(false),

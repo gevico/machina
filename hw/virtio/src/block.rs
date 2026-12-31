@@ -42,30 +42,14 @@ enum Storage {
 impl Storage {
     fn read_at(&self, off: u64, dst: &mut [u8]) -> bool {
         match self {
-            Self::Mmap(mmap) => {
-                let Some(src) = usize::try_from(off).ok().and_then(|o| {
-                    mmap.as_slice().get(o..o.checked_add(dst.len())?)
-                }) else {
-                    return false;
-                };
-                dst.copy_from_slice(src);
-                true
-            }
+            Self::Mmap(file) => file.read_exact_at(off, dst).is_ok(),
             Self::Backend(backend) => backend.read_exact(off, dst).is_ok(),
         }
     }
 
     fn write_at(&mut self, off: u64, src: &[u8]) -> bool {
         match self {
-            Self::Mmap(mmap) => {
-                let Some(dst) = usize::try_from(off).ok().and_then(|o| {
-                    mmap.as_mut_slice().get_mut(o..o.checked_add(src.len())?)
-                }) else {
-                    return false;
-                };
-                dst.copy_from_slice(src);
-                true
-            }
+            Self::Mmap(file) => file.write_all_at(off, src).is_ok(),
             Self::Backend(backend) => backend.write_exact(off, src).is_ok(),
         }
     }
@@ -92,7 +76,7 @@ impl VirtioBlk {
                 ),
             ));
         }
-        let mmap = MappedFile::map_mut(&file)?;
+        let mmap = MappedFile::open_file(&file)?;
         Ok(Self {
             capacity: len as u64 / SECTOR_SIZE,
             storage: Storage::Mmap(mmap),

@@ -4,6 +4,7 @@ use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 use std::sync::Arc;
 
+use machina_accel::exec::ExitFlagSlot;
 use machina_memory::ram::RamBlock;
 
 use super::cpu_model::{RiscvCpuModel, RiscvCpuProfile};
@@ -98,10 +99,6 @@ pub struct RiscvCpu {
     pub mem_fault_cause: u64,
     pub mem_fault_tval: u64,
 
-    /// Pointer to the machine's AddressSpace for MMIO
-    /// dispatch from JIT helpers. Cast from *const
-    /// AddressSpace. Zero means not initialized.
-    pub as_ptr: u64,
     /// Physical MMIO address backing CSR_TIME/rdtime.
     /// Zero means no machine timer source is configured.
     pub time_mmio_addr: u64,
@@ -112,16 +109,6 @@ pub struct RiscvCpu {
     pub ram_base: u64,
     /// End of the RAM window (ram_base + ram_size).
     pub ram_end: u64,
-    /// Pointer to TbStore's code-page bitmap (AtomicU8
-    /// array). Store helpers check this to detect writes
-    /// to pages containing translated code.  Zero means
-    /// not initialized (no code-page tracking).
-    pub code_pages_ptr: u64,
-    /// Length of the code-page bitmap in bytes.
-    pub code_pages_len: u64,
-    /// Pointer to the platform-wide AtomicTbLock for JIT atomic helpers
-    /// invoked outside `cpu_exec_loop`. Zero means not attached.
-    pub atomic_lock_ptr: u64,
 
     /// Set by handle_priv_csr when satp is written.
     /// The exec loop checks this flag and performs
@@ -131,6 +118,9 @@ pub struct RiscvCpu {
     /// Physical PC from the last gen_code() translation.
     /// Used by the exec loop to record phys_pc in TB.
     pub last_phys_pc: u64,
+    /// Optional second physical page spanned by a cross-page instruction
+    /// translated during the last `gen_code()` call.
+    pub last_phys_pc2: Option<u64>,
 
     /// PC of the guest memory instruction currently being
     /// executed by JIT code. Written by the translator
@@ -147,12 +137,12 @@ pub struct RiscvCpu {
     /// Upper 64 bits of a 128-bit helper result (e.g. AMOCAS.Q).
     pub helper_result_hi: u64,
 
-    /// Exit flag for breaking goto_tb chains. When
-    /// negative, JIT-generated goto_tb skips the direct
-    /// jump and falls through to exit_tb, returning
-    /// control to the exec loop. Timer interrupts set
-    /// this to -1; the exec loop resets it to 0.
+    /// Exit flag for breaking goto_tb chains (used by inline tests).
     pub neg_align: AtomicI32,
+    /// Pointer to the heap-pinned cross-thread `ExitFlagSlot` (`*const AtomicI32`).
+    /// Full-system JIT `goto_tb` and inline `jalr` hops read through this
+    /// pointer so cross-thread exit requests never alias `&mut RiscvCpu`.
+    pub exit_flag_ptr: u64,
 
     /// Physical pages written since last fence.i. Used
     /// for page-granularity TB invalidation.
@@ -164,9 +154,6 @@ pub struct RiscvCpu {
     /// Per-vCPU direct-mapped inline JIT indirect-branch cache.
     pub jmp_cache: [JmpCacheEntry; JMP_CACHE_SIZE],
 
-    /// Raw pointer to shared `CodePageRegistry` for physical pages >= 4 GiB.
-    pub code_pages_registry_ptr: u64,
-
     /// Extra guest instructions retired inside pinned self-loops / inline JALR
     /// hops before returning to `cpu_exec_loop`.
     pub jit_extra_insns: u64,
@@ -176,6 +163,8 @@ pub struct RiscvCpu {
     /// Optional owned guest RAM block `(block, ram_base)` for safe user-mode
     /// atomic/vector/CBO helpers without raw-pointer dereferences.
     pub ram_window: Option<(Arc<RamBlock>, u64)>,
+    /// Heap-pinned exit flag backing `exit_flag_ptr`.
+    exit_slot: ExitFlagSlot,
 }
 
 // Field offsets (bytes) from the start of RiscvCpu.
@@ -224,8 +213,12 @@ pub const UTVAL_OFFSET: i64 = UCAUSE_OFFSET + 8; // 608
 /// Byte offset of `uip`.
 pub const UIP_OFFSET: i64 = UTVAL_OFFSET + 8; // 616
 
-/// Byte offset of `neg_align` (exit flag for goto_tb).
+/// Byte offset of `neg_align` (exit flag for inline tests).
 pub const NEG_ALIGN_OFFSET: i64 = offset_of!(RiscvCpu, neg_align) as i64;
+
+/// Byte offset of `exit_flag_ptr` (heap-pinned exit flag pointer).
+pub const EXIT_FLAG_PTR_OFFSET: i64 =
+    offset_of!(RiscvCpu, exit_flag_ptr) as i64;
 
 /// Byte offset of `helper_result`.
 pub const HELPER_RESULT_OFFSET: i64 =
@@ -279,6 +272,8 @@ impl RiscvCpu {
         if profile.cfg.has_vector() {
             csr.mstatus |= super::csr::MSTATUS_VS_INIT;
         }
+        let exit_slot = ExitFlagSlot::new();
+        let exit_flag_ptr = exit_slot.as_addr();
         Self {
             gpr: [0u64; NUM_GPRS],
             fpr: [0u64; NUM_FPRS],
@@ -315,30 +310,34 @@ impl RiscvCpu {
             },
             mem_fault_cause: 0,
             mem_fault_tval: 0,
-            as_ptr: 0,
             time_mmio_addr: DEFAULT_TIME_MMIO_ADDR,
             ram_base: 0,
             ram_end: 0,
-            code_pages_ptr: 0,
-            code_pages_len: 0,
-            atomic_lock_ptr: 0,
             tb_flush_pending: false,
             last_phys_pc: 0,
+            last_phys_pc2: None,
             fault_pc: 0,
             helper_result: 0,
             helper_result_hi: 0,
             neg_align: AtomicI32::new(0),
+            exit_flag_ptr,
             dirty_pages: Vec::new(),
             vec: super::vector::VectorState::new(),
             jmp_cache: [JmpCacheEntry {
                 guest_pc: u64::MAX,
                 host_ptr: 0,
             }; JMP_CACHE_SIZE],
-            code_pages_registry_ptr: 0,
             jit_extra_insns: 0,
             jit_extra_bytes: 0,
             ram_window: None,
+            exit_slot,
         }
+    }
+
+    /// Return the heap-pinned exit-flag slot backing `exit_flag_ptr`.
+    #[must_use]
+    pub fn exit_slot(&self) -> &ExitFlagSlot {
+        &self.exit_slot
     }
 
     /// Attach a safe backing [`RamBlock`] mapped at `[base, base + block.size())`
@@ -349,6 +348,9 @@ impl RiscvCpu {
         self.ram_base = base;
         self.ram_end = base.saturating_add(size);
         self.ram_window = Some((block, base));
+        // Flush cached TLB addends and reservations pointing at any prior RAM.
+        self.mmu.flush();
+        self.load_res = u64::MAX;
     }
 
     pub fn profile(&self) -> &RiscvCpuProfile {

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::power::CpuPowerState;
@@ -93,6 +93,7 @@ impl LoongArchFullSystemCpu {
         address_space: Option<Arc<AddressSpace>>,
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
+        let exit_slot = cpu.exit_slot().clone();
         cpu.set_ram(Arc::clone(&ram), ram_base);
         Self {
             cpu,
@@ -103,7 +104,7 @@ impl LoongArchFullSystemCpu {
             run_gate: None,
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: None,
-            exit_slot: ExitFlagSlot::new(),
+            exit_slot,
         }
     }
 
@@ -115,6 +116,7 @@ impl LoongArchFullSystemCpu {
         stop_flag: Arc<AtomicBool>,
         interrupts: Arc<LoongArchCpuInterruptState>,
     ) -> Self {
+        let exit_slot = cpu.exit_slot().clone();
         cpu.set_ram(Arc::clone(&ram), ram_base);
         Self {
             cpu,
@@ -125,7 +127,7 @@ impl LoongArchFullSystemCpu {
             run_gate: None,
             power_state: Arc::new(CpuPowerState::new_powered_on()),
             interrupts: Some(interrupts),
-            exit_slot: ExitFlagSlot::new(),
+            exit_slot,
         }
     }
 
@@ -229,6 +231,8 @@ impl LoongArchFullSystemCpu {
 
 impl GuestCpu for LoongArchFullSystemCpu {
     type IrContext = Context;
+    type Env = Self;
+    type BaseEnv = LoongArchCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc()
@@ -243,12 +247,8 @@ impl GuestCpu for LoongArchFullSystemCpu {
         loongarch_gen_code(self, ir, pc, max_insns)
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        std::ptr::from_mut(self).cast::<u8>()
-    }
-
-    fn exit_flag(&self) -> Option<&AtomicI32> {
-        Some(self.cpu.neg_align_ref())
+    fn env_mut(&mut self) -> &mut Self::Env {
+        self
     }
 
     fn pending_interrupt(&self) -> bool {
@@ -304,7 +304,7 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn set_exit_request(&mut self) {
-        self.cpu.set_exit_request();
+        self.exit_slot.request_exit();
     }
 
     fn reset_exit_request(&mut self) {
@@ -314,13 +314,13 @@ impl GuestCpu for LoongArchFullSystemCpu {
             || loongarch_timer_counting(&self.cpu)
             || self.should_exit()
         {
-            self.cpu.set_exit_request();
+            self.exit_slot.request_exit();
         } else {
-            self.cpu.reset_exit_request();
-            // Re-check after clearing neg_align (Dekker's protocol) so an
+            self.exit_slot.reset();
+            // Re-check after clearing the exit flag (Dekker's protocol) so an
             // asynchronous stop, run_gate pause, or power_off cannot be lost.
             if self.should_exit() {
-                self.cpu.set_exit_request();
+                self.exit_slot.request_exit();
             }
         }
     }

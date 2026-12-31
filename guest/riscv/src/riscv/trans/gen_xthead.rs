@@ -441,7 +441,11 @@ impl RiscvDisasContext {
     fn gen_xthead_tstnbz(&self, ir: &mut Context, rd: i64, rs1: i64) -> bool {
         let src = self.gpr_or_zero(ir, rs1);
         let orc = ir.new_temp(Type::I64);
-        ir.gen_call(orc, helpers::helper_orc_b as *const () as u64, &[src]);
+        ir.gen_call(
+            orc,
+            machina_accel::jit_helper!(pure1, helpers::helper_orc_b),
+            &[src],
+        );
         let dst = ir.new_temp(Type::I64);
         ir.gen_not(Type::I64, dst, orc);
         self.gen_set_gpr(ir, rd, dst);

@@ -21,9 +21,9 @@ impl RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let r = ir.new_temp(Type::I64);
         let helper = if want_rem {
-            helper_rems64 as *const () as u64
+            machina_accel::jit_helper!(pure2_i64, helper_rems64)
         } else {
-            helper_divs64 as *const () as u64
+            machina_accel::jit_helper!(pure2_i64, helper_divs64)
         };
         ir.gen_call(r, helper, &[s1, s2]);
         self.gen_set_gpr(ir, a.rd, r);
@@ -74,9 +74,9 @@ impl RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let r = ir.new_temp(Type::I64);
         let helper = if want_rem {
-            helper_remw64 as *const () as u64
+            machina_accel::jit_helper!(pure2_i64, helper_remw64)
         } else {
-            helper_divw64 as *const () as u64
+            machina_accel::jit_helper!(pure2_i64, helper_divw64)
         };
         ir.gen_call(r, helper, &[s1, s2]);
         self.gen_set_gpr(ir, a.rd, r);

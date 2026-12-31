@@ -1199,6 +1199,10 @@ pub struct X86_64CodeGen {
     /// (rbp). When non-zero, emit_goto_tb checks
     /// [rbp + neg_align_off] before the direct jump.
     pub neg_align_off: i32,
+    /// Byte offset of the heap-pinned `*const AtomicI32` exit flag pointer
+    /// from env (rbp). When non-zero, emit_goto_tb loads `[rbp + off]` and
+    /// checks `DWORD [rax] < 0` before the direct jump.
+    pub exit_flag_ptr_off: i32,
     /// Current guest PC from the latest `Opcode::InsnStart`, emitted lazily
     /// on slow paths and helper calls.
     pub(crate) cur_insn_pc: AtomicU64,
@@ -1215,6 +1219,7 @@ impl X86_64CodeGen {
             mmio: None,
             guest_base_offset: DEFAULT_GUEST_BASE_OFFSET,
             neg_align_off: 0,
+            exit_flag_ptr_off: 0,
             cur_insn_pc: AtomicU64::new(0),
         }
     }
@@ -1262,16 +1267,36 @@ impl X86_64CodeGen {
     /// This breaks infinite goto_tb chains when a timer
     /// interrupt sets neg_align to -1.
     pub fn emit_goto_tb(&self, buf: &mut CodeBuffer) -> (usize, usize) {
+        let ptr_off = self.exit_flag_ptr_off;
         let neg = self.neg_align_off;
-        if neg != 0 {
-            // CMP DWORD [rbp + neg_off], 0
-            emit_modrm_ext_offset(
-                buf,
-                OPC_ARITH_EvIb,
-                ArithOp::Cmp as u8,
-                Reg::Rbp,
-                neg,
-            );
+        if ptr_off != 0 || neg != 0 {
+            if ptr_off != 0 {
+                // MOV RAX, QWORD [rbp + exit_flag_ptr_off]
+                emit_modrm_offset(
+                    buf,
+                    OPC_MOVL_GvEv | P_REXW,
+                    Reg::Rax,
+                    Reg::Rbp,
+                    ptr_off,
+                );
+                // CMP DWORD [rax], 0
+                emit_modrm_ext_offset(
+                    buf,
+                    OPC_ARITH_EvIb,
+                    ArithOp::Cmp as u8,
+                    Reg::Rax,
+                    0,
+                );
+            } else {
+                // CMP DWORD [rbp + neg_off], 0
+                emit_modrm_ext_offset(
+                    buf,
+                    OPC_ARITH_EvIb,
+                    ArithOp::Cmp as u8,
+                    Reg::Rbp,
+                    neg,
+                );
+            }
             buf.emit_u8(0); // imm8 = 0
                             // JS past_jmp (Jcc rel32)
             emit_opc(buf, OPC_JCC_long + (X86Cond::Js as u32), 0, 0);

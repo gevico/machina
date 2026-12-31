@@ -3,15 +3,12 @@
 //! code to implement operations with special-case
 //! semantics that cannot be expressed in pure IR.
 
-use machina_accel::jit_abi;
-
 // ── C-callable signed division helpers ──────────────
 // Called from JIT code to implement RISC-V signed
 // div/rem with the correct special-case semantics.
 
 /// RV64 signed division: div-by-zero -> -1,
 /// MIN/-1 -> MIN.
-#[jit_abi]
 pub fn helper_divs64(a: i64, b: i64) -> i64 {
     if b == 0 {
         -1
@@ -24,7 +21,6 @@ pub fn helper_divs64(a: i64, b: i64) -> i64 {
 
 /// RV64 signed remainder: div-by-zero -> a,
 /// MIN/-1 -> 0.
-#[jit_abi]
 pub fn helper_rems64(a: i64, b: i64) -> i64 {
     if b == 0 {
         a
@@ -36,7 +32,6 @@ pub fn helper_rems64(a: i64, b: i64) -> i64 {
 }
 
 /// RV64 DIVW: 32-bit signed div, sign-extended to 64.
-#[jit_abi]
 pub fn helper_divw64(a: i64, b: i64) -> i64 {
     let a32 = a as i32;
     let b32 = b as i32;
@@ -51,7 +46,6 @@ pub fn helper_divw64(a: i64, b: i64) -> i64 {
 }
 
 /// RV64 REMW: 32-bit signed rem, sign-extended to 64.
-#[jit_abi]
 pub fn helper_remw64(a: i64, b: i64) -> i64 {
     let a32 = a as i32;
     let b32 = b as i32;
@@ -70,7 +64,6 @@ pub fn helper_remw64(a: i64, b: i64) -> i64 {
 // result byte is 0xFF if any bit was set, else 0x00.
 
 /// Zbb orc.b helper.
-#[jit_abi]
 pub fn helper_orc_b(val: u64) -> u64 {
     let mut r = 0u64;
     for i in 0..8 {
@@ -85,7 +78,6 @@ pub fn helper_orc_b(val: u64) -> u64 {
 // ── Zbkb: brev8 helper ────────────────────────────
 
 /// Reverse bits within each byte.
-#[jit_abi]
 pub fn helper_brev8(val: u64) -> u64 {
     let mut r = 0u64;
     for i in 0..8 {
@@ -99,7 +91,6 @@ pub fn helper_brev8(val: u64) -> u64 {
 // ── Zbkx: xperm helpers ──────────────────────────
 
 /// 4-bit nibble permutation.
-#[jit_abi]
 pub fn helper_xperm4(rs1: u64, rs2: u64) -> u64 {
     let mut r = 0u64;
     for i in 0..16 {
@@ -111,7 +102,6 @@ pub fn helper_xperm4(rs1: u64, rs2: u64) -> u64 {
 }
 
 /// 8-bit byte permutation.
-#[jit_abi]
 pub fn helper_xperm8(rs1: u64, rs2: u64) -> u64 {
     let mut r = 0u64;
     for i in 0..8 {
@@ -127,7 +117,6 @@ pub fn helper_xperm8(rs1: u64, rs2: u64) -> u64 {
 // ── Zbc: carry-less multiplication helpers ────────
 
 /// Carry-less multiply (low half).
-#[jit_abi]
 pub fn helper_clmul(rs1: u64, rs2: u64) -> u64 {
     let mut result = 0u64;
     for i in 0..64 {
@@ -139,7 +128,6 @@ pub fn helper_clmul(rs1: u64, rs2: u64) -> u64 {
 }
 
 /// Carry-less multiply (high half).
-#[jit_abi]
 pub fn helper_clmulh(rs1: u64, rs2: u64) -> u64 {
     let mut result = 0u64;
     for i in 1..64 {
@@ -151,7 +139,6 @@ pub fn helper_clmulh(rs1: u64, rs2: u64) -> u64 {
 }
 
 /// Carry-less multiply (reversed).
-#[jit_abi]
 pub fn helper_clmulr(rs1: u64, rs2: u64) -> u64 {
     let mut result = 0u64;
     for i in 0..64 {

@@ -6,7 +6,7 @@
 // pending_interrupt().
 
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use machina_core::wfi::WfiWaker;
@@ -92,9 +92,15 @@ pub const fn fault_cause_offset() -> usize {
     offset_of!(RiscvCpu, mem_fault_cause)
 }
 
-/// Byte offset of `neg_align` within RiscvCpu.
+/// Byte offset of `neg_align` within RiscvCpu (for inline tests).
 pub fn neg_align_offset() -> i32 {
     machina_guest_riscv::riscv::cpu::NEG_ALIGN_OFFSET as i32
+}
+
+/// Byte offset of `exit_flag_ptr` within RiscvCpu.
+#[must_use]
+pub const fn exit_flag_ptr_offset() -> i32 {
+    machina_guest_riscv::riscv::cpu::EXIT_FLAG_PTR_OFFSET as i32
 }
 
 /// Byte offset of `fault_pc` within RiscvCpu.
@@ -240,6 +246,7 @@ impl FullSystemCpu {
         address_space: Option<Arc<AddressSpace>>,
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
+        let exit_slot = cpu.exit_slot().clone();
         let ram_size = ram.size();
         cpu.guest_base = ram.host_addr().wrapping_sub(ram_base as usize) as u64;
         cpu.ram_base = ram_base;
@@ -258,7 +265,7 @@ impl FullSystemCpu {
             monitor_state: None,
             gdb_state: None,
             gdb_cpu_idx: 0,
-            exit_slot: ExitFlagSlot::new(),
+            exit_slot,
             owner_id: NEXT_CPU_OWNER_ID.fetch_add(1, Ordering::Relaxed),
             htif_tohost_off: None,
             htif_exit_code: Arc::new(AtomicU64::new(0)),
@@ -567,6 +574,7 @@ impl FullSystemCpu {
                 address_space: self.address_space.as_deref(),
                 atomic_lock: self.atomic_lock.as_deref(),
                 code_pages: self.code_pages_registry.as_deref(),
+                exit_slot: &self.exit_slot,
             };
             let priv_level = self.cpu.priv_level;
             let mstatus = self.cpu.csr.mstatus;
@@ -576,10 +584,9 @@ impl FullSystemCpu {
             let mmu = &mut self.cpu.mmu;
             let pmp = &self.cpu.pmp;
             let dirty = &mut self.cpu.dirty_pages;
-            let neg_align = &self.cpu.neg_align;
             let mem_read = |pa: u64| -> u64 { mem.read_phys_sized(pa, 8) };
             let mut mem_cas = |pa: u64, old_pte: u64, new_pte: u64| -> bool {
-                mem.write_phys_pte_cas(pa, old_pte, new_pte, dirty, neg_align)
+                mem.write_phys_pte_cas(pa, old_pte, new_pte, dirty)
             };
             match mmu.translate_miss_cas(
                 vpc,
@@ -641,36 +648,103 @@ impl FullSystemCpu {
         self.wfi_waker.clone()
     }
 
+    /// Fetch a 32-bit instruction at virtual address `vpc`, handling
+    /// instructions that straddle a 4 KiB page boundary (`vpc & 0xFFF == 0xFFE`).
+    /// When `latch_fault` is `false`, any fault fields written during
+    /// translation are restored before returning.
+    fn fetch_insn32_at(&mut self, vpc: u64, latch_fault: bool) -> Option<u32> {
+        let saved_fc = self.cpu.mem_fault_cause;
+        let saved_ft = self.cpu.mem_fault_tval;
+        let saved_fp = self.cpu.fault_pc;
+        let restore = |cpu: &mut RiscvCpu| {
+            if !latch_fault {
+                cpu.mem_fault_cause = saved_fc;
+                cpu.mem_fault_tval = saved_ft;
+                cpu.fault_pc = saved_fp;
+            }
+        };
+
+        let phys_pc = self.translate_pc(vpc);
+        if phys_pc == u64::MAX {
+            restore(&mut self.cpu);
+            return None;
+        }
+        let Some((block, block_off, rb, rs)) =
+            self.resolve_fetch_region(phys_pc)
+        else {
+            if latch_fault {
+                self.cpu.mem_fault_cause = 1;
+                self.cpu.mem_fault_tval = vpc;
+            } else {
+                restore(&mut self.cpu);
+            }
+            return None;
+        };
+        let off = phys_pc.wrapping_sub(rb);
+        if (phys_pc & 0xFFF) <= 0xFFC {
+            if off.saturating_add(4) > rs {
+                if latch_fault {
+                    self.cpu.mem_fault_cause = 1;
+                    self.cpu.mem_fault_tval = vpc;
+                } else {
+                    restore(&mut self.cpu);
+                }
+                return None;
+            }
+            let insn = block.read_u32_le(block_off.saturating_add(off));
+            restore(&mut self.cpu);
+            return insn;
+        }
+
+        // Cross-page 32-bit instruction starting at page offset 0xFFE.
+        if off.saturating_add(2) > rs {
+            if latch_fault {
+                self.cpu.mem_fault_cause = 1;
+                self.cpu.mem_fault_tval = vpc;
+            } else {
+                restore(&mut self.cpu);
+            }
+            return None;
+        }
+        let lo = block.read_u16_le(block_off.saturating_add(off))?;
+        let next_vpc = vpc.wrapping_add(2);
+        let next_phys = self.translate_pc(next_vpc);
+        if next_phys == u64::MAX {
+            restore(&mut self.cpu);
+            return None;
+        }
+        let Some((nblk, nblk_off, nb, ns)) =
+            self.resolve_fetch_region(next_phys)
+        else {
+            if latch_fault {
+                self.cpu.mem_fault_cause = 1;
+                self.cpu.mem_fault_tval = next_vpc;
+            } else {
+                restore(&mut self.cpu);
+            }
+            return None;
+        };
+        let noff = next_phys.wrapping_sub(nb);
+        if noff.saturating_add(2) > ns {
+            if latch_fault {
+                self.cpu.mem_fault_cause = 1;
+                self.cpu.mem_fault_tval = next_vpc;
+            } else {
+                restore(&mut self.cpu);
+            }
+            return None;
+        }
+        let hi = nblk.read_u16_le(nblk_off.saturating_add(noff))?;
+        restore(&mut self.cpu);
+        Some(u32::from(lo) | (u32::from(hi) << 16))
+    }
+
     /// Fetch a 32-bit instruction at the current PC,
     /// going through MMU translation. Returns 0 on
     /// failure.
     pub fn fetch_insn_at_pc(&mut self) -> u32 {
         let pc = self.cpu.pc;
-        let saved_fc = self.cpu.mem_fault_cause;
-        let saved_ft = self.cpu.mem_fault_tval;
-        let saved_fp = self.cpu.fault_pc;
-        let phys_pc = self.translate_pc(pc);
-        if phys_pc == u64::MAX {
-            self.cpu.mem_fault_cause = saved_fc;
-            self.cpu.mem_fault_tval = saved_ft;
-            self.cpu.fault_pc = saved_fp;
-            return 0;
-        }
-        self.cpu.mem_fault_cause = saved_fc;
-        self.cpu.mem_fault_tval = saved_ft;
-        self.cpu.fault_pc = saved_fp;
-        let Some((block, block_off, rb, rs)) =
-            self.resolve_fetch_region(phys_pc)
-        else {
-            return 0;
-        };
-        let off = phys_pc.wrapping_sub(rb);
-        if off.saturating_add(4) > rs {
-            return 0;
-        }
-        block
-            .read_u32_le(block_off.saturating_add(off))
-            .unwrap_or(0)
+        self.fetch_insn32_at(pc, false).unwrap_or(0)
     }
 
     /// Return encoded RVV fast-path SEW (`1=8b, 2=16b, 3=32b, 4=64b`) when
@@ -707,6 +781,8 @@ impl FullSystemCpu {
 
 impl GuestCpu for FullSystemCpu {
     type IrContext = Context;
+    type Env = Self;
+    type BaseEnv = RiscvCpu;
 
     fn get_pc(&self) -> u64 {
         self.cpu.pc
@@ -752,6 +828,7 @@ impl GuestCpu for FullSystemCpu {
 
         // Store phys_pc for the exec loop to record in TB.
         self.cpu.last_phys_pc = phys_pc;
+        self.cpu.last_phys_pc2 = None;
 
         // Resolve phys_pc to safe RAM/ROM block and region size.
         let Some((region_block, region_block_off, region_base, region_size)) =
@@ -775,52 +852,49 @@ impl GuestCpu for FullSystemCpu {
             return 0;
         }
 
-        // AC-11: Pre-fetch cross-page 32-bit instruction.
-        // When the page has an odd number of halfwords
-        // (page_remain % 4 == 2), the last 2 bytes might
-        // be the first half of a 32-bit instruction.
-        let cross_page = if page_remain % 4 == 2 {
-            let boundary_pa = phys_pc + page_remain - 2;
-            let boundary_off = boundary_pa.wrapping_sub(region_base);
-            if boundary_off < region_size {
-                let lo = region_block
-                    .read_u16_le(region_block_off.saturating_add(boundary_off))
-                    .unwrap_or(0);
-                let is_32bit = (lo & 0x3) == 0x3 && ((lo >> 2) & 0x7) != 0x7;
-                if is_32bit {
-                    let next_vpc = pc + page_remain;
-                    let sfc = self.cpu.mem_fault_cause;
-                    let sft = self.cpu.mem_fault_tval;
-                    let sfp = self.cpu.fault_pc;
-                    let next_phys = self.translate_pc(next_vpc);
-                    if next_phys == u64::MAX {
-                        0u32
-                    } else {
-                        self.cpu.mem_fault_cause = sfc;
-                        self.cpu.mem_fault_tval = sft;
-                        self.cpu.fault_pc = sfp;
-                        if let Some((nblk, nblk_off, nb, ns)) =
-                            self.resolve_fetch_region(next_phys)
-                        {
-                            let noff = next_phys.wrapping_sub(nb);
-                            if noff >= ns {
-                                self.cpu.mem_fault_cause = 1;
-                                self.cpu.mem_fault_tval = pc + page_remain;
-                                0u32
-                            } else {
-                                let hi = nblk
-                                    .read_u16_le(nblk_off.saturating_add(noff))
-                                    .unwrap_or(0);
-                                (lo as u32) | ((hi as u32) << 16)
-                            }
-                        } else {
-                            self.cpu.mem_fault_cause = 1;
-                            self.cpu.mem_fault_tval = pc + page_remain;
-                            0u32
-                        }
-                    }
-                } else {
+        // AC-11: Pre-fetch a cross-page 32-bit instruction ONLY when the TB
+        // itself starts at the final 2 bytes of page A (`page_remain == 2`).
+        // Earlier instructions in page A break the TB before `0xffe` when a
+        // 32-bit instruction sits there, avoiding speculative page-B faults.
+        let cross_page = if page_remain == 2 {
+            let lo = region_block
+                .read_u16_le(region_block_off.saturating_add(phys_offset))
+                .unwrap_or(0);
+            if (lo & 0x3) == 0x3 {
+                let next_vpc = pc.wrapping_add(2);
+                let sfc = self.cpu.mem_fault_cause;
+                let sft = self.cpu.mem_fault_tval;
+                let sfp = self.cpu.fault_pc;
+                let next_phys = self.translate_pc(next_vpc);
+                if next_phys == u64::MAX {
                     0u32
+                } else {
+                    self.cpu.mem_fault_cause = sfc;
+                    self.cpu.mem_fault_tval = sft;
+                    self.cpu.fault_pc = sfp;
+                    if let Some((nblk, nblk_off, nb, ns)) =
+                        self.resolve_fetch_region(next_phys)
+                    {
+                        let noff = next_phys.wrapping_sub(nb);
+                        if noff.saturating_add(2) > ns {
+                            self.cpu.mem_fault_cause = 1;
+                            self.cpu.mem_fault_tval = next_vpc;
+                            0u32
+                        } else {
+                            let hi = nblk
+                                .read_u16_le(nblk_off.saturating_add(noff))
+                                .unwrap_or(0);
+                            self.cpu.last_phys_pc2 = Some(next_phys);
+                            self.cpu
+                                .mmu
+                                .mark_phys_page_notdirty(next_phys >> 12);
+                            u32::from(lo) | (u32::from(hi) << 16)
+                        }
+                    } else {
+                        self.cpu.mem_fault_cause = 1;
+                        self.cpu.mem_fault_tval = next_vpc;
+                        0u32
+                    }
                 }
             } else {
                 0u32
@@ -986,12 +1060,8 @@ impl GuestCpu for FullSystemCpu {
         }
     }
 
-    fn env_ptr(&mut self) -> *mut u8 {
-        std::ptr::from_mut(self).cast::<u8>()
-    }
-
-    fn exit_flag(&self) -> Option<&AtomicI32> {
-        Some(&self.cpu.neg_align)
+    fn env_mut(&mut self) -> &mut Self::Env {
+        self
     }
 
     // -- Full-system hooks --
@@ -1119,18 +1189,18 @@ impl GuestCpu for FullSystemCpu {
 
     fn set_exit_request(&mut self) {
         self.sync_reservation_tlb();
-        self.cpu.neg_align.store(-1, Ordering::SeqCst);
+        self.exit_slot.request_exit();
     }
 
     fn reset_exit_request(&mut self) {
         self.sync_reservation_tlb();
-        self.cpu.neg_align.store(0, Ordering::SeqCst);
-        // Dekker re-check after clearing neg_align so a concurrent LR
+        self.exit_slot.reset();
+        // Dekker re-check after clearing the exit flag so a concurrent LR
         // reservation, newly translated code page, stop, run_gate pause, or
         // power_off cannot be missed.
         self.sync_reservation_tlb();
         if self.should_exit_control() {
-            self.cpu.neg_align.store(-1, Ordering::SeqCst);
+            self.exit_slot.request_exit();
         }
     }
 
@@ -1257,6 +1327,10 @@ impl GuestCpu for FullSystemCpu {
         self.cpu.last_phys_pc
     }
 
+    fn last_phys_pc_extra(&self) -> Option<u64> {
+        self.cpu.last_phys_pc2
+    }
+
     fn translate_pc(&self, vpc: u64) -> u64 {
         // In M-mode with satp=0 (bare addressing),
         // virtual == physical.
@@ -1368,26 +1442,9 @@ impl GuestCpu for FullSystemCpu {
         let pc = self.cpu.pc;
         self.instret_write_suppression = false;
         self.cpu.fault_pc = 0;
-        let phys_pc = self.translate_pc(pc);
-        if phys_pc == u64::MAX {
+        let Some(insn) = self.fetch_insn32_at(pc, true) else {
             return self.cpu.mem_fault_cause != 0;
-        }
-        let Some((block, block_off, rb, rs)) =
-            self.resolve_fetch_region(phys_pc)
-        else {
-            self.cpu.mem_fault_cause = 1;
-            self.cpu.mem_fault_tval = pc;
-            return true;
         };
-        let off = phys_pc.wrapping_sub(rb);
-        if off.saturating_add(4) > rs {
-            self.cpu.mem_fault_cause = 1;
-            self.cpu.mem_fault_tval = pc;
-            return true;
-        }
-        let insn = block
-            .read_u32_le(block_off.saturating_add(off))
-            .unwrap_or(0);
         // Decode CSR instruction fields:
         //   [31:20] = csr, [19:15] = rs1, [14:12] = funct3,
         //   [11:7] = rd, [6:0] = opcode
@@ -1577,6 +1634,7 @@ struct PhysMemCtx<'a> {
     address_space: Option<&'a AddressSpace>,
     atomic_lock: Option<&'a AtomicTbLock>,
     code_pages: Option<&'a CodePageRegistry>,
+    exit_slot: &'a ExitFlagSlot,
 }
 
 impl PhysMemCtx<'_> {
@@ -1610,12 +1668,7 @@ impl PhysMemCtx<'_> {
         }
     }
 
-    fn record_code_page_write(
-        &self,
-        pa: u64,
-        dirty: &mut Vec<u64>,
-        neg_align: &AtomicI32,
-    ) {
+    fn record_code_page_write(&self, pa: u64, dirty: &mut Vec<u64>) {
         let page = pa >> 12;
         if self.is_code_page_tracked(page) {
             if !dirty.contains(&page) {
@@ -1624,7 +1677,7 @@ impl PhysMemCtx<'_> {
             // Break any goto_tb / inline JALR / self-loop back-edge at the end
             // of this TB so `cpu_exec_loop` drains `dirty_pages` and
             // invalidates modified code before it can be re-executed.
-            neg_align.store(-1, Ordering::Release);
+            self.exit_slot.request_exit();
         }
     }
 
@@ -1634,14 +1687,13 @@ impl PhysMemCtx<'_> {
         val: u64,
         size: u32,
         dirty: &mut Vec<u64>,
-        neg_align: &AtomicI32,
     ) {
         let _guard = self
             .atomic_lock
             .filter(|l| l.has_active_reservations())
             .and_then(|l| l.lock_if_not_held());
         if let Some(l) = self.atomic_lock {
-            invalidate_reservation_range(l, pa, size);
+            l.invalidate_range(pa, size as usize);
         }
         if pa >= self.ram_base
             && pa
@@ -1649,16 +1701,16 @@ impl PhysMemCtx<'_> {
                 .is_some_and(|end| end <= self.ram_end)
         {
             let _ = self.ram.write_atomic(pa - self.ram_base, size, val);
-            self.record_code_page_write(pa, dirty, neg_align);
+            self.record_code_page_write(pa, dirty);
             if size > 1 {
                 let end_pa = pa.saturating_add(u64::from(size) - 1);
                 if (end_pa >> 12) != (pa >> 12) {
-                    self.record_code_page_write(end_pa, dirty, neg_align);
+                    self.record_code_page_write(end_pa, dirty);
                 }
             }
         } else if let Some(as_) = self.address_space {
             as_.write(GPA::new(pa), size, val);
-            self.record_code_page_write(pa, dirty, neg_align);
+            self.record_code_page_write(pa, dirty);
         }
     }
 
@@ -1668,14 +1720,13 @@ impl PhysMemCtx<'_> {
         old_pte: u64,
         new_pte: u64,
         dirty: &mut Vec<u64>,
-        neg_align: &AtomicI32,
     ) -> bool {
         let _guard = self.atomic_lock.and_then(|l| l.lock_if_not_held());
         let cur = self.read_phys_sized(pa, 8);
         if cur != old_pte {
             return false;
         }
-        self.write_phys_sized(pa, new_pte, 8, dirty, neg_align);
+        self.write_phys_sized(pa, new_pte, 8, dirty);
         true
     }
 
@@ -1773,10 +1824,9 @@ impl PhysMemCtx<'_> {
             let mmu = &mut cpu.mmu;
             let pmp = &cpu.pmp;
             let dirty = &mut cpu.dirty_pages;
-            let neg_align = &cpu.neg_align;
             let mem_read = |pa: u64| -> u64 { self.read_phys_sized(pa, 8) };
             let mut mem_cas = |pa: u64, old_pte: u64, new_pte: u64| -> bool {
-                self.write_phys_pte_cas(pa, old_pte, new_pte, dirty, neg_align)
+                self.write_phys_pte_cas(pa, old_pte, new_pte, dirty)
             };
 
             match mmu.translate_miss_cas(
@@ -1821,29 +1871,6 @@ impl PhysMemCtx<'_> {
     }
 }
 
-/// Invalidate all 64-byte LR/SC reservation granules touched by `[pa, pa+size)`.
-fn invalidate_reservation_range(
-    lock: &machina_accel::exec::consistency::AtomicTbLock,
-    pa: u64,
-    size: u32,
-) {
-    use machina_accel::exec::consistency::RESERVATION_GRANULE_MASK;
-    if size == 0 {
-        return;
-    }
-    let first = pa & RESERVATION_GRANULE_MASK;
-    let last =
-        pa.saturating_add(u64::from(size) - 1) & RESERVATION_GRANULE_MASK;
-    let mut line = first;
-    loop {
-        lock.invalidate_line(line);
-        if line == last {
-            break;
-        }
-        line = line.wrapping_add(64);
-    }
-}
-
 /// JIT slow path: guest load (TLB miss or MMIO).
 pub fn machina_mem_read(fs: &mut FullSystemCpu, gva: u64, size: u32) -> u64 {
     let mem = PhysMemCtx {
@@ -1853,6 +1880,7 @@ pub fn machina_mem_read(fs: &mut FullSystemCpu, gva: u64, size: u32) -> u64 {
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     match mem.translate_for_helper(&mut fs.cpu, gva, AccessType::Read, size) {
         Some(pa) => {
@@ -1885,6 +1913,7 @@ pub fn machina_mem_write(
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     if let Some(pa) =
         mem.translate_for_helper(&mut fs.cpu, gva, AccessType::Write, size)
@@ -1894,13 +1923,7 @@ pub fn machina_mem_write(
             fs.cpu.mem_fault_tval = gva;
             return;
         }
-        mem.write_phys_sized(
-            pa,
-            val,
-            size,
-            &mut fs.cpu.dirty_pages,
-            &fs.cpu.neg_align,
-        );
+        mem.write_phys_sized(pa, val, size, &mut fs.cpu.dirty_pages);
     }
 }
 
@@ -1945,6 +1968,7 @@ fn lr_op(fs: &mut FullSystemCpu, gva: u64, size: u64) -> HelperResult {
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     let Some(pa) = mem.translate_for_helper(
         &mut fs.cpu,
@@ -2018,6 +2042,7 @@ fn sc_op(
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     let Some(pa) = mem.translate_for_helper(
         &mut fs.cpu,
@@ -2072,13 +2097,7 @@ fn sc_op(
             return Ok(1);
         }
 
-        mem.write_phys_sized(
-            pa,
-            val,
-            size as u32,
-            &mut fs.cpu.dirty_pages,
-            &fs.cpu.neg_align,
-        );
+        mem.write_phys_sized(pa, val, size as u32, &mut fs.cpu.dirty_pages);
     }
     fs.cpu.load_res = u64::MAX;
     Ok(0)
@@ -2130,6 +2149,7 @@ fn amo_op(
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     let Some(pa) =
         mem.translate_for_helper(&mut fs.cpu, gva, AccessType::Write, size)
@@ -2279,13 +2299,7 @@ fn amo_op(
         _ => unreachable!("AMO op was validated before taking the lock"),
     };
 
-    mem.write_phys_sized(
-        pa,
-        new_raw,
-        size,
-        &mut fs.cpu.dirty_pages,
-        &fs.cpu.neg_align,
-    );
+    mem.write_phys_sized(pa, new_raw, size, &mut fs.cpu.dirty_pages);
     Ok(match size {
         1 => (old_raw as u8 as i8) as i64 as u64,
         2 => (old_raw as u16 as i16) as i64 as u64,
@@ -2326,6 +2340,7 @@ fn amocas_op(
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     let Some(pa) =
         mem.translate_for_helper(&mut fs.cpu, gva, AccessType::Write, size)
@@ -2351,52 +2366,28 @@ fn amocas_op(
         1 => {
             let old = mem.read_phys_sized(pa, 1) as u8;
             if old == exp_lo as u8 {
-                mem.write_phys_sized(
-                    pa,
-                    des_lo,
-                    1,
-                    &mut fs.cpu.dirty_pages,
-                    &fs.cpu.neg_align,
-                );
+                mem.write_phys_sized(pa, des_lo, 1, &mut fs.cpu.dirty_pages);
             }
             Ok((old as i8) as i64 as u64)
         }
         2 => {
             let old = mem.read_phys_sized(pa, 2) as u16;
             if old == exp_lo as u16 {
-                mem.write_phys_sized(
-                    pa,
-                    des_lo,
-                    2,
-                    &mut fs.cpu.dirty_pages,
-                    &fs.cpu.neg_align,
-                );
+                mem.write_phys_sized(pa, des_lo, 2, &mut fs.cpu.dirty_pages);
             }
             Ok((old as i16) as i64 as u64)
         }
         4 => {
             let old = mem.read_phys_sized(pa, 4) as u32;
             if old == exp_lo as u32 {
-                mem.write_phys_sized(
-                    pa,
-                    des_lo,
-                    4,
-                    &mut fs.cpu.dirty_pages,
-                    &fs.cpu.neg_align,
-                );
+                mem.write_phys_sized(pa, des_lo, 4, &mut fs.cpu.dirty_pages);
             }
             Ok((old as i32) as i64 as u64)
         }
         8 => {
             let old = mem.read_phys_sized(pa, 8);
             if old == exp_lo {
-                mem.write_phys_sized(
-                    pa,
-                    des_lo,
-                    8,
-                    &mut fs.cpu.dirty_pages,
-                    &fs.cpu.neg_align,
-                );
+                mem.write_phys_sized(pa, des_lo, 8, &mut fs.cpu.dirty_pages);
             }
             Ok(old)
         }
@@ -2406,19 +2397,12 @@ fn amocas_op(
             let old_lo = mem.read_phys_sized(pa, 8);
             let old_hi = mem.read_phys_sized(pa + 8, 8);
             if old_lo == exp_lo && old_hi == exp_hi {
-                mem.write_phys_sized(
-                    pa,
-                    des_lo,
-                    8,
-                    &mut fs.cpu.dirty_pages,
-                    &fs.cpu.neg_align,
-                );
+                mem.write_phys_sized(pa, des_lo, 8, &mut fs.cpu.dirty_pages);
                 mem.write_phys_sized(
                     pa + 8,
                     des_hi,
                     8,
                     &mut fs.cpu.dirty_pages,
-                    &fs.cpu.neg_align,
                 );
             }
             fs.cpu.helper_result_hi = old_hi;
@@ -2481,6 +2465,7 @@ fn cbo_op(fs: &mut FullSystemCpu, gva: u64, kind: u64) -> HelperResult {
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
     let block_va = gva & !63u64;
     if kind == CBO_ZERO {
@@ -2504,13 +2489,7 @@ fn cbo_op(fs: &mut FullSystemCpu, gva: u64, kind: u64) -> HelperResult {
         }
         let _guard = mem.atomic_lock.and_then(|l| l.lock_if_not_held());
         for off in (0..64u64).step_by(8) {
-            mem.write_phys_sized(
-                pa + off,
-                0,
-                8,
-                &mut fs.cpu.dirty_pages,
-                &fs.cpu.neg_align,
-            );
+            mem.write_phys_sized(pa + off, 0, 8, &mut fs.cpu.dirty_pages);
         }
         return Ok(0);
     }
@@ -2520,10 +2499,9 @@ fn cbo_op(fs: &mut FullSystemCpu, gva: u64, kind: u64) -> HelperResult {
     let mmu = &mut fs.cpu.mmu;
     let pmp = &fs.cpu.pmp;
     let dirty = &mut fs.cpu.dirty_pages;
-    let neg_align = &fs.cpu.neg_align;
     let mem_read = |pa: u64| -> u64 { mem.read_phys_sized(pa, 8) };
     let mut mem_write = |pa: u64, val: u64| {
-        mem.write_phys_sized(pa, val, 8, dirty, neg_align);
+        mem.write_phys_sized(pa, val, 8, dirty);
     };
     match mmu.translate_cbo_mgmt(
         block_va,
@@ -2604,6 +2582,7 @@ pub fn machina_rvv_mem(fs: &mut FullSystemCpu, insn: u64) -> u64 {
         address_space: fs.address_space.as_deref(),
         atomic_lock: fs.atomic_lock.as_deref(),
         code_pages: fs.code_pages_registry.as_deref(),
+        exit_slot: &fs.exit_slot,
     };
 
     let res = exec_vector_mem(
@@ -2664,13 +2643,7 @@ pub fn machina_rvv_mem(fs: &mut FullSystemCpu, insn: u64) -> u64 {
                     AccessType::Write,
                     size,
                 )?;
-                mem.write_phys_sized(
-                    pa,
-                    val,
-                    size,
-                    &mut cpu.dirty_pages,
-                    &cpu.neg_align,
-                );
+                mem.write_phys_sized(pa, val, size, &mut cpu.dirty_pages);
                 return Ok(());
             }
             let first_len = (0x1000 - page_off) as u32;
@@ -2698,7 +2671,6 @@ pub fn machina_rvv_mem(fs: &mut FullSystemCpu, insn: u64) -> u64 {
                     byte,
                     1,
                     &mut cpu.dirty_pages,
-                    &cpu.neg_align,
                 );
             }
             for b in 0..second_len {
@@ -2708,7 +2680,6 @@ pub fn machina_rvv_mem(fs: &mut FullSystemCpu, insn: u64) -> u64 {
                     byte,
                     1,
                     &mut cpu.dirty_pages,
-                    &cpu.neg_align,
                 );
             }
             Ok(())

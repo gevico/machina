@@ -1,6 +1,5 @@
 use std::sync::atomic::Ordering;
 
-use super::exit_flag::ExitFlagSlot;
 use super::tb_store::ChainOutcome;
 use super::{ExecEnv, PerCpuState, SharedState, MIN_CODE_BUF_REMAINING};
 use crate::cpu::{ArchExitAction, GuestCpu};
@@ -10,8 +9,11 @@ use crate::ir::tb::{
     cflags::CF_SINGLE_STEP, decode_tb_exit, TranslationBlock, EXCP_ARCH_BASE,
     EXCP_PRIV_CSR, EXCP_UNDEF, EXIT_TARGET_NONE, TB_EXIT_NOCHAIN,
 };
+use crate::ir::temp::TempKind;
 use crate::translate::{translate, TranslateError};
 use crate::HostCodeGen;
+
+const SINGLE_STEP_CFLAGS: u32 = CF_SINGLE_STEP | 1;
 
 /// Reason the execution loop exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,25 +28,109 @@ pub enum ExitReason {
     BufferFull,
 }
 
-/// RAII guard tracking an active execution thread on `SharedState` so
-/// `reset_code_cache` cannot rewind the code buffer while JIT code is running.
-struct ExecThreadGuard<'a, B: HostCodeGen> {
-    shared: &'a SharedState<B>,
-}
-
-impl<'a, B: HostCodeGen> ExecThreadGuard<'a, B> {
-    fn enter(shared: &'a SharedState<B>) -> Self {
-        let _guard = shared.translate_lock.lock().unwrap();
-        shared.active_exec_threads.fetch_add(1, Ordering::AcqRel);
-        Self { shared }
+/// Drop stale per-CPU jump-cache entries whenever `reset_code_cache` or
+/// `invalidate_all` advanced the TB store generation.
+#[inline]
+fn sync_jump_cache<B: HostCodeGen>(
+    shared: &SharedState<B>,
+    per_cpu: &mut PerCpuState,
+) {
+    let cur_gen = shared.tb_store.global_gen();
+    if per_cpu.last_flush_gen != cur_gen {
+        per_cpu.jump_cache.invalidate();
+        per_cpu.last_flush_gen = cur_gen;
     }
 }
 
-impl<B: HostCodeGen> Drop for ExecThreadGuard<'_, B> {
-    fn drop(&mut self) {
-        self.shared
-            .active_exec_threads
-            .fetch_sub(1, Ordering::AcqRel);
+/// Verify that backend offsets, SoftMMU helpers, global temp offsets, and all
+/// `Opcode::Call` targets in `ir_ctx` match `Env` (or its `#[repr(C)]`
+/// `BaseEnv` prefix) before emitting native JIT code.
+fn validate_tb_safety<Env: 'static, BaseEnv: 'static, B: HostCodeGen>(
+    ir_ctx: &Context,
+    backend: &B,
+) {
+    let env_size = std::mem::size_of::<Env>();
+
+    let na_off = backend.neg_align_offset();
+    if na_off > 0 {
+        let end = (na_off as usize)
+            .checked_add(4)
+            .expect("neg_align_offset overflow");
+        assert!(
+            end <= env_size,
+            "neg_align_offset ({na_off}) exceeds Env size ({env_size})"
+        );
+    }
+
+    let ef_off = backend.exit_flag_ptr_offset();
+    if ef_off > 0 {
+        let end = (ef_off as usize)
+            .checked_add(8)
+            .expect("exit_flag_ptr_offset overflow");
+        assert!(
+            end <= env_size,
+            "exit_flag_ptr_offset ({ef_off}) exceeds Env size ({env_size})"
+        );
+    }
+
+    if let Some(cfg) = backend.soft_mmu_config() {
+        assert!(
+            cfg.tlb_ptr_offset.checked_add(8) <= Some(env_size),
+            "SoftMmuConfig.tlb_ptr_offset out of bounds for Env ({env_size})"
+        );
+        assert!(
+            cfg.fault_cause_offset.checked_add(4) <= Some(env_size),
+            "SoftMmuConfig.fault_cause_offset out of bounds for Env ({env_size})"
+        );
+        assert!(
+            cfg.fault_pc_offset.checked_add(8) <= Some(env_size),
+            "SoftMmuConfig.fault_pc_offset out of bounds for Env ({env_size})"
+        );
+        assert!(
+            crate::helper::is_registered_helper::<Env, BaseEnv>(
+                cfg.load_helper
+            ),
+            "unregistered or mismatched SoftMMU load_helper: {:#x}",
+            cfg.load_helper
+        );
+        assert!(
+            crate::helper::is_registered_helper::<Env, BaseEnv>(
+                cfg.store_helper
+            ),
+            "unregistered or mismatched SoftMMU store_helper: {:#x}",
+            cfg.store_helper
+        );
+    }
+
+    for i in 0..ir_ctx.nb_globals() {
+        let t = ir_ctx.temp(crate::ir::TempIdx(i));
+        if t.kind == TempKind::Global {
+            assert!(
+                t.mem_offset >= 0,
+                "negative global temp offset: {}",
+                t.mem_offset
+            );
+            let end = (t.mem_offset as usize)
+                .checked_add(t.ty.size_bytes() as usize)
+                .expect("global temp offset overflow");
+            assert!(
+                end <= env_size,
+                "global temp offset {} + {} exceeds Env size ({env_size})",
+                t.mem_offset,
+                t.ty.size_bytes()
+            );
+        }
+    }
+
+    for op in ir_ctx.ops() {
+        if op.opc == Opcode::Call {
+            let cargs = op.cargs();
+            let addr = u64::from(cargs[0].0) | (u64::from(cargs[1].0) << 32);
+            assert!(
+                crate::helper::is_registered_helper::<Env, BaseEnv>(addr),
+                "unregistered or mismatched JIT Call target: {addr:#x}"
+            );
+        }
     }
 }
 
@@ -55,31 +141,6 @@ where
     C: GuestCpu<IrContext = Context>,
 {
     cpu_exec_loop(&env.shared, &mut env.per_cpu, cpu)
-}
-
-/// Core CPU execution loop with an optional cross-thread [`ExitFlagSlot`]
-/// bound to `cpu.exit_flag()` for the duration of the loop.
-pub fn cpu_exec_loop_with_exit<B, C>(
-    shared: &SharedState<B>,
-    per_cpu: &mut PerCpuState,
-    cpu: &mut C,
-    exit_slot: Option<&ExitFlagSlot>,
-) -> ExitReason
-where
-    B: HostCodeGen,
-    C: GuestCpu<IrContext = Context>,
-{
-    let _exec_guard = ExecThreadGuard::enter(shared);
-    let _exit_bind = exit_slot
-        .zip(cpu.exit_flag().map(std::ptr::NonNull::from))
-        .map(|(slot, ptr)| {
-            // SAFETY: `cpu` is borrowed exclusively for the entire duration
-            // of `cpu_exec_loop_inner` and never moved or overwritten;
-            // `_exit_bind` drops (clearing the pointer under mutex) before
-            // this function returns.
-            unsafe { slot.bind_raw(ptr) }
-        });
-    cpu_exec_loop_inner(shared, per_cpu, cpu)
 }
 
 /// Core CPU execution loop.
@@ -97,7 +158,9 @@ where
     B: HostCodeGen,
     C: GuestCpu<IrContext = Context>,
 {
-    cpu_exec_loop_with_exit(shared, per_cpu, cpu, None)
+    let _cache_read = shared.code_cache_lock.read().unwrap();
+    shared.bind_env_type::<C::Env>();
+    cpu_exec_loop_inner(shared, per_cpu, cpu)
 }
 
 fn cpu_exec_loop_inner<B, C>(
@@ -532,6 +595,8 @@ where
     // currently know this VA's physical page; do not reuse
     // a cached TB for the same VA because the mapping may
     // have changed after sfence.vma/satp activity.
+    sync_jump_cache(shared, per_cpu);
+
     let cur_phys = cpu.translate_pc(pc);
     if cur_phys == u64::MAX {
         per_cpu.stats.translate += 1;
@@ -545,6 +610,7 @@ where
             && tb.gen.load(Ordering::Acquire) == shared.tb_store.global_gen()
             && tb.pc == pc
             && tb.flags == flags
+            && tb.cflags == 0
             && tb.phys_pc == cur_phys
         {
             per_cpu.stats.jc_hit += 1;
@@ -586,12 +652,14 @@ where
 {
     let ephemeral = cflags != 0;
 
+    // Acquire translate_lock for exclusive code generation before inspecting
+    // the remaining code buffer capacity so concurrent translators cannot
+    // race on the check.
+    let mut guard = shared.translate_lock.lock().unwrap();
+
     if shared.code_buf().remaining() < MIN_CODE_BUF_REMAINING {
         return None;
     }
-
-    // Acquire translate_lock for exclusive code generation.
-    let mut guard = shared.translate_lock.lock().unwrap();
 
     // Double-check: another thread may have translated this
     // PC while we waited for the lock.
@@ -614,7 +682,7 @@ where
     let mut cur_max = orig_max;
     let saved_offset = shared.code_buf().offset();
 
-    let (tb_idx, host_offset, phys_pc) = loop {
+    let (tb_idx, host_offset, phys_pc, phys_pc2) = loop {
         // SAFETY: we hold translate_lock.
         let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, cflags) }?;
 
@@ -628,14 +696,20 @@ where
             }
             return None;
         }
+        validate_tb_safety::<C::Env, C::BaseEnv, B>(
+            &guard.ir_ctx,
+            &shared.backend,
+        );
         let guest_insns = count_guest_insns(&guard.ir_ctx);
         let phys_pc = cpu.last_phys_pc();
+        let phys_pc2 = cpu.last_phys_pc_extra();
         unsafe {
             let tb = shared.tb_store.get_mut(tb_idx);
             tb.size = guest_size;
             tb.icount = guest_insns;
             tb.instret_discarded = guard.ir_ctx.instret_discarded;
             tb.phys_pc = phys_pc;
+            tb.phys_pc2 = phys_pc2;
             // Stamp TB with current global generation so
             // that invalidate_all's O(1) generation bump
             // correctly identifies stale TBs.
@@ -647,7 +721,7 @@ where
 
         let code_buf_mut = unsafe { shared.code_buf_mut() };
         match translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut) {
-            Ok(host_offset) => break (tb_idx, host_offset, phys_pc),
+            Ok(host_offset) => break (tb_idx, host_offset, phys_pc, phys_pc2),
             Err(TranslateError::BufferFull) => {
                 // Discard the unpublished TB and its bytes,
                 // then retry with fewer instructions.
@@ -693,7 +767,14 @@ where
     if ephemeral {
         per_cpu.stats.translate += 1;
     } else {
-        if shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx) {
+        let mut flush_tlb =
+            shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
+        if let Some(p2) = phys_pc2 {
+            if (p2 >> 12) != (phys_pc >> 12) {
+                flush_tlb |= shared.tb_store.mark_code_page(p2 >> 12, tb_idx);
+            }
+        }
+        if flush_tlb {
             shared.atomic_lock.notify_tlb_write_flush();
         }
         shared.tb_store.insert(tb_idx);
@@ -724,18 +805,19 @@ where
     B: HostCodeGen,
     C: GuestCpu<IrContext = Context>,
 {
-    let _exec_guard = ExecThreadGuard::enter(shared);
+    let _cache_read = shared.code_cache_lock.read().unwrap();
+    shared.bind_env_type::<C::Env>();
     let pc = cpu.get_pc();
     let flags = cpu.get_flags();
     let tb_idx = tb_find_single(shared, per_cpu, cpu, pc, flags)?;
     let raw_exit = if shared.tb_store.get(tb_idx).contains_atomic {
         let _atomic_guard = shared.atomic_lock.lock();
-        // SAFETY: `tb_idx` was translated into `shared`, and `cpu.env_ptr()`
-        // points to the guest CPU state for the duration of this call.
+        // SAFETY: `tb_idx` was translated and validated against `C::Env` in
+        // `shared`, and `cpu.env_mut()` borrows the guest CPU state exclusively.
         unsafe { cpu_tb_exec(shared, cpu, tb_idx) }
     } else {
-        // SAFETY: `tb_idx` was translated into `shared`, and `cpu.env_ptr()`
-        // points to the guest CPU state for the duration of this call.
+        // SAFETY: `tb_idx` was translated and validated against `C::Env` in
+        // `shared`, and `cpu.env_mut()` borrows the guest CPU state exclusively.
         unsafe { cpu_tb_exec(shared, cpu, tb_idx) }
     };
     let (_last_tb, exit_code) = decode_tb_exit(raw_exit);
@@ -753,19 +835,35 @@ where
     B: HostCodeGen,
     C: GuestCpu<IrContext = Context>,
 {
+    sync_jump_cache(shared, per_cpu);
+
+    let cur_phys = cpu.translate_pc(pc);
+    if cur_phys == u64::MAX {
+        return tb_gen_single(shared, per_cpu, cpu, pc, flags);
+    }
+
     if let Some(idx) = per_cpu.jump_cache.lookup(pc) {
         let tb = shared.tb_store.get(idx);
         if !tb.invalid.load(Ordering::Acquire)
             && tb.gen.load(Ordering::Acquire) == shared.tb_store.global_gen()
             && tb.pc == pc
             && tb.flags == flags
+            && tb.cflags == SINGLE_STEP_CFLAGS
+            && tb.phys_pc == cur_phys
         {
             return Some(idx);
         }
     }
-    if let Some(idx) = shared.tb_store.lookup(pc, flags) {
-        per_cpu.jump_cache.insert(pc, idx);
-        return Some(idx);
+    if let Some(idx) =
+        shared
+            .tb_store
+            .lookup_with_cflags(pc, flags, SINGLE_STEP_CFLAGS)
+    {
+        let tb = shared.tb_store.get(idx);
+        if tb.phys_pc == cur_phys {
+            per_cpu.jump_cache.insert(pc, idx);
+            return Some(idx);
+        }
     }
     tb_gen_single(shared, per_cpu, cpu, pc, flags)
 }
@@ -781,19 +879,28 @@ where
     B: HostCodeGen,
     C: GuestCpu<IrContext = Context>,
 {
+    let mut guard = shared.translate_lock.lock().unwrap();
+
     if shared.code_buf().remaining() < MIN_CODE_BUF_REMAINING {
         return None;
     }
 
-    let mut guard = shared.translate_lock.lock().unwrap();
-
-    if let Some(idx) = shared.tb_store.lookup(pc, flags) {
-        per_cpu.jump_cache.insert(pc, idx);
-        return Some(idx);
+    if let Some(idx) =
+        shared
+            .tb_store
+            .lookup_with_cflags(pc, flags, SINGLE_STEP_CFLAGS)
+    {
+        let cur_phys = cpu.translate_pc(pc);
+        let tb = shared.tb_store.get(idx);
+        if cur_phys != u64::MAX && tb.phys_pc == cur_phys {
+            per_cpu.jump_cache.insert(pc, idx);
+            return Some(idx);
+        }
     }
 
     // SAFETY: `translate_lock` is held exclusively for TB allocation and emit.
-    let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, 0) }?;
+    let tb_idx =
+        unsafe { shared.tb_store.alloc(pc, flags, SINGLE_STEP_CFLAGS) }?;
 
     guard.ir_ctx.reset();
     guard.ir_ctx.tb_idx = tb_idx as u32;
@@ -807,7 +914,9 @@ where
         }
         return None;
     }
+    validate_tb_safety::<C::Env, C::BaseEnv, B>(&guard.ir_ctx, &shared.backend);
     let phys_pc = cpu.last_phys_pc();
+    let phys_pc2 = cpu.last_phys_pc_extra();
     // SAFETY: `translate_lock` is held and `tb_idx` is not yet published.
     unsafe {
         let tb = shared.tb_store.get_mut(tb_idx);
@@ -815,6 +924,7 @@ where
         tb.icount = count_guest_insns(&guard.ir_ctx);
         tb.instret_discarded = guard.ir_ctx.instret_discarded;
         tb.phys_pc = phys_pc;
+        tb.phys_pc2 = phys_pc2;
         tb.gen
             .store(shared.tb_store.global_gen(), Ordering::Release);
     }
@@ -857,6 +967,15 @@ where
         }
     }
 
+    let mut flush_tlb = shared.tb_store.mark_code_page(phys_pc >> 12, tb_idx);
+    if let Some(p2) = phys_pc2 {
+        if (p2 >> 12) != (phys_pc >> 12) {
+            flush_tlb |= shared.tb_store.mark_code_page(p2 >> 12, tb_idx);
+        }
+    }
+    if flush_tlb {
+        shared.atomic_lock.notify_tlb_write_flush();
+    }
     shared.tb_store.insert(tb_idx);
     per_cpu.jump_cache.insert(pc, tb_idx);
     Some(tb_idx)
@@ -874,7 +993,7 @@ where
 {
     let tb = shared.tb_store.get(tb_idx);
     let tb_ptr = shared.code_buf().ptr_at(tb.host_offset);
-    let env_ptr = cpu.env_ptr();
+    let env_ptr = std::ptr::from_mut(cpu.env_mut()).cast::<u8>();
 
     // The JIT prologue uses the host JIT ABI declared by
     // `TbEntryFn`: SysV on x86_64 regardless of host OS,

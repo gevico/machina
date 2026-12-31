@@ -11,8 +11,7 @@ use crate::HostCodeGen;
 const MAX_TBS: usize = 65536;
 
 struct PageEntry {
-    head: Option<usize>,
-    count: u32,
+    tbs: Vec<usize>,
 }
 
 /// Thread-safe storage and hash-table lookup for TBs.
@@ -152,9 +151,13 @@ impl TbStore {
             None => return ChainOutcome::Skipped,
         };
         let dst_tb = self.get(dst);
-        // Atomic TBs must enter and exit through cpu_exec_loop so the
-        // shared atomic lock is always held exclusively for atomic TBs.
-        if src_tb.contains_atomic || dst_tb.contains_atomic {
+        // Atomic and single-step TBs must enter and exit through
+        // cpu_exec_loop so locking and single-step isolation hold.
+        if src_tb.contains_atomic
+            || dst_tb.contains_atomic
+            || src_tb.cflags != 0
+            || dst_tb.cflags != 0
+        {
             return ChainOutcome::Skipped;
         }
 
@@ -209,19 +212,47 @@ impl TbStore {
         Some(idx)
     }
 
-    /// Get a shared reference to a TB by index.
-    #[inline(always)]
-    pub fn get(&self, idx: usize) -> &TranslationBlock {
-        debug_assert!(
-            idx < self.len.load(Ordering::Relaxed),
-            "TB index out of bounds"
-        );
-        // SAFETY: idx < len, and the entry at idx is
-        // fully initialized (written before len was
-        // published with Release ordering in alloc).
+    /// Get a shared reference to a TB by index (crate-internal so callers
+    /// cannot hold `&TranslationBlock` across `reset_code_cache`).
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> &TranslationBlock {
+        let len = self.len.load(Ordering::Acquire);
+        assert!(idx < len, "TB index {idx} out of bounds (len {len})");
+        // SAFETY: `idx < len`, and the entry was written before `len` was
+        // published with Release ordering in `alloc`. Callers hold
+        // `code_cache_lock.read()` or exclusive `translate_lock`.
         unsafe {
             let tbs = &*self.tbs.get();
-            tbs.get_unchecked(idx)
+            &tbs[idx]
+        }
+    }
+
+    /// Return the host code-buffer offset of TB `idx`, if in bounds.
+    #[must_use]
+    pub fn host_offset(&self, idx: usize) -> Option<usize> {
+        let len = self.len.load(Ordering::Acquire);
+        if idx >= len {
+            return None;
+        }
+        // SAFETY: `idx < len` and `host_offset` is immutable after publish.
+        unsafe {
+            let tbs = &*self.tbs.get();
+            Some(tbs[idx].host_offset)
+        }
+    }
+
+    /// Return whether TB `idx` has been marked invalid, or `None` if out of
+    /// bounds.
+    #[must_use]
+    pub fn is_invalid(&self, idx: usize) -> Option<bool> {
+        let len = self.len.load(Ordering::Acquire);
+        if idx >= len {
+            return None;
+        }
+        // SAFETY: `idx < len` and `invalid` is an atomic field.
+        unsafe {
+            let tbs = &*self.tbs.get();
+            Some(tbs[idx].invalid.load(Ordering::Acquire))
         }
     }
 
@@ -238,10 +269,20 @@ impl TbStore {
         &mut (&mut *self.tbs.get())[idx]
     }
 
-    /// Lookup a valid TB by (pc, flags) in the hash table.
-    /// Checks both tb.invalid and generation mismatch to
-    /// filter stale entries left by invalidate_all.
+    /// Lookup a valid TB by (pc, flags) with `cflags == 0` in the hash table.
     pub fn lookup(&self, pc: u64, flags: u32) -> Option<usize> {
+        self.lookup_with_cflags(pc, flags, 0)
+    }
+
+    /// Lookup a valid TB by `(pc, flags, cflags)` in the hash table.
+    /// Checks `tb.invalid`, generation mismatch, and exact `cflags` match so
+    /// single-step TBs never collide with multi-instruction TBs.
+    pub fn lookup_with_cflags(
+        &self,
+        pc: u64,
+        flags: u32,
+        cflags: u32,
+    ) -> Option<usize> {
         let gen = self.global_gen.load(Ordering::Acquire);
         let hash = self.hash.lock().unwrap();
         let bucket = TranslationBlock::hash(pc, flags);
@@ -252,6 +293,7 @@ impl TbStore {
                 && tb.gen.load(Ordering::Acquire) == gen
                 && tb.pc == pc
                 && tb.flags == flags
+                && tb.cflags == cflags
             {
                 return Some(idx);
             }
@@ -324,8 +366,15 @@ impl TbStore {
             }
         }
 
-        // Unlink from per-page list and update code-page refcounts.
-        self.unlink_and_dec_code_page(tb.phys_pc >> 12, tb_idx);
+        // Unlink from per-page lists and update code-page refcounts.
+        let page1 = tb.phys_pc >> 12;
+        self.unlink_and_dec_code_page(page1, tb_idx);
+        if let Some(p2) = tb.phys_pc2 {
+            let page2 = p2 >> 12;
+            if page2 != page1 {
+                self.unlink_and_dec_code_page(page2, tb_idx);
+            }
+        }
 
         // 3. Remove from hash chain.
         let pc = tb.pc;
@@ -402,24 +451,21 @@ impl TbStore {
     ) {
         let gen = self.global_gen.load(Ordering::Acquire);
         let len = self.len.load(Ordering::Acquire);
-        // Fast path: per-page linked list.
-        // Skip stale TBs (gen mismatch) and guard against
-        // stale page_next indices (from flush interaction).
+        // Fast path: per-page TB index list.
         let tb_list: Vec<usize> = {
             let pages = self.pages.lock().unwrap();
             let mut list = Vec::new();
-            let mut cur = pages.get(&phys_page).and_then(|entry| entry.head);
-            while let Some(idx) = cur {
-                if idx >= len {
-                    break;
+            if let Some(entry) = pages.get(&phys_page) {
+                for &idx in &entry.tbs {
+                    if idx < len {
+                        let tb = self.get(idx);
+                        if !tb.invalid.load(Ordering::Acquire)
+                            && tb.gen.load(Ordering::Acquire) == gen
+                        {
+                            list.push(idx);
+                        }
+                    }
                 }
-                let tb = self.get(idx);
-                if !tb.invalid.load(Ordering::Acquire)
-                    && tb.gen.load(Ordering::Acquire) == gen
-                {
-                    list.push(idx);
-                }
-                cur = tb.page_next;
             }
             list
         };
@@ -434,9 +480,11 @@ impl TbStore {
         if self.is_code_page(phys_page) {
             for i in 0..len {
                 let tb = self.get(i);
+                let matches_page = (tb.phys_pc >> 12) == phys_page
+                    || tb.phys_pc2.is_some_and(|p2| (p2 >> 12) == phys_page);
                 if !tb.invalid.load(Ordering::Acquire)
                     && tb.gen.load(Ordering::Acquire) == gen
-                    && (tb.phys_pc >> 12) == phys_page
+                    && matches_page
                 {
                     self.invalidate(i, code_buf, backend);
                 }
@@ -463,18 +511,13 @@ impl TbStore {
     /// Returns `true` when `phys_page` newly transitioned from 0 to 1.
     pub fn mark_code_page(&self, phys_page: u64, tb_idx: usize) -> bool {
         let mut pages = self.pages.lock().unwrap();
-        let entry = pages.entry(phys_page).or_insert(PageEntry {
-            head: None,
-            count: 0,
-        });
-        let was_empty = entry.count == 0;
-        let old_head = entry.head;
-        // SAFETY: `pages` lock serializes page_next mutations.
-        unsafe {
-            self.get_mut(tb_idx).page_next = old_head;
+        let entry = pages
+            .entry(phys_page)
+            .or_insert_with(|| PageEntry { tbs: Vec::new() });
+        let was_empty = entry.tbs.is_empty();
+        if !entry.tbs.contains(&tb_idx) {
+            entry.tbs.push(tb_idx);
         }
-        entry.head = Some(tb_idx);
-        entry.count = entry.count.saturating_add(1);
         if was_empty {
             let idx = phys_page as usize;
             if idx < self.code_pages.len() {
@@ -525,50 +568,18 @@ impl TbStore {
         self.pages.lock().unwrap().contains_key(&phys_page)
     }
 
-    /// Remove a TB from its per-page linked list and decrement the
-    /// active count, unmarking the page when it reaches zero.
+    /// Remove a TB from its per-page list and unmark the page when empty.
     fn unlink_and_dec_code_page(&self, phys_page: u64, tb_idx: usize) {
-        let len = self.len.load(Ordering::Acquire);
         let mut pages = self.pages.lock().unwrap();
         let Some(entry) = pages.get_mut(&phys_page) else {
             return;
         };
-        let mut prev: Option<usize> = None;
-        let mut cur = entry.head;
-        let mut found = false;
-        while let Some(i) = cur {
-            if i >= len {
-                break;
-            }
-            if i == tb_idx {
-                let next = self.get(i).page_next;
-                if let Some(p) = prev {
-                    // SAFETY: `pages` lock serializes page_next writes.
-                    unsafe {
-                        self.get_mut(p).page_next = next;
-                    }
-                } else {
-                    entry.head = next;
-                }
-                // SAFETY: `pages` lock serializes page_next writes.
-                unsafe {
-                    self.get_mut(tb_idx).page_next = None;
-                }
-                found = true;
-                break;
-            }
-            prev = cur;
-            let next = self.get(i).page_next;
-            cur = match next {
-                Some(n) if n < len => Some(n),
-                _ => None,
-            };
-        }
-        if !found {
+        let before = entry.tbs.len();
+        entry.tbs.retain(|&idx| idx != tb_idx);
+        if entry.tbs.len() == before {
             return;
         }
-        entry.count = entry.count.saturating_sub(1);
-        if entry.count == 0 {
+        if entry.tbs.is_empty() {
             pages.remove(&phys_page);
             let idx = phys_page as usize;
             if idx < self.code_pages.len() {

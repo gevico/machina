@@ -1,64 +1,43 @@
-//! Safe cross-thread exit-request flag bound to an inline CPU `AtomicI32`.
+//! Safe heap-pinned cross-thread exit-request flag.
 //!
-//! JIT-generated `goto_tb` loops poll an inline `neg_align: AtomicI32` inside
-//! the guest CPU struct with a single load. `ExitFlagSlot` lets external
-//! devices (timers, monitor, GDB, stop signals) request an exit through a safe
-//! `Arc`-backed handle without ever storing raw pointers outside `accel`:
-//! the inline `AtomicI32` is bound only for the duration of a `cpu_exec_loop`
-//! call (while `&mut C` is pinned by the exclusive borrow) and unbound via an
-//! RAII guard before the loop returns.
+//! JIT-generated `goto_tb` loops and self-loop back-edges load the address of
+//! this `Arc<AtomicI32>` from the CPU struct and poll the flag atomically.
+//! Because the `AtomicI32` lives in its own heap allocation outside the CPU
+//! struct, cross-thread writers never alias an `&mut Cpu` borrow and remain
+//! valid even if the CPU struct moves.
 
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
-struct ExitFlagInner {
-    pending: AtomicBool,
-    target: Mutex<Option<NonNull<AtomicI32>>>,
-}
-
-// SAFETY: `NonNull<AtomicI32>` points to a `Sync` `AtomicI32` accessed only
-// under `target` mutex while the owning CPU is exclusively borrowed in
-// `cpu_exec_loop`, and cleared before the borrow ends.
-unsafe impl Send for ExitFlagInner {}
-unsafe impl Sync for ExitFlagInner {}
-
-/// Shareable handle that signals an execution-loop exit request.
+/// Shareable handle to a heap-pinned atomic exit-request flag.
 #[derive(Clone, Default)]
 pub struct ExitFlagSlot {
-    inner: Arc<ExitFlagInner>,
-}
-
-impl Default for ExitFlagInner {
-    fn default() -> Self {
-        Self {
-            pending: AtomicBool::new(false),
-            target: Mutex::new(None),
-        }
-    }
+    flag: Arc<AtomicI32>,
 }
 
 impl ExitFlagSlot {
-    /// Create a new unbound exit-flag slot.
+    /// Create a new exit-flag slot initialized to `0` (not requested).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            flag: Arc::new(AtomicI32::new(0)),
+        }
     }
 
     /// Request the owning CPU to break out of chained `goto_tb` loops.
-    ///
-    /// Safe to call before, during, or after execution even if the CPU has
-    /// moved or been dropped.
     pub fn request_exit(&self) {
-        let guard = self.inner.target.lock().expect("exit_flag target lock");
-        if let Some(ptr) = *guard {
-            // SAFETY: `ptr` was bound by `ExitFlagGuard` for an active
-            // `&AtomicI32` and cannot be invalidated until this mutex is
-            // released and `ExitFlagGuard::drop` clears `*guard = None`.
-            unsafe { ptr.as_ref().store(-1, Ordering::SeqCst) };
-        } else {
-            self.inner.pending.store(true, Ordering::Release);
-        }
+        self.flag.store(-1, Ordering::SeqCst);
+    }
+
+    /// Clear any pending exit request.
+    pub fn reset(&self) {
+        self.flag.store(0, Ordering::SeqCst);
+    }
+
+    /// Returns whether an exit request is currently latched.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.flag.load(Ordering::Acquire) < 0
     }
 
     /// Create a shareable closure invoking [`Self::request_exit`].
@@ -68,43 +47,10 @@ impl ExitFlagSlot {
         Arc::new(move || slot.request_exit())
     }
 
-    /// Returns whether an unbound exit request is currently latched.
+    /// Stable host address of the underlying heap-pinned `AtomicI32` for JIT
+    /// indirect polling (`exit_flag_ptr_off`).
     #[must_use]
-    pub fn is_pending(&self) -> bool {
-        self.inner.pending.load(Ordering::Acquire)
-    }
-
-    /// Bind this slot to a raw `AtomicI32` pointer for the lifetime of the
-    /// returned guard.
-    ///
-    /// # Safety
-    /// `flag` must point to a live, pinned `AtomicI32` that is not moved or
-    /// dropped until the returned [`ExitFlagGuard`] is dropped.
-    pub(crate) unsafe fn bind_raw(
-        &self,
-        flag: NonNull<AtomicI32>,
-    ) -> ExitFlagGuard {
-        let mut guard =
-            self.inner.target.lock().expect("exit_flag target lock");
-        *guard = Some(flag);
-        if self.inner.pending.swap(false, Ordering::AcqRel) {
-            flag.as_ref().store(-1, Ordering::SeqCst);
-        }
-        ExitFlagGuard {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-/// RAII guard that unbinds the target `AtomicI32` on drop.
-pub(crate) struct ExitFlagGuard {
-    inner: Arc<ExitFlagInner>,
-}
-
-impl Drop for ExitFlagGuard {
-    fn drop(&mut self) {
-        let mut guard =
-            self.inner.target.lock().expect("exit_flag target lock");
-        *guard = None;
+    pub fn as_addr(&self) -> u64 {
+        Arc::as_ptr(&self.flag) as u64
     }
 }

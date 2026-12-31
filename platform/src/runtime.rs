@@ -19,8 +19,8 @@ use machina_accel::HostBackend;
 use machina_core::monitor::MonitorState;
 use machina_dt::NodeId;
 use machina_guest_loongarch::loongarch::cpu::{
-    LoongArchCpu, LoongArchCpuInterruptState, GUEST_BASE_CPU_OFFSET,
-    NEG_ALIGN_CPU_OFFSET,
+    LoongArchCpu, LoongArchCpuInterruptState, EXIT_FLAG_PTR_CPU_OFFSET,
+    GUEST_BASE_CPU_OFFSET,
 };
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::csr::PrivLevel;
@@ -36,7 +36,7 @@ use machina_hw_riscv::sbi::SbiBackend;
 use machina_memory::ram::RamBlock;
 use machina_memory::AddressSpace;
 use machina_system::cpus::{
-    neg_align_offset, riscv_soft_mmu_config, FullSystemCpu,
+    exit_flag_ptr_offset, riscv_soft_mmu_config, FullSystemCpu,
 };
 use machina_system::gdb::GdbState;
 use machina_system::loongarch_cpu::{
@@ -355,12 +355,16 @@ struct ClusterCleanup {
     reset_slots: Vec<Arc<CpuResetSlot>>,
     monitor_state: Option<Arc<MonitorState>>,
     gdb_state: Option<Arc<GdbState>>,
+    address_space: Option<Arc<AddressSpace>>,
     stop_signal: Option<Arc<machina_system::StopSignal>>,
     debug_waiter_ids: Vec<u64>,
 }
 
 impl Drop for ClusterCleanup {
     fn drop(&mut self) {
+        if let Some(ref as_) = self.address_space {
+            as_.clear_write_observer();
+        }
         if let Some(ref stop) = self.stop_signal {
             stop.unregister_waiters(&self.debug_waiter_ids);
         }
@@ -414,7 +418,7 @@ fn prepare_riscv_cluster(
         machina_guest_riscv::riscv::cpu::JIT_EXTRA_BYTES_OFFSET as usize,
     );
     backend.mmio = Some(riscv_soft_mmu_config());
-    backend.neg_align_off = neg_align_offset();
+    backend.exit_flag_ptr_off = exit_flag_ptr_offset();
     let env = ExecEnv::new_with_consistency(backend, consistency);
     let shared = env.shared.clone();
 
@@ -595,8 +599,8 @@ fn prepare_loongarch_cluster(
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
     backend.set_fflags_offset(0);
     backend.mmio = Some(loongarch_soft_mmu_config());
-    backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET)
-        .expect("LoongArch neg_align offset fits in i32");
+    backend.exit_flag_ptr_off = i32::try_from(EXIT_FLAG_PTR_CPU_OFFSET)
+        .expect("LoongArch exit_flag_ptr offset fits in i32");
     let env = ExecEnv::new_with_consistency(backend, consistency);
     let shared = env.shared.clone();
 
@@ -832,7 +836,7 @@ impl Machine {
             machina_guest_riscv::riscv::cpu::JIT_EXTRA_BYTES_OFFSET as usize,
         );
         backend.mmio = Some(riscv_soft_mmu_config());
-        backend.neg_align_off = neg_align_offset();
+        backend.exit_flag_ptr_off = exit_flag_ptr_offset();
         let env = ExecEnv::new(backend);
         let shared = env.shared.clone();
 
@@ -973,6 +977,21 @@ impl Machine {
         // `CpuManager` drops its `FullSystemCpu`/`LoongArchFullSystemCpu`.
         let mut prepared = Vec::with_capacity(clusters.len());
         let mut cleanup = ClusterCleanup::default();
+        let obs_consistency = consistency.clone();
+        address_space.set_write_observer(Arc::new(move |pa, len| {
+            if len == 0 {
+                return;
+            }
+            obs_consistency.atomic_lock.invalidate_range(pa, len);
+            let first_page = pa >> 12;
+            let last_page = pa.saturating_add((len - 1) as u64) >> 12;
+            for page in first_page..=last_page {
+                if obs_consistency.code_pages.is_code_page(page) {
+                    obs_consistency.code_pages.notify_write(page);
+                }
+            }
+        }));
+        cleanup.address_space = Some(Arc::clone(&address_space));
         let mut htif_exits: Vec<Arc<AtomicU64>> = Vec::new();
         let stop_signal = Arc::clone(self.stop_signal());
         let running_flag = stop_signal.running_flag();
@@ -996,9 +1015,10 @@ impl Machine {
             if let Some(ref gs) = hooks.gdb_state {
                 gs.clear_runtime_hooks();
                 gs.set_stop_flag(Arc::clone(&running_flag));
-                gs.set_mem_access(
+                gs.set_mem_access_with_consistency(
                     Some((Arc::clone(&ram.1), ram.0)),
                     Some(Arc::clone(&address_space)),
+                    Some(consistency.clone()),
                 );
                 let gs_wake = Arc::clone(gs);
                 let id = stop_signal

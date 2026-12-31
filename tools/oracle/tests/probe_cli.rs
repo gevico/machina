@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Integration tests for the `machina-qemu-hw-probe` CLI contract.
 //!
 //! Uses `CARGO_BIN_EXE` so the test always locates the real binary

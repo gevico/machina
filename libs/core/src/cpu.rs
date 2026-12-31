@@ -3,8 +3,6 @@
 //! Every guest architecture (RISC-V, ARM, x86, ...) implements
 //! this trait to expose its CPU state to the execution engine.
 
-use std::sync::atomic::AtomicI32;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchExitAction {
     Continue,
@@ -22,6 +20,11 @@ pub enum ArchExitAction {
 pub trait GuestCpu {
     /// IR translation context type provided by the backend.
     type IrContext;
+    /// Concrete CPU state struct accessed by JIT-generated code.
+    type Env: 'static;
+    /// `#[repr(C)]` prefix state at offset 0 of `Self::Env` (for example
+    /// `RiscvCpu` inside `FullSystemCpu`), or `Self::Env` when unwrapped.
+    type BaseEnv: 'static;
 
     // -- Basic methods (required) --
 
@@ -33,7 +36,7 @@ pub trait GuestCpu {
         pc: u64,
         max_insns: u32,
     ) -> u32;
-    fn env_ptr(&mut self) -> *mut u8;
+    fn env_mut(&mut self) -> &mut Self::Env;
 
     // -- Full-system methods (default no-op) --
 
@@ -90,12 +93,6 @@ pub trait GuestCpu {
         self.pending_interrupt()
     }
 
-    /// Reference to the inline exit-request flag (`neg_align`) polled by JIT
-    /// `goto_tb` chains, if supported by this CPU.
-    fn exit_flag(&self) -> Option<&AtomicI32> {
-        None
-    }
-
     /// Set the exit-request flag (neg_align = -1) to
     /// break goto_tb chains on the next iteration. Used
     /// when interrupts are pending but not yet deliverable.
@@ -147,6 +144,13 @@ pub trait GuestCpu {
     /// call (for TB phys_pc recording).
     fn last_phys_pc(&self) -> u64 {
         0
+    }
+
+    /// Optional second physical address spanned by the last `gen_code()` TB
+    /// (for example when a 32-bit RISC-V instruction crosses a 4 KiB page
+    /// boundary onto a distinct physical page).
+    fn last_phys_pc_extra(&self) -> Option<u64> {
+        None
     }
 
     /// Translate a virtual PC to physical PC using the

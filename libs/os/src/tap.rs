@@ -58,10 +58,11 @@ impl TapDevice {
         let flags: u16 = 0x0002 | 0x1000; // IFF_TAP | IFF_NO_PI
         ifr[16..18].copy_from_slice(&flags.to_le_bytes());
 
-        // SAFETY: `TUNSETIFF` configures `fd` with the 40-byte `ifreq` buffer.
-        let ret = unsafe {
-            libc::ioctl(fd, 0x4004_54ca_u64 as libc::c_ulong, ifr.as_ptr())
-        };
+        // SAFETY: `TUNSETIFF` configures `fd` and writes back the resolved
+        // interface name into the 40-byte `ifreq` buffer; `as _` adapts the
+        // request width across glibc (`c_ulong`) and musl (`c_int`).
+        let ret =
+            unsafe { libc::ioctl(fd, 0x4004_54ca_u64 as _, ifr.as_mut_ptr()) };
         if ret < 0 {
             let err = io::Error::last_os_error();
             // SAFETY: `fd` is owned and not yet wrapped in `Self`.

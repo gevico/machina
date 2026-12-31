@@ -261,16 +261,21 @@ impl TranslatorOps for RiscvTranslator {
 
         ctx.base.pc_next += ctx.cur_insn_len as u64;
 
-        // Terminate TB when pc_next reaches the page
-        // boundary. max_insns (avail_bytes/2) can
-        // over-estimate when 4-byte instructions are
-        // present, so this is the authoritative check.
-        // Only override Next; NoReturn (branch/undef)
-        // must not be clobbered.
-        if ctx.base.is_jmp == DisasJumpType::Next
-            && ctx.base.pc_next >= ctx.page_byte_limit
-        {
-            ctx.base.is_jmp = DisasJumpType::TooMany;
+        // Terminate TB when pc_next reaches the page boundary, or when the
+        // next instruction starts 2 bytes before the page boundary and is a
+        // 32-bit instruction without a pre-translated cross-page halfword pair
+        // (so the next TB starts directly at 0xffe and translates page B).
+        // Only override Next; NoReturn (branch/undef) must not be clobbered.
+        if ctx.base.is_jmp == DisasJumpType::Next {
+            let at_or_past_end = ctx.base.pc_next >= ctx.page_byte_limit;
+            let cross_page_32 = !at_or_past_end
+                && ctx.base.pc_next + 4 > ctx.page_byte_limit
+                && (ctx.fetch_insn16() & 0x3) == 0x3
+                && !(ctx.cross_page_insn != 0
+                    && ctx.base.pc_next == ctx.cross_page_pc);
+            if at_or_past_end || cross_page_32 {
+                ctx.base.is_jmp = DisasJumpType::TooMany;
+            }
         }
     }
 

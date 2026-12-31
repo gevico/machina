@@ -43,8 +43,8 @@ use self::gen_rva::{
     CBO_ZERO,
 };
 use super::cpu::{
-    JIT_EXTRA_BYTES_OFFSET, JIT_EXTRA_INSNS_OFFSET, JMP_CACHE_MASK,
-    NEG_ALIGN_OFFSET, PRIV_LEVEL_OFFSET,
+    EXIT_FLAG_PTR_OFFSET, JIT_EXTRA_BYTES_OFFSET, JIT_EXTRA_INSNS_OFFSET,
+    JMP_CACHE_MASK, PRIV_LEVEL_OFFSET,
 };
 use super::crypto;
 use super::ext::MisaExt;
@@ -218,8 +218,11 @@ impl Decode<Context> for RiscvDisasContext {
         if self.jmp_cache_offset != 0 && !ir.contains_atomic {
             let miss_lbl = ir.new_label();
             let zero = ir.new_const(Type::I64, 0);
+            let flag_ptr = ir.new_temp(Type::I64);
+            ir.gen_ld(Type::I64, flag_ptr, self.env, EXIT_FLAG_PTR_OFFSET);
+            ir.gen_brcond(Type::I64, flag_ptr, zero, Cond::Eq, miss_lbl);
             let na = ir.new_temp(Type::I64);
-            ir.gen_ld32s(Type::I64, na, self.env, NEG_ALIGN_OFFSET);
+            ir.gen_ld32s(Type::I64, na, flag_ptr, 0);
             ir.gen_brcond(Type::I64, na, zero, Cond::Lt, miss_lbl);
 
             let one = ir.new_const(Type::I64, 1);
@@ -1856,7 +1859,8 @@ impl Decode<Context> for RiscvDisasContext {
         let rnum = ir.new_const(Type::I64, a.imm as u64);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64ks1i as *const ()) as usize,
+            machina_accel::jit_helper!(pure2, crypto::helper_aes64ks1i)
+                as usize,
             &[s1, rnum],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1870,7 +1874,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64ks2 as *const ()) as usize,
+            machina_accel::jit_helper!(pure2, crypto::helper_aes64ks2) as usize,
             &[s1, s2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1882,7 +1886,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64es as *const ()) as usize,
+            machina_accel::jit_helper!(pure2, crypto::helper_aes64es) as usize,
             &[s1, s2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1894,7 +1898,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64esm as *const ()) as usize,
+            machina_accel::jit_helper!(pure2, crypto::helper_aes64esm) as usize,
             &[s1, s2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1906,7 +1910,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64ds as *const ()) as usize,
+            machina_accel::jit_helper!(pure2, crypto::helper_aes64ds) as usize,
             &[s1, s2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1918,7 +1922,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64dsm as *const ()) as usize,
+            machina_accel::jit_helper!(pure2, crypto::helper_aes64dsm) as usize,
             &[s1, s2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1929,7 +1933,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_aes64im as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_aes64im) as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1941,7 +1945,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha256sum0 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha256sum0)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1952,7 +1957,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha256sum1 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha256sum1)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1963,7 +1969,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha256sig0 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha256sig0)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1974,7 +1981,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha256sig1 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha256sig1)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1985,7 +1993,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha512sum0 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha512sum0)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1996,7 +2005,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha512sum1 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha512sum1)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2007,7 +2017,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha512sig0 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha512sig0)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2018,7 +2029,8 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sha512sig1 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sha512sig1)
+                as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2032,7 +2044,7 @@ impl Decode<Context> for RiscvDisasContext {
         let bs = ir.new_const(Type::I64, a.bs as u64);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sm4ed as *const ()) as usize,
+            machina_accel::jit_helper!(pure3, crypto::helper_sm4ed) as usize,
             &[s1, s2, bs],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2045,7 +2057,7 @@ impl Decode<Context> for RiscvDisasContext {
         let bs = ir.new_const(Type::I64, a.bs as u64);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sm4ks as *const ()) as usize,
+            machina_accel::jit_helper!(pure3, crypto::helper_sm4ks) as usize,
             &[s1, s2, bs],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2056,7 +2068,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sm3p0 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sm3p0) as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2067,7 +2079,7 @@ impl Decode<Context> for RiscvDisasContext {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (crypto::helper_sm3p1 as *const ()) as usize,
+            machina_accel::jit_helper!(pure1, crypto::helper_sm3p1) as usize,
             &[s1],
         );
         self.gen_set_gpr(ir, a.rd, res);
