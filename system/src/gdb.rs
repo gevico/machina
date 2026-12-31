@@ -1072,7 +1072,7 @@ pub fn serve(
     protocol::send_packet(&mut stream, "T05thread:01;")?;
 
     loop {
-        let packet = match protocol::recv_packet(&mut stream) {
+        let packet_bytes = match protocol::recv_packet_bytes(&mut stream) {
             Ok(p) => p,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -1082,30 +1082,7 @@ pub fn serve(
             }
         };
 
-        // Check if this is a resume/step command.
-        if let Some(action) = check_resume_packet(&packet) {
-            match action {
-                ResumeAction::Continue => {
-                    gs.request_resume();
-                    let reason = wait_for_stop_with_ctrl_c(gs, &mut stream)?;
-                    let reply = stop_reply(reason, gs);
-                    protocol::send_packet(&mut stream, &reply)?;
-                    continue;
-                }
-                ResumeAction::Step => {
-                    gs.request_step();
-                    gs.wait_paused();
-                    let reason = gs.get_stop_reason();
-                    let reply = stop_reply(reason, gs);
-                    protocol::send_packet(&mut stream, &reply)?;
-                    continue;
-                }
-            }
-        }
-
-        // Ctrl-C: pause CPU before handler generates
-        // stop reply.
-        if packet == "\x03" {
+        if packet_bytes == b"\x03" {
             gs.set_stop_reason(StopReason::Pause);
             gs.request_pause();
             gs.wait_paused();
@@ -1114,8 +1091,32 @@ pub fn serve(
             continue;
         }
 
-        // All other packets: dispatch to handler.
-        let response = match handler.handle(&packet, &mut target) {
+        // Check if this is a resume/step command (UTF-8 text packets).
+        if let Ok(packet) = std::str::from_utf8(&packet_bytes) {
+            if let Some(action) = check_resume_packet(packet) {
+                match action {
+                    ResumeAction::Continue => {
+                        gs.request_resume();
+                        let reason =
+                            wait_for_stop_with_ctrl_c(gs, &mut stream)?;
+                        let reply = stop_reply(reason, gs);
+                        protocol::send_packet(&mut stream, &reply)?;
+                        continue;
+                    }
+                    ResumeAction::Step => {
+                        gs.request_step();
+                        gs.wait_paused();
+                        let reason = gs.get_stop_reason();
+                        let reply = stop_reply(reason, gs);
+                        protocol::send_packet(&mut stream, &reply)?;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // All other packets (including binary `X` writes): dispatch to handler.
+        let response = match handler.handle_bytes(&packet_bytes, &mut target) {
             Some(resp) => resp,
             None => {
                 let _ = protocol::send_packet(&mut stream, "OK");

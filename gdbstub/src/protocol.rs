@@ -5,10 +5,13 @@
 
 use std::io::{self, Read, Write};
 
-/// Receive one RSP packet, returning the data payload.
-/// Skips until '$', reads until '#', validates checksum.
-/// Sends '+' ACK after successful receive.
-pub fn recv_packet<R: Read + Write>(stream: &mut R) -> io::Result<String> {
+/// Receive one RSP packet as raw bytes, returning the unframed payload.
+/// Skips until '$', reads until '#', validates checksum, and sends '+' ACK.
+/// Raw bytes are required for binary RSP packets such as `X` (write memory)
+/// whose payload can contain arbitrary non-UTF-8 octets.
+pub fn recv_packet_bytes<R: Read + Write>(
+    stream: &mut R,
+) -> io::Result<Vec<u8>> {
     let mut byte = [0u8; 1];
 
     // Skip until '$' start marker.
@@ -17,7 +20,7 @@ pub fn recv_packet<R: Read + Write>(stream: &mut R) -> io::Result<String> {
         match byte[0] {
             b'$' => break,
             b'+' | b'-' => continue,
-            0x03 => return Ok("\x03".to_string()),
+            0x03 => return Ok(vec![0x03]),
             _ => continue,
         }
     }
@@ -65,6 +68,12 @@ pub fn recv_packet<R: Read + Write>(stream: &mut R) -> io::Result<String> {
     stream.write_all(b"+")?;
     stream.flush()?;
 
+    Ok(data)
+}
+
+/// Receive one UTF-8 RSP packet, returning the data payload.
+pub fn recv_packet<R: Read + Write>(stream: &mut R) -> io::Result<String> {
+    let data = recv_packet_bytes(stream)?;
     String::from_utf8(data)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }

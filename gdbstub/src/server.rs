@@ -38,7 +38,7 @@ impl GdbServer {
         let mut handler = GdbHandler::new();
 
         loop {
-            let packet = match protocol::recv_packet(&mut stream) {
+            let packet = match protocol::recv_packet_bytes(&mut stream) {
                 Ok(p) => p,
                 Err(e) => {
                     if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -52,7 +52,7 @@ impl GdbServer {
                 }
             };
 
-            let response = match handler.handle(&packet, target) {
+            let response = match handler.handle_bytes(&packet, target) {
                 Some(resp) => resp,
                 None => {
                     let _ = protocol::send_packet(&mut stream, "OK");
