@@ -1366,10 +1366,7 @@ impl LoongArchCpu {
     }
 
     pub fn tlb_search(&self) -> Option<usize> {
-        use super::mmu::{
-            mtlb_flat_index, stlb_flat_index, stlb_set_index, MTLB_SIZE,
-            STLB_WAYS,
-        };
+        use super::mmu::{mtlb_flat_index, stlb_flat_index, stlb_set_index};
         let entryhi = if self.active_tlbrera() & 1 != 0 {
             self.active_tlbrehi()
         } else {
@@ -1379,15 +1376,13 @@ impl LoongArchCpu {
         let gid = self.target_gid();
         let ps = self.active_translation_stlbps();
         let mmu = self.active_tlb_mmu();
-        for i in 0..MTLB_SIZE {
-            let e = &mmu.mtlb[i];
+        for (i, e) in mmu.mtlb.iter().enumerate() {
             if Self::tlb_entry_matches_va(e, entryhi, asid, gid) {
                 return mtlb_flat_index(i);
             }
         }
         if let Some(set_idx) = stlb_set_index(entryhi, ps) {
-            for w in 0..STLB_WAYS {
-                let e = &mmu.stlb[set_idx][w];
+            for (w, e) in mmu.stlb[set_idx].iter().enumerate() {
                 if Self::tlb_entry_matches_va(e, entryhi, asid, gid) {
                     return stlb_flat_index(set_idx, w);
                 }

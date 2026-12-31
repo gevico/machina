@@ -58,8 +58,8 @@ impl LoongArchDisasContext {
             "LoongArch translator global layout changed"
         );
         self.env = TempIdx(0);
-        for i in 0..NUM_GPRS {
-            self.gpr[i] = TempIdx((1 + i) as u32);
+        for (i, slot) in self.gpr.iter_mut().enumerate() {
+            *slot = TempIdx((1 + i) as u32);
         }
         self.pc = TempIdx(1 + NUM_GPRS as u32);
         self.llbctl = TempIdx(2 + NUM_GPRS as u32);
@@ -286,8 +286,8 @@ impl TranslatorOps for LoongArchTranslator {
 
     fn init_disas_context(ctx: &mut Self::DisasContext, ir: &mut Context) {
         ctx.env = ir.new_fixed(Type::I64, ir.env_reg(), "env");
-        for i in 0..NUM_GPRS {
-            ctx.gpr[i] = ir.new_global(
+        for (i, slot) in ctx.gpr.iter_mut().enumerate() {
+            *slot = ir.new_global(
                 Type::I64,
                 ctx.env,
                 i64::try_from(gpr_offset(i)).unwrap(),
