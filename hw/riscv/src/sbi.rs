@@ -14,13 +14,16 @@
 //   EID 0x10        Base extension (spec query)
 //   EID 0x54494D45  TIME (sbi_set_timer)
 //   EID 0x735049    IPI  (sbi_send_ipi via ACLINT MSIP)
-//   EID 0x52464E43  RFENCE (noop for single CPU)
+//   EID 0x52464E43  RFENCE (remote fence.i / sfence.vma)
 //   EID 0x53525354  SRST (system_reset)
 //   EID 0x4442434E  DBCN (debug console write_byte)
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use machina_core::rfence::{RemoteFenceOps, RemoteFenceSlot};
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_hw_char::uart::Uart16550;
 use machina_hw_core::dt::CpuResetSlot;
@@ -43,6 +46,10 @@ const EID_DBCN: u64 = sbi_spec::dbcn::EID_DBCN as u64;
 
 const FID_SET_TIMER: u64 = sbi_spec::time::SET_TIMER as u64;
 const FID_SEND_IPI: u64 = sbi_spec::spi::SEND_IPI as u64;
+const FID_REMOTE_FENCE_I: u64 = sbi_spec::rfnc::REMOTE_FENCE_I as u64;
+const FID_REMOTE_SFENCE_VMA: u64 = sbi_spec::rfnc::REMOTE_SFENCE_VMA as u64;
+const FID_REMOTE_SFENCE_VMA_ASID: u64 =
+    sbi_spec::rfnc::REMOTE_SFENCE_VMA_ASID as u64;
 const FID_HART_START: u64 = sbi_spec::hsm::HART_START as u64;
 const FID_HART_STOP: u64 = sbi_spec::hsm::HART_STOP as u64;
 const FID_HART_GET_STATUS: u64 = sbi_spec::hsm::HART_GET_STATUS as u64;
@@ -100,6 +107,12 @@ pub struct SbiBackend {
     shutdown_cb: Arc<dyn Fn(u32) + Send + Sync>,
     /// Optional per-hart power/reset slots for SBI HSM (`EID_HSM`).
     hart_slots: HashMap<u32, Arc<CpuResetSlot>>,
+    /// Per-hart remote fence mailboxes for SBI RFENCE (`EID_RFENCE`).
+    rfence_slots: HashMap<u32, Arc<RemoteFenceSlot>>,
+    /// Callback that invalidates cached translation blocks across clusters.
+    tb_flush_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Running flag polled while awaiting remote fence acknowledgements.
+    running_flag: Option<Arc<AtomicBool>>,
 }
 
 impl SbiBackend {
@@ -113,6 +126,9 @@ impl SbiBackend {
             aclint,
             shutdown_cb,
             hart_slots: HashMap::new(),
+            rfence_slots: HashMap::new(),
+            tb_flush_cb: None,
+            running_flag: None,
         }
     }
 
@@ -124,6 +140,22 @@ impl SbiBackend {
         hart_slots: HashMap<u32, Arc<CpuResetSlot>>,
     ) -> Self {
         self.hart_slots = hart_slots;
+        self
+    }
+
+    /// Attaches per-hart remote fence mailboxes, a cluster-wide TB invalidation
+    /// callback, and the machine running flag so SBI RFENCE executes and
+    /// awaits target-hart fences before returning.
+    #[must_use]
+    pub fn with_rfence(
+        mut self,
+        rfence_slots: HashMap<u32, Arc<RemoteFenceSlot>>,
+        tb_flush_cb: Arc<dyn Fn() + Send + Sync>,
+        running_flag: Arc<AtomicBool>,
+    ) -> Self {
+        self.rfence_slots = rfence_slots;
+        self.tb_flush_cb = Some(tb_flush_cb);
+        self.running_flag = Some(running_flag);
         self
     }
 
@@ -199,7 +231,7 @@ impl SbiBackend {
                     (SBI_ERR_NOT_SUPPORTED, 0)
                 }
             }
-            EID_RFENCE => (SBI_SUCCESS, 0),
+            EID_RFENCE => self.dispatch_rfence(fid, args, cpu),
             EID_HSM => self.dispatch_hsm(cpu.csr.hart_id, fid, args),
             EID_SRST => {
                 if fid == FID_SYSTEM_RESET {
@@ -305,35 +337,140 @@ impl SbiBackend {
         self.aclint.set_msip(hart_id, false);
     }
 
-    /// Send IPIs via ACLINT MSIP to every hart selected by
-    /// `(hart_mask, hart_mask_base)`.
-    fn sbi_send_ipi(&self, hart_mask: u64, hart_mask_base: u64) -> (i64, i64) {
+    fn resolve_hart_mask(
+        &self,
+        hart_mask: u64,
+        hart_mask_base: u64,
+    ) -> Result<Vec<u32>, i64> {
         let num_harts = u64::from(self.aclint.num_harts());
         if hart_mask_base == u64::MAX {
-            for hart in 0..num_harts as usize {
-                self.aclint.set_msip(hart, true);
-            }
-            return (SBI_SUCCESS, 0);
+            return Ok((0..num_harts as u32).collect());
         }
         if hart_mask_base >= num_harts {
-            return (SBI_ERR_INVALID_PARAM, 0);
+            return Err(SBI_ERR_INVALID_PARAM);
         }
-        // Validate all target hart IDs before delivering any IPI.
+        let mut targets = Vec::new();
         for bit in 0..64u64 {
             if (hart_mask >> bit) & 1 != 0 {
                 let Some(target) = hart_mask_base.checked_add(bit) else {
-                    return (SBI_ERR_INVALID_PARAM, 0);
+                    return Err(SBI_ERR_INVALID_PARAM);
                 };
                 if target >= num_harts {
-                    return (SBI_ERR_INVALID_PARAM, 0);
+                    return Err(SBI_ERR_INVALID_PARAM);
                 }
+                targets.push(target as u32);
             }
         }
-        for bit in 0..64u64 {
-            if (hart_mask >> bit) & 1 != 0 {
-                let target = (hart_mask_base + bit) as usize;
-                self.aclint.set_msip(target, true);
+        Ok(targets)
+    }
+
+    fn service_self_fence(&self, cpu: &mut RiscvCpu) {
+        let Ok(caller_hart) = u32::try_from(cpu.csr.hart_id) else {
+            return;
+        };
+        let Some(slot) = self.rfence_slots.get(&caller_hart) else {
+            return;
+        };
+        slot.service(|ops| {
+            if ops.sfence_vma {
+                cpu.mmu.flush();
             }
+            if ops.fence_i || ops.sfence_vma {
+                cpu.tb_flush_pending = true;
+            }
+        });
+    }
+
+    fn dispatch_rfence(
+        &self,
+        fid: u64,
+        args: [u64; 6],
+        cpu: &mut RiscvCpu,
+    ) -> (i64, i64) {
+        let ops = match fid {
+            FID_REMOTE_FENCE_I => RemoteFenceOps {
+                fence_i: true,
+                sfence_vma: false,
+            },
+            FID_REMOTE_SFENCE_VMA | FID_REMOTE_SFENCE_VMA_ASID => {
+                RemoteFenceOps {
+                    fence_i: false,
+                    sfence_vma: true,
+                }
+            }
+            _ => return (SBI_ERR_NOT_SUPPORTED, 0),
+        };
+        let targets = match self.resolve_hart_mask(args[0], args[1]) {
+            Ok(t) => t,
+            Err(err) => return (err, 0),
+        };
+        let caller_hart = u32::try_from(cpu.csr.hart_id).ok();
+
+        // Reject remote targets if no remote fence transport is wired.
+        for &target in &targets {
+            if Some(target) != caller_hart
+                && !self.rfence_slots.contains_key(&target)
+            {
+                return (SBI_ERR_NOT_SUPPORTED, 0);
+            }
+        }
+
+        if ops.fence_i {
+            if let Some(ref flush) = self.tb_flush_cb {
+                flush();
+            }
+        }
+
+        let mut pending: Vec<(Arc<RemoteFenceSlot>, u64)> = Vec::new();
+        for target in targets {
+            if Some(target) == caller_hart {
+                if ops.sfence_vma {
+                    cpu.mmu.flush();
+                }
+                cpu.tb_flush_pending = true;
+                continue;
+            }
+            let slot = Arc::clone(&self.rfence_slots[&target]);
+            if let Some(ticket) = slot.request(ops) {
+                pending.push((slot, ticket));
+            }
+        }
+
+        while !pending.is_empty() {
+            // Service our own mailbox while waiting so simultaneous RFENCE
+            // calls across harts cannot deadlock.
+            self.service_self_fence(cpu);
+            if self
+                .running_flag
+                .as_ref()
+                .is_some_and(|f| !f.load(Ordering::Acquire))
+            {
+                break;
+            }
+            pending.retain(|(slot, ticket)| {
+                if slot.is_done(*ticket) {
+                    return false;
+                }
+                slot.poke();
+                !slot.wait_step(*ticket, Duration::from_millis(1))
+            });
+        }
+
+        if let Some(ref flush) = self.tb_flush_cb {
+            flush();
+        }
+        (SBI_SUCCESS, 0)
+    }
+
+    /// Send IPIs via ACLINT MSIP to every hart selected by
+    /// `(hart_mask, hart_mask_base)`.
+    fn sbi_send_ipi(&self, hart_mask: u64, hart_mask_base: u64) -> (i64, i64) {
+        let targets = match self.resolve_hart_mask(hart_mask, hart_mask_base) {
+            Ok(t) => t,
+            Err(err) => return (err, 0),
+        };
+        for target in targets {
+            self.aclint.set_msip(target as usize, true);
         }
         (SBI_SUCCESS, 0)
     }
