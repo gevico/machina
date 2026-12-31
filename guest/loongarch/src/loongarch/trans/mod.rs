@@ -2984,6 +2984,16 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         ir.gen_mov(Type::I64, self.llbctl, one);
         ir.gen_mov(Type::I64, self.ll_res_addr, addr);
         ir.gen_mov(Type::I64, self.ll_res_val, d);
+        let ignored = ir.new_temp(Type::I64);
+        ir.gen_call(
+            ignored,
+            machina_accel::jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ll_reserve,
+                1
+            ),
+            &[self.env, addr],
+        );
         true
     }
 
@@ -3006,6 +3016,16 @@ impl insn_decode::Decode<Context> for LoongArchDisasContext {
         ir.gen_mov(Type::I64, self.llbctl, one);
         ir.gen_mov(Type::I64, self.ll_res_addr, addr);
         ir.gen_mov(Type::I64, self.ll_res_val, d);
+        let ignored = ir.new_temp(Type::I64);
+        ir.gen_call(
+            ignored,
+            machina_accel::jit_helper!(
+                LoongArchCpu,
+                helpers::loongarch_helper_ll_reserve,
+                1
+            ),
+            &[self.env, addr],
+        );
         true
     }
 

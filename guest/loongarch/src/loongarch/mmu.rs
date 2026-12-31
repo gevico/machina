@@ -175,6 +175,20 @@ impl LoongArchMmu {
         self.fast_tlb.fill(FastTlbEntry::default());
     }
 
+    /// Clear all writable fast-TLB tags so subsequent stores take the slow
+    /// path (used when another hart installs an LL reservation or marks a
+    /// code page).
+    pub fn flush_fast_tlb_writes(&mut self) {
+        for entry in self.fast_tlb.iter_mut() {
+            entry.addr_write = FAST_TLB_INVALID_TAG;
+        }
+    }
+
+    /// Clear the writable fast-TLB tag for the slot covering `va`.
+    pub fn clear_fast_tlb_write_tag(&mut self, va: u64) {
+        self.fast_tlb[fast_tlb_index(va)].addr_write = FAST_TLB_INVALID_TAG;
+    }
+
     pub fn fast_tlb_lookup_addend(
         &self,
         va: u64,

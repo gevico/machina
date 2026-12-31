@@ -33,6 +33,7 @@ fn clear_ll_sc_reservation(cpu: &mut LoongArchCpu) {
     cpu.llbctl = 0;
     cpu.ll_res_addr = u64::MAX;
     cpu.ll_res_val = 0;
+    cpu.clear_shared_ll();
 }
 
 fn translate_store_for_helper(
@@ -2481,6 +2482,15 @@ pub fn loongarch_helper_gcsrxchg(
     cpu.gcsr_xchg(csr_num as u32, val, mask)
 }
 
+pub fn loongarch_helper_ll_reserve(cpu: &mut LoongArchCpu, addr: u64) -> u64 {
+    if let super::super::mmu::TlbLookupResult::Hit { pa, .. } =
+        cpu.translate_address(addr, super::super::mmu::AccessType::Load)
+    {
+        cpu.reserve_shared_ll(pa);
+    }
+    0
+}
+
 pub fn loongarch_helper_sc_w(
     cpu: &mut LoongArchCpu,
     addr: u64,
@@ -2493,27 +2503,48 @@ pub fn loongarch_helper_sc_w(
     cpu.ll_res_addr = u64::MAX;
     cpu.ll_res_val = 0;
     if llbit == 0 || res_addr != addr {
+        cpu.clear_shared_ll();
         return 0;
     }
     let pa = match translate_store_for_helper(cpu, addr) {
         Ok(pa) => pa,
-        Err(()) => return 2,
+        Err(()) => {
+            cpu.clear_shared_ll();
+            return 2;
+        }
     };
+    let atomic_lock = cpu.atomic_lock().cloned();
+    let _guard = atomic_lock
+        .as_deref()
+        .and_then(|lock| lock.lock_if_not_held());
+    if !cpu.has_shared_ll(pa) {
+        cpu.clear_shared_ll();
+        return 0;
+    }
     let Some((block, base)) = &cpu.ram_window else {
+        cpu.clear_shared_ll();
         return 0;
     };
     let Some(offset) = pa.checked_sub(*base) else {
+        cpu.clear_shared_ll();
         return 0;
     };
     let Some(current) = block.read_atomic(offset, 4) else {
+        cpu.clear_shared_ll();
         return 0;
     };
     if i64::from(current as i32) != res_val as i64 {
+        cpu.clear_shared_ll();
         return 0;
     }
     if !block.write_atomic(offset, 4, u64::from(val as u32)) {
+        cpu.clear_shared_ll();
         return 0;
     }
+    if let Some(ref lock) = atomic_lock {
+        lock.invalidate_range(pa, 4);
+    }
+    cpu.clear_shared_ll();
     cpu.record_dirty_page(pa >> 12);
     1
 }
@@ -2530,27 +2561,48 @@ pub fn loongarch_helper_sc_d(
     cpu.ll_res_addr = u64::MAX;
     cpu.ll_res_val = 0;
     if llbit == 0 || res_addr != addr {
+        cpu.clear_shared_ll();
         return 0;
     }
     let pa = match translate_store_for_helper(cpu, addr) {
         Ok(pa) => pa,
-        Err(()) => return 2,
+        Err(()) => {
+            cpu.clear_shared_ll();
+            return 2;
+        }
     };
+    let atomic_lock = cpu.atomic_lock().cloned();
+    let _guard = atomic_lock
+        .as_deref()
+        .and_then(|lock| lock.lock_if_not_held());
+    if !cpu.has_shared_ll(pa) {
+        cpu.clear_shared_ll();
+        return 0;
+    }
     let Some((block, base)) = &cpu.ram_window else {
+        cpu.clear_shared_ll();
         return 0;
     };
     let Some(offset) = pa.checked_sub(*base) else {
+        cpu.clear_shared_ll();
         return 0;
     };
     let Some(current) = block.read_atomic(offset, 8) else {
+        cpu.clear_shared_ll();
         return 0;
     };
     if current != res_val {
+        cpu.clear_shared_ll();
         return 0;
     }
     if !block.write_atomic(offset, 8, val) {
+        cpu.clear_shared_ll();
         return 0;
     }
+    if let Some(ref lock) = atomic_lock {
+        lock.invalidate_range(pa, 8);
+    }
+    cpu.clear_shared_ll();
     cpu.record_dirty_page(pa >> 12);
     1
 }

@@ -1,9 +1,14 @@
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, Condvar, Mutex};
 
+use machina_accel::exec::consistency::SharedAtomicLock;
 use machina_accel::exec::ExitFlagSlot;
 use machina_memory::ram::RamBlock;
+
+static NEXT_LA_OWNER_ID: AtomicU64 = AtomicU64::new(1u64 << 60);
 
 use super::csr::{
     ASID_WRITE_MASK, CRMD_DA, CRMD_IE, CRMD_PG, CRMD_PLV_MASK, CSR_ASID,
@@ -135,6 +140,14 @@ pub struct LoongArchCpu {
     pub(crate) cfg: LoongArchCfg,
     pub ram_window: Option<(Arc<RamBlock>, u64)>,
     exit_slot: ExitFlagSlot,
+    atomic_lock: Option<SharedAtomicLock>,
+    owner_id: u64,
+}
+
+impl Drop for LoongArchCpu {
+    fn drop(&mut self) {
+        self.clear_shared_ll();
+    }
 }
 
 pub struct LoongArchCpuInterruptState {
@@ -517,6 +530,8 @@ impl LoongArchCpu {
             cfg,
             ram_window: None,
             exit_slot,
+            atomic_lock: None,
+            owner_id: NEXT_LA_OWNER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -1161,12 +1176,23 @@ impl LoongArchCpu {
         self.guest_mmu.flush_fast_tlb();
     }
 
+    /// Clear all writable fast-TLB tags across primary and guest MMUs.
+    pub fn flush_fast_tlb_writes(&mut self) {
+        self.mmu.flush_fast_tlb_writes();
+        self.guest_mmu.flush_fast_tlb_writes();
+    }
+
+    /// Clear the writable fast-TLB tag for `va` in the active MMU.
+    pub fn clear_fast_tlb_write_tag(&mut self, va: u64) {
+        self.active_tlb_mmu_mut().clear_fast_tlb_write_tag(va);
+    }
+
     pub(crate) fn invalidate_tlb_translations(&mut self) {
         self.flush_fast_tlb();
         self.request_tb_flush();
     }
 
-    pub(crate) fn request_tb_flush(&mut self) {
+    pub fn request_tb_flush(&mut self) {
         self.tb_flush_pending = true;
         self.set_exit_request();
     }
@@ -1883,6 +1909,11 @@ impl LoongArchCpu {
     }
 
     pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let rebinding = self.ram_window.is_some();
+        if rebinding {
+            block.bump_version();
+            self.request_tb_flush();
+        }
         self.guest_base = block.host_addr().wrapping_sub(base as usize) as u64;
         self.ram_base = base;
         self.ram_end = base.saturating_add(block.size());
@@ -1892,10 +1923,40 @@ impl LoongArchCpu {
         self.llbctl = 0;
         self.ll_res_addr = u64::MAX;
         self.ll_res_val = 0;
+        self.clear_shared_ll();
     }
 
-    pub fn set_exit_flag_ptr(&mut self, ptr: u64) {
-        self.exit_flag_ptr = ptr;
+    pub fn set_atomic_lock(&mut self, lock: SharedAtomicLock) {
+        self.clear_shared_ll();
+        self.atomic_lock = Some(lock);
+    }
+
+    #[must_use]
+    pub fn atomic_lock(&self) -> Option<&SharedAtomicLock> {
+        self.atomic_lock.as_ref()
+    }
+
+    #[must_use]
+    pub fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+
+    pub(crate) fn reserve_shared_ll(&self, pa: u64) {
+        if let Some(ref lock) = self.atomic_lock {
+            lock.reserve(self.owner_id, pa);
+        }
+    }
+
+    pub(crate) fn has_shared_ll(&self, pa: u64) -> bool {
+        self.atomic_lock
+            .as_ref()
+            .is_none_or(|lock| lock.has_reservation(self.owner_id, pa))
+    }
+
+    pub(crate) fn clear_shared_ll(&self) {
+        if let Some(ref lock) = self.atomic_lock {
+            lock.clear_reservation(self.owner_id);
+        }
     }
 
     pub fn record_dirty_page(&mut self, phys_page: u64) {
