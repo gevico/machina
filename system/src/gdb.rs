@@ -510,16 +510,14 @@ impl GdbState {
         if data.len() < need {
             return false;
         }
-        for i in 0..32 {
+        for (i, slot) in snap.gpr.iter_mut().enumerate() {
             let off = i * 8;
-            snap.gpr[i] =
-                u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+            *slot = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
         }
         snap.pc = u64::from_le_bytes(data[256..264].try_into().unwrap());
-        for i in 0..32 {
+        for (i, slot) in snap.fpr.iter_mut().enumerate() {
             let off = (33 + i) * 8;
-            snap.fpr[i] =
-                u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+            *slot = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
         }
         snap.dirty = true;
         true

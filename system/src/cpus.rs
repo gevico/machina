@@ -1000,8 +1000,8 @@ impl GuestCpu for FullSystemCpu {
                 ir.env_reg(),
                 "env",
             );
-            for i in 0..NUM_GPRS {
-                d.gpr[i] = ir.new_global(
+            for (i, slot) in d.gpr.iter_mut().enumerate() {
+                *slot = ir.new_global(
                     machina_accel::ir::types::Type::I64,
                     d.env,
                     machina_guest_riscv::riscv::cpu::gpr_offset(i),
@@ -1032,8 +1032,8 @@ impl GuestCpu for FullSystemCpu {
                 fault_pc_offset() as i64,
                 "fault_pc",
             );
-            for i in 0..NUM_GPRS {
-                d.fpr[i] = ir.new_global(
+            for (i, slot) in d.fpr.iter_mut().enumerate() {
+                *slot = ir.new_global(
                     machina_accel::ir::types::Type::I64,
                     d.env,
                     machina_guest_riscv::riscv::cpu::fpr_offset(i),
@@ -2586,17 +2586,17 @@ fn cbo_op(fs: &mut FullSystemCpu, gva: u64, kind: u64) -> HelperResult {
     let pmp = &fs.cpu.pmp;
     let dirty = &mut fs.cpu.dirty_pages;
     let mem_read = |pa: u64| -> u64 { mem.read_phys_sized(pa, 8) };
-    let mut mem_write = |pa: u64, val: u64| {
-        mem.write_phys_sized(pa, val, 8, dirty);
+    let mut mem_cas = |pa: u64, old: u64, new: u64| -> bool {
+        mem.write_phys_pte_cas(pa, old, new, dirty)
     };
-    match mmu.translate_cbo_mgmt(
+    match mmu.translate_cbo_mgmt_cas(
         block_va,
         eff_priv,
         mstatus,
         64,
         Some(pmp),
         &mem_read,
-        &mut mem_write,
+        &mut mem_cas,
     ) {
         Ok(pa) => {
             if mem.is_phys_backed(pa, 64) {
@@ -3058,18 +3058,16 @@ impl GdbTarget for FullSystemCpu {
         if data.len() < GDB_NUM_REGS * 8 {
             return false;
         }
-        for i in 0..NUM_GPRS {
+        for (i, slot) in self.cpu.gpr.iter_mut().enumerate() {
             let off = i * 8;
-            self.cpu.gpr[i] =
-                u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+            *slot = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
         }
         self.cpu.pc = u64::from_le_bytes(
             data[NUM_GPRS * 8..NUM_GPRS * 8 + 8].try_into().unwrap(),
         );
-        for i in 0..NUM_FPRS {
+        for (i, slot) in self.cpu.fpr.iter_mut().enumerate() {
             let off = (NUM_GPRS + 1 + i) * 8;
-            self.cpu.fpr[i] =
-                u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+            *slot = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
         }
         true
     }
