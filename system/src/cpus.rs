@@ -529,6 +529,7 @@ impl FullSystemCpu {
             }
             if ops.fence_i || ops.sfence_vma {
                 self.invalidate_inline_jmp_cache();
+                self.cpu.jmp_cache_flush_pending = true;
             }
             if ops.fence_i && self.code_pages_registry.is_none() {
                 self.cpu.tb_flush_pending = true;
@@ -1391,6 +1392,7 @@ impl GuestCpu for FullSystemCpu {
                         }
                         if ops.sfence_vma || ops.fence_i {
                             self.invalidate_inline_jmp_cache();
+                            self.cpu.jmp_cache_flush_pending = true;
                         }
                         if ops.fence_i && self.code_pages_registry.is_none() {
                             self.cpu.tb_flush_pending = true;
@@ -1437,6 +1439,7 @@ impl GuestCpu for FullSystemCpu {
                 }
                 if ops.sfence_vma || ops.fence_i {
                     self.invalidate_inline_jmp_cache();
+                    self.cpu.jmp_cache_flush_pending = true;
                 }
                 if ops.fence_i && self.code_pages_registry.is_none() {
                     self.cpu.tb_flush_pending = true;
@@ -1496,6 +1499,12 @@ impl GuestCpu for FullSystemCpu {
     fn take_tb_flush_pending(&mut self) -> bool {
         let pending = self.cpu.tb_flush_pending;
         self.cpu.tb_flush_pending = false;
+        pending
+    }
+
+    fn take_jump_cache_flush_pending(&mut self) -> bool {
+        let pending = self.cpu.jmp_cache_flush_pending;
+        self.cpu.jmp_cache_flush_pending = false;
         pending
     }
 
@@ -1784,6 +1793,7 @@ impl GuestCpu for FullSystemCpu {
                 self.cpu.mmu.set_satp(self.cpu.csr.satp);
                 self.cpu.mmu.flush();
                 self.invalidate_inline_jmp_cache();
+                self.cpu.jmp_cache_flush_pending = true;
             } else if should_flush_data_tlb_on_status_write(
                 csr_addr,
                 old_mstatus,
@@ -3044,6 +3054,7 @@ fn csr_op(
             fs.cpu.mmu.set_satp(fs.cpu.csr.satp);
             fs.cpu.mmu.flush();
             fs.invalidate_inline_jmp_cache();
+            fs.cpu.jmp_cache_flush_pending = true;
         } else if should_flush_data_tlb_on_status_write(
             csr_addr,
             old_mstatus,

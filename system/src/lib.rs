@@ -546,6 +546,7 @@ impl CpuManager {
                                 rv.cpu.mmu.flush();
                             }
                             rv.invalidate_inline_jmp_cache();
+                            rv.cpu.jmp_cache_flush_pending = true;
                             if ops.fence_i && !rv.tracks_code_page_writes() {
                                 rv.cpu.tb_flush_pending = true;
                             }
