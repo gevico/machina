@@ -2547,3 +2547,331 @@ fn sbi_hsm_restart_clears_sv39_mmu_mode() {
         0x4321_0001
     );
 }
+
+#[test]
+fn builtin_sbi_send_ipi_delivers_supervisor_software_interrupt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let push_addr32 = |out: &mut Vec<u32>, rd: u32, hi20: u32| {
+        out.push(rv_lui(rd, hi20));
+        out.push(rv_slli(rd, rd, 32));
+        out.push((32u32 << 20) | (rd << 15) | (5 << 12) | (rd << 7) | 0x13);
+    };
+    let rv_csrsi = |csr: u32, zimm: u32| -> u32 {
+        (csr << 20) | (zimm << 15) | (6 << 12) | 0x73
+    };
+    let rv_csrci = |csr: u32, zimm: u32| -> u32 {
+        (csr << 20) | (zimm << 15) | (7 << 12) | 0x73
+    };
+    let rv_sret: u32 = 0x1020_0073;
+    let rv_wfi: u32 = 0x1050_0073;
+
+    // Hart 0 (S-mode, 0x8000_0000):
+    // 1. Start hart 1 at 0x8010_0000 via SBI HSM HART_START.
+    // 2. Wait for hart 1 ready flag at 0x8030_0000 == 1.
+    // 3. Call SBI IPI SEND_IPI(mask=0b10, base=0) to raise SSI on hart 1.
+    // 4. Wait for hart 1 trap handler to record scause low bits at 0x8030_0004.
+    // 5. Shutdown via SBI SRST.
+    let mut h0 = Vec::new();
+    h0.push(rv_lui(17, 0x485));
+    h0.push(rv_addi(17, 17, 0x34D)); // EID_HSM
+    h0.push(rv_addi(16, 0, 0)); // HART_START
+    h0.push(rv_addi(10, 0, 1));
+    push_addr32(&mut h0, 11, 0x80100);
+    h0.push(rv_addi(12, 0, 0));
+    h0.push(0x0000_0073); // ecall
+
+    push_addr32(&mut h0, 5, 0x80300);
+    h0.push(rv_addi(6, 0, 1));
+    h0.push(rv_lw(7, 5, 0));
+    h0.push(rv_bne(7, 6, -4));
+    h0.push(0x0230_000f); // fence r, rw
+
+    // SBI IPI SEND_IPI: a7 = 0x735049, a6 = 0, a0 = 0b10, a1 = 0
+    h0.push(rv_lui(17, 0x735));
+    h0.push(rv_addi(17, 17, 0x049));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 0b10));
+    h0.push(rv_addi(11, 0, 0));
+    h0.push(0x0000_0073); // ecall
+    h0.push(rv_sw(10, 5, 12)); // store SBI return status
+
+    // Wait for hart 1 SSI handler to complete (0x8030_0004 != 0).
+    h0.push(rv_lw(7, 5, 4));
+    h0.push(rv_beq(7, 0, -4));
+    h0.push(0x0230_000f); // fence r, rw
+
+    // SBI SRST shutdown
+    h0.push(rv_lui(17, 0x53525));
+    h0.push(rv_addi(17, 17, 0x354));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 0));
+    h0.push(rv_addi(11, 0, 0));
+    h0.push(0x0000_0073);
+    h0.push(rv_jal(0, 0));
+
+    // Hart 1 main (0x8010_0000): install stvec, enable SSIE + sstatus.SIE,
+    // publish ready=1, wait in WFI until SSI trap sets 0x8030_0004.
+    let mut h1 = Vec::new();
+    push_addr32(&mut h1, 5, 0x80101);
+    h1.push(rv_csrw(0x105, 5)); // csrw stvec, t0
+    h1.push(rv_csrsi(0x104, 2)); // csrsi sie, SSIE (bit 1)
+    h1.push(rv_csrsi(0x100, 2)); // csrsi sstatus, SIE (bit 1)
+    push_addr32(&mut h1, 5, 0x80300);
+    h1.push(rv_addi(6, 0, 1));
+    h1.push(rv_sw(6, 5, 0)); // ready = 1
+    h1.push(0x0330_000f); // fence rw, rw
+                          // Loop WFI while waiting for IPI and eventual shutdown.
+    h1.push(rv_wfi);
+    h1.push(rv_jal(0, -4));
+
+    // Hart 1 S-mode trap handler (0x8010_1000):
+    // Verify scause == (1 << 63) | 1, acknowledge via csrci sip, 2,
+    // increment count at 0x8030_0008, store 1 at 0x8030_0004, sret.
+    let mut trap = Vec::new();
+    trap.push(rv_csrr(28, 0x142)); // csrr t3, scause
+    trap.push(rv_csrci(0x144, 2)); // csrci sip, SSIP (bit 1)
+    push_addr32(&mut trap, 29, 0x80300);
+    trap.push(rv_lw(30, 29, 8));
+    trap.push(rv_addi(30, 30, 1));
+    trap.push(rv_sw(30, 29, 8));
+    // Expected scause: (1 << 63) | 1
+    trap.push(rv_addi(31, 0, 1));
+    trap.push(rv_slli(31, 31, 63));
+    trap.push(rv_addi(31, 31, 1));
+    // Store 1 if scause matched, 0xbad otherwise.
+    trap.push(rv_bne(28, 31, 12));
+    trap.push(rv_addi(30, 0, 1));
+    trap.push(rv_jal(0, 8));
+    trap.push(rv_addi(30, 0, 0xbad));
+    trap.push(rv_sw(30, 29, 4));
+    trap.push(0x0330_000f); // fence rw, rw
+    trap.push(rv_sret);
+
+    let k_path = write_file(
+        dir.path(),
+        "sbi_ipi_h0.elf",
+        &make_elf64(243, 0x8000_0000, &insns_to_bytes(&h0)),
+    );
+    let h1_path =
+        write_file(dir.path(), "sbi_ipi_h1.bin", &insns_to_bytes(&h1));
+    let trap_path =
+        write_file(dir.path(), "sbi_ipi_trap.bin", &insns_to_bytes(&trap));
+
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut opts = MachineOptions::default();
+    opts.fixups.smp = Some(2);
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(k_path);
+    opts.loaders = vec![
+        LoaderSpec {
+            file: h1_path,
+            addr: Some(0x8010_0000),
+            cpu_num: None,
+            force_raw: true,
+        },
+        LoaderSpec {
+            file: trap_path,
+            addr: Some(0x8010_1000),
+            cpu_num: None,
+            force_raw: true,
+        },
+    ];
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &RuntimeBackends::new(),
+    )
+    .expect("build riscv64-ref smp2 builtin");
+    let res = run_with_timeout(&mut machine, Duration::from_secs(15));
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    assert_eq!(machine.address_space().read_u32(GPA::new(0x8030_000c)), 0);
+    assert_eq!(
+        machine.address_space().read_u32(GPA::new(0x8030_0004)),
+        1,
+        "hart 1 must receive Supervisor Software Interrupt (cause 1)"
+    );
+    assert_eq!(
+        machine.address_space().read_u32(GPA::new(0x8030_0008)),
+        1,
+        "clearing sip.SSIP must acknowledge the IPI without re-firing"
+    );
+}
+
+#[test]
+fn builtin_sbi_remote_sfence_vma_flushes_target_hart_tlb() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let push_addr32 = |out: &mut Vec<u32>, rd: u32, hi20: u32| {
+        out.push(rv_lui(rd, hi20));
+        out.push(rv_slli(rd, rd, 32));
+        out.push((32u32 << 20) | (rd << 15) | (5 << 12) | (rd << 7) | 0x13);
+    };
+
+    // Sv39 shared page tables at 0x8020_0000 (L2), 0x8020_1000 (L1),
+    // 0x8020_2000 (L0):
+    // - L2[2] identity gigapage 0x8000_0000..0xC000_0000
+    // - L2[3] -> L1 -> L0[0] maps VA 0xC000_0000 -> PA 0x8040_0000 (0x1111_0000)
+    // - Hart 0 later remaps L0[0] -> PA 0x8040_1000 (0x2222_0000) and calls
+    //   SBI RFENCE REMOTE_SFENCE_VMA targeting hart 1.
+    // - Hart 1 NEVER runs a local sfence.vma after the remap; it must observe
+    //   0x2222_0000 solely because SBI RFENCE flushed its TLB before returning.
+    let mut h0 = Vec::new();
+    // Populate data pages 0x8040_0000 and 0x8040_1000
+    push_addr32(&mut h0, 5, 0x80400);
+    h0.push(rv_lui(6, 0x11110));
+    h0.push(rv_sw(6, 5, 0));
+    push_addr32(&mut h0, 5, 0x80401);
+    h0.push(rv_lui(6, 0x22220));
+    h0.push(rv_sw(6, 5, 0));
+
+    // L2[2] = (0x80000 << 10) | 0xCF = 0x2000_00cf
+    push_addr32(&mut h0, 5, 0x80200);
+    h0.push(rv_lui(6, 0x20000));
+    h0.push(rv_addi(6, 6, 0xcf));
+    h0.push(rv_sw(6, 5, 16));
+    h0.push(rv_sw(0, 5, 20));
+    // L2[3] = (0x80201 << 10) | 0x01 = 0x2008_0401
+    h0.push(rv_lui(6, 0x20080));
+    h0.push(rv_addi(6, 6, 0x401));
+    h0.push(rv_sw(6, 5, 24));
+    h0.push(rv_sw(0, 5, 28));
+    // L1[0] at 0x8020_1000 = (0x80202 << 10) | 0x01 = 0x2008_0801
+    push_addr32(&mut h0, 5, 0x80201);
+    h0.push(rv_lui(6, 0x20081));
+    h0.push(rv_addi(6, 6, -0x7ff)); // 0x2008_1000 - 0x7ff = 0x2008_0801
+    h0.push(rv_sw(6, 5, 0));
+    h0.push(rv_sw(0, 5, 4));
+    // L0[0] at 0x8020_2000 = (0x80400 << 10) | 0xCF = 0x2010_00cf
+    push_addr32(&mut h0, 5, 0x80202);
+    h0.push(rv_lui(6, 0x20100));
+    h0.push(rv_addi(6, 6, 0xcf));
+    h0.push(rv_sw(6, 5, 0));
+    h0.push(rv_sw(0, 5, 4));
+    h0.push(0x0330_000f); // fence rw, rw
+
+    // Start hart 1 at 0x8010_0000 via SBI HSM HART_START
+    h0.push(rv_lui(17, 0x485));
+    h0.push(rv_addi(17, 17, 0x34D));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 1));
+    push_addr32(&mut h0, 11, 0x80100);
+    h0.push(rv_addi(12, 0, 0));
+    h0.push(0x0000_0073); // ecall
+
+    // Wait for hart 1 to cache old translation (0x8030_0000 == 0x1111_0000).
+    push_addr32(&mut h0, 5, 0x80300);
+    h0.push(rv_lui(6, 0x11110));
+    h0.push(rv_lw(7, 5, 0));
+    h0.push(rv_bne(7, 6, -4));
+    h0.push(0x0230_000f); // fence r, rw
+
+    // Remap L0[0] -> PA 0x8040_1000: (0x80401 << 10) | 0xCF = 0x2010_04cf
+    push_addr32(&mut h0, 8, 0x80202);
+    h0.push(rv_lui(6, 0x20100));
+    h0.push(rv_addi(6, 6, 0x4cf));
+    h0.push(rv_sw(6, 8, 0));
+    h0.push(0x0330_000f); // fence rw, rw
+
+    // Call SBI RFENCE REMOTE_SFENCE_VMA:
+    // a7 = 0x5246_4E43, a6 = 1, a0 = 0b10 (hart 1), a1 = 0,
+    // a2 = 0xC000_0000, a3 = 0x1000.
+    h0.push(rv_lui(17, 0x52465));
+    h0.push(rv_addi(17, 17, -0x1bd)); // 0x5246_5000 - 0x1bd = 0x5246_4e43
+    h0.push(rv_addi(16, 0, 1));
+    h0.push(rv_addi(10, 0, 0b10));
+    h0.push(rv_addi(11, 0, 0));
+    push_addr32(&mut h0, 12, 0xC0000);
+    h0.push(rv_lui(13, 1));
+    h0.push(0x0000_0073); // ecall
+    h0.push(rv_sw(10, 5, 12)); // store RFENCE return code
+
+    // Release hart 1 to re-read VA 0xC000_0000 without any local sfence.vma.
+    h0.push(rv_addi(6, 0, 1));
+    h0.push(rv_sw(6, 5, 4));
+    h0.push(0x0330_000f); // fence rw, rw
+
+    // Wait for hart 1's post-RFENCE load result at 0x8030_0008 != 0.
+    h0.push(rv_lw(7, 5, 8));
+    h0.push(rv_beq(7, 0, -4));
+    h0.push(0x0230_000f); // fence r, rw
+
+    // SBI SRST shutdown
+    h0.push(rv_lui(17, 0x53525));
+    h0.push(rv_addi(17, 17, 0x354));
+    h0.push(rv_addi(16, 0, 0));
+    h0.push(rv_addi(10, 0, 0));
+    h0.push(rv_addi(11, 0, 0));
+    h0.push(0x0000_0073);
+    h0.push(rv_jal(0, 0));
+
+    // Hart 1 (0x8010_0000): enable Sv39, warm TLB on VA 0xC000_0000, signal
+    // hart 0, wait for go=1, re-read VA 0xC000_0000 (NO local sfence.vma!).
+    let mut h1 = Vec::new();
+    h1.push(rv_addi(7, 0, 8));
+    h1.push(rv_slli(7, 7, 60));
+    h1.push(rv_lui(8, 0x80));
+    h1.push(rv_addi(8, 8, 0x200));
+    h1.push(rv_add(7, 7, 8));
+    h1.push(rv_csrw(0x180, 7)); // csrw satp, t2
+    h1.push(0x1200_0073); // initial sfence.vma
+
+    push_addr32(&mut h1, 5, 0x80300);
+    push_addr32(&mut h1, 9, 0xC0000);
+    h1.push(rv_lw(6, 9, 0)); // warm TLB: reads 0x1111_0000
+    h1.push(rv_sw(6, 5, 0));
+    h1.push(0x0330_000f); // fence rw, rw
+
+    // Spin until 0x8030_0004 == 1 (while hart 0 updates PTE and calls RFENCE).
+    h1.push(rv_lw(7, 5, 4));
+    h1.push(rv_beq(7, 0, -4));
+    h1.push(0x0230_000f); // fence r, rw
+
+    // Re-read VA 0xC000_0000 without any local sfence.vma.
+    h1.push(rv_lw(6, 9, 0));
+    h1.push(rv_sw(6, 5, 8));
+    h1.push(0x0330_000f); // fence rw, rw
+    h1.push(rv_jal(0, 0));
+
+    let k_path = write_file(
+        dir.path(),
+        "sbi_rfence_h0.elf",
+        &make_elf64(243, 0x8000_0000, &insns_to_bytes(&h0)),
+    );
+    let h1_path =
+        write_file(dir.path(), "sbi_rfence_h1.bin", &insns_to_bytes(&h1));
+
+    let root = HwRoot::embedded();
+    let target = root.resolve_target("riscv64-ref").expect("riscv64-ref");
+    let mut opts = MachineOptions::default();
+    opts.fixups.smp = Some(2);
+    opts.bios = BiosMode::Builtin;
+    opts.kernel = Some(k_path);
+    opts.loaders = vec![LoaderSpec {
+        file: h1_path,
+        addr: Some(0x8010_0000),
+        cpu_num: None,
+        force_raw: true,
+    }];
+    let mut machine = machina_platform::build_machine(
+        &root,
+        &target,
+        &opts,
+        &RuntimeBackends::new(),
+    )
+    .expect("build riscv64-ref smp2 rfence");
+    let res = run_with_timeout(&mut machine, Duration::from_secs(15));
+    assert_eq!(res.power, Some(PowerRequest::Shutdown));
+    assert_eq!(
+        machine.address_space().read_u32(GPA::new(0x8030_0000)),
+        0x1111_0000
+    );
+    assert_eq!(machine.address_space().read_u32(GPA::new(0x8030_000c)), 0);
+    assert_eq!(
+        machine.address_space().read_u32(GPA::new(0x8030_0008)),
+        0x2222_0000,
+        "target hart must observe remapped page after SBI REMOTE_SFENCE_VMA"
+    );
+}
