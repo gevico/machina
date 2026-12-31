@@ -177,7 +177,7 @@ fn exec_vmv_s_x(
 ) -> Result<(), ()> {
     let vl = cpu.csr.vl as usize;
     let vstart = cpu.csr.vstart as usize;
-    if vstart < vl && vl > 0 && vstart == 0 {
+    if vstart < vl {
         let val = zext_elem(cpu.gpr[op.rs1], vt.sew_bytes);
         cpu.vec.set_elem_u64(op.vd, 0, vt.sew_bytes, vt.vlenb, val);
     }
@@ -245,7 +245,7 @@ fn exec_vfmv_s_f(
     check_vec_fp_sew(cpu, vt.sew_bits)?;
     let vl = cpu.csr.vl as usize;
     let vstart = cpu.csr.vstart as usize;
-    if vstart < vl && vl > 0 && vstart == 0 {
+    if vstart < vl {
         let val = unbox_fpr(cpu.fpr[op.rs1], vt.sew_bytes);
         cpu.vec.set_elem_u64(op.vd, 0, vt.sew_bytes, vt.vlenb, val);
     }
