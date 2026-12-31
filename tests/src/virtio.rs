@@ -433,3 +433,26 @@ fn read_used_idx_returns_value_for_in_range_addr() {
     let got = q.read_used_idx_space(&space);
     assert_eq!(got, Some(0x1234));
 }
+
+#[test]
+fn virtio_blk_advertises_ro_feature_for_readonly_backend() {
+    use machina_hw_storage::MemBackend;
+    use machina_hw_virtio::block::VIRTIO_BLK_F_RO;
+    use machina_hw_virtio::VirtioDevice;
+
+    let ro_backend = Arc::new(MemBackend::new(vec![0u8; 4096], true));
+    let ro_blk = VirtioBlk::from_backend(ro_backend).unwrap();
+    assert_ne!(
+        ro_blk.features() & VIRTIO_BLK_F_RO,
+        0,
+        "read-only backend must advertise VIRTIO_BLK_F_RO"
+    );
+
+    let rw_backend = Arc::new(MemBackend::new(vec![0u8; 4096], false));
+    let rw_blk = VirtioBlk::from_backend(rw_backend).unwrap();
+    assert_eq!(
+        rw_blk.features() & VIRTIO_BLK_F_RO,
+        0,
+        "writable backend must not advertise VIRTIO_BLK_F_RO"
+    );
+}
