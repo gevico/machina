@@ -79,6 +79,19 @@ pub fn compile(input: &DtsInput<'_>) -> Result<Vec<u8>, DtError> {
     }
     cpp_args.push(OsString::from("-"));
 
+    // Native Win32 builds of `dtc` (e.g. MSYS2 UCRT64) open stdout in text
+    // mode and corrupt binary DTB output written to `-o -` by translating
+    // 0x0a bytes to 0x0d 0x0a. Write to a temporary file via `-o <path>` on
+    // Windows so `dtc` opens the output with `fopen(..., "wb")`.
+    #[cfg(windows)]
+    let out_dir = tempfile::Builder::new().prefix("machina-dt-").tempdir()?;
+    #[cfg(windows)]
+    let out_path = out_dir.path().join("out.dtb");
+    #[cfg(windows)]
+    let dtc_out_arg = normalize_cpp_dir_arg(&out_path);
+    #[cfg(not(windows))]
+    let dtc_out_arg = OsString::from("-");
+
     let dtc_args: Vec<OsString> = [
         OsString::from("-I"),
         OsString::from("dts"),
@@ -86,7 +99,7 @@ pub fn compile(input: &DtsInput<'_>) -> Result<Vec<u8>, DtError> {
         OsString::from("dtb"),
         OsString::from("-@"),
         OsString::from("-o"),
-        OsString::from("-"),
+        dtc_out_arg,
         OsString::from("-"),
     ]
     .into_iter()
@@ -104,7 +117,18 @@ pub fn compile(input: &DtsInput<'_>) -> Result<Vec<u8>, DtError> {
             args: dtc_args,
         },
     ];
-    run_pipeline(&steps, wrapper.as_bytes())
+    let output = run_pipeline(&steps, wrapper.as_bytes())?;
+    #[cfg(windows)]
+    {
+        let _ = output;
+        let dtb = std::fs::read(&out_path)?;
+        drop(out_dir);
+        Ok(dtb)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(output)
+    }
 }
 
 /// Applies device tree overlays to a base DTB blob.

@@ -10,5 +10,8 @@ description = "Devicetree compilation, parsing and manipulation for Machina"
 [dependencies]
 dtoolkit = { version = "0.5.0", features = ["write", "overlay"] }
 
+[target.'cfg(windows)'.dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
