@@ -9,6 +9,7 @@ use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use machina_core::rfence::RemoteFenceSlot;
 use machina_core::wfi::WfiWaker;
 
 use crate::power::CpuPowerState;
@@ -214,13 +215,14 @@ pub struct FullSystemCpu {
     // HTIF tohost: offset within RAM to poll for exit.
     htif_tohost_off: Option<u64>,
     htif_exit_code: Arc<AtomicU64>,
-    /// When true, MTI from the timer is converted to STIP
-    /// in handle_interrupt so S-mode sees STI instead of
-    /// a raw M-mode timer interrupt.  Set by builtin mode.
+    /// When true, ACLINT MTI/MSI are converted to STIP/SSIP so S-mode sees
+    /// supervisor timer and software interrupts without M-mode trap firmware.
+    /// Set by builtin mode.
     pub builtin_mode: bool,
     instret_write_suppression: bool,
     atomic_lock: Option<SharedAtomicLock>,
     code_pages_registry: Option<Arc<CodePageRegistry>>,
+    rfence_slot: Option<Arc<RemoteFenceSlot>>,
     last_res_epoch: u64,
     inline_jmp_cache_key: (u64, usize, u64, u32, u64, u64),
     peer_waker_registered: bool,
@@ -274,6 +276,7 @@ impl FullSystemCpu {
             instret_write_suppression: false,
             atomic_lock: None,
             code_pages_registry: None,
+            rfence_slot: None,
             last_res_epoch: 0,
             inline_jmp_cache_key: (0, usize::MAX, u64::MAX, u32::MAX, 0, 0),
             peer_waker_registered: false,
@@ -434,10 +437,16 @@ impl FullSystemCpu {
     /// Compute effective `mip` incorporating shared device IRQs and Sstc STIP.
     fn effective_mip(&self) -> u64 {
         let mut dev_mip = self.shared_mip.load(Ordering::Relaxed);
-        // In builtin mode, treat MTIP (bit 7) as STIP
-        // (bit 5) so the mie gate opens for S-mode guests.
-        if self.builtin_mode && dev_mip & (1 << 7) != 0 {
-            dev_mip = (dev_mip & !(1u64 << 7)) | (1u64 << 5);
+        // In builtin mode, treat ACLINT MTIP (bit 7) as STIP (bit 5) and
+        // MSIP (bit 3) as SSIP (bit 1) so S-mode guests with STIE/SSIE
+        // enabled receive timer interrupts and IPIs without M-mode firmware.
+        if self.builtin_mode {
+            if dev_mip & (1 << 7) != 0 {
+                dev_mip = (dev_mip & !(1u64 << 7)) | (1u64 << 5);
+            }
+            if dev_mip & (1 << 3) != 0 {
+                dev_mip = (dev_mip & !(1u64 << 3)) | (1u64 << 1);
+            }
         }
         let mut mip = self.cpu.csr.mip | dev_mip;
         if self.cpu.csr.sstc_active(self.cpu.profile()) {
@@ -448,6 +457,66 @@ impl FullSystemCpu {
             }
         }
         mip
+    }
+
+    /// Synchronize shared device IRQ lines into `cpu.csr.mip`, translating
+    /// ACLINT MTIP/MSIP into STIP/SSIP in builtin SBI mode.
+    fn sync_shared_mip_into_csr(&mut self) {
+        let hw_mask: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
+        let mut shared = self.shared_mip.load(Ordering::SeqCst);
+
+        // In builtin mode emulate what M-mode firmware does when MTIP or MSIP
+        // fires: consume the M-mode bit and raise STIP (cause 5) or SSIP
+        // (cause 1) so S-mode handles and clears it directly.
+        if self.builtin_mode {
+            if shared & (1 << 7) != 0 {
+                self.shared_mip.fetch_and(!(1u64 << 7), Ordering::SeqCst);
+                shared &= !(1u64 << 7);
+                self.cpu.csr.mip |= 1 << 5;
+            }
+            if shared & (1 << 3) != 0 {
+                self.shared_mip.fetch_and(!(1u64 << 3), Ordering::SeqCst);
+                shared &= !(1u64 << 3);
+                self.cpu.csr.mip |= 1 << 1;
+            }
+        }
+
+        self.cpu.csr.mip = (self.cpu.csr.mip & !hw_mask) | (shared & hw_mask);
+        if self.cpu.csr.sstc_active(self.cpu.profile()) {
+            if self.read_time_mmio() >= self.cpu.csr.stimecmp {
+                self.cpu.csr.mip |= 1u64 << 5;
+            } else {
+                self.cpu.csr.mip &= !(1u64 << 5);
+            }
+        }
+    }
+
+    /// Attaches the per-hart remote fence mailbox used by builtin SBI RFENCE.
+    pub fn set_rfence_slot(&mut self, slot: Arc<RemoteFenceSlot>) {
+        self.rfence_slot = Some(slot);
+    }
+
+    /// Returns a clone of the attached remote fence mailbox, if any.
+    #[must_use]
+    pub fn rfence_slot(&self) -> Option<Arc<RemoteFenceSlot>> {
+        self.rfence_slot.as_ref().map(Arc::clone)
+    }
+
+    /// Executes any pending remote fence requests (`sfence.vma` / `fence.i`)
+    /// targeted at this vCPU.
+    fn service_remote_fence(&mut self) {
+        let Some(slot) = self.rfence_slot.as_ref().map(Arc::clone) else {
+            return;
+        };
+        slot.service(|ops| {
+            if ops.sfence_vma {
+                self.cpu.mmu.flush();
+            }
+            if ops.fence_i || ops.sfence_vma {
+                self.invalidate_inline_jmp_cache();
+                self.cpu.tb_flush_pending = true;
+            }
+        });
     }
 
     fn clear_cpu_reservation(&self) {
@@ -1137,29 +1206,7 @@ impl GuestCpu for FullSystemCpu {
     }
 
     fn handle_interrupt(&mut self) {
-        // Precise mirror of hardware-controlled mip bits
-        // from shared_mip. Software bits (STIP=5, SSIP=1)
-        // are left untouched unless Sstc drives STIP.
-        let hw_mask: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
-        let mut shared = self.shared_mip.load(Ordering::SeqCst);
-
-        // In builtin mode emulate what M-mode firmware does
-        // when MTIP fires: consume the M-mode timer interrupt
-        // and raise STIP so S-mode handles it as STI (cause 5).
-        if self.builtin_mode && shared & (1 << 7) != 0 {
-            self.shared_mip.fetch_and(!(1u64 << 7), Ordering::SeqCst);
-            shared &= !(1u64 << 7);
-            self.cpu.csr.mip |= 1 << 5; // set STIP
-        }
-
-        self.cpu.csr.mip = (self.cpu.csr.mip & !hw_mask) | (shared & hw_mask);
-        if self.cpu.csr.sstc_active(self.cpu.profile()) {
-            if self.read_time_mmio() >= self.cpu.csr.stimecmp {
-                self.cpu.csr.mip |= 1u64 << 5;
-            } else {
-                self.cpu.csr.mip &= !(1u64 << 5);
-            }
-        }
+        self.sync_shared_mip_into_csr();
         self.clear_cpu_reservation();
         self.cpu.handle_interrupt();
     }
@@ -1227,16 +1274,19 @@ impl GuestCpu for FullSystemCpu {
 
     fn set_exit_request(&mut self) {
         self.sync_reservation_tlb();
+        self.service_remote_fence();
         self.exit_slot.request_exit();
     }
 
     fn reset_exit_request(&mut self) {
         self.sync_reservation_tlb();
+        self.service_remote_fence();
         self.exit_slot.reset();
         // Dekker re-check after clearing the exit flag so a concurrent LR
-        // reservation, newly translated code page, stop, run_gate pause, or
-        // power_off cannot be missed.
+        // reservation, remote fence, newly translated code page, stop,
+        // run_gate pause, or power_off cannot be missed.
         self.sync_reservation_tlb();
+        self.service_remote_fence();
         if self.should_exit_control() {
             self.exit_slot.request_exit();
         }
@@ -1308,7 +1358,20 @@ impl GuestCpu for FullSystemCpu {
                         self.cpu.priv_level as u8,
                         &csrs,
                     );
+                    if let Some(ref rf) = self.rfence_slot {
+                        rf.leave_active();
+                    }
                     let quit = gs.check_and_wait();
+                    if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone)
+                    {
+                        self.cpu.mmu.flush();
+                        self.invalidate_inline_jmp_cache();
+                        let ops = rf.enter_active();
+                        if ops.sfence_vma || ops.fence_i {
+                            self.cpu.mmu.flush();
+                            self.cpu.tb_flush_pending = true;
+                        }
+                    }
                     if let Some(snap) = gs.take_dirty_snapshot(self.gdb_cpu_idx)
                     {
                         for i in 1..32 {
@@ -1333,6 +1396,20 @@ impl GuestCpu for FullSystemCpu {
                     priv_level: self.cpu.priv_level as u8,
                     halted: self.cpu.halted.load(Ordering::Relaxed),
                 });
+                if let Some(ref rf) = self.rfence_slot {
+                    rf.leave_active();
+                }
+                let quit = ms.check_pause();
+                if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone) {
+                    self.cpu.mmu.flush();
+                    self.invalidate_inline_jmp_cache();
+                    let ops = rf.enter_active();
+                    if ops.sfence_vma || ops.fence_i {
+                        self.cpu.mmu.flush();
+                        self.cpu.tb_flush_pending = true;
+                    }
+                }
+                return quit;
             }
             return ms.check_pause();
         }
@@ -1425,7 +1502,10 @@ impl GuestCpu for FullSystemCpu {
 
     fn wait_for_interrupt(&self) -> bool {
         self.sync_sstc_wfi_deadline();
-        self.wfi_waker.wait_until(|| self.should_exit_control())
+        self.wfi_waker.wait_until(|| {
+            self.should_exit_control()
+                || self.rfence_slot.as_ref().is_some_and(|s| s.has_pending())
+        })
     }
 
     fn gdb_single_step(&self) -> bool {
@@ -1548,17 +1628,7 @@ impl GuestCpu for FullSystemCpu {
                 | machina_guest_riscv::riscv::csr::CSR_MTOPI
                 | machina_guest_riscv::riscv::csr::CSR_STOPI
         ) {
-            let hw_mask: u64 = (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11);
-            let shared = self.shared_mip.load(Ordering::SeqCst);
-            self.cpu.csr.mip =
-                (self.cpu.csr.mip & !hw_mask) | (shared & hw_mask);
-            if self.cpu.csr.sstc_active(self.cpu.profile()) {
-                if self.read_time_mmio() >= self.cpu.csr.stimecmp {
-                    self.cpu.csr.mip |= 1u64 << 5;
-                } else {
-                    self.cpu.csr.mip &= !(1u64 << 5);
-                }
-            }
+            self.sync_shared_mip_into_csr();
         }
 
         // Write only if rs1 != 0 for RS/RC variants,

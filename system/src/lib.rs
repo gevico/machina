@@ -525,6 +525,55 @@ impl CpuManager {
     where
         B: HostCodeGen,
     {
+        struct RfenceActiveGuard {
+            slot: Option<Arc<machina_core::rfence::RemoteFenceSlot>>,
+            active: bool,
+        }
+        impl RfenceActiveGuard {
+            fn enter(&mut self, cpu: &mut ManagedCpu) {
+                if self.active {
+                    return;
+                }
+                if let Some(ref slot) = self.slot {
+                    if let ManagedCpu::Riscv(rv) = cpu {
+                        rv.cpu.mmu.flush();
+                        rv.invalidate_inline_jmp_cache();
+                    }
+                    let ops = slot.enter_active();
+                    if ops.sfence_vma || ops.fence_i {
+                        if let ManagedCpu::Riscv(rv) = cpu {
+                            rv.cpu.mmu.flush();
+                            rv.invalidate_inline_jmp_cache();
+                            rv.cpu.tb_flush_pending = true;
+                        }
+                    }
+                    self.active = true;
+                }
+            }
+
+            fn leave(&mut self) {
+                if self.active {
+                    if let Some(ref slot) = self.slot {
+                        slot.leave_active();
+                    }
+                    self.active = false;
+                }
+            }
+        }
+        impl Drop for RfenceActiveGuard {
+            fn drop(&mut self) {
+                self.leave();
+            }
+        }
+
+        let rfence_slot = match cpu {
+            ManagedCpu::Riscv(rv) => rv.rfence_slot(),
+            ManagedCpu::LoongArch(_) => None,
+        };
+        let mut rfence_guard = RfenceActiveGuard {
+            slot: rfence_slot,
+            active: false,
+        };
         let mut per_cpu = PerCpuState::new();
         loop {
             if !stop_signal.is_running() {
@@ -534,6 +583,9 @@ impl CpuManager {
                 return EpochOutcome::Paused;
             }
 
+            if !cpu.power_state().should_run() {
+                rfence_guard.leave();
+            }
             match cpu.power_state().wait_until_powered_on(
                 stop_signal.running_flag_ref(),
                 Some(run_gate),
@@ -554,6 +606,7 @@ impl CpuManager {
             if !run_gate.load(Ordering::Acquire) {
                 return EpochOutcome::Paused;
             }
+            rfence_guard.enter(cpu);
 
             let exit = match cpu {
                 ManagedCpu::Riscv(rv) => {
