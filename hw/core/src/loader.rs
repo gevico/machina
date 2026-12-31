@@ -41,6 +41,9 @@ pub fn load_binary(
 /// trailing remainder so that no bytes beyond `data.len()`
 /// are overwritten.
 fn write_bytes(as_: &AddressSpace, base: GPA, data: &[u8]) {
+    if as_.write_bytes(base, data) {
+        return;
+    }
     let full = data.len() / 4;
     for i in 0..full {
         let off = (i * 4) as u64;
