@@ -53,6 +53,21 @@ docs:
 check-agent-skills:
     python3 scripts/check-agent-skills.py
 
+# Debug the host machina binary with Machina GDB helpers preloaded
+gdb *ARGS:
+    cargo build -p machina-emu
+    rust-gdb -ex "source scripts/gdb/machina-gdb.py" --args target/debug/machina {{ARGS}}
+
+# Connect a RISC-V GDB client to Machina's -s / -gdb stub with helpers preloaded
+gdb-guest PORT="1234" *ARGS:
+    GDB_BIN="$(command -v riscv64-elf-gdb || command -v riscv64-unknown-elf-gdb || command -v gdb-multiarch || command -v rust-gdb || command -v gdb)"; \
+    if [ -z "$GDB_BIN" ]; then echo "Error: no GDB binary found" >&2; exit 1; fi; \
+    "$GDB_BIN" -ex "source scripts/gdb/machina-gdb.py" -ex "machina-connect localhost:{{PORT}}" {{ARGS}}
+
+# Run the Machina GDB helper smoke test against a live machina gdbstub
+gdb-smoke-test:
+    ./scripts/gdb/test/run_smoke.sh
+
 # Clean build artifacts
 clean:
     cargo clean

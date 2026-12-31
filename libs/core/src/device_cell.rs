@@ -64,6 +64,7 @@ impl<T: Default> Default for DeviceRefCell<T> {
 /// behavior through MMIO or bus callbacks instead of returning raw register
 /// references to callers. This mirrors Rust-in-QEMU's BqlRefCell register
 /// pattern while using Machina's per-device locking primitive.
+// COUPLED: scripts/gdb/helper/layout.py, scripts/gdb/helper/printers.py
 pub struct DeviceRegs<T> {
     inner: DeviceRefCell<T>,
 }

@@ -48,6 +48,7 @@ impl TbHashTable {
 /// checks this lock-free to decide whether a write needs dirty
 /// tracking -- replacing the old clear-and-rebuild bitmap
 /// approach with O(1) incremental updates.
+// COUPLED: scripts/gdb/helper/runtime.py
 pub struct TbStore {
     tbs: Box<[UnsafeCell<MaybeUninit<TranslationBlock>>]>,
     len: AtomicUsize,

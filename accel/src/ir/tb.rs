@@ -30,6 +30,7 @@ impl TbJmpState {
 /// translation under translate_lock). The `jmp` mutex protects
 /// mutable chaining state. `invalid` is atomic for lock-free
 /// checking.
+// COUPLED: scripts/gdb/helper/printers.py, scripts/gdb/helper/runtime.py
 pub struct TranslationBlock {
     // -- Immutable after creation --
     pub pc: u64,

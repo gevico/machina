@@ -1034,7 +1034,11 @@ fn run_platform_cli(
                         eprintln!("machina: gdb bind: {}", e);
                         process::exit(1);
                     });
-                eprintln!("machina: gdbstub waiting on {}", addr);
+                eprintln!(
+                    "machina: gdbstub waiting on {} \
+                     (hint: source scripts/gdb/machina-gdb.py)",
+                    addr
+                );
                 let (stream, _) = listener.accept().expect("gdb accept");
                 eprintln!("machina: gdb client connected");
                 gs.set_connected(true);

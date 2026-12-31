@@ -37,6 +37,7 @@ pub struct JmpCacheEntry {
 /// The hot-path fields (gpr, fpr, pc, etc.) are kept at the
 /// top for stable offsets; the CSR file and privilege level
 /// live below and are accessed via helper methods.
+// COUPLED: scripts/gdb/helper/constants.py, scripts/gdb/helper/runtime.py
 #[repr(C)]
 pub struct RiscvCpu {
     /// General-purpose registers x0-x31.

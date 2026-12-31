@@ -13,6 +13,7 @@ pub type WriteObserver = Arc<dyn Fn(u64, usize) + Send + Sync>;
 /// Holds the root region and a cached `FlatView` for fast
 /// dispatch.  Call `update_flat_view` after modifying the
 /// tree to rebuild the cache.
+// COUPLED: scripts/gdb/helper/constants.py, scripts/gdb/helper/runtime.py
 pub struct AddressSpace {
     root: MemoryRegion,
     flat_view: RwLock<FlatView>,

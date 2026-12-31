@@ -59,6 +59,7 @@ pub struct PmpEntry {
 // ── PMP unit ───────────────────────────────────────────────────
 
 /// 16-entry PMP unit with optional Smepmp (`mseccfg`) enforcement.
+// COUPLED: scripts/gdb/helper/constants.py, scripts/gdb/helper/runtime.py
 pub struct Pmp {
     entries: [PmpEntry; PMP_COUNT],
     mseccfg: u64,

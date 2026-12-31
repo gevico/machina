@@ -94,6 +94,7 @@ pub enum AccessType {
 /// `(addr & PAGE_MASK) == entry.addr_read` for a load,
 /// and on match uses `addr + entry.addend` as the host
 /// address.
+// COUPLED: scripts/gdb/helper/constants.py, scripts/gdb/helper/printers.py
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TlbEntry {
