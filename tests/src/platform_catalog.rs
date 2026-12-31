@@ -131,7 +131,7 @@ fn malformed_yml_error_names_the_file() {
     let root = HwRoot::open(MALFORMED_ROOT).unwrap();
     let err = root.list_boards().unwrap_err();
     assert!(matches!(err, PlatformError::Parse { .. }));
-    let msg = err.to_string();
+    let msg = err.to_string().replace('\\', "/");
     assert!(msg.contains("boards/test/malformed/board.yml"), "{msg}");
 }
 

@@ -1685,14 +1685,8 @@ fn conformance_exit_tb_value() {
     rep.finish("exit_tb");
 }
 
-extern "C" fn conformance_helper(
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-    e: u64,
-    f: u64,
-) -> u64 {
+#[machina_accel::jit_abi]
+fn conformance_helper(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
     a.wrapping_mul(3)
         ^ b.rotate_left(7)
         ^ c.wrapping_add(0x1234)

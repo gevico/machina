@@ -1,9 +1,13 @@
 //! Tests for serial backend selection from the devicetree aliases.
 
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use machina_dt::compile;
@@ -185,6 +189,7 @@ fn file_backend_receives_written_bytes() {
     assert_eq!(std::fs::read(&log).expect("read log"), b"hello serial\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn pipe_backend_delivers_bytes_through_a_fifo() {
     let dir = tempfile::tempdir().expect("tempdir");

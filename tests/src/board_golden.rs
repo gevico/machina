@@ -41,6 +41,7 @@ fn read_golden(name: &str) -> String {
     let path = golden_path(name);
     fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read golden {}: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 fn dtb_to_dts(blob: &[u8]) -> String {
@@ -63,7 +64,9 @@ fn dtb_to_dts(blob: &[u8]) -> String {
         "dtc failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).expect("dtc output UTF-8")
+    String::from_utf8(output.stdout)
+        .expect("dtc output UTF-8")
+        .replace("\r\n", "\n")
 }
 
 fn build_board(

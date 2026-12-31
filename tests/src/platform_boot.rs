@@ -1104,8 +1104,12 @@ fn k230_sdk_dtb_fixup_and_boot_state_match_wp6_golden() {
     let expected_dts = std::fs::read_to_string(
         Path::new(GOLDEN_DIR).join("k230_sdk_fixup.dts"),
     )
-    .expect("read k230_sdk_fixup.dts");
-    assert_eq!(dtb_to_sorted_dts(guest_dtb), expected_dts);
+    .expect("read k230_sdk_fixup.dts")
+    .replace("\r\n", "\n");
+    assert_eq!(
+        dtb_to_sorted_dts(guest_dtb).replace("\r\n", "\n"),
+        expected_dts
+    );
 
     // BootROM reset vector points to DDR base 0 and fixed-up DTB.
     assert_eq!(space.read_u32(GPA::new(K230_BOOTROM_BASE)), 0x0000_0297);
@@ -1402,7 +1406,8 @@ fn loongarch_linux_matches_wp6_golden_efi_memmap_and_handoff() {
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/boards/loongarch64-ref_efi_memmap.txt"
     ))
-    .unwrap();
+    .unwrap()
+    .replace("\r\n", "\n");
     assert_eq!(actual, golden_memmap);
 
     // 2. Verify -smp 4 handoff registers & secondary boot code match golden.

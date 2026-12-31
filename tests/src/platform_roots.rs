@@ -118,8 +118,9 @@ fn board_defined_in_two_roots_is_an_error_naming_both() {
     let mut root = HwRoot::open(REAL_ROOT).unwrap();
     root.add_root(extra.path()).unwrap();
     let err = root.list_boards().unwrap_err().to_string();
+    let norm = err.replace('\\', "/");
     assert!(err.contains("riscv64-ref"), "{err}");
-    assert!(err.contains("catalog/boards/machina/riscv64-ref"), "{err}");
+    assert!(norm.contains("catalog/boards/machina/riscv64-ref"), "{err}");
     assert!(err.contains(&extra.path().display().to_string()), "{err}");
     // A lookup takes the first match and does not scan for clashes.
     let board = root.board("riscv64-ref").unwrap();
