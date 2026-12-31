@@ -326,7 +326,10 @@ fn test_concurrent_chain_and_invalidate() {
 
     const VCPUS: usize = 4;
     const INVALIDATORS: usize = 2;
-    const ITERATIONS: u64 = 80_000_000;
+    const CHUNK_ITERATIONS: u64 = 20_000_000;
+    const MIN_CHUNKS: usize = 4;
+    const MAX_CHUNKS: usize = 32;
+    const TARGET_EVENTS: u64 = 128;
     // Every invalidation can cost one new TB; stay far below the
     // TB store capacity.
     const MAX_ROUNDS: usize = 8000;
@@ -359,9 +362,10 @@ fn test_concurrent_chain_and_invalidate() {
 
     let mut vcpus = Vec::new();
     for _ in 0..VCPUS {
-        let (c, s, p, tx, barrier) = (
+        let (c, s, inv, p, tx, barrier) = (
             code.clone(),
             shared.clone(),
+            invalidations.clone(),
             patched.clone(),
             done_tx.clone(),
             start_barrier.clone(),
@@ -371,15 +375,32 @@ fn test_concurrent_chain_and_invalidate() {
                 cpu: RiscvCpu::new(),
                 code: c,
             };
-            cpu.cpu.gpr[3] = ITERATIONS;
             let mut per_cpu = new_per_cpu();
+            let mut prev_patched = 0u64;
             barrier.wait();
-            let r = cpu_exec_loop(&s, &mut per_cpu, &mut cpu);
-            p.fetch_add(per_cpu.stats.chain_patched, Ordering::Relaxed);
+            for chunk in 0..MAX_CHUNKS {
+                cpu.cpu.pc = 0;
+                cpu.cpu.gpr[1] = 0;
+                cpu.cpu.gpr[2] = 0;
+                cpu.cpu.gpr[3] = CHUNK_ITERATIONS;
+                let r = cpu_exec_loop(&s, &mut per_cpu, &mut cpu);
+                let delta = per_cpu.stats.chain_patched - prev_patched;
+                prev_patched = per_cpu.stats.chain_patched;
+                p.fetch_add(delta, Ordering::Relaxed);
+                assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
+                assert_eq!(cpu.cpu.gpr[1], CHUNK_ITERATIONS);
+                assert_eq!(
+                    cpu.cpu.gpr[2],
+                    CHUNK_ITERATIONS * (CHUNK_ITERATIONS + 1) / 2
+                );
+                if chunk + 1 >= MIN_CHUNKS
+                    && inv.load(Ordering::Relaxed) >= TARGET_EVENTS
+                    && p.load(Ordering::Relaxed) >= TARGET_EVENTS
+                {
+                    break;
+                }
+            }
             tx.send(()).unwrap();
-            assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
-            assert_eq!(cpu.cpu.gpr[1], ITERATIONS);
-            assert_eq!(cpu.cpu.gpr[2], ITERATIONS * (ITERATIONS + 1) / 2);
         }));
     }
 
