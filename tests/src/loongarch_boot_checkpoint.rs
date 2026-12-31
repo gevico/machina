@@ -18,6 +18,7 @@ use machina_guest_loongarch::loongarch::csr::{
     CRMD_DA, CRMD_IE, CSR_CRMD, CSR_ECFG, CSR_EENTRY, CSR_ESTAT, CSR_TCFG,
     CSR_TICLR,
 };
+use machina_memory::ram::RamBlock;
 use machina_platform::{
     build_machine, HwRoot, Machine, MachineOptions, RuntimeBackends, SerialSpec,
 };
@@ -58,6 +59,14 @@ fn r2_si12(op: u32, si12: i16, rj: u32, rd: u32) -> u32 {
 
 fn code15_insn(op: u32, code: u32) -> u32 {
     (op << 15) | (code & 0x7FFF)
+}
+
+fn ram_from_words(words: &[u32]) -> Arc<RamBlock> {
+    let bytes: Vec<u8> =
+        words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let ram = Arc::new(RamBlock::new(bytes.len().max(1) as u64));
+    assert!(ram.write_bytes(0, &bytes));
+    ram
 }
 
 fn write_image(bytes: &[u8]) -> tempfile::NamedTempFile {
@@ -157,7 +166,7 @@ fn task47_loongarch_virt_uart_can_capture_console_output() {
 
 #[test]
 fn task47_loongarch_wfi_expires_enabled_timer_for_cp3() {
-    let ram = [0u32; 4];
+    let ram = Arc::new(RamBlock::new(16));
     let mut cpu = LoongArchCpu::new();
     cpu.set_pc(KERNEL_ENTRY_DEFAULT);
     cpu.csr_write(CSR_CRMD, CRMD_DA | CRMD_IE);
@@ -165,16 +174,13 @@ fn task47_loongarch_wfi_expires_enabled_timer_for_cp3() {
     cpu.csr_write(CSR_EENTRY, KERNEL_ENTRY_DEFAULT + 0x1000);
     cpu.csr_write(CSR_TCFG, 0x0011);
 
-    let mut sys = unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            ram.as_ptr().cast::<u8>(),
-            0,
-            (ram.len() * 4) as u64,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
+    let mut sys = LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    );
 
     let action = sys.handle_arch_exit(EXCP_LOONGARCH_WFI);
 
@@ -189,21 +195,18 @@ fn task47_loongarch_wfi_expires_enabled_timer_for_cp3() {
 
 #[test]
 fn task85_check_mem_fault_does_not_tick_enabled_timer() {
-    let ram = [0u32; 4];
+    let ram = Arc::new(RamBlock::new(16));
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_TCFG, 0x0101);
     let before = cpu.tval();
 
-    let mut sys = unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            ram.as_ptr().cast::<u8>(),
-            0,
-            (ram.len() * 4) as u64,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
+    let mut sys = LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    );
 
     for _ in 0..4 {
         assert!(!sys.check_mem_fault());
@@ -214,7 +217,7 @@ fn task85_check_mem_fault_does_not_tick_enabled_timer() {
 
 #[test]
 fn task48_periodic_timer_does_not_refire_immediately_after_ticlr() {
-    let ram = [0u32; 4];
+    let ram = Arc::new(RamBlock::new(16));
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_TCFG, 0x0103);
     cpu.timer_tick(0x100);
@@ -222,16 +225,13 @@ fn task48_periodic_timer_does_not_refire_immediately_after_ticlr() {
     cpu.csr_write(CSR_TICLR, 1);
     assert_eq!(cpu.csr_read(CSR_ESTAT) & TIMER_INTERRUPT, 0);
 
-    let mut sys = unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            ram.as_ptr().cast::<u8>(),
-            0,
-            (ram.len() * 4) as u64,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
+    let mut sys = LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    );
 
     assert!(!sys.check_mem_fault());
     assert_eq!(
@@ -253,20 +253,18 @@ fn task48_periodic_timer_does_not_refire_immediately_after_ticlr() {
 #[test]
 fn task85_timer_advances_once_from_executed_tb_not_fault_polling() {
     let code = [r2_si12(OP_ADDI_D, 0, 0, 0), 0];
+    let ram = ram_from_words(&code);
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_CRMD, CRMD_DA);
     cpu.csr_write(CSR_TCFG, 0x0101);
 
-    let mut sys = unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            code.as_ptr().cast::<u8>(),
-            0,
-            (code.len() * 4) as u64,
-            0,
-            Arc::new(AtomicBool::new(false)),
-        )
-    };
+    let mut sys = LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
 
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_CPU_OFFSET);
@@ -274,7 +272,7 @@ fn task85_timer_advances_once_from_executed_tb_not_fault_polling() {
     backend.neg_align_off = i32::try_from(NEG_ALIGN_CPU_OFFSET).unwrap();
     let mut env = ExecEnv::new(backend);
 
-    let exit = unsafe { cpu_exec_loop_env(&mut env, &mut sys) };
+    let exit = cpu_exec_loop_env(&mut env, &mut sys);
 
     assert_eq!(exit, ExitReason::Halted);
     assert_eq!(
@@ -305,20 +303,17 @@ fn task48_cp6_checkpoint_contract_requires_init_process_and_shell_prompt() {
 
 #[test]
 fn task47_loongarch_counting_timer_breaks_direct_chains_for_cp3() {
-    let ram = [0u32; 4];
+    let ram = Arc::new(RamBlock::new(16));
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_TCFG, 0x0011);
 
-    let sys = unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            ram.as_ptr().cast::<u8>(),
-            0,
-            (ram.len() * 4) as u64,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
+    let sys = LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    );
 
     assert!(!sys.pending_interrupt());
     assert!(sys.has_pending_irq());
@@ -343,19 +338,17 @@ fn task47_long_kernel_tb_does_not_overflow_spill_area_for_cp3() {
 
     let mut manager = CpuManager::new();
     let stop_flag = manager.running_flag();
-    let (cpu, interrupts, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
+    let (cpu, interrupts, _bus) = machine
+        .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
     let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);
 
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
         let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 manager.run(&shared)
             }));
         tx.send(result).unwrap();

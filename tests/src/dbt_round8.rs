@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use machina_accel::exec::exec_loop::cpu_exec_loop;
 use machina_accel::exec::{ExecEnv, ExitReason, PerCpuState};
-use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{new_host_backend, HostBackend};
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
@@ -23,12 +22,10 @@ use machina_guest_riscv::riscv::cpu_model::RiscvCpuModel;
 use machina_guest_riscv::riscv::csr::{
     MSTATUS_FS, MSTATUS_VS, MSTATUS_VS_INIT,
 };
-use machina_guest_riscv::riscv::mmu::{tlb_offsets, TLB_SIZE};
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
 use machina_system::cpus::{
-    fault_cause_offset, fault_pc_offset, machina_mem_read, machina_mem_write,
-    neg_align_offset, tlb_ptr_offset, FullSystemCpu,
+    neg_align_offset, riscv_soft_mmu_config, FullSystemCpu,
 };
 
 const RAM_BASE: u64 = 0x8000_0000;
@@ -79,26 +76,18 @@ fn opfvv(funct6: u32, vm: u32, vs2: u32, vs1: u32, vd: u32) -> u32 {
 fn setup_fullsys(
     model: RiscvCpuModel,
     code: &[u32],
-) -> (ExecEnv<HostBackend>, FullSystemCpu, Box<AddressSpace>) {
+) -> (ExecEnv<HostBackend>, FullSystemCpu, Arc<AddressSpace>) {
     let ram_size = 2 * 1024 * 1024u64;
     let root = MemoryRegion::container("root", u64::MAX);
     let (ram_region, ram_block) = MemoryRegion::ram("ram", ram_size);
-    let mut space = Box::new(AddressSpace::new(root));
+    let mut space = AddressSpace::new(root);
     space
         .root_mut()
         .add_subregion(ram_region, GPA::new(RAM_BASE));
     space.update_flat_view();
-    let ram_ptr = ram_block.as_ptr() as *const u8;
+    let space = Arc::new(space);
     for (i, &w) in code.iter().enumerate() {
-        let bytes = w.to_le_bytes();
-        // SAFETY: `ram_block` holds 2 MiB of zeroed RAM.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                ram_block.as_ptr().add(i * 4),
-                4,
-            );
-        }
+        assert!(ram_block.write_bytes((i * 4) as u64, &w.to_le_bytes()));
     }
 
     let mut backend = new_host_backend();
@@ -107,21 +96,7 @@ fn setup_fullsys(
         JIT_EXTRA_INSNS_OFFSET as usize,
         JIT_EXTRA_BYTES_OFFSET as usize,
     );
-    backend.mmio = Some(SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-        fast_tag_mode: true,
-    });
+    backend.mmio = Some(riscv_soft_mmu_config());
     backend.neg_align_off = neg_align_offset();
     let env = ExecEnv::new(backend);
 
@@ -130,19 +105,15 @@ fn setup_fullsys(
     let shared_mip = Arc::new(AtomicU64::new(0));
     let wfi_waker = Arc::new(WfiWaker::new());
     let stop = Arc::new(AtomicBool::new(true));
-    // SAFETY: `space` and `ram_ptr` outlive `cpu` within each test.
-    let mut cpu = unsafe {
-        FullSystemCpu::new(
-            rv,
-            ram_ptr,
-            RAM_BASE,
-            ram_size,
-            shared_mip,
-            wfi_waker,
-            &*space as *const AddressSpace,
-            stop,
-        )
-    };
+    let mut cpu = FullSystemCpu::new(
+        rv,
+        ram_block,
+        RAM_BASE,
+        shared_mip,
+        wfi_waker,
+        Some(Arc::clone(&space)),
+        stop,
+    );
     cpu.set_code_pages_registry(Arc::clone(&env.shared.code_pages));
     cpu.set_atomic_lock(Arc::clone(&env.shared.atomic_lock));
     (env, cpu, space)
@@ -239,8 +210,7 @@ fn test_round8_scalar_fp_fsgnj_minmax_cmp_and_fcvt() {
     cpu.cpu.gpr[27] = 0xdead_beef_ffff_ffff; // low 32 = u32::MAX
 
     let mut per_cpu = PerCpuState::new();
-    // SAFETY: `cpu` owns valid RAM and address-space pointers for this test.
-    let exit = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    let exit = cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu);
     assert!(matches!(exit, ExitReason::Ecall { .. }));
 
     assert_eq!(cpu.cpu.fpr[11], (-1.5f64).to_bits());
@@ -377,8 +347,7 @@ fn test_round8_rvv_neon_fp64_and_fp32_all_ops_and_underflow() {
     cpu.cpu.vec.vreg[27][..2].copy_from_slice(&v27);
 
     let mut per_cpu = PerCpuState::new();
-    // SAFETY: `cpu` owns valid RAM and address-space pointers for this test.
-    let exit = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    let exit = cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu);
     assert!(matches!(exit, ExitReason::Ecall { .. }));
 
     assert_eq!(get_f64_pair(&cpu, 4), (5.0f64.to_bits(), 13.0f64.to_bits()));
@@ -466,8 +435,7 @@ fn test_round8_rvv_fp_respects_mstatus_fs_off_trap() {
         (cpu.cpu.csr.mstatus & !(MSTATUS_VS | MSTATUS_FS)) | MSTATUS_VS_INIT;
 
     let mut per_cpu = PerCpuState::new();
-    // SAFETY: `cpu` owns valid RAM and address-space pointers for this test.
-    let exit = unsafe { cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu) };
+    let exit = cpu_exec_loop(&env.shared, &mut per_cpu, &mut cpu);
     assert!(matches!(exit, ExitReason::Ecall { .. }));
     assert_eq!(cpu.cpu.csr.mcause, CAUSE_ILLEGAL_INSN);
     assert_eq!(cpu.cpu.csr.mepc, RAM_BASE + 4);

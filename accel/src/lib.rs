@@ -3,6 +3,7 @@ pub mod code_buffer;
 pub mod constraint;
 pub mod cpu;
 pub mod exec;
+pub mod helper;
 pub mod ir;
 pub mod jit;
 pub mod liveness;

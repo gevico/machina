@@ -14,6 +14,7 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::translator_loop;
+use machina_memory::ram::GuestCodeView;
 
 const SAVE_REG: usize = 12;
 const MEMORY_BASE_REG: usize = 20;
@@ -376,7 +377,7 @@ fn run_machina(test: &LoongArchDifftestCase) -> [u64; NUM_GPRS] {
 
         let mut ctx = LoongArchDisasContext::new(
             pc,
-            code.as_ptr(),
+            GuestCodeView::from_bytes(0, &code),
             LoongArchCfg::default(),
         );
         ctx.base.max_insns = ((code_len - pc) / 4) as u32;

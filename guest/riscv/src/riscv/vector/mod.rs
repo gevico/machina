@@ -6,8 +6,6 @@ mod integer;
 mod mask_perm;
 pub mod memory;
 
-use machina_accel::jit_abi;
-
 use super::cpu::{RiscvCpu, USTATUS_FS_DIRTY, USTATUS_FS_MASK};
 use super::csr::{MSTATUS_FS, MSTATUS_VS, MSTATUS_VS_DIRTY};
 use super::exception::Exception;
@@ -434,19 +432,12 @@ pub fn exec_vec_op(
 ///
 /// Returns `0` on success (new `vl` stored in `cpu.helper_result`), or `2`
 /// on illegal instruction.
-///
-/// # Safety
-/// `env` must point to a valid [`RiscvCpu`].
-#[jit_abi]
-#[no_mangle]
-pub unsafe fn helper_rvv_vsetvl(
-    env: *mut u8,
+pub fn helper_rvv_vsetvl(
+    cpu: &mut RiscvCpu,
     insn: u64,
     avl_val: u64,
     vtype_val: u64,
 ) -> u64 {
-    // SAFETY: Caller passes a valid `RiscvCpu` pointer.
-    let cpu = &mut *(env as *mut RiscvCpu);
     let Some(RvvInsn::Cfg(cfg_insn)) =
         decode_rvv_insn(insn as u32, &cpu.profile.cfg)
     else {
@@ -464,14 +455,7 @@ pub unsafe fn helper_rvv_vsetvl(
 /// JIT helper for non-config `OP-V` vector instructions.
 ///
 /// Returns `0` on success, or `2` on illegal instruction.
-///
-/// # Safety
-/// `env` must point to a valid [`RiscvCpu`].
-#[jit_abi]
-#[no_mangle]
-pub unsafe fn helper_rvv_op(env: *mut u8, insn: u64) -> u64 {
-    // SAFETY: Caller passes a valid `RiscvCpu` pointer.
-    let cpu = &mut *(env as *mut RiscvCpu);
+pub fn helper_rvv_op(cpu: &mut RiscvCpu, insn: u64) -> u64 {
     let Some(RvvInsn::Op(op)) = decode_rvv_insn(insn as u32, &cpu.profile.cfg)
     else {
         return 2;
@@ -486,63 +470,40 @@ pub unsafe fn helper_rvv_op(env: *mut u8, insn: u64) -> u64 {
 ///
 /// Returns `0` on success, `1` if a memory fault was latched, or `2` on
 /// illegal instruction.
-///
-/// # Safety
-/// `env` must point to a valid [`RiscvCpu`] whose `guest_base` backs
-/// `[ram_base, ram_end)`.
-#[jit_abi]
-#[no_mangle]
-pub unsafe fn helper_rvv_mem_user(env: *mut u8, insn: u64) -> u64 {
-    // SAFETY: Caller passes a valid `RiscvCpu` pointer.
-    let cpu = &mut *(env as *mut RiscvCpu);
+pub fn helper_rvv_mem_user(cpu: &mut RiscvCpu, insn: u64) -> u64 {
     let Some(RvvInsn::Mem(mem_insn)) =
         decode_rvv_insn(insn as u32, &cpu.profile.cfg)
     else {
         return 2;
     };
-    let gb = cpu.guest_base as usize;
-    let ram_base = cpu.ram_base;
-    let ram_end = cpu.ram_end;
-    let valid_backing = gb != 0 && ram_end > ram_base;
+    let ram_window = cpu.ram_window.clone();
 
     let res = memory::exec_vector_mem(
         cpu,
         mem_insn,
         |_cpu, addr, size| {
-            let end = addr
-                .checked_add(u64::from(size))
-                .ok_or((Exception::LoadAccessFault, addr))?;
-            if !valid_backing || addr < ram_base || end > ram_end {
+            let Some((ref block, ram_base)) = ram_window else {
                 return Err((Exception::LoadAccessFault, addr));
-            }
-            let ptr = gb.wrapping_add(addr as usize) as *const u8;
-            // SAFETY: Validated non-null backing within `[ram_base, ram_end)`.
-            let val = match size {
-                1 => u64::from(ptr.read()),
-                2 => u64::from((ptr as *const u16).read_unaligned()),
-                4 => u64::from((ptr as *const u32).read_unaligned()),
-                8 => (ptr as *const u64).read_unaligned(),
-                _ => return Err((Exception::LoadAccessFault, addr)),
             };
-            Ok(val)
+            let Some(off) = addr.checked_sub(ram_base) else {
+                return Err((Exception::LoadAccessFault, addr));
+            };
+            block
+                .read_atomic(off, size)
+                .ok_or((Exception::LoadAccessFault, addr))
         },
         |_cpu, addr, val, size| {
-            let end = addr
-                .checked_add(u64::from(size))
-                .ok_or((Exception::StoreAccessFault, addr))?;
-            if !valid_backing || addr < ram_base || end > ram_end {
+            let Some((ref block, ram_base)) = ram_window else {
                 return Err((Exception::StoreAccessFault, addr));
+            };
+            let Some(off) = addr.checked_sub(ram_base) else {
+                return Err((Exception::StoreAccessFault, addr));
+            };
+            if block.write_atomic(off, size, val) {
+                Ok(())
+            } else {
+                Err((Exception::StoreAccessFault, addr))
             }
-            let ptr = gb.wrapping_add(addr as usize) as *mut u8;
-            // SAFETY: Validated non-null backing within `[ram_base, ram_end)`.
-            match size {
-                1 => ptr.write(val as u8),
-                2 => (ptr as *mut u16).write_unaligned(val as u16),
-                4 => (ptr as *mut u32).write_unaligned(val as u32),
-                8 => (ptr as *mut u64).write_unaligned(val),
-                _ => return Err((Exception::StoreAccessFault, addr)),
-            }
-            Ok(())
         },
     );
 

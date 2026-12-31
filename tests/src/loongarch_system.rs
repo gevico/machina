@@ -6,18 +6,21 @@ use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::csr::*;
+use machina_memory::ram::RamBlock;
 use machina_system::loongarch_cpu::{
     LoongArchFullSystemCpu, LOONGARCH_TB_FLAG_DA, LOONGARCH_TB_FLAG_FPE,
     LOONGARCH_TB_FLAG_PG, LOONGARCH_TB_FLAG_PLV_MASK,
 };
 
 fn make_cpu(code: &[u32]) -> LoongArchFullSystemCpu {
-    let ptr = code.as_ptr().cast::<u8>();
-    let size = (code.len() * 4) as u64;
+    let bytes: Vec<u8> =
+        code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let ram = Arc::new(RamBlock::new(bytes.len().max(1) as u64));
+    assert!(ram.write_bytes(0, &bytes));
     let stop = Arc::new(AtomicBool::new(true));
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_CRMD, CRMD_DA);
-    unsafe { LoongArchFullSystemCpu::new(cpu, ptr, 0, size, 0, stop) }
+    LoongArchFullSystemCpu::new(cpu, ram, 0, None, stop)
 }
 
 #[test]
@@ -124,13 +127,11 @@ fn syscall_helper_preserves_sys_ecode() {
     cpu.cpu.set_pc(0x200);
     cpu.cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let vec = unsafe {
-        helpers::loongarch_helper_raise_exception(
-            cpu.cpu.env_ptr(),
-            0x0B, // SYS
-            0,
-        )
-    };
+    let vec = helpers::loongarch_helper_raise_exception(
+        &mut cpu.cpu,
+        0x0B, // SYS
+        0,
+    );
     cpu.cpu.set_pc(vec);
 
     // SYS ecode should be preserved, not overwritten by INE

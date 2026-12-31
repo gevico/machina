@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! tcg-irbackend — IR → x86-64 backend code generation tool.
 //!
 //! Reads a .tcgir binary IR file, runs the backend pipeline

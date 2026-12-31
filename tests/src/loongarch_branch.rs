@@ -14,6 +14,7 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const OP_BEQ: u32 = 0b010110;
 const OP_BNE: u32 = 0b010111;
@@ -69,7 +70,7 @@ fn run_one_tb(cpu: &mut LoongArchCpu, start_pc: u64, insn: u32) -> usize {
 
     let mut ctx = LoongArchDisasContext::new(
         start_pc,
-        code.as_ptr(),
+        GuestCodeView::from_bytes(0, &code),
         LoongArchCfg::default(),
     );
     ctx.base.max_insns = 1;
@@ -81,15 +82,21 @@ fn run_one_tb(cpu: &mut LoongArchCpu, start_pc: u64, insn: u32) -> usize {
 struct ExecLoopLoongArchCpu {
     cpu: LoongArchCpu,
     code: Vec<u8>,
+    code_view: GuestCodeView,
 }
 
 impl ExecLoopLoongArchCpu {
     fn new(insns: &[u32]) -> Self {
         let code: Vec<u8> =
             insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
+        let code_view = GuestCodeView::from_bytes(0, &code);
         let mut cpu = LoongArchCpu::new();
         cpu.set_guest_base(code.as_ptr() as u64);
-        Self { cpu, code }
+        Self {
+            cpu,
+            code,
+            code_view,
+        }
     }
 
     fn reset_for_branch(&mut self, rj: u64, rd: u64) {
@@ -125,7 +132,7 @@ impl GuestCpu for ExecLoopLoongArchCpu {
         let limit = max_insns.min(avail as u32);
         let mut ctx = LoongArchDisasContext::new(
             pc,
-            self.code.as_ptr(),
+            self.code_view.clone(),
             LoongArchCfg::default(),
         );
         ctx.base.max_insns = limit;
@@ -186,7 +193,7 @@ fn run_exec_loop(
     env: &mut ExecEnv<HostBackend>,
     cpu: &mut ExecLoopLoongArchCpu,
 ) {
-    let r = unsafe { cpu_exec_loop_env(env, cpu) };
+    let r = cpu_exec_loop_env(env, cpu);
     assert_eq!(r, ExitReason::Halted);
 }
 

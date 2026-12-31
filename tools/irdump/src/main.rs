@@ -20,6 +20,7 @@ use machina_accel::HostCodeGen;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
 use machina_guest_riscv::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const EM_RISCV: u16 = 243;
 
@@ -178,7 +179,7 @@ fn build_image(info: &elf::ElfInfo) -> (u64, Vec<u8>) {
 struct CodeImage<'a> {
     base_addr: u64,
     bytes: &'a [u8],
-    guest_base: *const u8,
+    code: GuestCodeView,
 }
 
 fn insn_annotation_riscv64(
@@ -234,7 +235,7 @@ fn translate_tb_riscv64(
     let cfg = RiscvCfg::default();
     if ir.nb_globals() == 0 {
         // First TB — register globals via translator_loop.
-        let mut d = RiscvDisasContext::new(pc, img.guest_base, cfg);
+        let mut d = RiscvDisasContext::new(pc, img.code.clone(), cfg);
         d.base.max_insns = max_insns;
         translator_loop::<RiscvTranslator>(&mut d, ir);
         dump_ops_with(ir, w, |pc, w| insn_annotation_riscv64(pc, img, w))
@@ -243,7 +244,7 @@ fn translate_tb_riscv64(
     } else {
         // Subsequent TBs — globals already registered.
         ir.reset();
-        let mut d = RiscvDisasContext::new(pc, img.guest_base, cfg);
+        let mut d = RiscvDisasContext::new(pc, img.code.clone(), cfg);
         d.base.max_insns = max_insns;
         d.bind_existing_globals(false);
         RiscvTranslator::tb_start(&mut d, ir);
@@ -307,9 +308,7 @@ fn main() {
 
     let (base_addr, image) = build_image(&info);
     let image_end = base_addr + image.len() as u64;
-    // guest_base: host pointer such that guest_base + vaddr
-    // points to the right byte in `image`.
-    let guest_base = image.as_ptr().wrapping_sub(base_addr as usize);
+    let code = GuestCodeView::from_bytes(base_addr, &image);
 
     let start_pc = args.start.unwrap_or(info.entry);
     let max_count = args.count.unwrap_or(usize::MAX);
@@ -337,7 +336,7 @@ fn main() {
     let img = CodeImage {
         base_addr,
         bytes: &image,
-        guest_base,
+        code,
     };
     while pc >= base_addr && pc < image_end && tb_count < max_count {
         writeln!(out, "TB #{tb_count} @ 0x{pc:x}").expect("write failed");

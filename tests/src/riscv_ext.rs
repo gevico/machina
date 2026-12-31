@@ -74,16 +74,16 @@ fn rv_atom(
 
 /// Execute raw instruction bytes on a user-mode `RiscvCpu` with `cfg`.
 fn run_bytes(cpu: &mut RiscvCpu, cfg: RiscvCfg, code: &[u8]) -> usize {
+    use machina_memory::ram::{GuestCodeView, RamBlock};
     let mut mem = vec![0u8; 8192];
     mem[..code.len()].copy_from_slice(code);
     // Pad trailing instructions with `ebreak` so TB stops cleanly.
     let end = code.len();
     mem[end..end + 4].copy_from_slice(&0x0010_0073u32.to_le_bytes());
 
-    let base = mem.as_ptr();
-    cpu.guest_base = base as u64;
-    cpu.ram_base = 0;
-    cpu.ram_end = mem.len() as u64;
+    let block = Arc::new(RamBlock::new(mem.len() as u64));
+    assert!(block.write_bytes(0, &mem));
+    cpu.set_ram(Arc::clone(&block), 0);
     cpu.pc = 0;
 
     let mut backend = new_host_backend();
@@ -93,15 +93,34 @@ fn run_bytes(cpu: &mut RiscvCpu, cfg: RiscvCfg, code: &[u8]) -> usize {
 
     let mut ir = Context::new();
     backend.init_context(&mut ir);
-    let mut disas = RiscvDisasContext::new(0, base, cfg);
+    let mut disas =
+        RiscvDisasContext::new(0, GuestCodeView::from_ram(block, 0), cfg);
     translator_loop::<RiscvTranslator>(&mut disas, &mut ir);
 
     let env_ptr = cpu as *mut RiscvCpu as *mut u8;
     unsafe { translate_and_execute(&mut ir, &mut backend, &mut buf, env_ptr) }
 }
 
-fn empty_aspace() -> AddressSpace {
-    AddressSpace::new(MemoryRegion::container("root", u64::MAX))
+fn empty_aspace() -> Arc<AddressSpace> {
+    Arc::new(AddressSpace::new(MemoryRegion::container("root", u64::MAX)))
+}
+
+fn make_fs_cpu(ram: Arc<RamBlock>, ram_base: u64) -> FullSystemCpu {
+    FullSystemCpu::new(
+        RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
+        ram,
+        ram_base,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(WfiWaker::new()),
+        Some(empty_aspace()),
+        Arc::new(AtomicBool::new(true)),
+    )
+}
+
+fn read_ram_u64(ram: &RamBlock, off: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    assert!(ram.read_bytes(off, &mut bytes));
+    u64::from_le_bytes(bytes)
 }
 
 fn run_insns32(cpu: &mut RiscvCpu, cfg: RiscvCfg, insns: &[u32]) -> usize {
@@ -358,36 +377,32 @@ fn test_zabha_byte_and_halfword_amos() {
         ext_zabha: true,
         ..RiscvCfg::RV64I_MIN
     };
-    let mut ram = vec![0u8; 4096];
-    let aspace = empty_aspace();
-    let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
-    cpu.ram_base = 0x1000;
-    cpu.ram_end = 0x2000;
-    cpu.guest_base = ram.as_mut_ptr() as u64 - cpu.ram_base;
-    cpu.as_ptr = &aspace as *const AddressSpace as u64;
+    let ram = Arc::new(RamBlock::new(4096));
+    let mut fs_cpu = make_fs_cpu(Arc::clone(&ram), 0x1000);
 
     // Seed byte at 0x1040 = 0xfe (-2i8), halfword at 0x1042 = 0x8001 (-32767i16).
-    ram[0x40] = 0xfe;
-    ram[0x42..0x44].copy_from_slice(&0x8001u16.to_le_bytes());
+    assert!(ram.write_bytes(0x40, &[0xfe]));
+    assert!(ram.write_bytes(0x42, &0x8001u16.to_le_bytes()));
 
-    let env = &mut cpu as *mut RiscvCpu as *mut u8;
     // amoadd.b +5 on 0xfe -> 0x03, returns sign-extended -2.
-    assert_eq!(unsafe { machina_amo_op(env, 0x1040, 5, 1, 1) }, 0);
-    assert_eq!(cpu.helper_result as i64, -2);
-    assert_eq!(ram[0x40], 0x03);
+    assert_eq!(machina_amo_op(&mut fs_cpu, 0x1040, 5, 1, 1), 0);
+    assert_eq!(fs_cpu.cpu.helper_result as i64, -2);
+    let mut b = [0u8; 1];
+    assert!(ram.read_bytes(0x40, &mut b));
+    assert_eq!(b[0], 0x03);
 
     // amomin.h with 0x7fff on -32767 -> stays -32767; returns -32767.
-    assert_eq!(unsafe { machina_amo_op(env, 0x1042, 0x7fff, 2, 5) }, 0);
-    assert_eq!(cpu.helper_result as i64, -32767);
-    assert_eq!(u16::from_le_bytes([ram[0x42], ram[0x43]]), 0x8001);
+    assert_eq!(machina_amo_op(&mut fs_cpu, 0x1042, 0x7fff, 2, 5), 0);
+    assert_eq!(fs_cpu.cpu.helper_result as i64, -32767);
+    assert_eq!(ram.read_u16_le(0x42), Some(0x8001));
 
     // amomaxu.h with 0x9000 -> writes 0x9000.
-    assert_eq!(unsafe { machina_amo_op(env, 0x1042, 0x9000, 2, 8) }, 0);
-    assert_eq!(u16::from_le_bytes([ram[0x42], ram[0x43]]), 0x9000);
+    assert_eq!(machina_amo_op(&mut fs_cpu, 0x1042, 0x9000, 2, 8), 0);
+    assert_eq!(ram.read_u16_le(0x42), Some(0x9000));
 
     // Misaligned halfword AMO raises StoreMisaligned (cause 6).
-    assert_eq!(unsafe { machina_amo_op(env, 0x1043, 1, 2, 1) }, 1);
-    assert_eq!(cpu.csr.mcause, Exception::StoreMisaligned as u64);
+    assert_eq!(machina_amo_op(&mut fs_cpu, 0x1043, 1, 2, 1), 1);
+    assert_eq!(fs_cpu.cpu.csr.mcause, Exception::StoreMisaligned as u64);
 
     // JIT path for amoadd.b.
     let amoadd_b = rv_atom(0b00000, 0, 0, 2, 1, 0b000, 3);
@@ -406,43 +421,28 @@ fn test_zacas_amocas_w_d_q_and_odd_reg_rejection() {
         ext_zabha: true,
         ..RiscvCfg::RV64I_MIN
     };
-    let mut ram = vec![0u8; 4096];
-    let aspace = empty_aspace();
-    let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
-    cpu.ram_base = 0x1000;
-    cpu.ram_end = 0x2000;
-    cpu.guest_base = ram.as_mut_ptr() as u64 - cpu.ram_base;
-    cpu.as_ptr = &aspace as *const AddressSpace as u64;
+    let ram = Arc::new(RamBlock::new(4096));
+    let mut fs_cpu = make_fs_cpu(Arc::clone(&ram), 0x1000);
 
     // 128-bit pair at 0x1080.
-    ram[0x80..0x88].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
-    ram[0x88..0x90].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+    assert!(ram.write_bytes(0x80, &0x1111_2222_3333_4444u64.to_le_bytes()));
+    assert!(ram.write_bytes(0x88, &0x5555_6666_7777_8888u64.to_le_bytes()));
 
-    let env = &mut cpu as *mut RiscvCpu as *mut u8;
     // Mismatch on hi half: must not swap, returns old pair.
-    cpu.gpr[4] = 0x1111_2222_3333_4444;
-    cpu.gpr[5] = 0x9999_9999_9999_9999;
-    cpu.gpr[6] = 0xaaaa_bbbb_cccc_dddd;
-    cpu.gpr[7] = 0xeeee_ffff_0000_1111;
-    assert_eq!(unsafe { machina_amocas_op(env, 0x1080, 4, 6, 16) }, 0);
-    assert_eq!(cpu.helper_result, 0x1111_2222_3333_4444);
-    assert_eq!(cpu.helper_result_hi, 0x5555_6666_7777_8888);
-    assert_eq!(
-        u64::from_le_bytes(ram[0x80..0x88].try_into().unwrap()),
-        0x1111_2222_3333_4444
-    );
+    fs_cpu.cpu.gpr[4] = 0x1111_2222_3333_4444;
+    fs_cpu.cpu.gpr[5] = 0x9999_9999_9999_9999;
+    fs_cpu.cpu.gpr[6] = 0xaaaa_bbbb_cccc_dddd;
+    fs_cpu.cpu.gpr[7] = 0xeeee_ffff_0000_1111;
+    assert_eq!(machina_amocas_op(&mut fs_cpu, 0x1080, 4, 6, 16), 0);
+    assert_eq!(fs_cpu.cpu.helper_result, 0x1111_2222_3333_4444);
+    assert_eq!(fs_cpu.cpu.helper_result_hi, 0x5555_6666_7777_8888);
+    assert_eq!(read_ram_u64(&ram, 0x80), 0x1111_2222_3333_4444);
 
     // Match: swaps both halves!
-    cpu.gpr[5] = 0x5555_6666_7777_8888;
-    assert_eq!(unsafe { machina_amocas_op(env, 0x1080, 4, 6, 16) }, 0);
-    assert_eq!(
-        u64::from_le_bytes(ram[0x80..0x88].try_into().unwrap()),
-        0xaaaa_bbbb_cccc_dddd
-    );
-    assert_eq!(
-        u64::from_le_bytes(ram[0x88..0x90].try_into().unwrap()),
-        0xeeee_ffff_0000_1111
-    );
+    fs_cpu.cpu.gpr[5] = 0x5555_6666_7777_8888;
+    assert_eq!(machina_amocas_op(&mut fs_cpu, 0x1080, 4, 6, 16), 0);
+    assert_eq!(read_ram_u64(&ram, 0x80), 0xaaaa_bbbb_cccc_dddd);
+    assert_eq!(read_ram_u64(&ram, 0x88), 0xeeee_ffff_0000_1111);
 
     // Odd rd for amocas.q must be rejected as illegal instruction.
     let amocas_q_odd = rv_atom(0b00101, 0, 0, 6, 1, 0b100, 3);
@@ -466,86 +466,70 @@ fn test_zacas_amocas_w_d_q_and_odd_reg_rejection() {
 
 #[test]
 fn test_cbo_zero_and_envcfg_gating() {
-    let mut ram = vec![0xaa; 4096];
-    let aspace = empty_aspace();
-    let mut cpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
-    cpu.ram_base = 0x1000;
-    cpu.ram_end = 0x2000;
-    cpu.guest_base = ram.as_mut_ptr() as u64 - cpu.ram_base;
-    cpu.as_ptr = &aspace as *const AddressSpace as u64;
+    let ram = Arc::new(RamBlock::new(4096));
+    assert!(ram.write_bytes(0, &vec![0xaa; 4096]));
+    let mut fs_cpu = make_fs_cpu(Arc::clone(&ram), 0x1000);
 
-    let env = &mut cpu as *mut RiscvCpu as *mut u8;
     // M-mode cbo.zero at unaligned offset 0x1057 zeroes 0x1040..0x1080.
-    assert_eq!(unsafe { machina_cbo_op(env, 0x1057, 3) }, 0);
-    assert_eq!(ram[0x3f], 0xaa);
-    assert_eq!(&ram[0x40..0x80], &[0u8; 64]);
-    assert_eq!(ram[0x80], 0xaa);
+    assert_eq!(machina_cbo_op(&mut fs_cpu, 0x1057, 3), 0);
+    let mut snap = vec![0u8; 4096];
+    assert!(ram.read_bytes(0, &mut snap));
+    assert_eq!(snap[0x3f], 0xaa);
+    assert_eq!(&snap[0x40..0x80], &[0u8; 64]);
+    assert_eq!(snap[0x80], 0xaa);
 
     // In S-mode with menvcfg.CBZE = 0 -> IllegalInstruction.
-    cpu.set_priv(PrivLevel::Supervisor);
-    cpu.csr.menvcfg = 0;
-    assert_eq!(unsafe { machina_cbo_op(env, 0x1057, 3) }, 1);
-    assert_eq!(cpu.csr.mcause, Exception::IllegalInstruction as u64);
+    fs_cpu.cpu.set_priv(PrivLevel::Supervisor);
+    fs_cpu.cpu.csr.menvcfg = 0;
+    assert_eq!(machina_cbo_op(&mut fs_cpu, 0x1057, 3), 1);
+    assert_eq!(fs_cpu.cpu.csr.mcause, Exception::IllegalInstruction as u64);
 
     // Enable CBZE in menvcfg + open PMP -> S-mode cbo.zero succeeds.
-    cpu.set_priv(PrivLevel::Machine);
-    cpu.csr_write(
+    fs_cpu.cpu.set_priv(PrivLevel::Machine);
+    fs_cpu.cpu.csr_write(
         CSR_MENVCFG,
         MENVCFG_CBZE | MENVCFG_CBCFE | (3 << MENVCFG_CBIE_SHIFT),
     );
-    cpu.pmp.set_addr(0, u64::MAX);
-    cpu.pmp.set_cfg(0, 0x1f); // NAPOT RWX
-    cpu.set_priv(PrivLevel::Supervisor);
-    ram[0x80..0xc0].fill(0x55);
-    assert_eq!(unsafe { machina_cbo_op(env, 0x1085, 3) }, 0);
-    assert!(ram[0x80..0xc0].iter().all(|&b| b == 0));
+    fs_cpu.cpu.pmp.set_addr(0, u64::MAX);
+    fs_cpu.cpu.pmp.set_cfg(0, 0x1f); // NAPOT RWX
+    fs_cpu.cpu.set_priv(PrivLevel::Supervisor);
+    assert!(ram.write_bytes(0x80, &[0x55; 64]));
+    assert_eq!(machina_cbo_op(&mut fs_cpu, 0x1085, 3), 0);
+    let mut line = [0u8; 64];
+    assert!(ram.read_bytes(0x80, &mut line));
+    assert!(line.iter().all(|&b| b == 0));
 
     // Unmapped address raises StoreAccessFault with exact unaligned tval.
-    cpu.set_priv(PrivLevel::Machine);
-    assert_eq!(unsafe { machina_cbo_op(env, 0x9013, 3) }, 1);
-    assert_eq!(cpu.csr.mcause, Exception::StoreAccessFault as u64);
-    assert_eq!(cpu.csr.mtval, 0x9013);
+    fs_cpu.cpu.set_priv(PrivLevel::Machine);
+    assert_eq!(machina_cbo_op(&mut fs_cpu, 0x9013, 3), 1);
+    assert_eq!(fs_cpu.cpu.csr.mcause, Exception::StoreAccessFault as u64);
+    assert_eq!(fs_cpu.cpu.csr.mtval, 0x9013);
 }
 
 #[test]
 fn test_shared_lr_sc_reservation_invalidated_on_aba_write() {
     let lock = Arc::new(AtomicTbLock::new());
-    let mut ram = vec![0u8; 4096];
-    ram[0x100..0x108].copy_from_slice(&0x42u64.to_le_bytes());
-    let aspace = empty_aspace();
+    let ram = Arc::new(RamBlock::new(4096));
+    assert!(ram.write_bytes(0x100, &0x42u64.to_le_bytes()));
 
-    let mut hart0 = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
-    hart0.ram_base = 0x1000;
-    hart0.ram_end = 0x2000;
-    hart0.guest_base = ram.as_mut_ptr() as u64 - hart0.ram_base;
-    hart0.as_ptr = &aspace as *const AddressSpace as u64;
-    hart0.atomic_lock_ptr = Arc::as_ptr(&lock) as u64;
+    let mut hart0 = make_fs_cpu(Arc::clone(&ram), 0x1000);
+    hart0.set_atomic_lock(Arc::clone(&lock));
 
-    let mut hart1 = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
-    hart1.ram_base = 0x1000;
-    hart1.ram_end = 0x2000;
-    hart1.guest_base = ram.as_mut_ptr() as u64 - hart1.ram_base;
-    hart1.as_ptr = &aspace as *const AddressSpace as u64;
-    hart1.atomic_lock_ptr = Arc::as_ptr(&lock) as u64;
-
-    let env0 = &mut hart0 as *mut RiscvCpu as *mut u8;
-    let env1 = &mut hart1 as *mut RiscvCpu as *mut u8;
+    let mut hart1 = make_fs_cpu(Arc::clone(&ram), 0x1000);
+    hart1.set_atomic_lock(Arc::clone(&lock));
 
     // Hart 0 acquires reservation on 0x1100 (value = 0x42).
-    assert_eq!(unsafe { machina_lr_op(env0, 0x1100, 8) }, 0);
-    assert_eq!(hart0.helper_result, 0x42);
+    assert_eq!(machina_lr_op(&mut hart0, 0x1100, 8), 0);
+    assert_eq!(hart0.cpu.helper_result, 0x42);
 
     // Hart 1 performs ABA: writes 0x99 then restores 0x42 via AMO swap.
-    assert_eq!(unsafe { machina_amo_op(env1, 0x1100, 0x99, 8, 0) }, 0);
-    assert_eq!(unsafe { machina_amo_op(env1, 0x1100, 0x42, 8, 0) }, 0);
+    assert_eq!(machina_amo_op(&mut hart1, 0x1100, 0x99, 8, 0), 0);
+    assert_eq!(machina_amo_op(&mut hart1, 0x1100, 0x42, 8, 0), 0);
 
     // Hart 0's SC MUST fail (result = 1) despite memory still holding 0x42!
-    assert_eq!(unsafe { machina_sc_op(env0, 0x1100, 0x77, 8) }, 0);
-    assert_eq!(hart0.helper_result, 1);
-    assert_eq!(
-        u64::from_le_bytes(ram[0x100..0x108].try_into().unwrap()),
-        0x42
-    );
+    assert_eq!(machina_sc_op(&mut hart0, 0x1100, 0x77, 8), 0);
+    assert_eq!(hart0.cpu.helper_result, 1);
+    assert_eq!(read_ram_u64(&ram, 0x100), 0x42);
 }
 
 // ── M3: Zfa, Zfbfmin, Zfhmin ──────────────────────────────────
@@ -872,23 +856,23 @@ fn test_scalar_crypto_sm4_sm3_sha_and_zkr_seed() {
     assert_eq!(cpu.gpr[4], exp_sm3p0);
 
     // Zkr CSR_SEED: read-write succeeds (OPST=ES16), read-only traps, S/U gated.
-    let mut scpu = RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64);
-    let env = &mut scpu as *mut RiscvCpu as *mut u8;
+    let mut sfs = make_fs_cpu(Arc::new(RamBlock::new(4096)), 0);
     // csrrwi rd, seed, 0 (funct3 = 5, do_write = true)
-    assert_eq!(unsafe { machina_csr_op(env, CSR_SEED as u64, 0, 0, 5) }, 0);
-    assert_eq!((scpu.helper_result >> 30) & 3, 0b10); // ES16
-                                                      // csrrs rd, seed, x0 (funct3 = 2, rs1_idx = 0, do_write = false) -> illegal
-    assert_eq!(unsafe { machina_csr_op(env, CSR_SEED as u64, 0, 0, 2) }, 1);
-    assert_eq!(scpu.csr.mcause, Exception::IllegalInstruction as u64);
+    assert_eq!(machina_csr_op(&mut sfs, CSR_SEED as u64, 0, 0, 5), 0);
+    assert_eq!((sfs.cpu.helper_result >> 30) & 3, 0b10); // ES16
+                                                         // csrrs rd, seed, x0 (funct3 = 2, rs1_idx = 0, do_write = false) -> illegal
+    assert_eq!(machina_csr_op(&mut sfs, CSR_SEED as u64, 0, 0, 2), 1);
+    assert_eq!(sfs.cpu.csr.mcause, Exception::IllegalInstruction as u64);
     // S-mode without SSEED -> illegal; with SSEED -> succeeds.
-    scpu.set_priv(PrivLevel::Supervisor);
-    assert_eq!(unsafe { machina_csr_op(env, CSR_SEED as u64, 0, 0, 5) }, 1);
-    scpu.set_priv(PrivLevel::Machine);
-    scpu.csr_write(CSR_MSECCFG, MSECCFG_SSEED | MSECCFG_USEED);
-    scpu.set_priv(PrivLevel::Supervisor);
-    assert_eq!(unsafe { machina_csr_op(env, CSR_SEED as u64, 0, 0, 5) }, 0);
-    scpu.set_priv(PrivLevel::User);
-    assert_eq!(unsafe { machina_csr_op(env, CSR_SEED as u64, 0, 0, 5) }, 0);
+    sfs.cpu.set_priv(PrivLevel::Supervisor);
+    assert_eq!(machina_csr_op(&mut sfs, CSR_SEED as u64, 0, 0, 5), 1);
+    sfs.cpu.set_priv(PrivLevel::Machine);
+    sfs.cpu
+        .csr_write(CSR_MSECCFG, MSECCFG_SSEED | MSECCFG_USEED);
+    sfs.cpu.set_priv(PrivLevel::Supervisor);
+    assert_eq!(machina_csr_op(&mut sfs, CSR_SEED as u64, 0, 0, 5), 0);
+    sfs.cpu.set_priv(PrivLevel::User);
+    assert_eq!(machina_csr_op(&mut sfs, CSR_SEED as u64, 0, 0, 5), 0);
 }
 
 // ── M5: Sstc, Smepmp, Smstateen, Sscofpmf, Sv57, Svade/Svadu, AIA ──
@@ -896,7 +880,6 @@ fn test_scalar_crypto_sm4_sm3_sha_and_zkr_seed() {
 #[test]
 fn test_sstc_stimecmp_and_stip_delivery() {
     let ram = Arc::new(RamBlock::new(4096));
-    let ram_ptr = ram.as_ptr();
     let mut root = MemoryRegion::container("root", u64::MAX);
     let region = MemoryRegion::ram_from_block("ram", Arc::clone(&ram));
     root.add_subregion(region, GPA::new(0x8000_0000));
@@ -907,19 +890,15 @@ fn test_sstc_stimecmp_and_stip_delivery() {
     let shared_mip = Arc::new(AtomicU64::new(0));
     let waker = Arc::new(WfiWaker::new());
     let stop = Arc::new(AtomicBool::new(true));
-    let mut fcpu = unsafe {
-        FullSystemCpu::new(
-            RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
-            ram_ptr,
-            0x8000_0000,
-            4096,
-            shared_mip,
-            waker,
-            Arc::as_ptr(&aspace),
-            stop,
-        )
-    };
-    fcpu.cpu.as_ptr = Arc::as_ptr(&aspace) as u64;
+    let mut fcpu = FullSystemCpu::new(
+        RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
+        ram,
+        0x8000_0000,
+        shared_mip,
+        waker,
+        Some(Arc::clone(&aspace)),
+        stop,
+    );
     fcpu.cpu.time_mmio_addr = 0x8000_0100;
 
     // S-mode stimecmp access fails while menvcfg.STCE = 0 or mcounteren.TM = 0.
@@ -1211,7 +1190,6 @@ fn test_cross_hart_plain_jit_store_invalidates_lr_sc_aba() {
 
     let lock = Arc::new(AtomicTbLock::new());
     let ram = Arc::new(RamBlock::new(4096));
-    let ram_ptr = ram.as_ptr();
     let mut root = MemoryRegion::container("root", u64::MAX);
     root.add_subregion(
         MemoryRegion::ram_from_block("ram", Arc::clone(&ram)),
@@ -1220,54 +1198,44 @@ fn test_cross_hart_plain_jit_store_invalidates_lr_sc_aba() {
     let aspace = Arc::new(AddressSpace::new(root));
     aspace.write(GPA::new(0x1100), 8, 0x42);
 
-    let mk_cpu = || unsafe {
+    let mk_cpu = || {
         let mut fc = FullSystemCpu::new(
             RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
-            ram_ptr,
+            Arc::clone(&ram),
             0x1000,
-            4096,
             Arc::new(AtomicU64::new(0)),
             Arc::new(WfiWaker::new()),
-            Arc::as_ptr(&aspace),
+            Some(Arc::clone(&aspace)),
             Arc::new(AtomicBool::new(true)),
         );
         fc.set_atomic_lock(Arc::clone(&lock));
         fc
     };
 
-    let mut h0 = Box::new(mk_cpu());
-    let mut h1 = Box::new(mk_cpu());
+    let mut h0 = mk_cpu();
+    let mut h1 = mk_cpu();
     h0.register_atomic_peer_waker();
     h1.register_atomic_peer_waker();
 
     // Hart 1 warms its TLB on page 0x1000 via a plain store.
-    let env1 = &mut h1.cpu as *mut RiscvCpu as *mut u8;
-    unsafe { machina_mem_write(env1, 0x1108, 1, 8) };
+    machina_mem_write(&mut h1, 0x1108, 1, 8);
     assert!(h1.cpu.mmu.tlb_lookup_write(0x1100).is_some());
 
     // Hart 0 executes LR on 0x1100 -> bumps epoch & signals Hart 1 to exit.
-    let env0 = &mut h0.cpu as *mut RiscvCpu as *mut u8;
-    assert_eq!(unsafe { machina_lr_op(env0, 0x1100, 8) }, 0);
+    assert_eq!(machina_lr_op(&mut h0, 0x1100, 8), 0);
     assert_eq!(h0.cpu.helper_result, 0x42);
-    assert_eq!(
-        h1.cpu.neg_align.load(std::sync::atomic::Ordering::SeqCst),
-        -1
-    );
+    assert!(h1.exit_slot().is_pending());
 
     // Hart 1 re-enters loop (reset_exit_request flushes writable TLB tags!).
     h1.reset_exit_request();
     assert!(h1.cpu.mmu.tlb_lookup_write(0x1100).is_none());
 
     // Hart 1 performs plain store ABA (writes 0x99 then restores 0x42).
-    let env1 = &mut h1.cpu as *mut RiscvCpu as *mut u8;
-    unsafe {
-        machina_mem_write(env1, 0x1100, 0x99, 8);
-        machina_mem_write(env1, 0x1100, 0x42, 8);
-    }
+    machina_mem_write(&mut h1, 0x1100, 0x99, 8);
+    machina_mem_write(&mut h1, 0x1100, 0x42, 8);
 
     // Hart 0's SC MUST fail despite value returning to 0x42!
-    let env0 = &mut h0.cpu as *mut RiscvCpu as *mut u8;
-    assert_eq!(unsafe { machina_sc_op(env0, 0x1100, 0x77, 8) }, 0);
+    assert_eq!(machina_sc_op(&mut h0, 0x1100, 0x77, 8), 0);
     assert_eq!(h0.cpu.helper_result, 1);
     assert_eq!(aspace.read(GPA::new(0x1100), 8), 0x42);
 }

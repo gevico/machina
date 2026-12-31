@@ -97,7 +97,11 @@ fn run_zbs_cfg(cpu: &mut RiscvCpu, insn: u32, cfg: RiscvCfg) -> usize {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, cfg);
+    let mut disas = RiscvDisasContext::new(
+        0,
+        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        cfg,
+    );
     disas.base.max_insns = 1;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 

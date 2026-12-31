@@ -6,11 +6,14 @@
 // cross-thread CPU state access.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
+use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
+use machina_memory::address_space::AddressSpace;
+use machina_memory::ram::RamBlock;
 
 /// CPU run state from the GDB stub's perspective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +74,9 @@ impl Default for GdbCpuSnapshot {
     }
 }
 
-#[derive(Clone, Copy)]
 struct GdbMemAccess {
-    ram_ptr: usize,
-    ram_base: u64,
-    ram_end: u64,
-    as_ptr: usize,
+    ram: Option<(Arc<RamBlock>, u64)>,
+    address_space: Option<Arc<AddressSpace>>,
 }
 
 /// Shared GDB debug state between the server and exec loop.
@@ -274,31 +274,17 @@ impl GdbState {
 
     // -- Memory access configuration --
 
-    /// Set the host RAM pointer and size for memory R/W.
-    ///
-    /// # Safety
-    ///
-    /// `ram_ptr` (when non-null) must point to `ram_size` valid bytes of
-    /// guest RAM, and `as_ptr` (when non-zero) must point to a live
-    /// `AddressSpace`. Both must remain valid and pinned until
-    /// [`Self::clear_mem_access`] returns.
-    pub unsafe fn set_mem_access(
+    /// Attach guest RAM and/or `AddressSpace` handles for GDB memory R/W.
+    pub fn set_mem_access(
         &self,
-        ram_ptr: *const u8,
-        ram_size: u64,
-        ram_base: u64,
-        as_ptr: u64,
+        ram: Option<(Arc<RamBlock>, u64)>,
+        address_space: Option<Arc<AddressSpace>>,
     ) {
         let mut guard = self.mem_access.write().unwrap();
-        *guard = if ram_ptr.is_null() && as_ptr == 0 {
+        *guard = if ram.is_none() && address_space.is_none() {
             None
         } else {
-            Some(GdbMemAccess {
-                ram_ptr: ram_ptr as usize,
-                ram_base,
-                ram_end: ram_base.saturating_add(ram_size),
-                as_ptr: as_ptr as usize,
-            })
+            Some(GdbMemAccess { ram, address_space })
         };
     }
 
@@ -313,38 +299,28 @@ impl GdbState {
     /// concurrent vCPUs or DMA do not cause Rust data races.
     pub fn read_memory(&self, addr: u64, len: usize) -> Vec<u8> {
         let guard = self.mem_access.read().unwrap();
-        let Some(mem) = *guard else {
+        let Some(ref mem) = *guard else {
             return vec![0; len];
         };
         if len == 0 {
             return Vec::new();
         }
-        if mem.ram_ptr != 0
-            && addr >= mem.ram_base
-            && addr
-                .checked_add(len as u64)
-                .is_some_and(|end| end <= mem.ram_end)
-        {
-            let off = (addr - mem.ram_base) as usize;
-            let mut buf = vec![0u8; len];
-            // SAFETY: `mem_access` read lock guarantees `ram_ptr` remains
-            // valid for `[ram_base, ram_end)` until `clear_mem_access()`
-            // acquires the write lock, and bounds were checked above.
-            unsafe {
-                let ptr = (mem.ram_ptr as *const u8).add(off);
-                for (i, slot) in buf.iter_mut().enumerate() {
-                    *slot = (&*ptr.add(i).cast::<AtomicU8>())
-                        .load(Ordering::Relaxed);
+        if let Some((ref ram, ram_base)) = mem.ram {
+            let ram_end = ram_base.saturating_add(ram.size());
+            if addr >= ram_base
+                && addr
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= ram_end)
+            {
+                let off = addr - ram_base;
+                let mut buf = vec![0u8; len];
+                if ram.read_bytes(off, &mut buf) {
+                    return buf;
                 }
             }
-            buf
-        } else if mem.as_ptr != 0 {
+        }
+        if let Some(ref as_) = mem.address_space {
             let mut buf = vec![0u8; len];
-            use machina_core::address::GPA;
-            use machina_memory::address_space::AddressSpace;
-            // SAFETY: `mem_access` read lock guarantees `as_ptr` stays live
-            // until `clear_mem_access()` acquires the write lock.
-            let as_ = unsafe { &*(mem.as_ptr as *const AddressSpace) };
             for (i, byte) in buf.iter_mut().enumerate() {
                 if let Some(pa) = addr.checked_add(i as u64) {
                     *byte = as_.read(GPA::new(pa), 1) as u8;
@@ -360,36 +336,24 @@ impl GdbState {
     /// concurrent vCPUs or DMA do not cause Rust data races.
     pub fn write_memory(&self, addr: u64, data: &[u8]) -> bool {
         let guard = self.mem_access.read().unwrap();
-        let Some(mem) = *guard else {
+        let Some(ref mem) = *guard else {
             return false;
         };
         if data.is_empty() {
             return false;
         }
-        if mem.ram_ptr != 0
-            && addr >= mem.ram_base
-            && addr
-                .checked_add(data.len() as u64)
-                .is_some_and(|end| end <= mem.ram_end)
-        {
-            let off = (addr - mem.ram_base) as usize;
-            // SAFETY: `mem_access` read lock guarantees `ram_ptr` remains
-            // valid for `[ram_base, ram_end)` until `clear_mem_access()`
-            // acquires the write lock, and bounds were checked above.
-            unsafe {
-                let ptr = (mem.ram_ptr as *mut u8).add(off);
-                for (i, &byte) in data.iter().enumerate() {
-                    (&*ptr.add(i).cast::<AtomicU8>())
-                        .store(byte, Ordering::Relaxed);
-                }
+        if let Some((ref ram, ram_base)) = mem.ram {
+            let ram_end = ram_base.saturating_add(ram.size());
+            if addr >= ram_base
+                && addr
+                    .checked_add(data.len() as u64)
+                    .is_some_and(|end| end <= ram_end)
+            {
+                let off = addr - ram_base;
+                return ram.write_bytes(off, data);
             }
-            true
-        } else if mem.as_ptr != 0 {
-            use machina_core::address::GPA;
-            use machina_memory::address_space::AddressSpace;
-            // SAFETY: `mem_access` read lock guarantees `as_ptr` stays live
-            // until `clear_mem_access()` acquires the write lock.
-            let as_ = unsafe { &*(mem.as_ptr as *const AddressSpace) };
+        }
+        if let Some(ref as_) = mem.address_space {
             for (i, &byte) in data.iter().enumerate() {
                 let Some(pa) = addr.checked_add(i as u64) else {
                     return false;

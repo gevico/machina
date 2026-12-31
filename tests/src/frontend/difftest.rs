@@ -386,7 +386,11 @@ fn run_tcgrs(init: &[(usize, u64)], insns: &[u32]) -> RiscvCpu {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, RiscvCfg::default());
+    let mut disas = RiscvDisasContext::new(
+        0,
+        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        RiscvCfg::default(),
+    );
     disas.base.max_insns = insns.len() as u32;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 

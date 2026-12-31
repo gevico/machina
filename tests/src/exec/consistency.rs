@@ -10,7 +10,6 @@ use machina_accel::exec::{
     AtomicTbLock, ChainOutcome, ExecEnv, PerCpuState, PlatformConsistency,
     CODE_REFCOUNT_PAGES,
 };
-use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{new_host_backend, GuestCpu};
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
@@ -23,9 +22,7 @@ use machina_memory::address_space::AddressSpace;
 use machina_memory::ram::RamBlock;
 use machina_memory::region::MemoryRegion;
 use machina_system::cpus::{
-    fault_cause_offset, fault_pc_offset, machina_mem_read, machina_mem_write,
-    neg_align_offset, new_shared_mip, tlb_offsets, tlb_ptr_offset,
-    FullSystemCpu, TLB_SIZE,
+    neg_align_offset, new_shared_mip, riscv_soft_mmu_config, FullSystemCpu,
 };
 use machina_system::loongarch_cpu::{
     loongarch_soft_mmu_config, LoongArchFullSystemCpu,
@@ -105,21 +102,7 @@ fn make_riscv_env(
     consistency: PlatformConsistency,
 ) -> ExecEnv<machina_accel::HostBackend> {
     let mut backend = new_host_backend();
-    backend.mmio = Some(SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-        fast_tag_mode: true,
-    });
+    backend.mmio = Some(riscv_soft_mmu_config());
     backend.neg_align_off = neg_align_offset();
     ExecEnv::with_consistency(backend, 1024 * 1024, consistency)
 }
@@ -134,11 +117,11 @@ fn make_loongarch_env(
     ExecEnv::with_consistency(backend, 1024 * 1024, consistency)
 }
 
-fn make_shared_ram(size: u64) -> (AddressSpace, Arc<RamBlock>) {
+fn make_shared_ram(size: u64) -> (Arc<AddressSpace>, Arc<RamBlock>) {
     let mut root = MemoryRegion::container("system", u64::MAX);
     let (region, ram) = MemoryRegion::ram("ram", size);
     root.add_subregion(region, GPA::new(0));
-    (AddressSpace::new(root), ram)
+    (Arc::new(AddressSpace::new(root)), ram)
 }
 
 fn write_insns(ram: &RamBlock, offset: u64, insns: &[u32]) {
@@ -344,8 +327,6 @@ fn test_shared_atomic_lock_cross_engine_amo_serialization() {
     const COUNTER_OFF: u64 = 0x4000;
 
     let (as_, ram) = make_shared_ram(RAM_SIZE);
-    let as_ptr = &as_ as *const AddressSpace as usize;
-    let ram_ptr = ram.as_ptr() as usize;
     write_ram_u64(&ram, COUNTER_OFF, 0);
 
     // Loop:
@@ -375,6 +356,8 @@ fn test_shared_atomic_lock_cross_engine_amo_serialization() {
 
     let spawn_worker = |shared: Arc<machina_accel::exec::SharedState<_>>,
                         barrier: Arc<Barrier>| {
+        let ram = Arc::clone(&ram);
+        let as_ = Arc::clone(&as_);
         thread::spawn(move || {
             let mut rv = RiscvCpu::new();
             rv.pc = CODE_OFF;
@@ -382,28 +365,21 @@ fn test_shared_atomic_lock_cross_engine_amo_serialization() {
             rv.gpr[2] = COUNTER_OFF;
             rv.gpr[3] = ITERS;
             let stop = Arc::new(AtomicBool::new(true));
-            let mut cpu = unsafe {
-                FullSystemCpu::new(
-                    rv,
-                    ram_ptr as *const u8,
-                    0,
-                    RAM_SIZE,
-                    new_shared_mip(),
-                    Arc::new(WfiWaker::new()),
-                    as_ptr as *const AddressSpace,
-                    stop,
-                )
-            };
-            cpu.set_code_pages(
-                shared.code_pages_ptr(),
-                shared.code_pages_len(),
+            let mut cpu = FullSystemCpu::new(
+                rv,
+                ram,
+                0,
+                new_shared_mip(),
+                Arc::new(WfiWaker::new()),
+                Some(as_),
+                stop,
             );
+            cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
             cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
 
             let mut per_cpu = PerCpuState::new();
             barrier.wait();
-            let reason =
-                unsafe { cpu_exec_loop(&shared, &mut per_cpu, &mut cpu) };
+            let reason = cpu_exec_loop(&shared, &mut per_cpu, &mut cpu);
             assert_eq!(reason, ExitReason::Ecall { priv_level: 3 });
         })
     };
@@ -425,8 +401,6 @@ fn test_shared_atomic_lock_heterogeneous_riscv_and_loongarch() {
     const COUNTER_OFF: u64 = 0x4000;
 
     let (as_, ram) = make_shared_ram(RAM_SIZE);
-    let as_ptr = &as_ as *const AddressSpace as usize;
-    let ram_ptr = ram.as_ptr() as usize;
     write_ram_u64(&ram, COUNTER_OFF, 0);
 
     // RISC-V loop: amoadd.d x0, x1, (x2); addi x3, x3, -1;
@@ -471,6 +445,8 @@ fn test_shared_atomic_lock_heterogeneous_riscv_and_loongarch() {
     let la_shared = Arc::clone(&la_env.shared);
 
     let rv_barrier = Arc::clone(&barrier);
+    let rv_ram = Arc::clone(&ram);
+    let rv_as = Arc::clone(&as_);
     let h_rv = thread::spawn(move || {
         let mut rv = RiscvCpu::new();
         rv.pc = RV_CODE_OFF;
@@ -478,31 +454,26 @@ fn test_shared_atomic_lock_heterogeneous_riscv_and_loongarch() {
         rv.gpr[2] = COUNTER_OFF;
         rv.gpr[3] = ITERS;
         let stop = Arc::new(AtomicBool::new(true));
-        let mut cpu = unsafe {
-            FullSystemCpu::new(
-                rv,
-                ram_ptr as *const u8,
-                0,
-                RAM_SIZE,
-                new_shared_mip(),
-                Arc::new(WfiWaker::new()),
-                as_ptr as *const AddressSpace,
-                stop,
-            )
-        };
-        cpu.set_code_pages(
-            rv_shared.code_pages_ptr(),
-            rv_shared.code_pages_len(),
+        let mut cpu = FullSystemCpu::new(
+            rv,
+            rv_ram,
+            0,
+            new_shared_mip(),
+            Arc::new(WfiWaker::new()),
+            Some(rv_as),
+            stop,
         );
+        cpu.set_code_pages_registry(Arc::clone(&rv_shared.code_pages));
         cpu.set_atomic_lock(Arc::clone(&rv_shared.atomic_lock));
 
         let mut per_cpu = PerCpuState::new();
         rv_barrier.wait();
-        let reason =
-            unsafe { cpu_exec_loop(&rv_shared, &mut per_cpu, &mut cpu) };
+        let reason = cpu_exec_loop(&rv_shared, &mut per_cpu, &mut cpu);
         assert_eq!(reason, ExitReason::Ecall { priv_level: 3 });
     });
 
+    let la_ram = Arc::clone(&ram);
+    let la_as = Arc::clone(&as_);
     let h_la = thread::spawn(move || {
         let mut la = LoongArchCpu::new();
         la.csr_write(CSR_CRMD, CRMD_DA);
@@ -511,25 +482,13 @@ fn test_shared_atomic_lock_heterogeneous_riscv_and_loongarch() {
         la.write_gpr(5, 1);
         la.write_gpr(6, ITERS);
         let stop = Arc::new(AtomicBool::new(true));
-        let mut cpu = unsafe {
-            LoongArchFullSystemCpu::new(
-                la,
-                ram_ptr as *const u8,
-                0,
-                RAM_SIZE,
-                as_ptr as u64,
-                stop,
-            )
-        };
-        cpu.set_code_pages(
-            la_shared.code_pages_ptr(),
-            la_shared.code_pages_len(),
-        );
+        let mut cpu =
+            LoongArchFullSystemCpu::new(la, la_ram, 0, Some(la_as), stop);
+        cpu.set_code_pages_registry(Arc::clone(&la_shared.code_pages));
 
         let mut per_cpu = PerCpuState::new();
         barrier.wait();
-        let reason =
-            unsafe { cpu_exec_loop(&la_shared, &mut per_cpu, &mut cpu) };
+        let reason = cpu_exec_loop(&la_shared, &mut per_cpu, &mut cpu);
         assert_eq!(reason, ExitReason::Halted);
     });
 
@@ -547,7 +506,6 @@ fn test_code_page_registry_cross_engine_invalidation_two_exec_envs() {
     const WRITER_PC: u64 = 0x3000;
 
     let (as_, ram) = make_shared_ram(RAM_SIZE);
-    let as_ptr = &as_ as *const AddressSpace;
 
     // Engine A executes: addi a0, x0, 42; ecall
     write_insns(&ram, TARGET_PC, &[rv_addi(10, 0, 42), rv_ecall()]);
@@ -564,27 +522,20 @@ fn test_code_page_registry_cross_engine_invalidation_two_exec_envs() {
 
     let mut rv_a = RiscvCpu::new();
     rv_a.pc = TARGET_PC;
-    let mut cpu_a = unsafe {
-        FullSystemCpu::new(
-            rv_a,
-            ram.as_ptr(),
-            0,
-            RAM_SIZE,
-            new_shared_mip(),
-            Arc::new(WfiWaker::new()),
-            as_ptr,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
-    cpu_a.set_code_pages(
-        env_a.shared.code_pages_ptr(),
-        env_a.shared.code_pages_len(),
+    let mut cpu_a = FullSystemCpu::new(
+        rv_a,
+        Arc::clone(&ram),
+        0,
+        new_shared_mip(),
+        Arc::new(WfiWaker::new()),
+        Some(Arc::clone(&as_)),
+        Arc::new(AtomicBool::new(true)),
     );
+    cpu_a.set_code_pages_registry(Arc::clone(&env_a.shared.code_pages));
     cpu_a.set_atomic_lock(Arc::clone(&env_a.shared.atomic_lock));
 
     let flags_a = cpu_a.get_flags();
-    let r1 =
-        unsafe { cpu_exec_loop(&env_a.shared, &mut env_a.per_cpu, &mut cpu_a) };
+    let r1 = cpu_exec_loop(&env_a.shared, &mut env_a.per_cpu, &mut cpu_a);
     assert_eq!(r1, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu_a.cpu.gpr[10], 42);
     assert!(env_a.shared.tb_store.lookup(TARGET_PC, flags_a).is_some());
@@ -597,26 +548,19 @@ fn test_code_page_registry_cross_engine_invalidation_two_exec_envs() {
     rv_b.pc = WRITER_PC;
     rv_b.gpr[11] = u64::from(patched_insn);
     rv_b.gpr[12] = TARGET_PC;
-    let mut cpu_b = unsafe {
-        FullSystemCpu::new(
-            rv_b,
-            ram.as_ptr(),
-            0,
-            RAM_SIZE,
-            new_shared_mip(),
-            Arc::new(WfiWaker::new()),
-            as_ptr,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
-    cpu_b.set_code_pages(
-        env_b.shared.code_pages_ptr(),
-        env_b.shared.code_pages_len(),
+    let mut cpu_b = FullSystemCpu::new(
+        rv_b,
+        Arc::clone(&ram),
+        0,
+        new_shared_mip(),
+        Arc::new(WfiWaker::new()),
+        Some(Arc::clone(&as_)),
+        Arc::new(AtomicBool::new(true)),
     );
+    cpu_b.set_code_pages_registry(Arc::clone(&env_b.shared.code_pages));
     cpu_b.set_atomic_lock(Arc::clone(&env_b.shared.atomic_lock));
 
-    let r_write =
-        unsafe { cpu_exec_loop(&env_b.shared, &mut env_b.per_cpu, &mut cpu_b) };
+    let r_write = cpu_exec_loop(&env_b.shared, &mut env_b.per_cpu, &mut cpu_b);
     assert_eq!(r_write, ExitReason::Ecall { priv_level: 3 });
 
     // Engine A's cached TB on TARGET_PAGE must now be invalidated.
@@ -627,8 +571,7 @@ fn test_code_page_registry_cross_engine_invalidation_two_exec_envs() {
     // Re-executing engine A with its warm JumpCache must see the new code.
     cpu_a.cpu.pc = TARGET_PC;
     cpu_a.cpu.gpr[10] = 0;
-    let r2 =
-        unsafe { cpu_exec_loop(&env_a.shared, &mut env_a.per_cpu, &mut cpu_a) };
+    let r2 = cpu_exec_loop(&env_a.shared, &mut env_a.per_cpu, &mut cpu_a);
     assert_eq!(r2, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu_a.cpu.gpr[10], 99);
 }
@@ -640,7 +583,6 @@ fn test_code_page_registry_loongarch_write_invalidates_riscv_engine() {
     const LA_WRITER_PC: u64 = 0x3000;
 
     let (as_, ram) = make_shared_ram(RAM_SIZE);
-    let as_ptr = &as_ as *const AddressSpace;
 
     // RISC-V engine executes: addi a0, x0, 11; ecall
     write_insns(&ram, TARGET_PC, &[rv_addi(10, 0, 11), rv_ecall()]);
@@ -657,28 +599,20 @@ fn test_code_page_registry_loongarch_write_invalidates_riscv_engine() {
 
     let mut rv = RiscvCpu::new();
     rv.pc = TARGET_PC;
-    let mut rv_cpu = unsafe {
-        FullSystemCpu::new(
-            rv,
-            ram.as_ptr(),
-            0,
-            RAM_SIZE,
-            new_shared_mip(),
-            Arc::new(WfiWaker::new()),
-            as_ptr,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
-    rv_cpu.set_code_pages(
-        rv_env.shared.code_pages_ptr(),
-        rv_env.shared.code_pages_len(),
+    let mut rv_cpu = FullSystemCpu::new(
+        rv,
+        Arc::clone(&ram),
+        0,
+        new_shared_mip(),
+        Arc::new(WfiWaker::new()),
+        Some(Arc::clone(&as_)),
+        Arc::new(AtomicBool::new(true)),
     );
+    rv_cpu.set_code_pages_registry(Arc::clone(&rv_env.shared.code_pages));
     rv_cpu.set_atomic_lock(Arc::clone(&rv_env.shared.atomic_lock));
 
     let flags = rv_cpu.get_flags();
-    let r1 = unsafe {
-        cpu_exec_loop(&rv_env.shared, &mut rv_env.per_cpu, &mut rv_cpu)
-    };
+    let r1 = cpu_exec_loop(&rv_env.shared, &mut rv_env.per_cpu, &mut rv_cpu);
     assert_eq!(r1, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(rv_cpu.cpu.gpr[10], 11);
     assert!(rv_env.shared.tb_store.lookup(TARGET_PC, flags).is_some());
@@ -690,24 +624,16 @@ fn test_code_page_registry_loongarch_write_invalidates_riscv_engine() {
     la.set_pc(LA_WRITER_PC);
     la.write_gpr(4, TARGET_PC);
     la.write_gpr(5, u64::from(rv_addi(10, 0, 77)));
-    let mut la_cpu = unsafe {
-        LoongArchFullSystemCpu::new(
-            la,
-            ram.as_ptr(),
-            0,
-            RAM_SIZE,
-            as_ptr as u64,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
-    la_cpu.set_code_pages(
-        la_env.shared.code_pages_ptr(),
-        la_env.shared.code_pages_len(),
+    let mut la_cpu = LoongArchFullSystemCpu::new(
+        la,
+        Arc::clone(&ram),
+        0,
+        Some(Arc::clone(&as_)),
+        Arc::new(AtomicBool::new(true)),
     );
+    la_cpu.set_code_pages_registry(Arc::clone(&la_env.shared.code_pages));
 
-    let r_la = unsafe {
-        cpu_exec_loop(&la_env.shared, &mut la_env.per_cpu, &mut la_cpu)
-    };
+    let r_la = cpu_exec_loop(&la_env.shared, &mut la_env.per_cpu, &mut la_cpu);
     assert_eq!(r_la, ExitReason::Halted);
 
     assert!(rv_env.shared.tb_store.lookup(TARGET_PC, flags).is_none());
@@ -715,9 +641,7 @@ fn test_code_page_registry_loongarch_write_invalidates_riscv_engine() {
 
     rv_cpu.cpu.pc = TARGET_PC;
     rv_cpu.cpu.gpr[10] = 0;
-    let r2 = unsafe {
-        cpu_exec_loop(&rv_env.shared, &mut rv_env.per_cpu, &mut rv_cpu)
-    };
+    let r2 = cpu_exec_loop(&rv_env.shared, &mut rv_env.per_cpu, &mut rv_cpu);
     assert_eq!(r2, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(rv_cpu.cpu.gpr[10], 77);
 }

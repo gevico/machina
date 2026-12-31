@@ -966,13 +966,13 @@ fn test_translator_dispatch_valid_insn() {
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
+    use machina_memory::ram::GuestCodeView;
 
     // ADDI.D r0, r0, 0 (NOP): opcode=0000001011, si12=0, rj=0, rd=0
     let code: [u32; 1] = [0b0000001011 << 22];
-    let guest_base = code.as_ptr().cast::<u8>();
+    let view = GuestCodeView::from_bytes(0, &code[0].to_le_bytes());
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
     machina_accel::new_host_backend().init_context(&mut ir);
 
@@ -994,13 +994,13 @@ fn test_translator_dispatch_invalid_insn() {
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
+    use machina_memory::ram::GuestCodeView;
 
     // Invalid instruction (all zeros)
     let code: [u32; 1] = [0x0000_0000];
-    let guest_base = code.as_ptr().cast::<u8>();
+    let view = GuestCodeView::from_bytes(0, &code[0].to_le_bytes());
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
     machina_accel::new_host_backend().init_context(&mut ir);
 
@@ -1022,11 +1022,10 @@ fn translate_one(insn: u32) -> (usize, machina_guest_loongarch::DisasJumpType) {
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::TranslatorOps;
+    use machina_memory::ram::GuestCodeView;
 
-    let code: [u32; 1] = [insn];
-    let guest_base = code.as_ptr().cast::<u8>();
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let view = GuestCodeView::from_bytes(0, &insn.to_le_bytes());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
     machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
@@ -1045,11 +1044,10 @@ fn translate_one_ir(insn: u32) -> machina_accel::ir::Context {
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::TranslatorOps;
+    use machina_memory::ram::GuestCodeView;
 
-    let code: [u32; 1] = [insn];
-    let guest_base = code.as_ptr().cast::<u8>();
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let view = GuestCodeView::from_bytes(0, &insn.to_le_bytes());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
     machina_accel::new_host_backend().init_context(&mut ir);
     LoongArchTranslator::init_disas_context(&mut ctx, &mut ir);
@@ -1248,7 +1246,10 @@ fn test_helper_bitrev_4b_sign_extends() {
     // Input 0x0100_0000: byte 3 = 0x01, reversed = 0x80
     // Result low 32 = 0x8000_0000, sign-extended = 0xFFFF_FFFF_8000_0000
     let result = loongarch_helper_bitrev_4b(0x0100_0000);
-    assert_eq!(result, -0x8000_0000_i64, "BITREV.4B must sign-extend");
+    assert_eq!(
+        result as i64, -0x8000_0000_i64,
+        "BITREV.4B must sign-extend"
+    );
 }
 
 #[test]
@@ -1260,7 +1261,7 @@ fn test_helper_revb_2h_sign_extends() {
     // Low 32 = 0x8000_3412, bit 31 set → sign-extend
     let result = loongarch_helper_revb_2h(0x0080_1234);
     assert_eq!(
-        result as u64, 0xFFFF_FFFF_8000_3412,
+        result, 0xFFFF_FFFF_8000_3412,
         "REVB.2H must sign-extend when bit 31 is set"
     );
 }
@@ -1305,12 +1306,12 @@ fn test_translator_tb_stop_emits_goto_and_exit() {
         LoongArchDisasContext, LoongArchTranslator,
     };
     use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
+    use machina_memory::ram::GuestCodeView;
 
     let code: [u32; 1] = [0b0000001011 << 22]; // ADDI.D NOP
-    let guest_base = code.as_ptr().cast::<u8>();
+    let view = GuestCodeView::from_bytes(0, &code[0].to_le_bytes());
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, guest_base, LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(0, view, LoongArchCfg::default());
     let mut ir = Context::new();
     machina_accel::new_host_backend().init_context(&mut ir);
 

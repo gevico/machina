@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Board, SoC, and snippet catalog with devicetree-driven machine assembly.
 
 mod boot;

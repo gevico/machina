@@ -78,7 +78,7 @@ pub struct Machine {
     board: String,
     tree: DeviceTree,
     sysbus: SysBus,
-    address_space: AddressSpace,
+    address_space: Arc<AddressSpace>,
     instances: Vec<DtInstance>,
     irq_domains: IrqDomainMap,
     unbound: Vec<String>,
@@ -127,9 +127,10 @@ impl Machine {
         &self.address_space
     }
 
-    /// The guest physical address space, for loading images.
-    pub fn address_space_mut(&mut self) -> &mut AddressSpace {
-        &mut self.address_space
+    /// Shareable handle to the guest physical address space.
+    #[must_use]
+    pub fn address_space_arc(&self) -> Arc<AddressSpace> {
+        Arc::clone(&self.address_space)
     }
 
     /// The probed devices in build order.
@@ -621,7 +622,7 @@ fn build_machine_from_tree(
         board,
         tree,
         sysbus,
-        address_space,
+        address_space: Arc::new(address_space),
         instances,
         irq_domains,
         unbound,

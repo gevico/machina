@@ -1,6 +1,8 @@
 //! RVV 1.0, Zvfhmin, and Zvbb TCG IR translation helpers.
 
-use super::super::cpu::{HELPER_RESULT_OFFSET, MSTATUS_OFFSET, VEC_OFFSET};
+use super::super::cpu::{
+    RiscvCpu, HELPER_RESULT_OFFSET, MSTATUS_OFFSET, VEC_OFFSET,
+};
 use super::super::csr::{MSTATUS_VS, MSTATUS_VS_DIRTY};
 use super::super::vector::decode::{
     decode_rvv_insn, RvvInsn, VecCfgInsn, VecMemInsn, VecMemMode, VecOpInsn,
@@ -83,7 +85,7 @@ fn emit_vsetvl(
     let status = ir.new_temp(Type::I64);
     ir.gen_call(
         status,
-        helper_rvv_vsetvl as *const () as u64,
+        machina_accel::jit_helper!(RiscvCpu, helper_rvv_vsetvl, 3),
         &[ctx.env, insn_c, avl_val, vtype_val],
     );
     emit_illegal_check(ir, status);
@@ -181,7 +183,7 @@ fn emit_vec_op(
                     op.rs1 as u32,
                     VEC_OFFSET as u32,
                     insn,
-                    helper_rvv_op as *const () as u64,
+                    machina_accel::jit_helper!(RiscvCpu, helper_rvv_op, 1),
                 );
                 return;
             }
@@ -195,7 +197,7 @@ fn emit_vec_op(
     let status = ir.new_temp(Type::I64);
     ir.gen_call(
         status,
-        helper_rvv_op as *const () as u64,
+        machina_accel::jit_helper!(RiscvCpu, helper_rvv_op, 1),
         &[ctx.env, insn_c],
     );
     emit_illegal_check(ir, status);
@@ -253,7 +255,7 @@ fn emit_vec_mem(
     let helper = if ctx.vmem_helper != 0 {
         ctx.vmem_helper
     } else {
-        helper_rvv_mem_user as *const () as u64
+        machina_accel::jit_helper!(RiscvCpu, helper_rvv_mem_user, 1)
     };
     let status = ir.new_temp(Type::I64);
     ir.gen_call(status, helper, &[ctx.env, insn_c]);

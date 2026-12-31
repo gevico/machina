@@ -17,6 +17,9 @@ use machina_guest_loongarch::loongarch::mmu::{AccessType, TlbLookupResult};
 use machina_hw_char::dt::Uart16550Dt;
 use machina_hw_loongarch::dt::{EiointcDt, LoongArchCpuDt, LoongArchIpiDt};
 use machina_hw_loongarch::interrupt::LOONGARCH_DEVICE_HWI;
+use machina_memory::address_space::AddressSpace;
+use machina_memory::ram::RamBlock;
+use machina_memory::region::MemoryRegion;
 use machina_platform::{
     build_machine, HwRoot, Machine, MachineOptions, RuntimeBackends,
 };
@@ -54,18 +57,24 @@ fn write_raw_kernel(insns: &[u32]) -> tempfile::NamedTempFile {
 
 #[test]
 fn task45_loongarch_full_system_cpu_sets_address_space_pointer() {
-    let code = [code15_insn(IDLE_OP, 0)];
-    let cpu = unsafe {
-        LoongArchFullSystemCpu::new(
-            LoongArchCpu::new(),
-            code.as_ptr().cast::<u8>(),
-            0,
-            4,
-            0x1234_5678,
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
-    assert_eq!(cpu.cpu.address_space_ptr(), 0x1234_5678);
+    let ram = Arc::new(RamBlock::new(4));
+    assert!(ram.write_bytes(0, &code15_insn(IDLE_OP, 0).to_le_bytes()));
+    let mut root = MemoryRegion::container("root", u64::MAX);
+    let (mmio_ram, mmio_block) = MemoryRegion::ram("mmio_test", 0x1000);
+    root.add_subregion(mmio_ram, GPA::new(0x1000_0000));
+    let space = Arc::new(AddressSpace::new(root));
+
+    let mut cpu = LoongArchFullSystemCpu::new(
+        LoongArchCpu::new(),
+        ram,
+        0,
+        Some(space),
+        Arc::new(AtomicBool::new(true)),
+    );
+    cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
+    loongarch_mem_write(&mut cpu, 0x1000_0010, 0x1234_5678, 4);
+    assert_eq!(mmio_block.read_atomic(0x10, 4), Some(0x1234_5678));
+    assert_eq!(loongarch_mem_read(&mut cpu, 0x1000_0010, 4), 0x1234_5678);
 }
 
 #[test]
@@ -85,18 +94,16 @@ fn task45_loongarch_virt_cpu_runs_under_cpu_manager() {
 
     let mut manager = CpuManager::new();
     let stop_flag = manager.running_flag();
-    let (cpu, interrupts, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
+    let (cpu, interrupts, _bus) = machine
+        .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
     let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);
 
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared) };
+        let exit = manager.run(&shared);
         tx.send(exit).unwrap();
     });
     assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
@@ -122,8 +129,7 @@ fn task83_runtime_cpu_owns_jit_state_and_receives_async_uart_irq() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
-    let runtime_cpu = unsafe { prepared.cpu_mut() };
+    let runtime_cpu = prepared.cpu_mut();
     let runtime_env = runtime_cpu.env_ptr();
     let board_env = {
         let mut board_cpu = board_cpu.lock().unwrap();
@@ -179,8 +185,7 @@ fn task88_runtime_cpu_uses_low_physical_ram_for_direct_map_alias() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
-    let runtime_cpu = unsafe { prepared.cpu_mut() };
+    let runtime_cpu = prepared.cpu_mut();
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     assert_eq!(runtime_cpu.cpu.ram_base_val(), ram_base);
@@ -203,7 +208,7 @@ fn task88_runtime_cpu_uses_low_physical_ram_for_direct_map_alias() {
         .expect("direct-map RAM fetch should populate fast TLB");
     assert_eq!(
         addend.wrapping_add(va as usize),
-        ram_block.as_ptr() as usize + 0x1000,
+        ram_block.host_addr() + 0x1000,
         "fast TLB must target the low physical RAM backing"
     );
 }
@@ -218,26 +223,13 @@ fn task85_runtime_low_mmio_dispatches_before_low_ram_fast_path() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
-    let runtime_cpu = unsafe { prepared.cpu_mut() };
+    let runtime_cpu = prepared.cpu_mut();
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     let ipi_enable_pa = VIRT_IPI_BASE + 0x004;
     let eiointc_enable_pa = VIRT_EIOINTC_BASE + 0x0200;
-    unsafe {
-        loongarch_mem_write(
-            runtime_cpu.env_ptr(),
-            ipi_enable_pa,
-            0xa5a5_5a5a,
-            4,
-        );
-        loongarch_mem_write(
-            runtime_cpu.env_ptr(),
-            eiointc_enable_pa,
-            0x0000_00f0,
-            4,
-        );
-    }
+    loongarch_mem_write(runtime_cpu, ipi_enable_pa, 0xa5a5_5a5a, 4);
+    loongarch_mem_write(runtime_cpu, eiointc_enable_pa, 0x0000_00f0, 4);
 
     let ipi = machine
         .device::<LoongArchIpiDt>("/ipi@1000000")
@@ -259,14 +251,11 @@ fn task96_runtime_low_mmio_read_does_not_populate_ram_fast_tlb() {
     let mut prepared = machine
         .prepare_loongarch_cpu(0, Arc::new(AtomicBool::new(true)))
         .unwrap();
-    // SAFETY: `runtime_cpu` is only borrowed in-place and never swapped out.
-    let runtime_cpu = unsafe { prepared.cpu_mut() };
+    let runtime_cpu = prepared.cpu_mut();
     runtime_cpu.cpu.csr_write(CSR_CRMD, CRMD_DA);
 
     let ipi_enable_pa = VIRT_IPI_BASE + 0x004;
-    unsafe {
-        let _ = loongarch_mem_read(runtime_cpu.env_ptr(), ipi_enable_pa, 4);
-    }
+    let _ = loongarch_mem_read(runtime_cpu, ipi_enable_pa, 4);
 
     assert_eq!(
         runtime_cpu
@@ -288,18 +277,14 @@ fn task97_cpu_manager_runs_secondary_loongarch_cpus() {
 
     let mut manager = CpuManager::new();
     let stop_flag = manager.running_flag();
-    let (cpu0, _irq0, _bus0) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
-    let (cpu1, wake_secondary, _bus1) = unsafe {
-        machine
-            .prepare_loongarch_cpu(1, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
+    let (cpu0, _irq0, _bus0) = machine
+        .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
+    let (cpu1, wake_secondary, _bus1) = machine
+        .prepare_loongarch_cpu(1, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
     manager.add_loongarch_cpu(cpu0);
     manager.add_loongarch_cpu(cpu1);
 
@@ -312,7 +297,7 @@ fn task97_cpu_manager_runs_secondary_loongarch_cpus() {
 
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared) };
+        let exit = manager.run(&shared);
         tx.send(exit).unwrap();
     });
     assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
@@ -346,18 +331,14 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
     let mut manager = CpuManager::new();
     let stop_signal = manager.stop_signal();
     let stop_flag = manager.running_flag();
-    let (cpu0, _irq0, _bus0) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
-    let (cpu1, _irq1, _bus1) = unsafe {
-        machine
-            .prepare_loongarch_cpu(1, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
+    let (cpu0, _irq0, _bus0) = machine
+        .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
+    let (cpu1, _irq1, _bus1) = machine
+        .prepare_loongarch_cpu(1, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
     manager.add_loongarch_cpu(cpu0);
     manager.add_loongarch_cpu(cpu1);
 
@@ -370,7 +351,7 @@ fn task97_threaded_loongarch_buffer_full_continues_until_stop() {
 
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared) };
+        let exit = manager.run(&shared);
         tx.send(exit).unwrap();
     });
 
@@ -399,18 +380,16 @@ fn task84_loongarch_idle_waits_for_async_irq_instead_of_exiting_vm() {
 
     let mut manager = CpuManager::new();
     let stop_flag = manager.running_flag();
-    let (cpu, interrupts, _bus) = unsafe {
-        machine
-            .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
-            .unwrap()
-            .into_parts()
-    };
+    let (cpu, interrupts, _bus) = machine
+        .prepare_loongarch_cpu(0, Arc::clone(&stop_flag))
+        .unwrap()
+        .into_parts();
     let wake_interrupts = Arc::clone(&interrupts);
     manager.add_loongarch_cpu(cpu);
 
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared) };
+        let exit = manager.run(&shared);
         tx.send(exit).unwrap();
     });
 

@@ -9,6 +9,7 @@
 
 pub mod consistency;
 pub mod exec_loop;
+pub mod exit_flag;
 pub mod tb_store;
 
 mod arch_exit;
@@ -18,12 +19,16 @@ pub use consistency::{
     AtomicTbLock, AtomicTbLockGuard, CodePageInvalidator, CodePageRegistry,
     PlatformConsistency, SharedAtomicLock, CODE_REFCOUNT_PAGES,
 };
-pub use exec_loop::{cpu_exec_loop_env, ExitReason};
+pub use exec_loop::{
+    cpu_exec_loop, cpu_exec_loop_env, cpu_exec_loop_with_exit,
+    exec_single_insn, ExitReason,
+};
+pub use exit_flag::ExitFlagSlot;
 pub use tb_store::{ChainOutcome, TbStore};
 
 use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::code_buffer::CodeBuffer;
@@ -120,6 +125,8 @@ pub struct SharedState<B: HostCodeGen> {
     /// Monotonically incremented whenever any TB is invalidated so vCPUs
     /// drop stale inline indirect-branch cache entries.
     pub invalidate_epoch: AtomicU64,
+    /// Number of threads currently inside an execution loop for this engine.
+    pub(crate) active_exec_threads: AtomicUsize,
 }
 
 // SAFETY: code_buf emit is serialized by translate_lock;
@@ -164,6 +171,27 @@ impl<B: HostCodeGen> SharedState<B> {
     /// in the shared [`CodePageRegistry`].
     pub fn notify_code_page_write(&self, phys_page: u64) {
         self.code_pages.notify_write(phys_page);
+    }
+
+    /// Flush all cached TBs and rewind the JIT code buffer to `code_gen_start`.
+    ///
+    /// Panics if any vCPU thread is currently executing inside `cpu_exec_loop`
+    /// or `exec_single_insn` on this `SharedState`.
+    pub fn reset_code_cache(&self) {
+        let _guard = self.translate_lock.lock().unwrap();
+        assert_eq!(
+            self.active_exec_threads.load(Ordering::Acquire),
+            0,
+            "reset_code_cache called while vCPU threads are still executing"
+        );
+        self.tb_store.invalidate_all(self.code_buf(), &self.backend);
+        // SAFETY: `translate_lock` is held and `active_exec_threads == 0`,
+        // so no thread is reading, patching, or executing code in `code_buf`.
+        unsafe {
+            self.tb_store.flush();
+            self.code_buf_mut().set_offset(self.code_gen_start);
+        }
+        self.bump_invalidate_epoch();
     }
 }
 
@@ -267,6 +295,7 @@ impl<B: HostCodeGen + Send + Sync + 'static> ExecEnv<B> {
             atomic_lock: consistency.atomic_lock,
             code_pages: consistency.code_pages,
             invalidate_epoch: AtomicU64::new(0),
+            active_exec_threads: AtomicUsize::new(0),
         });
         shared
             .code_pages

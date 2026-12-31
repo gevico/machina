@@ -4,6 +4,7 @@ use std::sync::Arc;
 use machina_accel::GuestCpu;
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_loongarch::loongarch::csr::*;
+use machina_memory::ram::RamBlock;
 use machina_system::loongarch_cpu::LoongArchFullSystemCpu;
 
 const SWI0: u64 = 1 << 0;
@@ -12,18 +13,15 @@ const TIMER: u64 = 1 << 11;
 const IPI: u64 = 1 << 12;
 
 fn full_system_cpu(cpu: LoongArchCpu) -> LoongArchFullSystemCpu {
-    let code = Box::leak(Box::new([0x0340_0000u32]));
-    let ptr = code.as_ptr().cast::<u8>();
-    unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            ptr,
-            0,
-            4,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    }
+    let ram = Arc::new(RamBlock::new(4));
+    assert!(ram.write_bytes(0, &0x0340_0000u32.to_le_bytes()));
+    LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    )
 }
 
 fn interrupt_vector(base: u64, irq: u32, vs: u64) -> u64 {

@@ -19,6 +19,7 @@ use machina_hw_core::irq::{InterruptSource, IrqSink};
 use machina_hw_intc::eiointc::Eiointc;
 use machina_hw_intc::ipi::LoongArchIpi;
 use machina_hw_loongarch::iocsr::VirtIocsrBus;
+use machina_memory::ram::GuestCodeView;
 
 const IPI_LINE: u64 = 1 << 12;
 const OP_IOCSRRD_B: u32 = 0b0000011001001000000000;
@@ -86,8 +87,11 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
     let mut ir = Context::new();
     backend.init_context(&mut ir);
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, code.as_ptr(), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        GuestCodeView::from_bytes(0, &code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = insns.len() as u32;
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 

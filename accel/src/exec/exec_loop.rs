@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 
+use super::exit_flag::ExitFlagSlot;
 use super::tb_store::ChainOutcome;
 use super::{ExecEnv, PerCpuState, SharedState, MIN_CODE_BUF_REMAINING};
 use crate::cpu::{ArchExitAction, GuestCpu};
@@ -25,20 +26,60 @@ pub enum ExitReason {
     BufferFull,
 }
 
+/// RAII guard tracking an active execution thread on `SharedState` so
+/// `reset_code_cache` cannot rewind the code buffer while JIT code is running.
+struct ExecThreadGuard<'a, B: HostCodeGen> {
+    shared: &'a SharedState<B>,
+}
+
+impl<'a, B: HostCodeGen> ExecThreadGuard<'a, B> {
+    fn enter(shared: &'a SharedState<B>) -> Self {
+        let _guard = shared.translate_lock.lock().unwrap();
+        shared.active_exec_threads.fetch_add(1, Ordering::AcqRel);
+        Self { shared }
+    }
+}
+
+impl<B: HostCodeGen> Drop for ExecThreadGuard<'_, B> {
+    fn drop(&mut self) {
+        self.shared
+            .active_exec_threads
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Convenience wrapper: runs `cpu_exec_loop` using an `ExecEnv`.
-///
-/// # Safety
-/// The caller must ensure `cpu.env_ptr()` points to a valid
-/// CPU state struct matching the globals in `ir_ctx`.
-pub unsafe fn cpu_exec_loop_env<B, C>(
-    env: &mut ExecEnv<B>,
-    cpu: &mut C,
-) -> ExitReason
+pub fn cpu_exec_loop_env<B, C>(env: &mut ExecEnv<B>, cpu: &mut C) -> ExitReason
 where
     B: HostCodeGen,
     C: GuestCpu<IrContext = Context>,
 {
     cpu_exec_loop(&env.shared, &mut env.per_cpu, cpu)
+}
+
+/// Core CPU execution loop with an optional cross-thread [`ExitFlagSlot`]
+/// bound to `cpu.exit_flag()` for the duration of the loop.
+pub fn cpu_exec_loop_with_exit<B, C>(
+    shared: &SharedState<B>,
+    per_cpu: &mut PerCpuState,
+    cpu: &mut C,
+    exit_slot: Option<&ExitFlagSlot>,
+) -> ExitReason
+where
+    B: HostCodeGen,
+    C: GuestCpu<IrContext = Context>,
+{
+    let _exec_guard = ExecThreadGuard::enter(shared);
+    let _exit_bind = exit_slot
+        .zip(cpu.exit_flag().map(std::ptr::NonNull::from))
+        .map(|(slot, ptr)| {
+            // SAFETY: `cpu` is borrowed exclusively for the entire duration
+            // of `cpu_exec_loop_inner` and never moved or overwritten;
+            // `_exit_bind` drops (clearing the pointer under mutex) before
+            // this function returns.
+            unsafe { slot.bind_raw(ptr) }
+        });
+    cpu_exec_loop_inner(shared, per_cpu, cpu)
 }
 
 /// Core CPU execution loop.
@@ -47,11 +88,19 @@ where
 /// per-vCPU state (owned by each thread). Supports both
 /// single-threaded serial and multi-threaded concurrent
 /// vCPU execution.
-///
-/// # Safety
-/// The caller must ensure `cpu.env_ptr()` points to a valid
-/// CPU state struct matching the globals in `ir_ctx`.
-pub unsafe fn cpu_exec_loop<B, C>(
+pub fn cpu_exec_loop<B, C>(
+    shared: &SharedState<B>,
+    per_cpu: &mut PerCpuState,
+    cpu: &mut C,
+) -> ExitReason
+where
+    B: HostCodeGen,
+    C: GuestCpu<IrContext = Context>,
+{
+    cpu_exec_loop_with_exit(shared, per_cpu, cpu, None)
+}
+
+fn cpu_exec_loop_inner<B, C>(
     shared: &SharedState<B>,
     per_cpu: &mut PerCpuState,
     cpu: &mut C,
@@ -174,9 +223,13 @@ where
 
         let raw_exit = if shared.tb_store.get(tb_idx).contains_atomic {
             let _atomic_guard = shared.atomic_lock.lock();
-            cpu_tb_exec(shared, cpu, tb_idx)
+            // SAFETY: `tb_idx` was allocated and translated in `shared`, and
+            // `cpu.env_ptr()` points to the guest CPU state for this call.
+            unsafe { cpu_tb_exec(shared, cpu, tb_idx) }
         } else {
-            cpu_tb_exec(shared, cpu, tb_idx)
+            // SAFETY: `tb_idx` was allocated and translated in `shared`, and
+            // `cpu.env_ptr()` points to the guest CPU state for this call.
+            unsafe { cpu_tb_exec(shared, cpu, tb_idx) }
         };
         let (last_tb, exit_code) = decode_tb_exit(raw_exit);
 
@@ -657,6 +710,156 @@ fn count_guest_insns(ir: &Context) -> u16 {
         .filter(|op| op.opc == Opcode::InsnStart)
         .count();
     u16::try_from(count).unwrap_or(u16::MAX).max(1)
+}
+
+/// Translate (or look up) a 1-instruction TB at the current PC and execute it,
+/// returning the decoded TB exit code. Returns `None` if translation produced
+/// zero bytes (for example on fetch fault or full code buffer).
+pub fn exec_single_insn<B, C>(
+    shared: &SharedState<B>,
+    per_cpu: &mut PerCpuState,
+    cpu: &mut C,
+) -> Option<usize>
+where
+    B: HostCodeGen,
+    C: GuestCpu<IrContext = Context>,
+{
+    let _exec_guard = ExecThreadGuard::enter(shared);
+    let pc = cpu.get_pc();
+    let flags = cpu.get_flags();
+    let tb_idx = tb_find_single(shared, per_cpu, cpu, pc, flags)?;
+    let raw_exit = if shared.tb_store.get(tb_idx).contains_atomic {
+        let _atomic_guard = shared.atomic_lock.lock();
+        // SAFETY: `tb_idx` was translated into `shared`, and `cpu.env_ptr()`
+        // points to the guest CPU state for the duration of this call.
+        unsafe { cpu_tb_exec(shared, cpu, tb_idx) }
+    } else {
+        // SAFETY: `tb_idx` was translated into `shared`, and `cpu.env_ptr()`
+        // points to the guest CPU state for the duration of this call.
+        unsafe { cpu_tb_exec(shared, cpu, tb_idx) }
+    };
+    let (_last_tb, exit_code) = decode_tb_exit(raw_exit);
+    Some(exit_code)
+}
+
+fn tb_find_single<B, C>(
+    shared: &SharedState<B>,
+    per_cpu: &mut PerCpuState,
+    cpu: &mut C,
+    pc: u64,
+    flags: u32,
+) -> Option<usize>
+where
+    B: HostCodeGen,
+    C: GuestCpu<IrContext = Context>,
+{
+    if let Some(idx) = per_cpu.jump_cache.lookup(pc) {
+        let tb = shared.tb_store.get(idx);
+        if !tb.invalid.load(Ordering::Acquire)
+            && tb.gen.load(Ordering::Acquire) == shared.tb_store.global_gen()
+            && tb.pc == pc
+            && tb.flags == flags
+        {
+            return Some(idx);
+        }
+    }
+    if let Some(idx) = shared.tb_store.lookup(pc, flags) {
+        per_cpu.jump_cache.insert(pc, idx);
+        return Some(idx);
+    }
+    tb_gen_single(shared, per_cpu, cpu, pc, flags)
+}
+
+fn tb_gen_single<B, C>(
+    shared: &SharedState<B>,
+    per_cpu: &mut PerCpuState,
+    cpu: &mut C,
+    pc: u64,
+    flags: u32,
+) -> Option<usize>
+where
+    B: HostCodeGen,
+    C: GuestCpu<IrContext = Context>,
+{
+    if shared.code_buf().remaining() < MIN_CODE_BUF_REMAINING {
+        return None;
+    }
+
+    let mut guard = shared.translate_lock.lock().unwrap();
+
+    if let Some(idx) = shared.tb_store.lookup(pc, flags) {
+        per_cpu.jump_cache.insert(pc, idx);
+        return Some(idx);
+    }
+
+    // SAFETY: `translate_lock` is held exclusively for TB allocation and emit.
+    let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, 0) }?;
+
+    guard.ir_ctx.reset();
+    guard.ir_ctx.tb_idx = tb_idx as u32;
+
+    let guest_size = cpu.gen_code(&mut guard.ir_ctx, pc, 1);
+    if guest_size == 0 {
+        // SAFETY: `translate_lock` is held and `tb_idx` is not yet published.
+        unsafe {
+            let tb = shared.tb_store.get_mut(tb_idx);
+            tb.invalid.store(true, Ordering::Release);
+        }
+        return None;
+    }
+    let phys_pc = cpu.last_phys_pc();
+    // SAFETY: `translate_lock` is held and `tb_idx` is not yet published.
+    unsafe {
+        let tb = shared.tb_store.get_mut(tb_idx);
+        tb.size = guest_size;
+        tb.icount = count_guest_insns(&guard.ir_ctx);
+        tb.instret_discarded = guard.ir_ctx.instret_discarded;
+        tb.phys_pc = phys_pc;
+        tb.gen
+            .store(shared.tb_store.global_gen(), Ordering::Release);
+    }
+
+    shared.backend.clear_goto_tb_offsets();
+
+    // SAFETY: `translate_lock` serializes mutable code-buffer writes.
+    let code_buf_mut = unsafe { shared.code_buf_mut() };
+    let saved_offset = code_buf_mut.offset();
+    let Ok(host_offset) =
+        translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut)
+    else {
+        // SAFETY: discard unpublished TB and rewind buffer under translate_lock.
+        unsafe {
+            code_buf_mut.set_offset(saved_offset);
+            let tb = shared.tb_store.get_mut(tb_idx);
+            tb.invalid.store(true, Ordering::Release);
+        }
+        return None;
+    };
+    let host_size = shared.code_buf().offset() - host_offset;
+
+    // SAFETY: `translate_lock` is held and `tb_idx` is not yet published.
+    unsafe {
+        let tb = shared.tb_store.get_mut(tb_idx);
+        tb.host_offset = host_offset;
+        tb.host_size = host_size;
+        tb.contains_atomic = guard.ir_ctx.contains_atomic;
+    }
+
+    let offsets = shared.backend.goto_tb_offsets();
+    // SAFETY: `translate_lock` is held and `tb_idx` is not yet published.
+    unsafe {
+        let tb = shared.tb_store.get_mut(tb_idx);
+        for (i, offset) in offsets.iter().enumerate() {
+            if let Some((jmp, reset)) = offset {
+                tb.set_jmp_insn_offset(i, *jmp as u32);
+                tb.set_jmp_reset_offset(i, *reset as u32);
+            }
+        }
+    }
+
+    shared.tb_store.insert(tb_idx);
+    per_cpu.jump_cache.insert(pc, tb_idx);
+    Some(tb_idx)
 }
 
 /// Execute a single TB and return the exit value.

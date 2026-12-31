@@ -32,6 +32,12 @@ use self::gen_common::{
     TCG_BAR_SC, TCG_MO_ALL, TCG_MO_LD_LD, TCG_MO_LD_ST, TCG_MO_ST_LD,
     TCG_MO_ST_ST,
 };
+
+macro_rules! fpu_addr {
+    ($fn:ident, $n:tt) => {
+        machina_accel::jit_helper!(super::cpu::RiscvCpu, fpu::$fn, $n) as usize
+    };
+}
 use self::gen_rva::{
     AMO_ADD, AMO_AND, AMO_OR, AMO_XOR, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
     CBO_ZERO,
@@ -1201,19 +1207,31 @@ impl Decode<Context> for RiscvDisasContext {
         if !self.cfg.ext_zbc && !self.cfg.ext_zbkc {
             return false;
         }
-        self.gen_clmul_op(ir, a, helpers::helper_clmul)
+        self.gen_clmul_op(
+            ir,
+            a,
+            machina_accel::jit_helper!(pure2, helpers::helper_clmul),
+        )
     }
 
     fn trans_clmulh(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
         if !self.cfg.ext_zbc && !self.cfg.ext_zbkc {
             return false;
         }
-        self.gen_clmul_op(ir, a, helpers::helper_clmulh)
+        self.gen_clmul_op(
+            ir,
+            a,
+            machina_accel::jit_helper!(pure2, helpers::helper_clmulh),
+        )
     }
 
     fn trans_clmulr(&mut self, ir: &mut Context, a: &ArgsR) -> bool {
         require_cfg!(self, ext_zbc);
-        self.gen_clmul_op(ir, a, helpers::helper_clmulr)
+        self.gen_clmul_op(
+            ir,
+            a,
+            machina_accel::jit_helper!(pure2, helpers::helper_clmulr),
+        )
     }
 
     // ============================================================
@@ -1519,7 +1537,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fminm_s as *const ()) as usize,
+            fpu_addr!(helper_fminm_s, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1534,7 +1552,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmaxm_s as *const ()) as usize,
+            fpu_addr!(helper_fmaxm_s, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1549,7 +1567,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fminm_d as *const ()) as usize,
+            fpu_addr!(helper_fminm_d, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1564,7 +1582,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmaxm_d as *const ()) as usize,
+            fpu_addr!(helper_fmaxm_d, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1579,7 +1597,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fminm_h as *const ()) as usize,
+            fpu_addr!(helper_fminm_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1594,7 +1612,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmaxm_h as *const ()) as usize,
+            fpu_addr!(helper_fmaxm_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1610,7 +1628,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fround_s as *const ()) as usize,
+            fpu_addr!(helper_fround_s, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1625,7 +1643,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_froundnx_s as *const ()) as usize,
+            fpu_addr!(helper_froundnx_s, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1640,7 +1658,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fround_d as *const ()) as usize,
+            fpu_addr!(helper_fround_d, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1655,7 +1673,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_froundnx_d as *const ()) as usize,
+            fpu_addr!(helper_froundnx_d, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1670,7 +1688,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fround_h as *const ()) as usize,
+            fpu_addr!(helper_fround_h, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1685,7 +1703,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_froundnx_h as *const ()) as usize,
+            fpu_addr!(helper_froundnx_h, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1699,7 +1717,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs1 = self.fpr_load(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvtmod_w_d as *const ()) as usize,
+            fpu_addr!(helper_fcvtmod_w_d, 1),
             &[self.env, rs1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1714,7 +1732,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fltq_s as *const ()) as usize,
+            fpu_addr!(helper_fltq_s, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1728,7 +1746,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fleq_s as *const ()) as usize,
+            fpu_addr!(helper_fleq_s, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1742,7 +1760,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fltq_d as *const ()) as usize,
+            fpu_addr!(helper_fltq_d, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1756,7 +1774,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fleq_d as *const ()) as usize,
+            fpu_addr!(helper_fleq_d, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1770,7 +1788,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fltq_h as *const ()) as usize,
+            fpu_addr!(helper_fltq_h, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1784,7 +1802,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fleq_h as *const ()) as usize,
+            fpu_addr!(helper_fleq_h, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -1804,7 +1822,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_s_bf16 as *const ()) as usize,
+            fpu_addr!(helper_fcvt_s_bf16, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -1819,7 +1837,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_bf16_s as *const ()) as usize,
+            fpu_addr!(helper_fcvt_bf16_s, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -2091,7 +2109,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmadd_s as *const ()) as usize,
+                fpu_addr!(helper_fmadd_s, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2120,7 +2138,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmsub_s as *const ()) as usize,
+                fpu_addr!(helper_fmsub_s, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2149,7 +2167,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fnmsub_s as *const ()) as usize,
+                fpu_addr!(helper_fnmsub_s, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2178,7 +2196,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fnmadd_s as *const ()) as usize,
+                fpu_addr!(helper_fnmadd_s, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2206,7 +2224,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fadd_s as *const ()) as usize,
+                fpu_addr!(helper_fadd_s, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2233,7 +2251,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fsub_s as *const ()) as usize,
+                fpu_addr!(helper_fsub_s, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2260,7 +2278,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmul_s as *const ()) as usize,
+                fpu_addr!(helper_fmul_s, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2287,7 +2305,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fdiv_s as *const ()) as usize,
+                fpu_addr!(helper_fdiv_s, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2313,7 +2331,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fsqrt_s as *const ()) as usize,
+                fpu_addr!(helper_fsqrt_s, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2376,7 +2394,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmin_s as *const ()) as usize,
+                fpu_addr!(helper_fmin_s, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -2402,7 +2420,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmax_s as *const ()) as usize,
+                fpu_addr!(helper_fmax_s, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -2428,7 +2446,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_feq_s as *const ()) as usize,
+                fpu_addr!(helper_feq_s, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -2453,7 +2471,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_flt_s as *const ()) as usize,
+                fpu_addr!(helper_flt_s, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -2478,7 +2496,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fle_s as *const ()) as usize,
+                fpu_addr!(helper_fle_s, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -2491,7 +2509,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs1 = self.fpr_load(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fclass_s as *const ()) as usize,
+            fpu_addr!(helper_fclass_s, 1),
             &[self.env, rs1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -2516,7 +2534,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_w_s as *const ()) as usize,
+                fpu_addr!(helper_fcvt_w_s, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2541,7 +2559,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_wu_s as *const ()) as usize,
+                fpu_addr!(helper_fcvt_wu_s, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2567,7 +2585,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_s_w as *const ()) as usize,
+                fpu_addr!(helper_fcvt_s_w, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2593,7 +2611,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_s_wu as *const ()) as usize,
+                fpu_addr!(helper_fcvt_s_wu, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2644,7 +2662,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_l_s as *const ()) as usize,
+                fpu_addr!(helper_fcvt_l_s, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2669,7 +2687,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_lu_s as *const ()) as usize,
+                fpu_addr!(helper_fcvt_lu_s, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2695,7 +2713,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_s_l as *const ()) as usize,
+                fpu_addr!(helper_fcvt_s_l, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2721,7 +2739,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_s_lu as *const ()) as usize,
+                fpu_addr!(helper_fcvt_s_lu, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -2764,7 +2782,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmadd_d as *const ()) as usize,
+                fpu_addr!(helper_fmadd_d, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2793,7 +2811,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmsub_d as *const ()) as usize,
+                fpu_addr!(helper_fmsub_d, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2822,7 +2840,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fnmsub_d as *const ()) as usize,
+                fpu_addr!(helper_fnmsub_d, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2851,7 +2869,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fnmadd_d as *const ()) as usize,
+                fpu_addr!(helper_fnmadd_d, 4),
                 &[self.env, rs1, rs2, rs3, rm],
             )
         };
@@ -2879,7 +2897,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fadd_d as *const ()) as usize,
+                fpu_addr!(helper_fadd_d, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2906,7 +2924,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fsub_d as *const ()) as usize,
+                fpu_addr!(helper_fsub_d, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2933,7 +2951,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmul_d as *const ()) as usize,
+                fpu_addr!(helper_fmul_d, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2960,7 +2978,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fdiv_d as *const ()) as usize,
+                fpu_addr!(helper_fdiv_d, 3),
                 &[self.env, rs1, rs2, rm],
             )
         };
@@ -2986,7 +3004,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fsqrt_d as *const ()) as usize,
+                fpu_addr!(helper_fsqrt_d, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3049,7 +3067,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmin_d as *const ()) as usize,
+                fpu_addr!(helper_fmin_d, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -3075,7 +3093,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fmax_d as *const ()) as usize,
+                fpu_addr!(helper_fmax_d, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -3101,7 +3119,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_feq_d as *const ()) as usize,
+                fpu_addr!(helper_feq_d, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -3126,7 +3144,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_flt_d as *const ()) as usize,
+                fpu_addr!(helper_flt_d, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -3151,7 +3169,7 @@ impl Decode<Context> for RiscvDisasContext {
         } else {
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fle_d as *const ()) as usize,
+                fpu_addr!(helper_fle_d, 2),
                 &[self.env, rs1, rs2],
             )
         };
@@ -3164,7 +3182,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs1 = self.fpr_load(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fclass_d as *const ()) as usize,
+            fpu_addr!(helper_fclass_d, 1),
             &[self.env, rs1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3190,7 +3208,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_s_d as *const ()) as usize,
+                fpu_addr!(helper_fcvt_s_d, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3216,7 +3234,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_d_s as *const ()) as usize,
+                fpu_addr!(helper_fcvt_d_s, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3241,7 +3259,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_w_d as *const ()) as usize,
+                fpu_addr!(helper_fcvt_w_d, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3266,7 +3284,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_wu_d as *const ()) as usize,
+                fpu_addr!(helper_fcvt_wu_d, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3292,7 +3310,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_d_w as *const ()) as usize,
+                fpu_addr!(helper_fcvt_d_w, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3318,7 +3336,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_d_wu as *const ()) as usize,
+                fpu_addr!(helper_fcvt_d_wu, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3344,7 +3362,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_l_d as *const ()) as usize,
+                fpu_addr!(helper_fcvt_l_d, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3369,7 +3387,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_lu_d as *const ()) as usize,
+                fpu_addr!(helper_fcvt_lu_d, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3395,7 +3413,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_d_l as *const ()) as usize,
+                fpu_addr!(helper_fcvt_d_l, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3421,7 +3439,7 @@ impl Decode<Context> for RiscvDisasContext {
             let rm = ir.new_const(Type::I64, a.rm as u64);
             self.gen_helper_call(
                 ir,
-                (fpu::helper_fcvt_d_lu as *const ()) as usize,
+                fpu_addr!(helper_fcvt_d_lu, 2),
                 &[self.env, rs1, rm],
             )
         };
@@ -3472,7 +3490,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmadd_h as *const ()) as usize,
+            fpu_addr!(helper_fmadd_h, 4),
             &[self.env, rs1, rs2, rs3, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3488,7 +3506,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmsub_h as *const ()) as usize,
+            fpu_addr!(helper_fmsub_h, 4),
             &[self.env, rs1, rs2, rs3, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3504,7 +3522,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fnmsub_h as *const ()) as usize,
+            fpu_addr!(helper_fnmsub_h, 4),
             &[self.env, rs1, rs2, rs3, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3520,7 +3538,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fnmadd_h as *const ()) as usize,
+            fpu_addr!(helper_fnmadd_h, 4),
             &[self.env, rs1, rs2, rs3, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3536,7 +3554,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fadd_h as *const ()) as usize,
+            fpu_addr!(helper_fadd_h, 3),
             &[self.env, rs1, rs2, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3551,7 +3569,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fsub_h as *const ()) as usize,
+            fpu_addr!(helper_fsub_h, 3),
             &[self.env, rs1, rs2, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3566,7 +3584,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmul_h as *const ()) as usize,
+            fpu_addr!(helper_fmul_h, 3),
             &[self.env, rs1, rs2, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3581,7 +3599,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fdiv_h as *const ()) as usize,
+            fpu_addr!(helper_fdiv_h, 3),
             &[self.env, rs1, rs2, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3595,7 +3613,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fsqrt_h as *const ()) as usize,
+            fpu_addr!(helper_fsqrt_h, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3610,7 +3628,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fsgnj_h as *const ()) as usize,
+            fpu_addr!(helper_fsgnj_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3624,7 +3642,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fsgnjn_h as *const ()) as usize,
+            fpu_addr!(helper_fsgnjn_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3638,7 +3656,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fsgnjx_h as *const ()) as usize,
+            fpu_addr!(helper_fsgnjx_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3652,7 +3670,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmin_h as *const ()) as usize,
+            fpu_addr!(helper_fmin_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3666,7 +3684,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fmax_h as *const ()) as usize,
+            fpu_addr!(helper_fmax_h, 2),
             &[self.env, rs1, rs2],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3680,7 +3698,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_feq_h as *const ()) as usize,
+            fpu_addr!(helper_feq_h, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3693,7 +3711,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_flt_h as *const ()) as usize,
+            fpu_addr!(helper_flt_h, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3706,7 +3724,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs2 = self.fpr_load(ir, a.rs2);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fle_h as *const ()) as usize,
+            fpu_addr!(helper_fle_h, 2),
             &[self.env, rs1, rs2],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3718,7 +3736,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rs1 = self.fpr_load(ir, a.rs1);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fclass_h as *const ()) as usize,
+            fpu_addr!(helper_fclass_h, 1),
             &[self.env, rs1],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3734,7 +3752,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_w_h as *const ()) as usize,
+            fpu_addr!(helper_fcvt_w_h, 2),
             &[self.env, rs1, rm],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3747,7 +3765,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_wu_h as *const ()) as usize,
+            fpu_addr!(helper_fcvt_wu_h, 2),
             &[self.env, rs1, rm],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3760,7 +3778,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_l_h as *const ()) as usize,
+            fpu_addr!(helper_fcvt_l_h, 2),
             &[self.env, rs1, rm],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3773,7 +3791,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_lu_h as *const ()) as usize,
+            fpu_addr!(helper_fcvt_lu_h, 2),
             &[self.env, rs1, rm],
         );
         self.gen_set_gpr(ir, a.rd, res);
@@ -3790,7 +3808,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_h_w as *const ()) as usize,
+            fpu_addr!(helper_fcvt_h_w, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3804,7 +3822,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_h_wu as *const ()) as usize,
+            fpu_addr!(helper_fcvt_h_wu, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3818,7 +3836,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_h_l as *const ()) as usize,
+            fpu_addr!(helper_fcvt_h_l, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3832,7 +3850,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_h_lu as *const ()) as usize,
+            fpu_addr!(helper_fcvt_h_lu, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3851,7 +3869,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_s_h as *const ()) as usize,
+            fpu_addr!(helper_fcvt_s_h, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3867,7 +3885,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_h_s as *const ()) as usize,
+            fpu_addr!(helper_fcvt_h_s, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3884,7 +3902,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_d_h as *const ()) as usize,
+            fpu_addr!(helper_fcvt_d_h, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);
@@ -3901,7 +3919,7 @@ impl Decode<Context> for RiscvDisasContext {
         let rm = ir.new_const(Type::I64, a.rm as u64);
         let res = self.gen_helper_call(
             ir,
-            (fpu::helper_fcvt_h_d as *const ()) as usize,
+            fpu_addr!(helper_fcvt_h_d, 2),
             &[self.env, rs1, rm],
         );
         self.fpr_store(ir, a.rd, res);

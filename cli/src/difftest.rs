@@ -7,10 +7,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use machina_accel::ir::opcode::Opcode;
+use machina_accel::exec::exec_single_insn;
 use machina_accel::ir::tb::{
-    decode_tb_exit, EXCP_ECALL, EXCP_FENCE_I, EXCP_MRET, EXCP_PRIV_CSR,
-    EXCP_SFENCE_VMA, EXCP_SRET, EXCP_WFI, TB_EXIT_NOCHAIN,
+    EXCP_ECALL, EXCP_FENCE_I, EXCP_MRET, EXCP_PRIV_CSR, EXCP_SFENCE_VMA,
+    EXCP_SRET, EXCP_WFI, TB_EXIT_NOCHAIN,
 };
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
@@ -37,9 +37,7 @@ pub fn run_difftest(
             }
         };
     let ram_base = prepared.ram_base();
-    // SAFETY: `fs_cpu` is only borrowed locally inside `run_difftest` and is
-    // never swapped or moved out of `prepared`.
-    let (shared, per_cpu, fs_cpu) = unsafe { prepared.parts_mut() };
+    let (shared, per_cpu, fs_cpu) = prepared.parts_mut();
 
     // Capture DUT initial PC.
     let init_pc = fs_cpu.get_pc();
@@ -426,34 +424,9 @@ fn exec_one_insn<B: HostCodeGen>(
     per_cpu: &mut machina_accel::exec::PerCpuState,
     cpu: &mut FullSystemCpu,
 ) -> bool {
-    let pc = cpu.get_pc();
-    let flags = cpu.get_flags();
-
-    // Translate one instruction.
-    let tb_idx = match tb_find_single(shared, per_cpu, cpu, pc, flags) {
-        Some(idx) => idx,
-        None => {
-            // Check for fetch fault.
-            if cpu.check_mem_fault() {
-                return true;
-            }
-            return false;
-        }
+    let Some(exit_code) = exec_single_insn(shared, per_cpu, cpu) else {
+        return cpu.check_mem_fault();
     };
-
-    // Execute the single-instruction TB.
-    let raw_exit = unsafe {
-        let tb = shared.tb_store.get(tb_idx);
-        let _atomic_guard =
-            tb.contains_atomic.then(|| shared.atomic_lock.lock());
-        let tb_ptr = shared.code_buf().ptr_at(tb.host_offset);
-        let env_ptr = cpu.env_ptr();
-        let prologue_fn: machina_accel::TbEntryFn =
-            core::mem::transmute(shared.code_buf().base_ptr());
-        prologue_fn(env_ptr, tb_ptr)
-    };
-
-    let (_last_tb, exit_code) = decode_tb_exit(raw_exit);
 
     // Handle exit codes (same as exec_loop).
     match exit_code {
@@ -529,133 +502,6 @@ fn exec_one_insn<B: HostCodeGen>(
     }
 
     true
-}
-
-/// Find (or translate) a single-instruction TB.
-fn tb_find_single<B: HostCodeGen>(
-    shared: &machina_accel::exec::SharedState<B>,
-    per_cpu: &mut machina_accel::exec::PerCpuState,
-    cpu: &mut FullSystemCpu,
-    pc: u64,
-    flags: u32,
-) -> Option<usize> {
-    // Always generate fresh single-insn TBs (don't reuse
-    // multi-insn TBs from cache).
-    // But we can cache single-insn TBs by pc+flags.
-    if let Some(idx) = per_cpu.jump_cache.lookup(pc) {
-        let tb = shared.tb_store.get(idx);
-        if !tb.invalid.load(Ordering::Acquire)
-            && tb.pc == pc
-            && tb.flags == flags
-        {
-            return Some(idx);
-        }
-    }
-
-    if let Some(idx) = shared.tb_store.lookup(pc, flags) {
-        per_cpu.jump_cache.insert(pc, idx);
-        return Some(idx);
-    }
-
-    // Translate with max_insns=1.
-    tb_gen_single(shared, per_cpu, cpu, pc, flags)
-}
-
-/// Translate exactly one instruction into a new TB.
-fn tb_gen_single<B: HostCodeGen>(
-    shared: &machina_accel::exec::SharedState<B>,
-    per_cpu: &mut machina_accel::exec::PerCpuState,
-    cpu: &mut FullSystemCpu,
-    pc: u64,
-    flags: u32,
-) -> Option<usize> {
-    use machina_accel::exec::MIN_CODE_BUF_REMAINING;
-    use machina_accel::translate::translate;
-
-    if shared.code_buf().remaining() < MIN_CODE_BUF_REMAINING {
-        return None;
-    }
-
-    let mut guard = shared.translate_lock.lock().unwrap();
-
-    if let Some(idx) = shared.tb_store.lookup(pc, flags) {
-        per_cpu.jump_cache.insert(pc, idx);
-        return Some(idx);
-    }
-
-    let tb_idx = unsafe { shared.tb_store.alloc(pc, flags, 0) }?;
-
-    guard.ir_ctx.reset();
-    guard.ir_ctx.tb_idx = tb_idx as u32;
-
-    // Key: max_insns = 1 for single-step.
-    let guest_size = cpu.gen_code(
-        &mut guard.ir_ctx,
-        pc,
-        1, // one instruction per TB
-    );
-    if guest_size == 0 {
-        unsafe {
-            let tb = shared.tb_store.get_mut(tb_idx);
-            tb.invalid.store(true, Ordering::Release);
-        }
-        return None;
-    }
-    unsafe {
-        let tb = shared.tb_store.get_mut(tb_idx);
-        tb.size = guest_size;
-        tb.icount = count_guest_insns(&guard.ir_ctx);
-        tb.instret_discarded = guard.ir_ctx.instret_discarded;
-        tb.phys_pc = cpu.last_phys_pc();
-    }
-
-    shared.backend.clear_goto_tb_offsets();
-
-    let code_buf_mut = unsafe { shared.code_buf_mut() };
-    let saved_offset = code_buf_mut.offset();
-    let Ok(host_offset) =
-        translate(&mut guard.ir_ctx, &shared.backend, code_buf_mut)
-    else {
-        // Buffer full: drop the unpublished TB and its bytes.
-        unsafe {
-            code_buf_mut.set_offset(saved_offset);
-            let tb = shared.tb_store.get_mut(tb_idx);
-            tb.invalid.store(true, Ordering::Release);
-        }
-        return None;
-    };
-    let host_size = shared.code_buf().offset() - host_offset;
-
-    unsafe {
-        let tb = shared.tb_store.get_mut(tb_idx);
-        tb.host_offset = host_offset;
-        tb.host_size = host_size;
-    }
-
-    let offsets = shared.backend.goto_tb_offsets();
-    unsafe {
-        let tb = shared.tb_store.get_mut(tb_idx);
-        for (i, offset) in offsets.iter().enumerate() {
-            if let Some((jmp, reset)) = offset {
-                tb.set_jmp_insn_offset(i, *jmp as u32);
-                tb.set_jmp_reset_offset(i, *reset as u32);
-            }
-        }
-    }
-
-    shared.tb_store.insert(tb_idx);
-    per_cpu.jump_cache.insert(pc, tb_idx);
-
-    Some(tb_idx)
-}
-
-fn count_guest_insns(ir: &machina_accel::ir::context::Context) -> u16 {
-    let count = ir
-        .ops()
-        .iter()
-        .filter(|op| op.opc == Opcode::InsnStart)
-        .count();
-    u16::try_from(count).unwrap_or(u16::MAX).max(1)
 }
 
 /// Check if an IO error is a connection reset.

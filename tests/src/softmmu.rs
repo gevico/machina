@@ -321,9 +321,12 @@ fn test_cross_page_insn_scoped_by_pc() {
     use machina_guest_riscv::riscv::ext::RiscvCfg;
     use machina_guest_riscv::riscv::RiscvDisasContext;
 
-    let base = std::ptr::null::<u8>();
     let cfg = RiscvCfg::default();
-    let mut d = RiscvDisasContext::new(0x8000_0000, base, cfg);
+    let mut d = RiscvDisasContext::new(
+        0x8000_0000,
+        machina_memory::ram::GuestCodeView::from_bytes(0x8000_0000, &[0; 4]),
+        cfg,
+    );
     d.cross_page_insn = 0xDEADBEEF;
     d.cross_page_pc = 0x8000_0FFE;
 
@@ -770,9 +773,12 @@ fn test_cross_page_fetch_guard_behavior() {
     use machina_guest_riscv::riscv::ext::RiscvCfg;
     use machina_guest_riscv::riscv::RiscvDisasContext;
 
-    let base = 0x1000 as *const u8; // non-null dummy
     let cfg = RiscvCfg::default();
-    let mut d = RiscvDisasContext::new(0x8000_0000, base, cfg);
+    let mut d = RiscvDisasContext::new(
+        0x8000_0000,
+        machina_memory::ram::GuestCodeView::from_bytes(0x8000_0000, &[0; 4]),
+        cfg,
+    );
 
     // Set up cross-page instruction.
     d.cross_page_insn = 0xAABBCCDD;

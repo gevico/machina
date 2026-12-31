@@ -514,23 +514,31 @@ impl AddressSpace {
         true
     }
 
-    /// Atomic 64-bit compare-and-swap on a writable RAM range at 8-byte aligned
-    /// guest physical address `addr`. Returns `None` if `addr` is unaligned or
-    /// not backed by writable RAM; returns `Some(true)` if the swap succeeded.
-    pub fn cas_u64(&self, addr: GPA, expected: u64, new: u64) -> Option<bool> {
-        if !addr.0.is_multiple_of(8) {
-            return None;
-        }
+    /// Return the safe RAM or ROM backing window containing
+    /// `[addr, addr + min_size)` as
+    /// `(block, block_offset_of_range, range_base_gpa, range_size)`.
+    pub fn code_window(
+        &self,
+        addr: GPA,
+        min_size: u64,
+    ) -> Option<(std::sync::Arc<crate::ram::RamBlock>, u64, u64, u64)> {
         let fv = self.flat_view.read().unwrap();
         let fr = fv.lookup(addr)?;
-        let FlatRangeKind::Ram { block } = &fr.kind else {
-            return None;
-        };
-        let off = fr.offset_in_region + (addr.0 - fr.addr.0);
-        if (addr.0 - fr.addr.0).checked_add(8)? > fr.size {
+        let end = addr.0.checked_add(min_size)?;
+        if end > fr.addr.0 + fr.size {
             return None;
         }
-        block.cas_u64(off, expected, new)
+        match &fr.kind {
+            FlatRangeKind::Ram { block } | FlatRangeKind::Rom { block } => {
+                Some((
+                    std::sync::Arc::clone(block),
+                    fr.offset_in_region,
+                    fr.addr.0,
+                    fr.size,
+                ))
+            }
+            FlatRangeKind::Io { .. } => None,
+        }
     }
 
     /// Atomically zero `len` bytes in writable RAM starting at `addr`.

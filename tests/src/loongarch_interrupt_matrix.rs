@@ -23,6 +23,7 @@ use machina_hw_loongarch::iocsr::VirtIocsrBus;
 use machina_hw_virtio::block::VirtioBlk;
 use machina_hw_virtio::mmio::VirtioMmio;
 use machina_memory::address_space::AddressSpace;
+use machina_memory::ram::RamBlock;
 use machina_memory::region::{MemoryRegion, MmioOps};
 use machina_system::loongarch_cpu::LoongArchFullSystemCpu;
 
@@ -158,18 +159,15 @@ fn unmask_word(irq: u32) -> u64 {
 }
 
 fn full_system_cpu(cpu: LoongArchCpu) -> LoongArchFullSystemCpu {
-    let code = Box::leak(Box::new([0x0340_0000u32]));
-    let ptr = code.as_ptr().cast::<u8>();
-    unsafe {
-        LoongArchFullSystemCpu::new(
-            cpu,
-            ptr,
-            0,
-            4,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    }
+    let ram = Arc::new(RamBlock::new(4));
+    assert!(ram.write_bytes(0, &0x0340_0000u32.to_le_bytes()));
+    LoongArchFullSystemCpu::new(
+        cpu,
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    )
 }
 
 fn interrupt_vector(base: u64, irq: u32, vs: u64) -> u64 {

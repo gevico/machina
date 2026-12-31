@@ -10,7 +10,7 @@ use machina_accel::ir::{Cond, Context, TempIdx, Type};
 use super::helpers;
 use super::LoongArchDisasContext;
 
-use super::super::cpu::{FCC_OFFSET, FPR_OFFSET};
+use super::super::cpu::{LoongArchCpu, FCC_OFFSET, FPR_OFFSET};
 
 pub fn fpr_get(
     ctx: &LoongArchDisasContext,
@@ -77,7 +77,11 @@ pub fn check_fpe(ctx: &mut LoongArchDisasContext, ir: &mut Context) -> bool {
     let chk = ir.new_temp(Type::I64);
     ir.gen_call(
         chk,
-        helpers::loongarch_helper_check_fpe as *const () as u64,
+        machina_accel::jit_helper!(
+            LoongArchCpu,
+            helpers::loongarch_helper_check_fpe,
+            0
+        ),
         &[env_tmp],
     );
     let zero = ir.new_const(Type::I64, 0);
@@ -102,12 +106,12 @@ pub fn gen_fp_arith_s(
     fd: u8,
     fj: u8,
     fk: u8,
-    helper: machina_accel::jit_fn_ptr!(unsafe fn(u64, u64) -> u64),
+    helper: u64,
 ) {
     let a = fpr_get(ctx, ir, fj);
     let b = fpr_get(ctx, ir, fk);
     let d = ir.new_temp(Type::I64);
-    ir.gen_call(d, helper as *const () as u64, &[a, b]);
+    ir.gen_call(d, helper, &[a, b]);
     fpr_set(ctx, ir, fd, d);
 }
 
@@ -117,20 +121,14 @@ pub fn gen_fp_arith_fcsr(
     fd: u8,
     fj: u8,
     fk: u8,
-    helper: machina_accel::jit_fn_ptr!(
-        unsafe fn(*mut u8, u64, u64, u64, u64) -> u64
-    ),
+    helper: u64,
 ) {
     let a = fpr_get(ctx, ir, fj);
     let b = fpr_get(ctx, ir, fk);
     let fd_tmp = ir.new_const(Type::I64, u64::from(fd));
     let pc = ir.new_const(Type::I64, ctx.base.pc_next - 4);
     let trap = ir.new_temp(Type::I64);
-    ir.gen_call(
-        trap,
-        helper as *const () as u64,
-        &[ctx.env, fd_tmp, a, b, pc],
-    );
+    ir.gen_call(trap, helper, &[ctx.env, fd_tmp, a, b, pc]);
     check_fp_trap(ir, trap);
 }
 
@@ -139,11 +137,11 @@ pub fn gen_fp_unary(
     ir: &mut Context,
     fd: u8,
     fj: u8,
-    helper: machina_accel::jit_fn_ptr!(unsafe fn(u64) -> u64),
+    helper: u64,
 ) {
     let a = fpr_get(ctx, ir, fj);
     let d = ir.new_temp(Type::I64);
-    ir.gen_call(d, helper as *const () as u64, &[a]);
+    ir.gen_call(d, helper, &[a]);
     fpr_set(ctx, ir, fd, d);
 }
 
@@ -152,15 +150,13 @@ pub fn gen_fp_unary_fcsr(
     ir: &mut Context,
     fd: u8,
     fj: u8,
-    helper: machina_accel::jit_fn_ptr!(
-        unsafe fn(*mut u8, u64, u64, u64) -> u64
-    ),
+    helper: u64,
 ) {
     let a = fpr_get(ctx, ir, fj);
     let fd_tmp = ir.new_const(Type::I64, u64::from(fd));
     let pc = ir.new_const(Type::I64, ctx.base.pc_next - 4);
     let trap = ir.new_temp(Type::I64);
-    ir.gen_call(trap, helper as *const () as u64, &[ctx.env, fd_tmp, a, pc]);
+    ir.gen_call(trap, helper, &[ctx.env, fd_tmp, a, pc]);
     check_fp_trap(ir, trap);
 }
 
@@ -170,12 +166,12 @@ pub fn gen_fp_cmp(
     cd: u8,
     fj: u8,
     fk: u8,
-    helper: machina_accel::jit_fn_ptr!(unsafe fn(u64, u64) -> u64),
+    helper: u64,
 ) {
     let a = fpr_get(ctx, ir, fj);
     let b = fpr_get(ctx, ir, fk);
     let d = ir.new_temp(Type::I64);
-    ir.gen_call(d, helper as *const () as u64, &[a, b]);
+    ir.gen_call(d, helper, &[a, b]);
     fcc_set(ctx, ir, cd, d);
 }
 
@@ -185,20 +181,14 @@ pub fn gen_fp_cmp_fcsr(
     cd: u8,
     fj: u8,
     fk: u8,
-    helper: machina_accel::jit_fn_ptr!(
-        unsafe fn(*mut u8, u64, u64, u64, u64) -> u64
-    ),
+    helper: u64,
 ) {
     let a = fpr_get(ctx, ir, fj);
     let b = fpr_get(ctx, ir, fk);
     let cd_tmp = ir.new_const(Type::I64, u64::from(cd));
     let pc = ir.new_const(Type::I64, ctx.base.pc_next - 4);
     let trap = ir.new_temp(Type::I64);
-    ir.gen_call(
-        trap,
-        helper as *const () as u64,
-        &[ctx.env, cd_tmp, a, b, pc],
-    );
+    ir.gen_call(trap, helper, &[ctx.env, cd_tmp, a, b, pc]);
     check_fp_trap(ir, trap);
 }
 
@@ -209,9 +199,7 @@ pub fn gen_fp_fused_fcsr(
     fj: u8,
     fk: u8,
     fa: u8,
-    helper: machina_accel::jit_fn_ptr!(
-        unsafe fn(*mut u8, u64, u64, u64, u64, u64) -> u64
-    ),
+    helper: u64,
 ) {
     let fj = fpr_get(ctx, ir, fj);
     let fk = fpr_get(ctx, ir, fk);
@@ -219,10 +207,6 @@ pub fn gen_fp_fused_fcsr(
     let fd_tmp = ir.new_const(Type::I64, u64::from(fd));
     let pc = ir.new_const(Type::I64, ctx.base.pc_next - 4);
     let trap = ir.new_temp(Type::I64);
-    ir.gen_call(
-        trap,
-        helper as *const () as u64,
-        &[ctx.env, fd_tmp, fj, fk, fa, pc],
-    );
+    ir.gen_call(trap, helper, &[ctx.env, fd_tmp, fj, fk, fa, pc]);
     check_fp_trap(ir, trap);
 }

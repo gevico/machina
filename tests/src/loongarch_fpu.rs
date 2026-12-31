@@ -21,6 +21,7 @@ use machina_guest_loongarch::loongarch::trans::{
     LoongArchDisasContext, LoongArchTranslator,
 };
 use machina_guest_loongarch::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const OP_FADD_S: u32 = 0b00000001000000001;
 const OP_FADD_D: u32 = 0b00000001000000010;
@@ -218,8 +219,11 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
     let mut ir = Context::new();
     backend.init_context(&mut ir);
 
-    let mut ctx =
-        LoongArchDisasContext::new(0, code.as_ptr(), LoongArchCfg::default());
+    let mut ctx = LoongArchDisasContext::new(
+        0,
+        GuestCodeView::from_bytes(0, &code),
+        LoongArchCfg::default(),
+    );
     ctx.base.max_insns = insns.len() as u32;
     translator_loop::<LoongArchTranslator>(&mut ctx, &mut ir);
 
@@ -231,16 +235,22 @@ fn run_la(cpu: &mut LoongArchCpu, insns: &[u32]) -> usize {
 struct FpuExecLoopCpu {
     cpu: LoongArchCpu,
     code: Vec<u8>,
+    code_view: GuestCodeView,
 }
 
 impl FpuExecLoopCpu {
     fn new(insns: &[u32]) -> Self {
         let code: Vec<u8> =
             insns.iter().flat_map(|insn| insn.to_le_bytes()).collect();
+        let code_view = GuestCodeView::from_bytes(0, &code);
         let mut cpu = LoongArchCpu::new();
         cpu.set_guest_base(code.as_ptr() as u64);
         cpu.csr_write(CSR_EUEN, EUEN_FPE);
-        Self { cpu, code }
+        Self {
+            cpu,
+            code,
+            code_view,
+        }
     }
 
     fn reset_for_fbranch(&mut self, cj: usize, fcc: u8) {
@@ -274,7 +284,7 @@ impl GuestCpu for FpuExecLoopCpu {
         let limit = max_insns.min(avail as u32);
         let mut ctx = LoongArchDisasContext::new(
             pc,
-            self.code.as_ptr(),
+            self.code_view.clone(),
             LoongArchCfg::default(),
         );
         ctx.base.max_insns = limit;
@@ -332,7 +342,7 @@ impl GuestCpu for FpuExecLoopCpu {
 }
 
 fn run_fpu_exec_loop(env: &mut ExecEnv<HostBackend>, cpu: &mut FpuExecLoopCpu) {
-    let r = unsafe { cpu_exec_loop_env(env, cpu) };
+    let r = cpu_exec_loop_env(env, cpu);
     assert_eq!(r, ExitReason::Halted);
 }
 
@@ -2186,7 +2196,7 @@ fn check_fpe_disabled_raises_fpd() {
     cpu.set_pc(0x1000);
     cpu.csr_write(CSR_EENTRY, 0x9000_0000);
 
-    let status = unsafe { helpers::loongarch_helper_check_fpe(cpu.env_ptr()) };
+    let status = helpers::loongarch_helper_check_fpe(&mut cpu);
 
     assert_eq!(status, 1);
     assert_eq!(cpu.pc(), 0x9000_0000);
@@ -2202,7 +2212,7 @@ fn check_fpe_enabled_returns_zero() {
     cpu.csr_write(CSR_EUEN, EUEN_FPE);
     cpu.set_pc(0x2000);
 
-    let vec = unsafe { helpers::loongarch_helper_check_fpe(cpu.env_ptr()) };
+    let vec = helpers::loongarch_helper_check_fpe(&mut cpu);
     assert_eq!(vec, 0);
 }
 
@@ -2276,10 +2286,8 @@ fn fcsr_helper_roundtrip() {
     let mut cpu = LoongArchCpu::new();
     cpu.csr_write(CSR_EUEN, EUEN_FPE);
 
-    unsafe {
-        helpers::loongarch_helper_movgr2fcsr(cpu.env_ptr(), 0x0200);
-    }
-    let val = unsafe { helpers::loongarch_helper_movfcsr2gr(cpu.env_ptr()) };
+    helpers::loongarch_helper_movgr2fcsr(&mut cpu, 0x0200);
+    let val = helpers::loongarch_helper_movfcsr2gr(&mut cpu);
     assert_eq!(val, 0x0200);
 }
 

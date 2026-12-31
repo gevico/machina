@@ -95,13 +95,14 @@ fn enc_vmem(
 }
 
 fn run_rvv_tb(cpu: &mut RiscvCpu, insns: &[u32], mem: &mut [u8]) -> u64 {
+    use machina_memory::ram::{GuestCodeView, RamBlock};
     let mut code = Vec::with_capacity(insns.len() * 4);
     for &i in insns {
         code.extend_from_slice(&i.to_le_bytes());
     }
-    cpu.guest_base = mem.as_mut_ptr() as u64;
-    cpu.ram_base = 0;
-    cpu.ram_end = mem.len() as u64;
+    let block = Arc::new(RamBlock::new(mem.len().max(1) as u64));
+    assert!(block.write_bytes(0, mem));
+    cpu.set_ram(Arc::clone(&block), 0);
     cpu.pc = 0;
 
     let mut backend = new_host_backend();
@@ -111,14 +112,20 @@ fn run_rvv_tb(cpu: &mut RiscvCpu, insns: &[u32], mem: &mut [u8]) -> u64 {
 
     let mut ir = Context::new();
     backend.init_context(&mut ir);
-    let mut d = RiscvDisasContext::new(0, code.as_ptr(), cpu.profile.cfg);
+    let mut d = RiscvDisasContext::new(
+        0,
+        GuestCodeView::from_bytes(0, &code),
+        cpu.profile.cfg,
+    );
     d.base.max_insns = insns.len() as u32;
     translator_loop::<RiscvTranslator>(&mut d, &mut ir);
 
     let env_ptr = cpu as *mut RiscvCpu as *mut u8;
-    unsafe {
+    let res = unsafe {
         translate_and_execute(&mut ir, &mut backend, &mut buf, env_ptr) as u64
-    }
+    };
+    assert!(block.read_bytes(0, mem));
+    res
 }
 
 #[test]
@@ -598,7 +605,6 @@ fn test_rvv_memory_modes_segments_fof_and_fullsystem_vstart_restart() {
     // Full-system machina_rvv_mem with PMP denying element 2, verifying
     // exact vstart=2 fault and clean restart after opening PMP.
     let ram = Arc::new(RamBlock::new(8192));
-    let ram_ptr = ram.as_ptr();
     let mut root = MemoryRegion::container("root", u64::MAX);
     root.add_subregion(
         MemoryRegion::ram_from_block("ram", Arc::clone(&ram)),
@@ -608,18 +614,15 @@ fn test_rvv_memory_modes_segments_fof_and_fullsystem_vstart_restart() {
     for i in 0..4u32 {
         aspace.write(GPA::new(0x1ff8 + u64::from(i) * 4), 4, u64::from(50 + i));
     }
-    let mut fc = unsafe {
-        FullSystemCpu::new(
-            RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
-            ram_ptr,
-            0x1000,
-            8192,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(WfiWaker::new()),
-            Arc::as_ptr(&aspace),
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
+    let mut fc = FullSystemCpu::new(
+        RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
+        ram,
+        0x1000,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(WfiWaker::new()),
+        Some(Arc::clone(&aspace)),
+        Arc::new(AtomicBool::new(true)),
+    );
     // PMP entry 0: allow page 0x1000..0x2000 (NAPOT 4K, RWX) for S-mode.
     fc.cpu
         .try_csr_write(0x3b0, (0x1000u64 >> 2) | 0x1ff)
@@ -631,12 +634,7 @@ fn test_rvv_memory_modes_segments_fof_and_fullsystem_vstart_restart() {
     fc.cpu.gpr[10] = 0x1ff8; // elems 0,1 in 0x1000 page; elems 2,3 in 0x2000
 
     let vle32 = enc_vmem(false, 1, 0b00, 1, 0x00, 10, 6, 7);
-    let status = unsafe {
-        machina_rvv_mem(
-            &mut fc.cpu as *mut RiscvCpu as *mut u8,
-            u64::from(vle32),
-        )
-    };
+    let status = machina_rvv_mem(&mut fc, u64::from(vle32));
     assert_eq!(status, 1); // LoadAccessFault at elem 2
     assert_eq!(fc.cpu.csr.mcause, 5);
     assert_eq!(fc.cpu.csr.mtval, 0x2000);
@@ -652,12 +650,7 @@ fn test_rvv_memory_modes_segments_fof_and_fullsystem_vstart_restart() {
     fc.cpu.try_csr_write(0x3a0, 0x1f1f).unwrap();
     fc.cpu.set_priv(PrivLevel::Supervisor);
 
-    let status2 = unsafe {
-        machina_rvv_mem(
-            &mut fc.cpu as *mut RiscvCpu as *mut u8,
-            u64::from(vle32),
-        )
-    };
+    let status2 = machina_rvv_mem(&mut fc, u64::from(vle32));
     assert_eq!(status2, 0);
     assert_eq!(fc.cpu.csr.vstart, 0);
     assert_eq!(fc.cpu.vec.get_elem_u64(7, 2, 4, 16), 52);
@@ -817,7 +810,6 @@ fn test_rvv_round6b_review_regressions() {
 
     // 9. Cross-page Sv39 vector load + store fault VS=Dirty check.
     let ram = Arc::new(RamBlock::new(0x10000));
-    let ram_ptr = ram.as_ptr();
     let mut root = MemoryRegion::container("root", u64::MAX);
     root.add_subregion(
         MemoryRegion::ram_from_block("ram", Arc::clone(&ram)),
@@ -836,18 +828,15 @@ fn test_rvv_round6b_review_regressions() {
     aspace.write(GPA::new(0xc000), 2, 0xdead);
     aspace.write(GPA::new(0x9000), 2, 0x1111); // poison contiguous page
 
-    let mut fc = unsafe {
-        FullSystemCpu::new(
-            RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
-            ram_ptr,
-            0x0,
-            0x10000,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(WfiWaker::new()),
-            Arc::as_ptr(&aspace),
-            Arc::new(AtomicBool::new(true)),
-        )
-    };
+    let mut fc = FullSystemCpu::new(
+        RiscvCpu::new_with_model(RiscvCpuModel::MaxRv64),
+        ram,
+        0x0,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(WfiWaker::new()),
+        Some(Arc::clone(&aspace)),
+        Arc::new(AtomicBool::new(true)),
+    );
     fc.cpu.try_csr_write(0x3b0, u64::MAX).unwrap();
     fc.cpu.try_csr_write(0x3a0, 0x1f).unwrap();
     fc.cpu
@@ -859,15 +848,7 @@ fn test_rvv_round6b_review_regressions() {
     fc.cpu.gpr[10] = 0x1ffe;
 
     let vle32 = enc_vmem(false, 1, 0b00, 1, 0x00, 10, 6, 3);
-    assert_eq!(
-        unsafe {
-            machina_rvv_mem(
-                &mut fc.cpu as *mut RiscvCpu as *mut u8,
-                u64::from(vle32),
-            )
-        },
-        0
-    );
+    assert_eq!(machina_rvv_mem(&mut fc, u64::from(vle32)), 0);
     assert_eq!(fc.cpu.vec.get_elem_u64(3, 0, 4, 16), 0xdead_beef);
 
     // Cross-page store where page 1 is RO must fault without modifying page 0
@@ -876,15 +857,7 @@ fn test_rvv_round6b_review_regressions() {
     fc.cpu.csr.vl = 2;
     fc.cpu.gpr[10] = 0x1ffa; // elem 0 at 0x1ffa (OK), elem 1 at 0x1ffe (RO p1)
     let vse32 = enc_vmem(true, 1, 0b00, 1, 0x00, 10, 6, 3);
-    assert_eq!(
-        unsafe {
-            machina_rvv_mem(
-                &mut fc.cpu as *mut RiscvCpu as *mut u8,
-                u64::from(vse32),
-            )
-        },
-        1
-    );
+    assert_eq!(machina_rvv_mem(&mut fc, u64::from(vse32)), 1);
     assert_eq!(fc.cpu.csr.vstart, 1);
     assert_eq!(fc.cpu.csr.mstatus & MSTATUS_VS, MSTATUS_VS);
     assert_eq!(aspace.read(GPA::new(0x8ffe), 2), 0xbeef); // untouched!

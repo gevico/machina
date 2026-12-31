@@ -1,7 +1,9 @@
 //! RVA gen helpers: atomic load-reserved / store-conditional,
 //! AMO read-modify-write, swap, min/max.
 
-use super::super::cpu::{HELPER_RESULT_HI_OFFSET, HELPER_RESULT_OFFSET};
+use super::super::cpu::{
+    RiscvCpu, HELPER_RESULT_HI_OFFSET, HELPER_RESULT_OFFSET,
+};
 use super::super::insn_decode::*;
 use super::super::RiscvDisasContext;
 use super::gen_common::{TCG_BAR_LDAQ, TCG_BAR_STRL, TCG_MO_ALL};
@@ -86,7 +88,11 @@ impl RiscvDisasContext {
             self.gen_helper_call_checked(ir, self.sc_helper, &args)
         } else {
             let r = ir.new_temp(Type::I64);
-            ir.gen_call(r, helper_sc as *const () as u64, &args);
+            ir.gen_call(
+                r,
+                machina_accel::jit_helper!(RiscvCpu, helper_sc, 3),
+                &args,
+            );
             r
         };
         if a.aq != 0 {
@@ -280,7 +286,7 @@ impl RiscvDisasContext {
         let target_helper = if self.amocas_helper != 0 {
             self.amocas_helper
         } else {
-            helper_amocas as *const () as u64
+            machina_accel::jit_helper!(RiscvCpu, helper_amocas, 4)
         };
         let status = ir.new_temp(Type::I64);
         ir.gen_call(status, target_helper, &args);
@@ -330,7 +336,7 @@ impl RiscvDisasContext {
             let status = ir.new_temp(Type::I64);
             ir.gen_call(
                 status,
-                helper_cbo_zero as *const () as u64,
+                machina_accel::jit_helper!(RiscvCpu, helper_cbo_zero, 1),
                 &[self.env, addr],
             );
             let zero = ir.new_const(Type::I64, 0);

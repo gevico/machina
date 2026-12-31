@@ -135,7 +135,6 @@ fn byte_at(val: u64, idx: u32) -> u8 {
     ((val >> (idx * 8)) & 0xff) as u8
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64ks1i(rs1: u64, rnum: u64) -> u64 {
     let rnum = rnum as usize;
@@ -151,7 +150,6 @@ pub fn helper_aes64ks1i(rs1: u64, rnum: u64) -> u64 {
     ((temp as u64) << 32) | (temp as u64)
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64ks2(rs1: u64, rs2: u64) -> u64 {
     let w0 = ((rs1 >> 32) as u32) ^ (rs2 as u32);
@@ -159,7 +157,6 @@ pub fn helper_aes64ks2(rs1: u64, rs2: u64) -> u64 {
     ((w1 as u64) << 32) | (w0 as u64)
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64es(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
@@ -179,7 +176,6 @@ pub fn helper_aes64es(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64esm(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
@@ -199,7 +195,6 @@ pub fn helper_aes64esm(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64ds(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
@@ -219,7 +214,6 @@ pub fn helper_aes64ds(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64dsm(rs1: u64, rs2: u64) -> u64 {
     let c0 = [
@@ -239,7 +233,6 @@ pub fn helper_aes64dsm(rs1: u64, rs2: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_aes64im(rs1: u64) -> u64 {
     let c0 = (rs1 as u32).to_le_bytes();
@@ -249,7 +242,6 @@ pub fn helper_aes64im(rs1: u64) -> u64 {
     (hi << 32) | lo
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha256sum0(rs1: u64) -> u64 {
     let x = rs1 as u32;
@@ -257,7 +249,6 @@ pub fn helper_sha256sum0(rs1: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha256sum1(rs1: u64) -> u64 {
     let x = rs1 as u32;
@@ -265,7 +256,6 @@ pub fn helper_sha256sum1(rs1: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha256sig0(rs1: u64) -> u64 {
     let x = rs1 as u32;
@@ -273,7 +263,6 @@ pub fn helper_sha256sig0(rs1: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha256sig1(rs1: u64) -> u64 {
     let x = rs1 as u32;
@@ -281,31 +270,26 @@ pub fn helper_sha256sig1(rs1: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha512sum0(x: u64) -> u64 {
     x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha512sum1(x: u64) -> u64 {
     x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha512sig0(x: u64) -> u64 {
     x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7)
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sha512sig1(x: u64) -> u64 {
     x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6)
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sm4ed(rs1: u64, rs2: u64, bs: u64) -> u64 {
     let shamt = ((bs & 3) * 8) as u32;
@@ -322,7 +306,6 @@ pub fn helper_sm4ed(rs1: u64, rs2: u64, bs: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sm4ks(rs1: u64, rs2: u64, bs: u64) -> u64 {
     let shamt = ((bs & 3) * 8) as u32;
@@ -335,7 +318,6 @@ pub fn helper_sm4ks(rs1: u64, rs2: u64, bs: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sm3p0(rs1: u64) -> u64 {
     let x = rs1 as u32;
@@ -343,7 +325,6 @@ pub fn helper_sm3p0(rs1: u64) -> u64 {
     (r as i32) as i64 as u64
 }
 
-#[no_mangle]
 #[jit_abi]
 pub fn helper_sm3p1(rs1: u64) -> u64 {
     let x = rs1 as u32;

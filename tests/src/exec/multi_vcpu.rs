@@ -12,6 +12,7 @@ use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::ext::RiscvCfg;
 use machina_guest_riscv::riscv::{RiscvDisasContext, RiscvTranslator};
 use machina_guest_riscv::{translator_loop, DisasJumpType, TranslatorOps};
+use machina_memory::ram::GuestCodeView;
 
 const NUM_GPRS: usize = 32;
 
@@ -33,17 +34,17 @@ impl GuestCpu for TestCpu {
         pc
     }
     fn gen_code(&mut self, ir: &mut Context, pc: u64, max_insns: u32) -> u32 {
-        let base = self.code.as_ptr();
+        let code = GuestCodeView::from_bytes(0, &self.code);
         let avail = (self.code.len() as u64 - pc) / 4;
         let limit = max_insns.min(avail as u32);
 
         if ir.nb_globals() == 0 {
-            let mut d = RiscvDisasContext::new(pc, base, RiscvCfg::default());
+            let mut d = RiscvDisasContext::new(pc, code, RiscvCfg::default());
             d.base.max_insns = limit;
             translator_loop::<RiscvTranslator>(&mut d, ir);
             d.base.num_insns * 4
         } else {
-            let mut d = RiscvDisasContext::new(pc, base, RiscvCfg::default());
+            let mut d = RiscvDisasContext::new(pc, code, RiscvCfg::default());
             d.base.max_insns = limit;
             d.env = TempIdx(0);
             for i in 0..NUM_GPRS {
@@ -144,7 +145,7 @@ fn test_mt_sum_loop() {
         };
         cpu.cpu.gpr[3] = 100; // sum 1..=100
         let mut pc = new_per_cpu();
-        let r = unsafe { cpu_exec_loop(&shared1, &mut pc, &mut cpu) };
+        let r = cpu_exec_loop(&shared1, &mut pc, &mut cpu);
         assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
         assert_eq!(cpu.cpu.gpr[2], 5050);
     });
@@ -158,7 +159,7 @@ fn test_mt_sum_loop() {
         };
         cpu.cpu.gpr[3] = 200; // sum 1..=200
         let mut pc = new_per_cpu();
-        let r = unsafe { cpu_exec_loop(&shared2, &mut pc, &mut cpu) };
+        let r = cpu_exec_loop(&shared2, &mut pc, &mut cpu);
         assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
         assert_eq!(cpu.cpu.gpr[2], 20100);
     });
@@ -187,7 +188,7 @@ fn test_shared_tb_cache() {
                 code: c,
             };
             let mut pc = new_per_cpu();
-            let r = unsafe { cpu_exec_loop(&s, &mut pc, &mut cpu) };
+            let r = cpu_exec_loop(&s, &mut pc, &mut cpu);
             assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
             assert_eq!(cpu.cpu.gpr[1], 42);
         }));
@@ -217,9 +218,7 @@ fn test_concurrent_tb_lookup() {
             code: code.clone(),
         };
         let mut pc = new_per_cpu();
-        unsafe {
-            cpu_exec_loop(&shared, &mut pc, &mut cpu);
-        }
+        cpu_exec_loop(&shared, &mut pc, &mut cpu);
     }
     assert_eq!(shared.tb_store.len(), 1);
 
@@ -234,7 +233,7 @@ fn test_concurrent_tb_lookup() {
                 code: c,
             };
             let mut pc = new_per_cpu();
-            let r = unsafe { cpu_exec_loop(&s, &mut pc, &mut cpu) };
+            let r = cpu_exec_loop(&s, &mut pc, &mut cpu);
             assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
         }));
     }
@@ -266,7 +265,7 @@ fn test_concurrent_chaining() {
             };
             cpu.cpu.gpr[3] = 50 + i as u64;
             let mut pc = new_per_cpu();
-            let r = unsafe { cpu_exec_loop(&s, &mut pc, &mut cpu) };
+            let r = cpu_exec_loop(&s, &mut pc, &mut cpu);
             assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
             assert_eq!(cpu.cpu.gpr[1], 50 + i as u64);
         }));
@@ -298,7 +297,7 @@ fn test_concurrent_translation() {
             };
             cpu.cpu.gpr[3] = 10 * (i + 1) as u64;
             let mut pc = new_per_cpu();
-            let r = unsafe { cpu_exec_loop(&s, &mut pc, &mut cpu) };
+            let r = cpu_exec_loop(&s, &mut pc, &mut cpu);
             assert_eq!(r, ExitReason::Ecall { priv_level: 0 });
             let n = cpu.cpu.gpr[3];
             let expected = n * (n + 1) / 2;
@@ -367,7 +366,7 @@ fn test_concurrent_chain_and_invalidate() {
             };
             cpu.cpu.gpr[3] = ITERATIONS;
             let mut per_cpu = new_per_cpu();
-            let r = unsafe { cpu_exec_loop(&s, &mut per_cpu, &mut cpu) };
+            let r = cpu_exec_loop(&s, &mut per_cpu, &mut cpu);
             p.fetch_add(per_cpu.stats.chain_patched, Ordering::Relaxed);
             tx.send(()).unwrap();
             assert_eq!(r, ExitReason::Ecall { priv_level: 0 });

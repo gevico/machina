@@ -3,6 +3,8 @@
 //! Every guest architecture (RISC-V, ARM, x86, ...) implements
 //! this trait to expose its CPU state to the execution engine.
 
+use std::sync::atomic::AtomicI32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchExitAction {
     Continue,
@@ -88,6 +90,12 @@ pub trait GuestCpu {
         self.pending_interrupt()
     }
 
+    /// Reference to the inline exit-request flag (`neg_align`) polled by JIT
+    /// `goto_tb` chains, if supported by this CPU.
+    fn exit_flag(&self) -> Option<&AtomicI32> {
+        None
+    }
+
     /// Set the exit-request flag (neg_align = -1) to
     /// break goto_tb chains on the next iteration. Used
     /// when interrupts are pending but not yet deliverable.
@@ -106,7 +114,7 @@ pub trait GuestCpu {
 
     /// Check monitor pause request. If paused, blocks
     /// until resumed. Returns true if quit requested.
-    fn check_monitor_pause(&self) -> bool {
+    fn check_monitor_pause(&mut self) -> bool {
         false
     }
 

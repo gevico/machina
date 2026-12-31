@@ -22,6 +22,7 @@ use cpu::{
 use ext::RiscvCfg;
 use machina_accel::ir::tb::{EXCP_UNDEF, TB_EXIT_IDX0};
 use machina_accel::ir::{Context, TempIdx, Type};
+use machina_memory::ram::GuestCodeView;
 
 // ---------------------------------------------------------------
 // Disassembly context
@@ -66,8 +67,8 @@ pub struct RiscvDisasContext {
     pub opcode: u32,
     /// Length of the current instruction (2 or 4).
     pub cur_insn_len: u32,
-    /// Pointer to guest code bytes for fetching.
-    pub guest_base: *const u8,
+    /// Safe guest-code memory view for instruction fetching.
+    pub code: GuestCodeView,
     /// Address of the CSR helper function for JIT call.
     pub csr_helper: u64,
     /// Address of the full-system LR helper function.
@@ -100,10 +101,8 @@ pub struct RiscvDisasContext {
 }
 
 impl RiscvDisasContext {
-    /// Create a new context for translating a TB starting
-    /// at `pc`.  `guest_base` points to the host mapping of
-    /// guest memory (user-mode: identity).
-    pub fn new(pc: u64, guest_base: *const u8, cfg: RiscvCfg) -> Self {
+    /// Create a new context for translating a TB starting at `pc`.
+    pub fn new(pc: u64, code: GuestCodeView, cfg: RiscvCfg) -> Self {
         Self {
             base: DisasContextBase {
                 pc_first: pc,
@@ -125,7 +124,7 @@ impl RiscvDisasContext {
             page_byte_limit: (pc & !0xFFF) + 0x1000,
             opcode: 0,
             cur_insn_len: 4,
-            guest_base,
+            code,
             csr_helper: 0,
             lr_helper: 0,
             sc_helper: 0,
@@ -167,27 +166,17 @@ impl RiscvDisasContext {
     }
 
     /// Fetch a 16-bit half-word at the current PC.
-    ///
-    /// # Safety
-    /// `guest_base + pc_next` must be a valid, readable
-    /// 2-byte host address.
-    unsafe fn fetch_insn16(&self) -> u16 {
-        let ptr = self.guest_base.add(self.base.pc_next as usize) as *const u16;
-        ptr.read_unaligned()
+    fn fetch_insn16(&self) -> u16 {
+        self.code.fetch_u16(self.base.pc_next).unwrap_or(0)
     }
 
     /// Fetch a 32-bit instruction at the current PC.
-    ///
-    /// # Safety
-    /// `guest_base + pc_next` must be a valid, readable
-    /// 4-byte aligned host address.
-    unsafe fn fetch_insn32(&self) -> u32 {
+    fn fetch_insn32(&self) -> u32 {
         if self.cross_page_insn != 0 && self.base.pc_next == self.cross_page_pc
         {
             return self.cross_page_insn;
         }
-        let ptr = self.guest_base.add(self.base.pc_next as usize) as *const u32;
-        ptr.read_unaligned()
+        self.code.fetch_u32(self.base.pc_next).unwrap_or(0)
     }
 }
 
@@ -240,7 +229,7 @@ impl TranslatorOps for RiscvTranslator {
 
     fn translate_insn(ctx: &mut RiscvDisasContext, ir: &mut Context) {
         // Fetch 16-bit half-word to determine instruction length.
-        let half = unsafe { ctx.fetch_insn16() };
+        let half = ctx.fetch_insn16();
         let decoded = if half & 0x3 != 0x3 {
             // 16-bit compressed instruction — requires C extension.
             if !ctx.cfg.misa.contains(ext::MisaExt::C) {
@@ -252,7 +241,7 @@ impl TranslatorOps for RiscvTranslator {
             }
         } else {
             // 32-bit instruction
-            let insn = unsafe { ctx.fetch_insn32() };
+            let insn = ctx.fetch_insn32();
             ctx.opcode = insn;
             ctx.cur_insn_len = 4;
             insn_decode::decode(ctx, ir, insn)

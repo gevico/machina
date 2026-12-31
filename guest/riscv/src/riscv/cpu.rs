@@ -2,6 +2,9 @@
 
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+use std::sync::Arc;
+
+use machina_memory::ram::RamBlock;
 
 use super::cpu_model::{RiscvCpuModel, RiscvCpuProfile};
 use super::csr::{CsrFile, PrivLevel};
@@ -170,6 +173,9 @@ pub struct RiscvCpu {
     /// Extra guest byte/cycle count retired inside pinned self-loops / inline
     /// JALR hops before returning to `cpu_exec_loop`.
     pub jit_extra_bytes: u64,
+    /// Optional owned guest RAM block `(block, ram_base)` for safe user-mode
+    /// atomic/vector/CBO helpers without raw-pointer dereferences.
+    pub ram_window: Option<(Arc<RamBlock>, u64)>,
 }
 
 // Field offsets (bytes) from the start of RiscvCpu.
@@ -331,7 +337,18 @@ impl RiscvCpu {
             code_pages_registry_ptr: 0,
             jit_extra_insns: 0,
             jit_extra_bytes: 0,
+            ram_window: None,
         }
+    }
+
+    /// Attach a safe backing [`RamBlock`] mapped at `[base, base + block.size())`
+    /// and synchronize `guest_base`, `ram_base`, and `ram_end`.
+    pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        let size = block.size();
+        self.guest_base = block.host_addr().wrapping_sub(base as usize) as u64;
+        self.ram_base = base;
+        self.ram_end = base.saturating_add(size);
+        self.ram_window = Some((block, base));
     }
 
     pub fn profile(&self) -> &RiscvCpuProfile {

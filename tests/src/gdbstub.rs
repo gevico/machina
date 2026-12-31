@@ -854,16 +854,13 @@ fn test_serve_integration_full_path() {
     }
     // Allocate RAM for memory tests.
     let ram_size: u64 = 1024 * 1024; // 1 MiB
-    let mut ram = vec![0u8; ram_size as usize];
+    let ram = Arc::new(machina_memory::ram::RamBlock::new(ram_size));
     // Write a known pattern at offset 0.
-    ram[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    assert!(ram.write_bytes(0, &[0xde, 0xad, 0xbe, 0xef]));
 
     // Create GdbState and configure memory access.
     let gs = Arc::new(GdbState::new());
-    // SAFETY: `ram` stays pinned and live for the duration of this test.
-    unsafe {
-        gs.set_mem_access(ram.as_ptr(), ram_size, 0x8000_0000, 0);
-    }
+    gs.set_mem_access(Some((ram, 0x8000_0000)), None);
     gs.set_connected(true);
 
     // Start mock exec loop thread.
@@ -982,14 +979,11 @@ fn test_serve_integration_full_path() {
 
 #[test]
 fn test_gdb_memory_access_uses_configured_ram_base() {
-    let mut ram = vec![0u8; 16];
-    ram[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let ram = Arc::new(machina_memory::ram::RamBlock::new(4096));
+    assert!(ram.write_bytes(0, &[0xde, 0xad, 0xbe, 0xef]));
 
     let gs = GdbState::new();
-    // SAFETY: `ram` stays pinned and live for the duration of this test.
-    unsafe {
-        gs.set_mem_access(ram.as_ptr(), ram.len() as u64, 0, 0);
-    }
+    gs.set_mem_access(Some((ram, 0)), None);
 
     assert_eq!(gs.read_memory(0, 4), vec![0xde, 0xad, 0xbe, 0xef]);
     assert!(gs.write_memory(4, &[0xca, 0xfe]));

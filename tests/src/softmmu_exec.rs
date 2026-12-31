@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use machina_accel::exec::exec_loop::{cpu_exec_loop_env, ExitReason};
 use machina_accel::exec::{ExecEnv, PerCpuState};
-use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{new_host_backend, HostBackend};
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
@@ -18,34 +17,14 @@ use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::cpu_model::RiscvCpuModel;
 use machina_guest_riscv::riscv::csr::CSR_TIME;
 use machina_memory::address_space::AddressSpace;
+use machina_memory::ram::RamBlock;
 use machina_memory::region::MemoryRegion;
 use machina_system::cpus::{
-    fault_cause_offset, fault_pc_offset, machina_csr_op, machina_mem_read,
-    machina_mem_write, tlb_offsets, tlb_ptr_offset, FullSystemCpu, SharedMip,
-    TLB_SIZE,
+    machina_csr_op, riscv_soft_mmu_config, FullSystemCpu, SharedMip,
 };
 
 /// Test RAM base address (matches RISC-V virt standard).
 const RAM_BASE: u64 = 0x8000_0000;
-
-/// Build a SoftMmuConfig for test ExecEnv.
-fn test_mmu_config() -> SoftMmuConfig {
-    SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-        fast_tag_mode: true,
-    }
-}
 
 /// Create a full-system test environment.
 /// Returns (ExecEnv, FullSystemCpu, AddressSpace, ram_ptr).
@@ -56,7 +35,7 @@ fn setup_fullsys(
 ) -> (
     ExecEnv<HostBackend>,
     FullSystemCpu,
-    Box<AddressSpace>,
+    Arc<AddressSpace>,
     *const u8,
 ) {
     setup_fullsys_with_cpu(ram_size, code, RiscvCpu::new())
@@ -69,59 +48,51 @@ fn setup_fullsys_with_cpu(
 ) -> (
     ExecEnv<HostBackend>,
     FullSystemCpu,
-    Box<AddressSpace>,
+    Arc<AddressSpace>,
     *const u8,
 ) {
     let mut backend = new_host_backend();
-    backend.mmio = Some(test_mmu_config());
+    backend.mmio = Some(riscv_soft_mmu_config());
     let env = ExecEnv::new(backend);
 
     // Create RAM-backed address space.
     let root = MemoryRegion::container("root", u64::MAX);
     let (ram_region, ram_block) = MemoryRegion::ram("ram", ram_size);
-    let mut addr_space = Box::new(AddressSpace::new(root));
+    let mut addr_space = AddressSpace::new(root);
     addr_space
         .root_mut()
         .add_subregion(ram_region, GPA::new(RAM_BASE));
     addr_space.update_flat_view();
+    let addr_space = Arc::new(addr_space);
 
     let ram_ptr = ram_block.as_ptr() as *const u8;
 
     // Write test code at RAM_BASE.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            code.as_ptr(),
-            ram_block.as_ptr(),
-            code.len(),
-        );
-    }
+    assert!(ram_block.write_bytes(0, code));
 
     let shared_mip: SharedMip = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let wfi_waker = Arc::new(WfiWaker::new());
     let stop_flag = Arc::new(AtomicBool::new(true));
 
-    let fscpu = unsafe {
-        FullSystemCpu::new(
-            cpu,
-            ram_ptr,
-            RAM_BASE,
-            ram_size,
-            shared_mip,
-            wfi_waker,
-            &*addr_space as *const AddressSpace,
-            stop_flag,
-        )
-    };
+    let fscpu = FullSystemCpu::new(
+        cpu,
+        ram_block,
+        RAM_BASE,
+        shared_mip,
+        wfi_waker,
+        Some(Arc::clone(&addr_space)),
+        stop_flag,
+    );
 
     // Set initial PC to RAM_BASE.
-    // (FullSystemCpu::new sets guest_base, as_ptr, ram_end)
+    // (FullSystemCpu::new sets guest_base, ram_base, ram_end)
 
     (env, fscpu, addr_space, ram_ptr)
 }
 
 /// Run the exec loop with automatic BufferFull retry
 /// (flush TBs and code buffer, then re-enter).
-unsafe fn run_with_retry(
+fn run_with_retry(
     env: &mut ExecEnv<HostBackend>,
     cpu: &mut FullSystemCpu,
 ) -> ExitReason {
@@ -148,8 +119,9 @@ unsafe fn run_with_retry(
                 env.shared
                     .tb_store
                     .invalidate_all(env.shared.code_buf(), &env.shared.backend);
-                env.shared.tb_store.flush();
+                // SAFETY: translate_lock is held and the single vCPU is idle.
                 unsafe {
+                    env.shared.tb_store.flush();
                     env.shared
                         .code_buf_mut()
                         .set_offset(env.shared.code_gen_start);
@@ -289,7 +261,7 @@ fn test_fullsys_basic_exec() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(1024 * 1024, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
     assert_eq!(cpu.cpu.gpr[1], 42);
@@ -308,7 +280,7 @@ fn test_fullsys_rvc_instret_counts_retired_instructions() {
     cpu.cpu.pc = RAM_BASE;
     cpu.cpu.csr.instret = u64::MAX - 1;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.csr.instret, u64::MAX);
@@ -325,7 +297,7 @@ fn test_fullsys_ebreak_does_not_increment_instret() {
     cpu.cpu.csr.mtvec = handler;
     cpu.cpu.csr.instret = u64::MAX - 1;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.csr.mcause, 3);
@@ -343,7 +315,7 @@ fn test_fullsys_illegal_tail_does_not_increment_instret() {
     cpu.cpu.csr.mtvec = handler;
     cpu.cpu.csr.instret = u64::MAX - 1;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.csr.mcause, 2);
@@ -361,7 +333,7 @@ fn test_fullsys_illegal_priv_csr_tail_does_not_increment_instret() {
     cpu.cpu.csr.mtvec = handler;
     cpu.cpu.csr.instret = u64::MAX - 1;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.csr.mcause, 2);
@@ -395,7 +367,7 @@ fn test_fullsys_illegal_minstret_write_counts_prior_instructions() {
     cpu.cpu.csr.mtvec = handler;
     cpu.cpu.csr.instret = u64::MAX - 1;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.csr.mcause, 2);
@@ -413,7 +385,7 @@ fn test_fullsys_minstret_write_suppresses_increment() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(1024 * 1024, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[10], 0);
@@ -439,7 +411,7 @@ fn test_fullsys_ram_load_store() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(1024 * 1024, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
     // x2 should have the stored value.
@@ -488,7 +460,7 @@ fn test_fullsys_mmio_write_no_crash() {
     }
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     // Handler runs ecall → Ecall exit.
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
@@ -680,13 +652,13 @@ fn test_fullsys_fence_i_retranslation() {
     cpu.cpu.pc = RAM_BASE;
 
     // Phase 1.
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
     assert_eq!(cpu.cpu.gpr[1], 42, "phase 1: x1 should be 42",);
 
     // Phase 2: guest store + fence.i + re-execute.
     cpu.cpu.pc = RAM_BASE + 0x200;
-    let r2 = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r2 = cpu_exec_loop_env(&mut env, &mut cpu);
     assert_eq!(r2, ExitReason::Ecall { priv_level: 3 },);
     assert_eq!(
         cpu.cpu.gpr[1], 99,
@@ -792,7 +764,7 @@ fn test_fullsys_precise_fault_mepc() {
         .pmp
         .sync_from_csr(&cpu.cpu.csr.pmpcfg, &cpu.cpu.csr.pmpaddr);
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     // Should reach the trap handler's ecall.
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
@@ -940,8 +912,7 @@ fn test_fullsys_sfence_vma_evicts_stale_write_tlb_after_pte_wrprotect() {
     cpu.cpu.csr.mtvec = RAM_BASE + 0x100;
     cpu.cpu.pc = CODE_VA;
 
-    // SAFETY: The test VM owns its CPU state and mapped RAM for this run.
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -1071,8 +1042,7 @@ fn test_fullsys_sc_faults_after_pte_wrprotect() {
     cpu.cpu.csr.mtvec = RAM_BASE + 0x100;
     cpu.cpu.pc = CODE_VA;
 
-    // SAFETY: The test VM owns its CPU state and mapped RAM for this run.
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -1220,8 +1190,7 @@ fn test_fullsys_c908_accepts_thead_maee_leaf_pte_attrs() {
     cpu.cpu.csr.mtvec = RAM_BASE + 0x100;
     cpu.cpu.pc = CODE_VA;
 
-    // SAFETY: The test VM owns its CPU state and mapped RAM for this run.
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(
         r,
@@ -1328,8 +1297,7 @@ fn test_fullsys_lr_fault_reports_current_pc() {
     cpu.cpu.csr.mtvec = RAM_BASE + 0x100;
     cpu.cpu.pc = CODE_VA;
 
-    // SAFETY: The test VM owns its CPU state and mapped RAM for this run.
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[10], 13, "LR should raise LoadPageFault");
@@ -1439,7 +1407,7 @@ fn test_fullsys_sc_fails_after_same_va_remaps_to_different_pa() {
     cpu.cpu.mmu.set_satp(satp);
     cpu.cpu.pc = CODE_VA;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(
         r,
@@ -1492,7 +1460,7 @@ fn test_fullsys_amoadd_d_misaligned_traps() {
         (ram as *mut u64).add(0x180 / 8).write_unaligned(0x10);
     }
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[10], 6, "AMO.D should raise store misaligned");
@@ -1621,7 +1589,7 @@ fn test_fullsys_amoadd_w_faults_after_pte_wrprotect() {
     cpu.cpu.csr.mtvec = RAM_BASE + 0x100;
     cpu.cpu.pc = CODE_VA;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -1709,7 +1677,7 @@ fn test_fullsys_code_tlb_miss_does_not_reuse_stale_tb_after_remap() {
     cpu.cpu.mmu.set_satp(satp);
     cpu.cpu.pc = CODE_VA;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
     assert_eq!(
         r,
         ExitReason::Ecall {
@@ -1725,7 +1693,7 @@ fn test_fullsys_code_tlb_miss_does_not_reuse_stale_tb_after_remap() {
     cpu.cpu.pc = CODE_VA;
     cpu.cpu.gpr[1] = 0;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
     assert_eq!(
         r,
         ExitReason::Ecall {
@@ -1797,7 +1765,7 @@ fn test_fullsys_mmio_observable_dispatch() {
 
     // Set up with MMIO device at 0x10000000.
     let mut backend = new_host_backend();
-    backend.mmio = Some(test_mmu_config());
+    backend.mmio = Some(riscv_soft_mmu_config());
     let env = ExecEnv::new(backend);
 
     let root = MemoryRegion::container("root", u64::MAX);
@@ -1813,7 +1781,7 @@ fn test_fullsys_mmio_observable_dispatch() {
         }),
     );
 
-    let mut addr_space = Box::new(AddressSpace::new(root));
+    let mut addr_space = AddressSpace::new(root);
     addr_space
         .root_mut()
         .add_subregion(ram_region, GPA::new(RAM_BASE));
@@ -1821,37 +1789,28 @@ fn test_fullsys_mmio_observable_dispatch() {
         .root_mut()
         .add_subregion(io_region, GPA::new(mmio_base));
     addr_space.update_flat_view();
+    let addr_space = Arc::new(addr_space);
 
-    let ram_ptr = ram_block.as_ptr() as *const u8;
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            code.as_ptr(),
-            ram_block.as_ptr(),
-            code.len(),
-        );
-    }
+    assert!(ram_block.write_bytes(0, &code));
 
     let shared_mip: SharedMip = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let wfi_waker = Arc::new(WfiWaker::new());
     let stop_flag = Arc::new(AtomicBool::new(true));
 
     let cpu = RiscvCpu::new();
-    let mut fscpu = unsafe {
-        FullSystemCpu::new(
-            cpu,
-            ram_ptr,
-            RAM_BASE,
-            ram_size,
-            shared_mip,
-            wfi_waker,
-            &*addr_space as *const AddressSpace,
-            stop_flag,
-        )
-    };
+    let mut fscpu = FullSystemCpu::new(
+        cpu,
+        ram_block,
+        RAM_BASE,
+        shared_mip,
+        wfi_waker,
+        Some(addr_space),
+        stop_flag,
+    );
     fscpu.cpu.pc = RAM_BASE;
 
     let mut env = env;
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut fscpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut fscpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
 
@@ -1905,7 +1864,7 @@ fn test_xtheadmemidx_indexed_load_store() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[2], 0x55);
@@ -1930,7 +1889,7 @@ fn test_xtheadmemidx_load_inc_updates_base() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[1], 0x5a);
@@ -1956,7 +1915,7 @@ fn test_xtheadfmemidx_indexed_double_load_store() {
     cpu.cpu.csr.mstatus |= 0x3 << 13;
     cpu.cpu.fpr[1] = 0x3ff0_0000_0000_0000;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.fpr[2], 0x3ff0_0000_0000_0000);
@@ -2049,7 +2008,7 @@ fn test_xthead_addsl_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[21], 3, "s5 (source 1)");
@@ -2072,7 +2031,7 @@ fn test_xthead_addsl_same_rs1_rs2_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[21], 0x555, "s5 (source)");
@@ -2098,7 +2057,7 @@ fn test_xthead_addsl_overlapping_destinations_full_pipeline() {
     cpu.cpu.gpr[6] = 7;
     cpu.cpu.gpr[7] = 5;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[5], 3 + (7 << 3));
@@ -2134,7 +2093,7 @@ fn test_xthead_mempair_lwd_swd_swaps_word_pairs() {
         (ram as *mut u64).add(0x108 / 8).write_unaligned(second);
     }
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[5], 0x0000_0000_0123_4567);
@@ -2182,7 +2141,7 @@ fn test_xthead_mempair_ldd_sdd_swaps_doubleword_pairs() {
         }
     }
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[9], values[2]);
@@ -2214,7 +2173,7 @@ fn test_xthead_memidx_store_data_index_overlap_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[5], 0);
@@ -2239,7 +2198,7 @@ fn test_xthead_mula_accumulates_qsort_pointer_offset() {
     cpu.cpu.gpr[15] = u64::MAX;
     cpu.cpu.gpr[19] = 0x20;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[25], 0x1028);
@@ -2276,7 +2235,7 @@ fn test_xthead_ldia_sdia_copy_doublewords_with_post_increment() {
         (ram as *mut u64).add(0x108 / 8).write_unaligned(second);
     }
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[5], RAM_BASE + 0x110);
@@ -2318,7 +2277,7 @@ fn test_xthead_lwia_swia_copy_words_with_post_increment() {
             .write_unaligned(0x0123_4567);
     }
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[5], RAM_BASE + 0x108);
@@ -2357,7 +2316,7 @@ fn test_xthead_lrbu_srb_copy_bytes_with_indexed_addressing() {
         (ram as *mut u8).add(0x102).write(0x7e);
     }
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[5], 0x7e);
@@ -2381,7 +2340,7 @@ fn test_rvc_addi16sp_restore_before_ret_full_pipeline() {
     cpu.cpu.pc = RAM_BASE;
     cpu.cpu.gpr[2] = 0x3fff_ffff_4000;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[2], 0x3fff_ffff_4000);
@@ -2401,7 +2360,7 @@ fn test_rvc_addi4spn_frame_pointer_full_pipeline() {
     cpu.cpu.pc = RAM_BASE;
     cpu.cpu.gpr[2] = 0x3fff_ffff_4000;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[8], 0x3fff_ffff_4180);
@@ -2425,7 +2384,7 @@ fn test_xthead_extract_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[3], u64::MAX);
@@ -2449,7 +2408,7 @@ fn test_xthead_condmov_eq_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[1], 0xbb);
@@ -2472,7 +2431,7 @@ fn test_xthead_condmov_ne_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[1], 0xdd);
@@ -2498,7 +2457,7 @@ fn test_xthead_load_inc_simple_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[1], 0x5a);
@@ -2533,7 +2492,7 @@ fn test_xthead_rev_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[21], 0x01234567, "s5 (source)");
@@ -2558,7 +2517,7 @@ fn test_xthead_revw_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[21], 0x78563412, "s5 (source)");
@@ -2584,7 +2543,7 @@ fn test_xthead_revw_sign_extension_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[21], 0x80, "s5 (source)");
@@ -2613,27 +2572,28 @@ fn test_riscv_time_csr_uses_configured_mmio_addr() {
         }),
     );
 
-    let mut addr_space = Box::new(AddressSpace::new(root));
+    let mut addr_space = AddressSpace::new(root);
     addr_space
         .root_mut()
         .add_subregion(io_region, GPA::new(K230_MTIME));
     addr_space.update_flat_view();
+    let addr_space = Arc::new(addr_space);
 
     let mut cpu = RiscvCpu::new();
-    cpu.as_ptr = &*addr_space as *const AddressSpace as u64;
     cpu.time_mmio_addr = K230_MTIME;
+    let mut fscpu = FullSystemCpu::new(
+        cpu,
+        Arc::new(RamBlock::new(4096)),
+        0,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(WfiWaker::new()),
+        Some(addr_space),
+        Arc::new(AtomicBool::new(true)),
+    );
 
-    let status = unsafe {
-        machina_csr_op(
-            &mut cpu as *mut RiscvCpu as *mut u8,
-            u64::from(CSR_TIME),
-            0,
-            0,
-            2,
-        )
-    };
+    let status = machina_csr_op(&mut fscpu, u64::from(CSR_TIME), 0, 0, 2);
     assert_eq!(status, 0);
-    assert_eq!(cpu.helper_result, 0x1234_5678_9abc_def0);
+    assert_eq!(fscpu.cpu.helper_result, 0x1234_5678_9abc_def0);
 }
 
 // ── Regression: slow-path register corruption ──────
@@ -2702,7 +2662,7 @@ fn test_slowpath_preserves_non_output_regs() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(ram_sz, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -2752,7 +2712,7 @@ fn test_fullsys_cross_page_fetch_success() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(ram_size, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
     assert_eq!(cpu.cpu.gpr[1], 77, "cross-page addi should set x1=77",);
@@ -2844,7 +2804,7 @@ fn test_fullsys_cross_page_fetch_page_b_fault() {
         .pmp
         .sync_from_csr(&cpu.cpu.csr.pmpcfg, &cpu.cpu.csr.pmpaddr);
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     // Should reach trap handler's ecall.
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
@@ -2901,7 +2861,7 @@ fn test_fullsys_priv_csr_execution() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(1024 * 1024, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 },);
     // x2 should be 42 (executed after CSR read).
@@ -2925,7 +2885,7 @@ fn test_fullsys_csrrs_x0_does_not_write_privileged_csr() {
     cpu.cpu.pc = RAM_BASE;
     cpu.cpu.csr.stvec = 0x1234_5678;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[1], 0x1234_5678);
@@ -2957,7 +2917,7 @@ fn test_csr_trace_integration() {
     let (mut env, mut cpu, _as, _ram) = setup_fullsys(1024 * 1024, &code);
     cpu.cpu.pc = RAM_BASE;
 
-    let _r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let _r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     // Read trace file and assert CSR record present.
     let mut content = String::new();
@@ -3076,7 +3036,7 @@ fn test_xthead_memidx_sv39_sb_load() {
     cpu.cpu.mmu.flush();
     cpu.cpu.pc = CODE_VA;
 
-    let r = unsafe { run_with_retry(&mut env, &mut cpu) };
+    let r = run_with_retry(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 1 });
     // First load: index 0 → byte at DATA_VA+0 = 0x7f (positive).
@@ -3119,7 +3079,7 @@ fn test_xthead_extract_lsb_gt_msb_signed() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -3144,7 +3104,7 @@ fn test_xthead_extract_lsb_gt_msb_signed_negative() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -3169,7 +3129,7 @@ fn test_xthead_extract_lsb_gt_msb_unsigned() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -3194,7 +3154,7 @@ fn test_xthead_extract_lsb_gt_msb_signed_byte_value() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -3226,7 +3186,7 @@ fn test_xthead_ff0_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(
@@ -3253,7 +3213,7 @@ fn test_xthead_ff0_small_value() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[3], 60, "th.ff0: clz(~0xfffffffffffffff0) = 60");
@@ -3276,7 +3236,7 @@ fn test_xthead_ff1_full_pipeline() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[3], 31, "th.ff1: clz(0x1_0000_0000) = 31");
@@ -3298,7 +3258,7 @@ fn test_xthead_ff1_zero() {
     );
     cpu.cpu.pc = RAM_BASE;
 
-    let r = unsafe { cpu_exec_loop_env(&mut env, &mut cpu) };
+    let r = cpu_exec_loop_env(&mut env, &mut cpu);
 
     assert_eq!(r, ExitReason::Ecall { priv_level: 3 });
     assert_eq!(cpu.cpu.gpr[3], 64, "th.ff1: clz(0) = 64");

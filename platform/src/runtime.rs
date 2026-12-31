@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use machina_accel::exec::{ExecEnv, ExitReason, PlatformConsistency};
 use machina_accel::new_host_backend;
-use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::HostBackend;
 use machina_core::monitor::MonitorState;
 use machina_dt::NodeId;
@@ -37,8 +36,7 @@ use machina_hw_riscv::sbi::SbiBackend;
 use machina_memory::ram::RamBlock;
 use machina_memory::AddressSpace;
 use machina_system::cpus::{
-    fault_cause_offset, fault_pc_offset, machina_mem_read, machina_mem_write,
-    neg_align_offset, tlb_offsets, tlb_ptr_offset, FullSystemCpu, TLB_SIZE,
+    neg_align_offset, riscv_soft_mmu_config, FullSystemCpu,
 };
 use machina_system::gdb::GdbState;
 use machina_system::loongarch_cpu::{
@@ -270,24 +268,6 @@ fn discover_memory_windows(
     Ok((ram, boot_rom))
 }
 
-fn riscv_soft_mmu_config() -> SoftMmuConfig {
-    SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-        fast_tag_mode: true,
-    }
-}
-
 fn apply_riscv_boot_state(
     cpu: &mut RiscvCpu,
     boot: &CpuBootState,
@@ -418,7 +398,7 @@ fn prepare_riscv_cluster(
     members: Vec<(usize, ResolvedCpu)>,
     ram: &(u64, Arc<RamBlock>),
     boot_rom: Option<&(u64, Arc<RamBlock>)>,
-    as_ptr: *const AddressSpace,
+    address_space: &Arc<AddressSpace>,
     consistency: PlatformConsistency,
     hooks: &RunHooks,
     next_gdb_cpu_idx: &mut usize,
@@ -478,22 +458,17 @@ fn prepare_riscv_cluster(
             cpu.set_priv(PrivLevel::Supervisor);
         }
 
-        // SAFETY: `ram`, `boot_rom`, and `as_ptr` live inside `machine`
-        // for the full duration of `Machine::run`.
-        let mut fs_cpu = unsafe {
-            FullSystemCpu::new(
-                cpu,
-                ram.1.as_ptr(),
-                ram.0,
-                ram.1.size(),
-                Arc::clone(hart.mip()),
-                Arc::clone(hart.wfi_waker()),
-                as_ptr,
-                Arc::clone(&running_flag),
-            )
-        };
+        let mut fs_cpu = FullSystemCpu::new(
+            cpu,
+            Arc::clone(&ram.1),
+            ram.0,
+            Arc::clone(hart.mip()),
+            Arc::clone(hart.wfi_waker()),
+            Some(Arc::clone(address_space)),
+            Arc::clone(&running_flag),
+        );
         if let Some((rom_base, rom_block)) = boot_rom {
-            fs_cpu.set_mrom(rom_block.as_ptr(), *rom_base, rom_block.size());
+            fs_cpu.set_mrom(Arc::clone(rom_block), *rom_base);
         }
         let power_state = power_state_for(boot_cpu);
         hart.reset_slot()
@@ -612,7 +587,7 @@ fn prepare_loongarch_cluster(
     machine: &Machine,
     members: Vec<(usize, ResolvedCpu)>,
     ram: &(u64, Arc<RamBlock>),
-    as_ptr: *const AddressSpace,
+    address_space: &Arc<AddressSpace>,
     consistency: PlatformConsistency,
     cleanup: &mut ClusterCleanup,
 ) -> PreparedCluster {
@@ -656,26 +631,21 @@ fn prepare_loongarch_cluster(
         }
 
         let interrupts = Arc::clone(la_dt.interrupt_state());
-        // SAFETY: `ram` and `as_ptr` live inside `machine` for the full
-        // duration of `Machine::run`.
-        let mut fs_cpu = unsafe {
-            LoongArchFullSystemCpu::new_with_interrupts(
-                cpu,
-                ram.1.as_ptr(),
-                ram.0,
-                ram.1.size(),
-                as_ptr as u64,
-                Arc::clone(&running_flag),
-                Arc::clone(&interrupts),
-            )
-        };
+        let mut fs_cpu = LoongArchFullSystemCpu::new_with_interrupts(
+            cpu,
+            Arc::clone(&ram.1),
+            ram.0,
+            Some(Arc::clone(address_space)),
+            Arc::clone(&running_flag),
+            Arc::clone(&interrupts),
+        );
         let power_state = power_state_for(boot_cpu);
         la_dt
             .reset_slot()
             .attach(Arc::new(PowerStateResetTarget(Arc::clone(&power_state))));
         cleanup.reset_slots.push(Arc::clone(la_dt.reset_slot()));
         fs_cpu.set_power_state(power_state);
-        fs_cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+        fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
         mgr.add_loongarch_cpu(fs_cpu);
         irq_states.push(interrupts);
     }
@@ -738,12 +708,7 @@ impl DifftestRiscvCpu<'_> {
 
     /// Returns mutable access to `(shared_state, per_cpu_state, cpu)` while
     /// keeping `env` alive for the lifetime of the borrow.
-    ///
-    /// # Safety
-    ///
-    /// The caller must not swap or move `FullSystemCpu` out of this handle
-    /// into another lifetime or [`Machine`].
-    pub unsafe fn parts_mut(
+    pub fn parts_mut(
         &mut self,
     ) -> (
         Arc<machina_accel::exec::SharedState<HostBackend>>,
@@ -758,10 +723,8 @@ impl DifftestRiscvCpu<'_> {
     }
 }
 
-/// Lifetime-bound handle owning a prepared LoongArch CPU together with its
-/// interrupt state and optional IOCSR bus. Field declaration order guarantees
-/// `cpu` drops before `_iocsr_bus`, and `'m` ties guest-memory pointers to
-/// the borrowed [`Machine`].
+/// Prepared LoongArch CPU handle together with its interrupt state and
+/// optional IOCSR bus.
 pub struct PreparedLoongArchCpu<'m> {
     cpu: LoongArchFullSystemCpu,
     interrupts: Arc<LoongArchCpuInterruptState>,
@@ -777,12 +740,7 @@ impl PreparedLoongArchCpu<'_> {
     }
 
     /// Returns a mutable reference to the prepared LoongArch CPU.
-    ///
-    /// # Safety
-    ///
-    /// The caller must not swap or move `LoongArchFullSystemCpu` out of this
-    /// handle into another lifetime or [`Machine`].
-    pub unsafe fn cpu_mut(&mut self) -> &mut LoongArchFullSystemCpu {
+    pub fn cpu_mut(&mut self) -> &mut LoongArchFullSystemCpu {
         &mut self.cpu
     }
 
@@ -794,14 +752,8 @@ impl PreparedLoongArchCpu<'_> {
 
     /// Unpacks the CPU and its supporting IOCSR bus for callers transferring
     /// ownership into a [`CpuManager`].
-    ///
-    /// # Safety
-    ///
-    /// The caller must drop the returned [`LoongArchFullSystemCpu`] before
-    /// dropping either the returned `Option<Arc<VirtIocsrBus>>` or the parent
-    /// [`Machine`], and must keep the parent [`Machine`] at a stable address.
     #[allow(clippy::type_complexity)]
-    pub unsafe fn into_parts(
+    pub fn into_parts(
         self,
     ) -> (
         LoongArchFullSystemCpu,
@@ -891,24 +843,18 @@ impl Machine {
         cpu.time_mmio_addr = mtime_addr;
         apply_riscv_boot_state(&mut cpu, &self.boot().cpus[cpu_idx])?;
 
-        let as_ptr: *const AddressSpace = self.address_space();
-        // SAFETY: `DifftestRiscvCpu<'_>` borrows `self` for its entire
-        // lifetime (keeping `ram`, `boot_rom`, and `as_ptr` live and pinned
-        // behind `&self`) and drops `cpu` before `env`.
-        let mut fs_cpu = unsafe {
-            FullSystemCpu::new(
-                cpu,
-                ram.1.as_ptr(),
-                ram.0,
-                ram.1.size(),
-                Arc::clone(hart.mip()),
-                Arc::clone(hart.wfi_waker()),
-                as_ptr,
-                stop_flag,
-            )
-        };
+        let address_space = self.address_space_arc();
+        let mut fs_cpu = FullSystemCpu::new(
+            cpu,
+            Arc::clone(&ram.1),
+            ram.0,
+            Arc::clone(hart.mip()),
+            Arc::clone(hart.wfi_waker()),
+            Some(address_space),
+            stop_flag,
+        );
         if let Some((rom_base, rom_block)) = boot_rom {
-            fs_cpu.set_mrom(rom_block.as_ptr(), rom_base, rom_block.size());
+            fs_cpu.set_mrom(rom_block, rom_base);
         }
         fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
         fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
@@ -960,21 +906,15 @@ impl Machine {
         if let Some(ref bus) = iocsr_bus {
             bus.install_on(&mut cpu);
         }
-        let as_ptr: *const AddressSpace = self.address_space();
-        // SAFETY: `PreparedLoongArchCpu<'_>` borrows `self` for its entire
-        // lifetime (keeping `ram` and `as_ptr` live) and drops `cpu` before
-        // `_iocsr_bus`.
-        let fs_cpu = unsafe {
-            LoongArchFullSystemCpu::new_with_interrupts(
-                cpu,
-                ram.1.as_ptr(),
-                ram.0,
-                ram.1.size(),
-                as_ptr as u64,
-                stop_flag,
-                Arc::clone(&interrupts),
-            )
-        };
+        let address_space = self.address_space_arc();
+        let fs_cpu = LoongArchFullSystemCpu::new_with_interrupts(
+            cpu,
+            Arc::clone(&ram.1),
+            ram.0,
+            Some(address_space),
+            stop_flag,
+            Arc::clone(&interrupts),
+        );
         Ok(PreparedLoongArchCpu {
             cpu: fs_cpu,
             interrupts,
@@ -1025,7 +965,7 @@ impl Machine {
             });
         }
         let (ram, boot_rom) = discover_memory_windows(self)?;
-        let as_ptr: *const AddressSpace = self.address_space();
+        let address_space = self.address_space_arc();
         let consistency = PlatformConsistency::new();
 
         // Declare `prepared` before `cleanup` so `cleanup` ALWAYS drops
@@ -1056,16 +996,10 @@ impl Machine {
             if let Some(ref gs) = hooks.gdb_state {
                 gs.clear_runtime_hooks();
                 gs.set_stop_flag(Arc::clone(&running_flag));
-                // SAFETY: `ram` and `as_ptr` live inside `self` until after
-                // `ClusterCleanup::drop` calls `gs.clear_mem_access()`.
-                unsafe {
-                    gs.set_mem_access(
-                        ram.1.as_ptr(),
-                        ram.1.size(),
-                        ram.0,
-                        as_ptr as u64,
-                    );
-                }
+                gs.set_mem_access(
+                    Some((Arc::clone(&ram.1), ram.0)),
+                    Some(Arc::clone(&address_space)),
+                );
                 let gs_wake = Arc::clone(gs);
                 let id = stop_signal
                     .register_waiter(Arc::new(move || gs_wake.notify_stop()));
@@ -1082,7 +1016,7 @@ impl Machine {
                     cluster.members,
                     &ram,
                     boot_rom.as_ref(),
-                    as_ptr,
+                    &address_space,
                     consistency.clone(),
                     hooks,
                     &mut next_gdb_cpu_idx,
@@ -1093,7 +1027,7 @@ impl Machine {
                     self,
                     cluster.members,
                     &ram,
-                    as_ptr,
+                    &address_space,
                     consistency.clone(),
                     &mut cleanup,
                 ),
@@ -1114,9 +1048,7 @@ impl Machine {
                 let stop = Arc::clone(&stop_signal);
                 handles.push(scope.spawn(move || {
                     let shared = cluster.env.shared.clone();
-                    // SAFETY: `self` (holding `AddressSpace`, RAM, ROM, and
-                    // all devices) outlives this scoped thread.
-                    let exit = unsafe { cluster.mgr.run(&shared) };
+                    let exit = cluster.mgr.run(&shared);
                     // Any cluster finishing stops sibling clusters cleanly.
                     stop.stop();
                     exit

@@ -12,6 +12,7 @@ categories = ["emulators"]
 [dependencies]
 getrandom = "0.4"
 machina-accel = { workspace = true }
+machina-memory = { workspace = true }
 machina-softfloat = { workspace = true }
 
 [build-dependencies]

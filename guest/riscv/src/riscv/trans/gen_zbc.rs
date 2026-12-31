@@ -12,12 +12,12 @@ impl RiscvDisasContext {
         &self,
         ir: &mut Context,
         a: &ArgsR,
-        helper: machina_accel::jit_fn_ptr!(unsafe fn(u64, u64) -> u64),
+        helper: u64,
     ) -> bool {
         let s1 = self.gpr_or_zero(ir, a.rs1);
         let s2 = self.gpr_or_zero(ir, a.rs2);
         let r = ir.new_temp(Type::I64);
-        ir.gen_call(r, helper as *const () as u64, &[s1, s2]);
+        ir.gen_call(r, helper, &[s1, s2]);
         self.gen_set_gpr(ir, a.rd, r);
         true
     }

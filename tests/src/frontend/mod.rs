@@ -280,7 +280,11 @@ fn run_rv_insns_with_cfg(
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, cfg);
+    let mut disas = RiscvDisasContext::new(
+        0,
+        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        cfg,
+    );
     disas.base.max_insns = insns.len() as u32;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 
@@ -697,8 +701,11 @@ fn test_fence_emits_mb_with_barrier_flags() {
         let backend = new_host_backend();
         let mut ctx = Context::new();
         backend.init_context(&mut ctx);
-        let mut disas =
-            RiscvDisasContext::new(0, code.as_ptr(), RiscvCfg::default());
+        let mut disas = RiscvDisasContext::new(
+            0,
+            machina_memory::ram::GuestCodeView::from_bytes(0, &code),
+            RiscvCfg::default(),
+        );
         disas.base.max_insns = 1;
         translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
         ctx.ops()
@@ -1241,7 +1248,11 @@ fn run_rv_bytes(cpu: &mut RiscvCpu, code: &[u8]) -> usize {
     backend.init_context(&mut ctx);
 
     let n = count_insns(code);
-    let mut disas = RiscvDisasContext::new(0, guest_base, RiscvCfg::default());
+    let mut disas = RiscvDisasContext::new(
+        0,
+        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        RiscvCfg::default(),
+    );
     disas.base.max_insns = n;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 
@@ -1274,7 +1285,11 @@ fn run_rvc_with_cfg(cpu: &mut RiscvCpu, insn: u16, cfg: RiscvCfg) -> usize {
     let mut ctx = Context::new();
     backend.init_context(&mut ctx);
 
-    let mut disas = RiscvDisasContext::new(0, guest_base, cfg);
+    let mut disas = RiscvDisasContext::new(
+        0,
+        unsafe { machina_memory::ram::GuestCodeView::from_raw(guest_base) },
+        cfg,
+    );
     disas.base.max_insns = 1;
     translator_loop::<RiscvTranslator>(&mut disas, &mut ctx);
 

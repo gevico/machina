@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // machina-system: CPU management, power state, and GuestCpu bridge.
 
 pub mod builtin;
@@ -15,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
-use machina_accel::exec::exec_loop::{cpu_exec_loop, ExitReason};
+use machina_accel::exec::exec_loop::{cpu_exec_loop_with_exit, ExitReason};
 use machina_accel::exec::{PerCpuState, SharedState};
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
@@ -330,11 +332,7 @@ impl CpuManager {
     /// Run all owned CPUs using one OS thread per vCPU for both RISC-V and
     /// LoongArch clusters. Blocks until execution exits, joins all vCPU
     /// threads, and invokes all registered stop hooks before returning.
-    ///
-    /// # Safety
-    /// Each CPU's `env_ptr()` must return a valid pointer
-    /// to its guest CPU struct matching translation globals.
-    pub unsafe fn run<B>(&mut self, shared: &SharedState<B>) -> ExitReason
+    pub fn run<B>(&mut self, shared: &SharedState<B>) -> ExitReason
     where
         B: HostCodeGen + Send + Sync,
     {
@@ -380,7 +378,7 @@ impl CpuManager {
         }
     }
 
-    unsafe fn run_cpus<B>(
+    fn run_cpus<B>(
         shared: &SharedState<B>,
         stop_signal: &Arc<StopSignal>,
         firmware_handler: Option<&FirmwareCallFn>,
@@ -415,15 +413,13 @@ impl CpuManager {
                     let stop_signal = Arc::clone(stop_signal);
                     let run_gate = Arc::clone(&run_gate);
                     scope.spawn(move || {
-                        let outcome = unsafe {
-                            Self::run_vcpu_epoch(
-                                shared,
-                                &stop_signal,
-                                &run_gate,
-                                firmware_handler,
-                                cpu,
-                            )
-                        };
+                        let outcome = Self::run_vcpu_epoch(
+                            shared,
+                            &stop_signal,
+                            &run_gate,
+                            firmware_handler,
+                            cpu,
+                        );
                         let _ = tx.send((idx, outcome));
                     });
                 }
@@ -499,12 +495,7 @@ impl CpuManager {
 
             // All vCPU threads are joined here, so no thread is executing or
             // looking up TBs while the store and code buffer are flushed.
-            let _guard = shared.translate_lock.lock().unwrap();
-            shared
-                .tb_store
-                .invalidate_all(shared.code_buf(), &shared.backend);
-            shared.tb_store.flush();
-            shared.code_buf_mut().set_offset(shared.code_gen_start);
+            shared.reset_code_cache();
         };
 
         for cpu in cpus.iter_mut() {
@@ -514,7 +505,7 @@ impl CpuManager {
         exit
     }
 
-    unsafe fn run_vcpu_epoch<B>(
+    fn run_vcpu_epoch<B>(
         shared: &SharedState<B>,
         stop_signal: &StopSignal,
         run_gate: &AtomicBool,
@@ -556,10 +547,22 @@ impl CpuManager {
 
             let exit = match cpu {
                 ManagedCpu::Riscv(rv) => {
-                    cpu_exec_loop(shared, &mut per_cpu, rv.as_mut())
+                    let slot = rv.exit_slot().clone();
+                    cpu_exec_loop_with_exit(
+                        shared,
+                        &mut per_cpu,
+                        rv.as_mut(),
+                        Some(&slot),
+                    )
                 }
                 ManagedCpu::LoongArch(la) => {
-                    cpu_exec_loop(shared, &mut per_cpu, la.as_mut())
+                    let slot = la.exit_slot().clone();
+                    cpu_exec_loop_with_exit(
+                        shared,
+                        &mut per_cpu,
+                        la.as_mut(),
+                        Some(&slot),
+                    )
                 }
             };
 

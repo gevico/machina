@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // machina: QEMU-style full-system emulator entry point.
 
 #[cfg(unix)]
@@ -6,8 +8,6 @@ mod difftest;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use machina_accel::exec::ExitReason;
@@ -22,7 +22,6 @@ use machina_platform::{
     LoaderSpec as PlatformLoaderSpec, MachineOptions, RunHooks,
     RuntimeBackends,
 };
-#[cfg(unix)]
 use machina_system::cpus::LAST_TB_PC;
 
 fn usage() {
@@ -519,117 +518,10 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(cli)
 }
 
-/// Install a SIGSEGV handler that prints the last TB PC
+/// Install a SIGSEGV/SIGBUS handler that prints the last TB PC
 /// and host register state before exiting.
-/// On Windows there is no SIGSEGV; this is a no-op.
-#[cfg(unix)]
 fn install_crash_handler() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = crash_handler as *const () as usize;
-        sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
-        libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
-    }
-}
-
-#[cfg(not(unix))]
-fn install_crash_handler() {
-    // No POSIX signals on Windows; crash handler not installed.
-}
-
-/// Read the faulting RIP/RBP from the signal context.
-///
-/// The mcontext layout differs per OS and arch; each arm below
-/// uses the register names defined for that platform's libc.
-/// Returns (rip, rbp); platforms without a known layout return
-/// (0, 0) and the caller prints only the fault address.
-#[cfg(target_os = "linux")]
-#[cfg(target_arch = "x86_64")]
-unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
-    // SAFETY: the kernel populates the ucontext for the faulting
-    // frame before delivering the signal.
-    let mctx = &(*ctx).uc_mcontext;
-    (
-        mctx.gregs[libc::REG_RIP as usize] as u64,
-        mctx.gregs[libc::REG_RBP as usize] as u64,
-    )
-}
-
-#[cfg(target_os = "linux")]
-#[cfg(target_arch = "aarch64")]
-unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
-    // SAFETY: the kernel populates the ucontext for the faulting
-    // frame before delivering the signal.
-    let mctx = &(*ctx).uc_mcontext;
-    (mctx.pc as u64, mctx.regs[29] as u64)
-}
-
-#[cfg(target_os = "macos")]
-#[cfg(target_arch = "x86_64")]
-unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
-    // SAFETY: the signal handler contract guarantees ctx points
-    // at a valid ucontext_t whose mcontext is populated by the
-    // kernel for the faulting frame.
-    let mctx = &*(*ctx).uc_mcontext;
-    (mctx.__ss.__rip, mctx.__ss.__rbp)
-}
-
-#[cfg(target_os = "macos")]
-#[cfg(target_arch = "aarch64")]
-unsafe fn crash_regs(ctx: *const libc::ucontext_t) -> (u64, u64) {
-    // SAFETY: the signal handler contract guarantees ctx points
-    // at a valid ucontext_t whose mcontext is populated by the
-    // kernel for the faulting frame.
-    let mctx = &*(*ctx).uc_mcontext;
-    (mctx.__ss.__pc, mctx.__ss.__fp)
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            target_os = "macos",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))
-))]
-unsafe fn crash_regs(_ctx: *const libc::ucontext_t) -> (u64, u64) {
-    (0, 0)
-}
-
-#[cfg(unix)]
-extern "C" fn crash_handler(
-    _sig: libc::c_int,
-    info: *mut libc::siginfo_t,
-    ctx: *mut libc::c_void,
-) {
-    let pc = LAST_TB_PC.load(Ordering::Relaxed);
-    let fault_addr = unsafe { (*info).si_addr() };
-    // SAFETY: ctx is a valid ucontext_t supplied by the kernel;
-    // crash_regs only reads platform-specific register fields.
-    let (rip, rbp) = unsafe { crash_regs(ctx as *const libc::ucontext_t) };
-    machina_hw_core::chardev::restore_terminal();
-    if rip != 0 || rbp != 0 {
-        eprintln!(
-            "\nmachina: SIGSEGV at host {:#x}\n\
-             rip={:#x} rbp={:#x}\n\
-             last TB pc={:#x}",
-            fault_addr as u64, rip, rbp, pc,
-        );
-    } else {
-        eprintln!(
-            "\nmachina: SIGSEGV at host {:#x}\n\
-             last TB pc={:#x}",
-            fault_addr as u64, pc,
-        );
-    }
-    machina_hw_core::chardev::restore_terminal();
-    std::process::exit(139);
+    machina_os::signal::install_crash_handler(&LAST_TB_PC);
 }
 
 fn open_hw_root(

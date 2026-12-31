@@ -2,6 +2,8 @@ use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use machina_memory::ram::RamBlock;
+
 use super::csr::{
     ASID_WRITE_MASK, CRMD_DA, CRMD_IE, CRMD_PG, CRMD_PLV_MASK, CSR_ASID,
     CSR_BADV, CSR_CRMD, CSR_DMW0, CSR_DMW1, CSR_DMW2, CSR_DMW3, CSR_ECFG,
@@ -132,6 +134,7 @@ pub struct LoongArchCpu {
     pub(crate) mem_fault_cause: u64,
     pub(crate) fault_pc: u64,
     pub(crate) cfg: LoongArchCfg,
+    pub ram_window: Option<(Arc<RamBlock>, u64)>,
 }
 
 pub struct LoongArchCpuInterruptState {
@@ -510,6 +513,7 @@ impl LoongArchCpu {
             mem_fault_cause: 0,
             fault_pc: 0,
             cfg,
+            ram_window: None,
         }
     }
 
@@ -1414,17 +1418,13 @@ impl LoongArchCpu {
     }
 
     fn read_phys_u64(&self, pa: u64) -> u64 {
-        if self.guest_base == 0 {
+        let Some((block, base)) = &self.ram_window else {
             return 0;
-        }
-        if pa < self.ram_base
-            || pa.checked_add(8).is_none_or(|end| end > self.ram_end)
-        {
+        };
+        let Some(offset) = pa.checked_sub(*base) else {
             return 0;
-        }
-        let ptr = (self.guest_base + pa) as *const u64;
-        // SAFETY: bounds were checked against the RAM window above.
-        unsafe { ptr.read_unaligned() }
+        };
+        block.read_atomic(offset, 8).unwrap_or(0)
     }
 
     fn read_page_walk_u64(&self, gpa: u64) -> u64 {
@@ -1879,6 +1879,13 @@ impl LoongArchCpu {
         self.ram_end = val;
     }
 
+    pub fn set_ram(&mut self, block: Arc<RamBlock>, base: u64) {
+        self.guest_base = block.host_addr().wrapping_sub(base as usize) as u64;
+        self.ram_base = base;
+        self.ram_end = base + block.size();
+        self.ram_window = Some((block, base));
+    }
+
     #[must_use]
     pub fn address_space_ptr(&self) -> u64 {
         self.as_ptr
@@ -1939,6 +1946,11 @@ impl LoongArchCpu {
     #[must_use]
     pub fn neg_align_val(&self) -> i32 {
         self.neg_align.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn neg_align_ref(&self) -> &AtomicI32 {
+        &self.neg_align
     }
 
     #[must_use]

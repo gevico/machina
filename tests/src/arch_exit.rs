@@ -13,52 +13,45 @@ use machina_core::wfi::WfiWaker;
 use machina_guest_loongarch::loongarch::cpu::LoongArchCpu;
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_memory::address_space::AddressSpace;
+use machina_memory::ram::RamBlock;
 use machina_memory::region::MemoryRegion;
 use machina_system::cpus::{FullSystemCpu, SharedMip};
 use machina_system::loongarch_cpu::LoongArchFullSystemCpu;
 
 const RISCV_RAM_BASE: u64 = 0x8000_0000;
 
-fn riscv_cpu() -> (FullSystemCpu, Box<AddressSpace>) {
+fn riscv_cpu() -> FullSystemCpu {
     let root = MemoryRegion::container("root", u64::MAX);
     let (ram_region, ram_block) = MemoryRegion::ram("ram", 0x1000);
-    let mut addr_space = Box::new(AddressSpace::new(root));
+    let mut addr_space = AddressSpace::new(root);
     addr_space
         .root_mut()
         .add_subregion(ram_region, GPA::new(RISCV_RAM_BASE));
     addr_space.update_flat_view();
 
-    let ram_ptr = ram_block.as_ptr() as *const u8;
     let shared_mip: SharedMip = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let wfi_waker = Arc::new(WfiWaker::new());
     let stop_flag = Arc::new(AtomicBool::new(true));
-    let cpu = unsafe {
-        FullSystemCpu::new(
-            RiscvCpu::new(),
-            ram_ptr,
-            RISCV_RAM_BASE,
-            0x1000,
-            shared_mip,
-            wfi_waker,
-            &*addr_space as *const AddressSpace,
-            stop_flag,
-        )
-    };
-    (cpu, addr_space)
+    FullSystemCpu::new(
+        RiscvCpu::new(),
+        ram_block,
+        RISCV_RAM_BASE,
+        shared_mip,
+        wfi_waker,
+        Some(Arc::new(addr_space)),
+        stop_flag,
+    )
 }
 
 fn loongarch_cpu() -> LoongArchFullSystemCpu {
-    let code = Box::leak(Box::new([0_u32]));
-    unsafe {
-        LoongArchFullSystemCpu::new(
-            LoongArchCpu::new(),
-            code.as_ptr().cast::<u8>(),
-            0,
-            4,
-            0,
-            Arc::new(AtomicBool::new(true)),
-        )
-    }
+    let ram = Arc::new(RamBlock::new(4096));
+    LoongArchFullSystemCpu::new(
+        LoongArchCpu::new(),
+        ram,
+        0,
+        None,
+        Arc::new(AtomicBool::new(true)),
+    )
 }
 
 #[test]
@@ -88,7 +81,7 @@ fn task46_exit_namespace_partitions_architectures() {
 
 #[test]
 fn task46_riscv_ecall_dispatch_returns_privilege_action() {
-    let (mut cpu, _addr_space) = riscv_cpu();
+    let mut cpu = riscv_cpu();
     assert_eq!(
         cpu.handle_arch_exit(EXCP_RISCV_ECALL),
         ArchExitAction::Ecall { priv_level: 3 }
@@ -97,7 +90,7 @@ fn task46_riscv_ecall_dispatch_returns_privilege_action() {
 
 #[test]
 fn task46_riscv_sfence_vma_flushes_tlb_and_tbs() {
-    let (mut cpu, _addr_space) = riscv_cpu();
+    let mut cpu = riscv_cpu();
     assert_eq!(
         cpu.handle_arch_exit(EXCP_RISCV_SFENCE_VMA),
         ArchExitAction::FlushAllTb

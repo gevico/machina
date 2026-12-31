@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use machina_accel::exec::{ExecEnv, ExitReason, PlatformConsistency};
 use machina_accel::new_host_backend;
-use machina_accel::softmmu::SoftMmuConfig;
 use machina_core::address::GPA;
 use machina_core::wfi::WfiWaker;
 use machina_guest_loongarch::loongarch::cpu::{
@@ -20,9 +19,7 @@ use machina_memory::address_space::AddressSpace;
 use machina_memory::ram::RamBlock;
 use machina_memory::region::{MemoryRegion, MmioOps};
 use machina_system::cpus::{
-    fault_cause_offset, fault_pc_offset, machina_mem_read, machina_mem_write,
-    neg_align_offset, new_shared_mip, tlb_offsets, tlb_ptr_offset,
-    FullSystemCpu, TLB_SIZE,
+    neg_align_offset, new_shared_mip, riscv_soft_mmu_config, FullSystemCpu,
 };
 use machina_system::loongarch_cpu::{
     loongarch_soft_mmu_config, LoongArchFullSystemCpu,
@@ -206,21 +203,7 @@ fn make_riscv_env(
 ) -> ExecEnv<machina_accel::HostBackend> {
     let mut backend = new_host_backend();
     backend.set_guest_base_offset(GUEST_BASE_OFFSET as usize);
-    backend.mmio = Some(SoftMmuConfig {
-        tlb_ptr_offset: tlb_ptr_offset(),
-        entry_size: tlb_offsets::ENTRY_SIZE,
-        addr_read_off: tlb_offsets::ADDR_READ,
-        addr_write_off: tlb_offsets::ADDR_WRITE,
-        addend_off: tlb_offsets::ADDEND,
-        index_mask: (TLB_SIZE - 1) as u64,
-        load_helper: machina_mem_read as *const () as u64,
-        store_helper: machina_mem_write as *const () as u64,
-        fault_cause_offset: fault_cause_offset(),
-        fault_pc_offset: fault_pc_offset(),
-        dirty_offset: tlb_offsets::DIRTY,
-        tb_ret_addr: 0,
-        fast_tag_mode: true,
-    });
+    backend.mmio = Some(riscv_soft_mmu_config());
     backend.neg_align_off = neg_align_offset();
     ExecEnv::with_consistency(backend, code_buf_size, consistency)
 }
@@ -237,7 +220,7 @@ fn make_loongarch_env(
 
 fn build_riscv_address_space(
     stop_signal: Option<(Arc<StopSignal>, Arc<AtomicU64>)>,
-) -> (Box<AddressSpace>, Arc<RamBlock>) {
+) -> (Arc<AddressSpace>, Arc<RamBlock>) {
     let mut root = MemoryRegion::container("root", 1u64 << 40);
     let (ram_region, ram) = MemoryRegion::ram("ram", RAM_SIZE);
     root.add_subregion(ram_region, GPA::new(RAM_BASE));
@@ -251,15 +234,15 @@ fn build_riscv_address_space(
             GPA::new(STOP_MMIO_BASE),
         );
     }
-    (Box::new(AddressSpace::new(root)), ram)
+    (Arc::new(AddressSpace::new(root)), ram)
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn make_riscv_cpu(
+fn make_riscv_cpu(
     hart_id: u64,
     pc: u64,
-    ram: &RamBlock,
-    as_ptr: *const AddressSpace,
+    ram: Arc<RamBlock>,
+    aspace: Arc<AddressSpace>,
     stop_flag: Arc<AtomicBool>,
     power: Arc<CpuPowerState>,
     shared: &machina_accel::exec::SharedState<machina_accel::HostBackend>,
@@ -269,15 +252,14 @@ unsafe fn make_riscv_cpu(
     rv.pc = pc;
     let mut cpu = FullSystemCpu::new(
         rv,
-        ram.as_ptr(),
+        ram,
         RAM_BASE,
-        RAM_SIZE,
         new_shared_mip(),
         Arc::new(WfiWaker::new()),
-        as_ptr,
+        Some(aspace),
         stop_flag,
     );
-    cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+    cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
     cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
     cpu.set_power_state(power);
     cpu
@@ -388,11 +370,10 @@ fn test_riscv_cpu_manager_multi_hart_concurrent_execution_and_sync() {
 
     let stop_signal = Arc::new(StopSignal::new());
     let stop_writes = Arc::new(AtomicU64::new(0));
-    let (as_box, ram) = build_riscv_address_space(Some((
+    let (aspace, ram) = build_riscv_address_space(Some((
         Arc::clone(&stop_signal),
         Arc::clone(&stop_writes),
     )));
-    let as_ptr = as_box.as_ref() as *const AddressSpace;
 
     // Guest program run by all 3 harts concurrently:
     //   x10 = RAM_BASE + SLOT_OFF
@@ -451,17 +432,15 @@ fn test_riscv_cpu_manager_multi_hart_concurrent_execution_and_sync() {
 
     let mut manager = CpuManager::with_stop_signal(Arc::clone(&stop_signal));
     for hart in 0..NUM_HARTS {
-        let mut cpu = unsafe {
-            make_riscv_cpu(
-                hart as u64,
-                RAM_BASE + CODE_OFF,
-                &ram,
-                as_ptr,
-                stop_signal.running_flag(),
-                Arc::new(CpuPowerState::new_powered_on()),
-                &shared,
-            )
-        };
+        let mut cpu = make_riscv_cpu(
+            hart as u64,
+            RAM_BASE + CODE_OFF,
+            Arc::clone(&ram),
+            Arc::clone(&aspace),
+            stop_signal.running_flag(),
+            Arc::new(CpuPowerState::new_powered_on()),
+            &shared,
+        );
         cpu.cpu.gpr[10] = RAM_BASE + SLOT_OFF;
         cpu.cpu.gpr[11] = RAM_BASE + POST_OFF;
         cpu.cpu.gpr[12] = RAM_BASE + BARRIER_OFF;
@@ -476,7 +455,7 @@ fn test_riscv_cpu_manager_multi_hart_concurrent_execution_and_sync() {
     let (tx, rx) = mpsc::channel();
     let shared_run = Arc::clone(&shared);
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared_run) };
+        let exit = manager.run(&shared_run);
         tx.send(exit).unwrap();
     });
 
@@ -500,7 +479,6 @@ fn test_riscv_cpu_manager_multi_hart_concurrent_execution_and_sync() {
             0x1111_0000 + (hart as u64)
         );
     }
-    drop(as_box);
 }
 
 #[test]
@@ -512,8 +490,7 @@ fn test_riscv_cpu_manager_powered_off_hart_released_and_re_parked() {
     const SLOT1_OFF: u64 = 0x5008;
     const SLOT2_OFF: u64 = 0x5010;
 
-    let (as_box, ram) = build_riscv_address_space(None);
-    let as_ptr = as_box.as_ref() as *const AddressSpace;
+    let (aspace, ram) = build_riscv_address_space(None);
 
     // Hart 0: tight heartbeat loop: addi x1, x1, 1; sd x1, 0(x10); jal x0, -8
     write_insns(
@@ -534,30 +511,26 @@ fn test_riscv_cpu_manager_powered_off_hart_released_and_re_parked() {
     let stop_signal = manager.stop_signal();
     let hart1_power = Arc::new(CpuPowerState::new_powered_off());
 
-    let mut cpu0 = unsafe {
-        make_riscv_cpu(
-            0,
-            RAM_BASE + HART0_CODE_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared,
-        )
-    };
+    let mut cpu0 = make_riscv_cpu(
+        0,
+        RAM_BASE + HART0_CODE_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared,
+    );
     cpu0.cpu.gpr[10] = RAM_BASE + HEARTBEAT_OFF;
 
-    let mut cpu1 = unsafe {
-        make_riscv_cpu(
-            1,
-            0, // invalid PC; must not execute until power_on(entry_pc)
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::clone(&hart1_power),
-            &shared,
-        )
-    };
+    let mut cpu1 = make_riscv_cpu(
+        1,
+        0, // invalid PC; must not execute until power_on(entry_pc)
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::clone(&hart1_power),
+        &shared,
+    );
     cpu1.cpu.gpr[10] = RAM_BASE + SLOT1_OFF;
     cpu1.cpu.gpr[11] = 0xDEAD_BEEF_1111_0001;
     cpu1.cpu.gpr[12] = RAM_BASE + SLOT2_OFF;
@@ -569,7 +542,7 @@ fn test_riscv_cpu_manager_powered_off_hart_released_and_re_parked() {
     let (tx, rx) = mpsc::channel();
     let shared_run = Arc::clone(&shared);
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared_run) };
+        let exit = manager.run(&shared_run);
         tx.send(exit).unwrap();
     });
 
@@ -607,7 +580,6 @@ fn test_riscv_cpu_manager_powered_off_hart_released_and_re_parked() {
         .expect("cluster did not stop cleanly");
     assert_eq!(exit, ExitReason::Halted);
     handle.join().unwrap();
-    drop(as_box);
 }
 
 #[test]
@@ -619,8 +591,7 @@ fn test_riscv_cpu_manager_stop_protocol_active_wfi_powered_off_and_hook_order()
     const WFI_FLAG_OFF: u64 = 0x5008;
     const OFF_SLOT_OFF: u64 = 0x5010;
 
-    let (as_box, ram) = build_riscv_address_space(None);
-    let as_ptr = as_box.as_ref() as *const AddressSpace;
+    let (aspace, ram) = build_riscv_address_space(None);
 
     // Hart 0: tight goto_tb-chained counter loop.
     write_insns(
@@ -642,43 +613,37 @@ fn test_riscv_cpu_manager_stop_protocol_active_wfi_powered_off_and_hook_order()
     let mut manager = CpuManager::new();
     let stop_signal = manager.stop_signal();
 
-    let mut cpu0 = unsafe {
-        make_riscv_cpu(
-            0,
-            RAM_BASE + ACTIVE_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared,
-        )
-    };
+    let mut cpu0 = make_riscv_cpu(
+        0,
+        RAM_BASE + ACTIVE_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared,
+    );
     cpu0.cpu.gpr[10] = RAM_BASE + ACTIVE_CNT_OFF;
 
-    let mut cpu1 = unsafe {
-        make_riscv_cpu(
-            1,
-            RAM_BASE + WFI_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared,
-        )
-    };
+    let mut cpu1 = make_riscv_cpu(
+        1,
+        RAM_BASE + WFI_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared,
+    );
     cpu1.cpu.gpr[10] = RAM_BASE + WFI_FLAG_OFF;
 
-    let mut cpu2 = unsafe {
-        make_riscv_cpu(
-            2,
-            RAM_BASE + ACTIVE_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_off()),
-            &shared,
-        )
-    };
+    let mut cpu2 = make_riscv_cpu(
+        2,
+        RAM_BASE + ACTIVE_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_off()),
+        &shared,
+    );
     cpu2.cpu.gpr[10] = RAM_BASE + OFF_SLOT_OFF;
 
     manager.add_cpu(cpu0);
@@ -706,7 +671,7 @@ fn test_riscv_cpu_manager_stop_protocol_active_wfi_powered_off_and_hook_order()
     let (tx, rx) = mpsc::channel();
     let shared_run = Arc::clone(&shared);
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared_run) };
+        let exit = manager.run(&shared_run);
         tx.send(exit).unwrap();
     });
 
@@ -733,7 +698,6 @@ fn test_riscv_cpu_manager_stop_protocol_active_wfi_powered_off_and_hook_order()
         "step 5 stop hook ran before vCPU threads joined"
     );
     assert_eq!(read_ram_u64(&ram, OFF_SLOT_OFF), 0);
-    drop(as_box);
 }
 
 #[test]
@@ -746,8 +710,7 @@ fn test_riscv_cpu_manager_buffer_full_barrier_with_wfi_and_powered_off_harts() {
     const HART2_DONE_OFF: u64 = 0xA010;
     const NUM_TBS: usize = 256;
 
-    let (as_box, ram) = build_riscv_address_space(None);
-    let as_ptr = as_box.as_ref() as *const AddressSpace;
+    let (aspace, ram) = build_riscv_address_space(None);
 
     // Hart 0 executes NUM_TBS distinct TBs (each ends with `beq x0, x0, +4`)
     // in a tiny 12 KiB code buffer to force multiple BufferFull flush barriers.
@@ -784,43 +747,37 @@ fn test_riscv_cpu_manager_buffer_full_barrier_with_wfi_and_powered_off_harts() {
     let stop_signal = manager.stop_signal();
     let hart2_power = Arc::new(CpuPowerState::new_powered_off());
 
-    let mut cpu0 = unsafe {
-        make_riscv_cpu(
-            0,
-            RAM_BASE + SLED_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared,
-        )
-    };
+    let mut cpu0 = make_riscv_cpu(
+        0,
+        RAM_BASE + SLED_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared,
+    );
     cpu0.cpu.gpr[10] = RAM_BASE + HART0_DONE_OFF;
 
-    let mut cpu1 = unsafe {
-        make_riscv_cpu(
-            1,
-            RAM_BASE + WFI_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared,
-        )
-    };
+    let mut cpu1 = make_riscv_cpu(
+        1,
+        RAM_BASE + WFI_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared,
+    );
     cpu1.cpu.gpr[10] = RAM_BASE + WFI_FLAG_OFF;
 
-    let mut cpu2 = unsafe {
-        make_riscv_cpu(
-            2,
-            0,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::clone(&hart2_power),
-            &shared,
-        )
-    };
+    let mut cpu2 = make_riscv_cpu(
+        2,
+        0,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::clone(&hart2_power),
+        &shared,
+    );
     cpu2.cpu.gpr[10] = RAM_BASE + HART2_DONE_OFF;
 
     manager.add_cpu(cpu0);
@@ -830,7 +787,7 @@ fn test_riscv_cpu_manager_buffer_full_barrier_with_wfi_and_powered_off_harts() {
     let (tx, rx) = mpsc::channel();
     let shared_run = Arc::clone(&shared);
     let handle = std::thread::spawn(move || {
-        let exit = unsafe { manager.run(&shared_run) };
+        let exit = manager.run(&shared_run);
         tx.send(exit).unwrap();
     });
 
@@ -867,7 +824,6 @@ fn test_riscv_cpu_manager_buffer_full_barrier_with_wfi_and_powered_off_harts() {
         .expect("cluster did not stop after BufferFull flushes");
     assert_eq!(exit, ExitReason::Halted);
     handle.join().unwrap();
-    drop(as_box);
 }
 
 #[test]
@@ -878,11 +834,10 @@ fn test_multi_cluster_shared_stop_signal_stops_sibling_cluster() {
 
     let stop_signal = Arc::new(StopSignal::new());
     let stop_writes = Arc::new(AtomicU64::new(0));
-    let (as_box, ram) = build_riscv_address_space(Some((
+    let (aspace, ram) = build_riscv_address_space(Some((
         Arc::clone(&stop_signal),
         Arc::clone(&stop_writes),
     )));
-    let as_ptr = as_box.as_ref() as *const AddressSpace;
 
     // Cluster A hart 0 waits until Cluster B's counter >= 50, then writes
     // STOP_MMIO_BASE to trigger the shared StopSignal.
@@ -918,17 +873,15 @@ fn test_multi_cluster_shared_stop_signal_stops_sibling_cluster() {
     let hook_b = Arc::new(AtomicUsize::new(0));
 
     let mut mgr_a = CpuManager::with_stop_signal(Arc::clone(&stop_signal));
-    let mut cpu_a0 = unsafe {
-        make_riscv_cpu(
-            0,
-            RAM_BASE + CLUSTER_A_CODE_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared_a,
-        )
-    };
+    let mut cpu_a0 = make_riscv_cpu(
+        0,
+        RAM_BASE + CLUSTER_A_CODE_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared_a,
+    );
     cpu_a0.cpu.gpr[10] = RAM_BASE + CLUSTER_B_CNT_OFF;
     cpu_a0.cpu.gpr[11] = 50;
     cpu_a0.cpu.gpr[12] = STOP_MMIO_BASE;
@@ -941,30 +894,26 @@ fn test_multi_cluster_shared_stop_signal_stops_sibling_cluster() {
     }
 
     let mut mgr_b = CpuManager::with_stop_signal(Arc::clone(&stop_signal));
-    let mut cpu_b0 = unsafe {
-        make_riscv_cpu(
-            0,
-            RAM_BASE + CLUSTER_B_CODE_OFF,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_on()),
-            &shared_b,
-        )
-    };
+    let mut cpu_b0 = make_riscv_cpu(
+        0,
+        RAM_BASE + CLUSTER_B_CODE_OFF,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_on()),
+        &shared_b,
+    );
     cpu_b0.cpu.gpr[10] = RAM_BASE + CLUSTER_B_CNT_OFF;
     cpu_b0.cpu.gpr[11] = 50;
-    let cpu_b1 = unsafe {
-        make_riscv_cpu(
-            1,
-            0,
-            &ram,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(CpuPowerState::new_powered_off()),
-            &shared_b,
-        )
-    };
+    let cpu_b1 = make_riscv_cpu(
+        1,
+        0,
+        Arc::clone(&ram),
+        Arc::clone(&aspace),
+        stop_signal.running_flag(),
+        Arc::new(CpuPowerState::new_powered_off()),
+        &shared_b,
+    );
     mgr_b.add_cpu(cpu_b0);
     mgr_b.add_cpu(cpu_b1);
     {
@@ -979,10 +928,10 @@ fn test_multi_cluster_shared_stop_signal_stops_sibling_cluster() {
     let sa = Arc::clone(&shared_a);
     let sb = Arc::clone(&shared_b);
     let ha = std::thread::spawn(move || {
-        tx_a.send(unsafe { mgr_a.run(&sa) }).unwrap();
+        tx_a.send(mgr_a.run(&sa)).unwrap();
     });
     let hb = std::thread::spawn(move || {
-        tx_b.send(unsafe { mgr_b.run(&sb) }).unwrap();
+        tx_b.send(mgr_b.run(&sb)).unwrap();
     });
 
     assert_eq!(
@@ -1001,7 +950,6 @@ fn test_multi_cluster_shared_stop_signal_stops_sibling_cluster() {
     assert_eq!(stop_writes.load(Ordering::Acquire), 50);
     assert_eq!(hook_a.load(Ordering::SeqCst), 1);
     assert_eq!(hook_b.load(Ordering::SeqCst), 1);
-    drop(as_box);
 }
 
 #[test]
@@ -1012,8 +960,7 @@ fn test_loongarch_cpu_manager_powered_off_cpu_released_with_entry_pc() {
     let mut root = MemoryRegion::container("root", 1u64 << 40);
     let (ram_region, ram) = MemoryRegion::ram("ram", RAM_SIZE);
     root.add_subregion(ram_region, GPA::new(0));
-    let as_box = Box::new(AddressSpace::new(root));
-    let as_ptr = as_box.as_ref() as *const AddressSpace as u64;
+    let aspace = Arc::new(AddressSpace::new(root));
 
     // LoongArch entry code: st.d r5, r4, 0; b 0 (tight spin)
     write_insns(&ram, LA_ENTRY_OFF, &[la_st_d(5, 4, 0), la_b(0)]);
@@ -1032,25 +979,22 @@ fn test_loongarch_cpu_manager_powered_off_cpu_released_with_entry_pc() {
     la_cpu.write_gpr(4, LA_SLOT_OFF);
     la_cpu.write_gpr(5, 0x1A64_0000_CAFE_BABE);
 
-    let mut cpu = unsafe {
-        LoongArchFullSystemCpu::new_with_interrupts(
-            la_cpu,
-            ram.as_ptr(),
-            0,
-            RAM_SIZE,
-            as_ptr,
-            stop_signal.running_flag(),
-            Arc::new(LoongArchCpuInterruptState::default()),
-        )
-    };
-    cpu.set_code_pages(shared.code_pages_ptr(), shared.code_pages_len());
+    let mut cpu = LoongArchFullSystemCpu::new_with_interrupts(
+        la_cpu,
+        Arc::clone(&ram),
+        0,
+        Some(aspace),
+        stop_signal.running_flag(),
+        Arc::new(LoongArchCpuInterruptState::default()),
+    );
+    cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
     cpu.set_power_state(Arc::clone(&power));
     manager.add_loongarch_cpu(cpu);
 
     let (tx, rx) = mpsc::channel();
     let shared_run = Arc::clone(&shared);
     let handle = std::thread::spawn(move || {
-        tx.send(unsafe { manager.run(&shared_run) }).unwrap();
+        tx.send(manager.run(&shared_run)).unwrap();
     });
 
     // Remains powered off until released.
@@ -1072,5 +1016,4 @@ fn test_loongarch_cpu_manager_powered_off_cpu_released_with_entry_pc() {
         .expect("LoongArch powered-on CPU did not stop cleanly");
     assert_eq!(exit, ExitReason::Halted);
     handle.join().unwrap();
-    drop(as_box);
 }
