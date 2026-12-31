@@ -25,12 +25,17 @@ Machina 将编码与代码审查标准按五个职责视角组织。每次改动
 
 ## 3. 安全与内存完备性（Safety & Soundness）
 
-- **安全隔离**：所有安全 crate 均声明 `#![forbid(unsafe_code)]`，禁止通过放宽该属性
-  绕过借用检查或接口设计。
-- **最小可信基**：仅在 JIT 代码缓冲与执行、客户机内存访问、后端内联汇编与 FFI
-  场景使用 `unsafe`，每个 `unsafe` 块均须附简洁英文 `// SAFETY:` 注释说明不变量。
-- **并发与生命周期**：多核 vCPU、DMA、监视器与 GDB 对共享内存及退出指针的访问不得
-  产生 Rust 数据竞争或释放后访问；撤销指针的锁必须覆盖完整解引用周期。
+- **三箱最小可信基（TCB）**：所有 `unsafe` Rust 严格收口在三个底层 crate 内：
+  `accel/`（DBT/JIT `W^X` 发射执行与 helper 跳板）、`memory/`（客户机 RAM 分配
+  与统一字节原子访问）以及 `libs/os/`（宿主系统调用封装）。除集成测试 crate
+  `tests/` 外，工作区其余全部 crate 均须声明 `#![forbid(unsafe_code)]`，并由
+  `source_cleanliness::workspace_crates_outside_tcb_forbid_unsafe_code` 持续
+  校验。
+- **最小范围与证明**：禁止移除 `#![forbid(unsafe_code)]` 来绕过借用检查或接口
+  设计；可信基内的每个 `unsafe` 块均须附简洁英文 `// SAFETY:` 注释说明不变量。
+- **并发与生命周期**：多核 vCPU、DMA、监视器与 GDB 对共享客户机内存的访问统一
+  通过 `Arc<RamBlock>` 与 `Arc<AddressSpace>` 的字节原子接口完成，杜绝悬空指针
+  与 Rust 数据竞争；跨线程退出通知仅在执行循环借用周期内通过 RAII 守卫绑定。
 
 ## 4. 硬件与指令集（Hardware & ISA）
 

@@ -94,18 +94,24 @@ just clean          # clean build artifacts
 
 ### Unsafe Rust
 
-All safe crates enforce `#![forbid(unsafe_code)]` (`catalog`, `monitor`,
-`gdbstub`, `libs/{util,decode,disas,softfloat,dt}`, and safe `hw/*` crates).
-Outside those crates, `unsafe` is only permitted in these scenarios:
+Machina follows a strict three-crate Trusted Computing Base (TCB) for `unsafe`
+Rust:
 
-- JIT code buffer allocation and execution (`mmap` plus `mprotect` RWX).
-- Calling generated host code.
-- Raw pointer access for guest memory emulation.
-- Inline assembly in the backend code emitter.
-- FFI interfaces to external libraries.
+- **`accel/`**: JIT `W^X` code buffer emission/execution, `cpu_exec_loop`,
+  inline backend assembly, and monomorphized `#[jit_abi]` helper trampolines.
+- **`memory/`**: Host `mmap` guest RAM allocation, safe uniform byte-atomic
+  `RamBlock` / `AddressSpace` primitives, and `GuestCodeView`.
+- **`libs/os/`**: Host OS FFI shims (`termios`, Linux TAP / Unix pipes /
+  `poll`, POSIX `SIGSEGV`/`SIGBUS` diagnostics, `SIGTERM`, and `MmapMut`
+  file backing).
 
-Everything else must be safe Rust. Every `unsafe` block requires a short
-`// SAFETY:` justification comment and must remain narrowly scoped.
+Every other workspace crate (`cli`, `platform`, `system`, `guest/*`, `hw/*`,
+`catalog`, `monitor`, `gdbstub`, `libs/{core,util,decode,disas,softfloat,dt}`,
+`tools/*`, `accel/macros`, `hw/core/macros`, `tests/mtest`) enforces
+`#![forbid(unsafe_code)]`, verified by
+`source_cleanliness::workspace_crates_outside_tcb_forbid_unsafe_code`. Every
+`unsafe` block inside the 3-crate TCB requires a concise `// SAFETY:` comment
+and must remain narrowly scoped.
 
 Role-specific coding and review guidelines live in `docs/en/guidelines/` and
 `docs/zh/guidelines/`.

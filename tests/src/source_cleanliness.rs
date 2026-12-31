@@ -250,6 +250,93 @@ fn translated_devices_use_mom_accessor_helpers() {
     );
 }
 
+const TRUSTED_UNSAFE_CRATES: &[&str] = &["accel", "memory", "libs/os", "tests"];
+
+#[test]
+fn workspace_crates_outside_tcb_forbid_unsafe_code() {
+    let repo = repo_root();
+    let manifest = std::fs::read_to_string(repo.join("Cargo.toml"))
+        .expect("read workspace Cargo.toml");
+
+    let mut in_members = false;
+    let mut members = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("members = [") {
+            in_members = true;
+            continue;
+        }
+        if in_members {
+            if trimmed == "]" {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                if let Some(end) = rest.find('"') {
+                    members.push(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        !members.is_empty(),
+        "failed to parse workspace members from Cargo.toml"
+    );
+
+    let mut violations = Vec::new();
+    for member in &members {
+        if TRUSTED_UNSAFE_CRATES.contains(&member.as_str()) {
+            continue;
+        }
+        let crate_dir = repo.join(member);
+        let root_file = if crate_dir.join("src/lib.rs").exists() {
+            crate_dir.join("src/lib.rs")
+        } else if crate_dir.join("src/main.rs").exists() {
+            crate_dir.join("src/main.rs")
+        } else {
+            violations.push(format!("{member}: missing src/lib.rs or main.rs"));
+            continue;
+        };
+        let root_content = std::fs::read_to_string(&root_file)
+            .unwrap_or_else(|e| panic!("read {}: {e}", root_file.display()));
+        let has_forbid = root_content
+            .lines()
+            .any(|l| l.trim() == "#![forbid(unsafe_code)]");
+        if !has_forbid {
+            violations.push(format!(
+                "{member}: crate root must declare #![forbid(unsafe_code)]"
+            ));
+        }
+
+        let mut stack = vec![crate_dir.join("src")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    if contains_token(&src, "unsafe") {
+                        let rel = path.strip_prefix(repo).unwrap_or(&path);
+                        violations.push(format!(
+                            "{}: contains `unsafe` outside the 3-crate TCB",
+                            rel.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "unsafe code escaped the 3-crate TCB (accel, memory, libs/os):\n{}",
+        violations.join("\n")
+    );
+}
+
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
