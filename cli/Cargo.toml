@@ -27,7 +27,6 @@ machina-guest-loongarch = { workspace = true }
 machina-hw-char = { workspace = true }
 machina-hw-intc = { workspace = true }
 machina-system = { workspace = true }
-machina-difftest = { workspace = true }
 machina-monitor = { workspace = true }
 machina-hw-core = { workspace = true }
 machina-hw-storage = { workspace = true }
@@ -35,6 +34,9 @@ machina-platform = { workspace = true }
 machina-gdbstub = { workspace = true }
 machina-util = { workspace = true }
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+machina-difftest = { workspace = true }
 
 [lints]
 workspace = true
