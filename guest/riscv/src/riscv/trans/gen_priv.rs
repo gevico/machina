@@ -17,17 +17,20 @@ const CSR_FRM: i64 = 0x002;
 const CSR_FCSR: i64 = 0x003;
 const CSR_UIE: i64 = 0x004;
 const CSR_UTVEC: i64 = 0x005;
+const CSR_VSTART: i64 = 0x008;
 const CSR_USCRATCH: i64 = 0x040;
 const CSR_UEPC: i64 = 0x041;
 const CSR_UCAUSE: i64 = 0x042;
 const CSR_UTVAL: i64 = 0x043;
 const CSR_UIP: i64 = 0x044;
+const CSR_SSTATUS: i64 = 0x100;
+const CSR_SATP: i64 = 0x180;
+const CSR_MSTATUS: i64 = 0x300;
+const CSR_MINSTRET: i64 = 0xB02;
+const CSR_MINSTRETH: i64 = 0xB82;
 const CSR_CYCLE: i64 = 0xC00;
 const CSR_TIME: i64 = 0xC01;
 const CSR_INSTRET: i64 = 0xC02;
-const CSR_SATP: i64 = 0x180;
-const CSR_MINSTRET: i64 = 0xB02;
-const CSR_MINSTRETH: i64 = 0xB82;
 
 impl RiscvDisasContext {
     /// Emit a TB exit for privileged CSR access.
@@ -81,6 +84,22 @@ impl RiscvDisasContext {
         let next_pc = cur_pc + self.cur_insn_len as u64;
         let next = ir.new_const(Type::I64, next_pc);
         ir.gen_mov(Type::I64, self.pc, next);
+
+        // Writes to vstart, sstatus, or mstatus can invalidate TB-cached
+        // native RVV/FP assumptions (`tb_rvv_fast_sew`, `tb_vs`, `tb_fs`);
+        // invalidate them and end the TB so subsequent instructions re-probe
+        // live CSR state.
+        if csr_op_writes(funct3, rs1_idx)
+            && matches!(csr, CSR_VSTART | CSR_SSTATUS | CSR_MSTATUS)
+        {
+            self.tb_rvv_fast_sew = 0;
+            if matches!(csr, CSR_SSTATUS | CSR_MSTATUS) {
+                self.tb_fs = None;
+                self.tb_vs = None;
+            }
+            ir.gen_exit_tb(machina_accel::ir::tb::TB_EXIT_NOCHAIN);
+            self.base.is_jmp = crate::DisasJumpType::NoReturn;
+        }
     }
 
     pub(super) fn gen_csr_read(
@@ -280,11 +299,15 @@ impl RiscvDisasContext {
     }
 }
 
-fn writes_instret_counter(csr: i64, funct3: u32, rs1_idx: i64) -> bool {
-    let writes = match funct3 {
+fn csr_op_writes(funct3: u32, rs1_idx: i64) -> bool {
+    match funct3 {
         1 | 5 => true,
         2 | 3 | 6 | 7 => rs1_idx != 0,
         _ => false,
-    };
-    writes && matches!(csr, CSR_INSTRET | CSR_MINSTRET | CSR_MINSTRETH)
+    }
+}
+
+fn writes_instret_counter(csr: i64, funct3: u32, rs1_idx: i64) -> bool {
+    csr_op_writes(funct3, rs1_idx)
+        && matches!(csr, CSR_INSTRET | CSR_MINSTRET | CSR_MINSTRETH)
 }
