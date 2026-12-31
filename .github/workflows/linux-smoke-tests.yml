@@ -21,7 +21,7 @@ env:
   # Buildroot LTS-track quarterly. Bump the patch suffix as
   # newer point releases land; the cache key encodes the version
   # so old caches are not reused after a bump.
-  BUILDROOT_VERSION: "2025.11.1"
+  BUILDROOT_VERSION: "2026.08.3"
   BUILDROOT_DEFCONFIG: qemu_riscv64_virt_defconfig
 
 jobs:
@@ -48,7 +48,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
               build-essential bc bison flex cpio rsync libssl-dev \
-              unzip wget python3 file ca-certificates
+              unzip wget python3 file ca-certificates device-tree-compiler
 
       - name: Cache buildroot output
         id: cache-buildroot

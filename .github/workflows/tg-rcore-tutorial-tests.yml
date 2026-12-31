@@ -54,6 +54,8 @@ jobs:
           path-type: inherit
           cache: true
           install: >-
+            mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-riscv64-unknown-elf-gcc
 
       # Write cargo config before any cargo commands:
@@ -83,6 +85,12 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Install host dependencies (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends device-tree-compiler
 
       - name: Install cargo tools
         run: |
