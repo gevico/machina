@@ -226,25 +226,26 @@ impl SiFiveUart {
 
     /// Flush TX FIFO to chardev.
     pub fn flush_tx(&self) {
-        if !sifive_uart_txen(self.regs.borrow().txctrl) {
-            self.update_irq();
-            return;
-        }
-
-        if let Some(ref mut fe) = *self.chardev.borrow() {
+        let mut pending = [0u8; SIFIVE_UART_TX_FIFO_SIZE];
+        let mut count = 0usize;
+        {
             let mut regs = self.regs.borrow();
-            while !regs.tx_fifo_empty() {
-                // Write one byte at a time.
-                if let Some(byte) = regs.tx_fifo_pop() {
-                    fe.write(&[byte]);
-                }
+            if !sifive_uart_txen(regs.txctrl) {
+                drop(regs);
+                self.update_irq();
+                return;
             }
-        } else {
-            // No backend: drain instantly.
-            let mut regs = self.regs.borrow();
-            regs.tx_fifo_head = 0;
-            regs.tx_fifo_num = 0;
-            regs.txfifo &= !SIFIVE_UART_TXFIFO_FULL;
+            while let Some(byte) = regs.tx_fifo_pop() {
+                pending[count] = byte;
+                count += 1;
+            }
+        }
+        // Write to chardev outside `self.regs` to prevent ABBA deadlocks when
+        // two linked UARTs transmit concurrently.
+        if count > 0 {
+            if let Some(ref mut fe) = *self.chardev.borrow() {
+                fe.write(&pending[..count]);
+            }
         }
         self.update_irq();
     }

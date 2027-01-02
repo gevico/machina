@@ -164,9 +164,11 @@ impl DtDevice for Uart16550Dt {
 
     fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
         let path = ctx.path();
-        let uart = Arc::clone(&self.uart);
+        let uart = Arc::downgrade(&self.uart);
         let rx_cb: ByteCb = Arc::new(Mutex::new(move |byte: u8| {
-            uart.receive(byte);
+            if let Some(uart) = uart.upgrade() {
+                uart.receive(byte);
+            }
         }));
         let (sysbus, space) = ctx.bus_and_space();
         self.uart
@@ -301,9 +303,11 @@ impl DtDevice for Pl011Dt {
         self.uart
             .realize_onto(sysbus, space)
             .map_err(|e| bus_error(path, e))?;
-        let uart = Arc::clone(&self.uart);
+        let uart = Arc::downgrade(&self.uart);
         let rx_cb: ByteCb = Arc::new(Mutex::new(move |byte: u8| {
-            uart.receive(byte);
+            if let Some(uart) = uart.upgrade() {
+                uart.receive(byte);
+            }
         }));
         self.uart.realize_with_chardev_rx(rx_cb);
         Ok(())
@@ -407,9 +411,11 @@ impl DtDevice for SifiveUartDt {
         self.uart
             .realize_onto(sysbus, space)
             .map_err(|e| bus_error(path, e))?;
-        let uart = Arc::clone(&self.uart);
+        let uart = Arc::downgrade(&self.uart);
         let rx_cb: ByteCb = Arc::new(Mutex::new(move |byte: u8| {
-            uart.receive(byte);
+            if let Some(uart) = uart.upgrade() {
+                uart.receive(byte);
+            }
         }));
         self.uart.start_chardev_input(rx_cb);
         Ok(())
@@ -503,9 +509,11 @@ impl DtDevice for HtifDt {
         self.htif
             .realize_onto(sysbus, space)
             .map_err(|e| bus_error(path, e))?;
-        let htif = Arc::clone(&self.htif);
+        let htif = Arc::downgrade(&self.htif);
         let rx_cb: ByteCb = Arc::new(Mutex::new(move |byte: u8| {
-            htif.receive(byte);
+            if let Some(htif) = htif.upgrade() {
+                htif.receive(byte);
+            }
         }));
         self.htif.start_chardev_input(rx_cb);
         Ok(())
