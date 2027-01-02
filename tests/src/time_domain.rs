@@ -1677,3 +1677,123 @@ fn grouped_machines_shutdown_does_not_halt_surviving_peer_in_shared_domain() {
     assert_eq!(results["fast"].power, Some(PowerRequest::Shutdown));
     assert_eq!(results["slow"].power, Some(PowerRequest::Shutdown));
 }
+
+#[test]
+fn quantum_scheduler_serializes_vcpu_turns_and_clock_commits() {
+    let clock = Arc::new(VirtualClock::new(VirtualTimeConfig {
+        quantum_insns: 10,
+        ..VirtualTimeConfig::default()
+    }));
+    let sched = Arc::new(QuantumScheduler::new(Arc::clone(&clock), 2));
+    let order = Arc::new(Mutex::new(Vec::<(usize, u128)>::new()));
+    let rounds = 6usize;
+
+    std::thread::scope(|scope| {
+        for vcpu in 0..2usize {
+            let clk = Arc::clone(&clock);
+            let sc = Arc::clone(&sched);
+            let log = Arc::clone(&order);
+            scope.spawn(move || {
+                for _ in 0..rounds {
+                    assert!(sc.acquire_turn(vcpu, || false));
+                    if vcpu == 0 {
+                        // Delay vCPU 0 to confirm vCPU 1 cannot overtake it.
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    let now_ps = clk.advance_by_insns(10);
+                    log.lock().unwrap().push((vcpu, now_ps));
+                    sc.yield_turn(vcpu);
+                }
+                sc.mark_exited(vcpu);
+            });
+        }
+    });
+
+    let recorded = order.lock().unwrap().clone();
+    assert_eq!(recorded.len(), rounds * 2);
+    for (step, &(vcpu, now_ps)) in recorded.iter().enumerate() {
+        assert_eq!(vcpu, step % 2, "turn order diverged at step {step}");
+        assert_eq!(
+            now_ps,
+            ((step as u128) + 1) * 10_000,
+            "shared clock commit timestamp diverged at step {step}"
+        );
+    }
+}
+
+#[test]
+fn time_domain_idle_wfi_advance_respects_inbound_causal_bound() {
+    // 1. Two domain case: Domain A at 1_000 ps waiting for horizon 2_000 ps
+    // with desired 64_000 ps, linked to idle WFI Domain B at 0 ps with
+    // latency 1_000 ps. B must not advance past A.time_ps + latency = 2_000.
+    let coord = TimeDomainCoordinator::new();
+    let cfg = VirtualTimeConfig::default();
+    let dom_a = coord.add_domain("dom_a", cfg, 1);
+    let dom_b = coord.add_domain("dom_b", cfg, 1);
+    let latency_ps: u128 = 1_000;
+    coord.add_link(dom_a.id, dom_b.id, latency_ps);
+
+    dom_a.clock.advance_ps(1_000);
+    assert!(coord.sync_domain(dom_a.id, 1_000));
+    coord.enter_vcpu_wfi(dom_b.id, 0);
+
+    assert!(coord.wait_for_horizon(dom_a.id, 1_000, 2_000, 64_000));
+    assert_eq!(
+        dom_b.clock.now_ps(),
+        2_000,
+        "idle WFI neighbor must not advance past sender_time + link_latency"
+    );
+    assert_eq!(coord.domain_time_ps(dom_b.id), 2_000);
+
+    // An inbound message sent by A at 1_000 ps arrives at 2_000 ps, which is
+    // not in B's past and dispatches immediately at B's current virtual time.
+    let delivered = Arc::new(AtomicBool::new(false));
+    let delivered_cb = Arc::clone(&delivered);
+    let arrival_ps = 1_000 + latency_ps;
+    assert!(arrival_ps >= dom_b.clock.now_ps());
+    dom_b.clock.event_queue().schedule_ps(
+        arrival_ps,
+        Some("inbound-from-a"),
+        Arc::new(move |_| {
+            delivered_cb.store(true, Ordering::Release);
+        }),
+    );
+    assert_eq!(dom_b.clock.dispatch_due_events(), 1);
+    assert!(delivered.load(Ordering::Acquire));
+    coord.leave_vcpu_wfi(dom_b.id, 0);
+
+    // 2. Three domain chain A -- B(WFI) -- C(0, waiting): B is additionally
+    // constrained by C at 0 ps + latency 1_000 ps = 1_000 ps, so B advances
+    // only to 1_000 ps (still unblocking A at 2_000 ps without overshooting C).
+    let coord3 = TimeDomainCoordinator::new();
+    let d_a = coord3.add_domain("a", cfg, 1);
+    let d_b = coord3.add_domain("b", cfg, 1);
+    let d_c = coord3.add_domain("c", cfg, 1);
+    coord3.add_link(d_a.id, d_b.id, latency_ps);
+    coord3.add_link(d_b.id, d_c.id, latency_ps);
+
+    d_a.clock.advance_ps(1_000);
+    assert!(coord3.sync_domain(d_a.id, 1_000));
+    coord3.enter_vcpu_wfi(d_b.id, 0);
+
+    let coord3_c = Arc::clone(&coord3);
+    let d_c_id = d_c.id;
+    let c_waiter = std::thread::spawn(move || {
+        coord3_c.wait_for_horizon(d_c_id, 0, 1_500, 64_000)
+    });
+    std::thread::sleep(Duration::from_millis(10));
+
+    assert!(coord3.wait_for_horizon(d_a.id, 1_000, 2_000, 64_000));
+    assert_eq!(
+        d_b.clock.now_ps(),
+        1_000,
+        "B must respect C's inbound bound (0 + 1_000 = 1_000)"
+    );
+    assert_eq!(coord3.domain_time_ps(d_b.id), 1_000);
+
+    // Advancing C lets c_waiter finish cleanly.
+    coord3.mark_domain_exited(d_a.id);
+    coord3.leave_vcpu_wfi(d_b.id, 0);
+    coord3.mark_domain_exited(d_b.id);
+    assert!(c_waiter.join().unwrap());
+}
