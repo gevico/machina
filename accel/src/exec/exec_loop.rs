@@ -6,8 +6,9 @@ use crate::cpu::{ArchExitAction, GuestCpu};
 use crate::ir::context::Context;
 use crate::ir::opcode::Opcode;
 use crate::ir::tb::{
-    cflags::CF_SINGLE_STEP, decode_tb_exit, TranslationBlock, EXCP_ARCH_BASE,
-    EXCP_PRIV_CSR, EXCP_UNDEF, EXIT_TARGET_NONE, TB_EXIT_NOCHAIN,
+    cflags::{CF_COUNT_MASK, CF_SINGLE_STEP, CF_USE_ICOUNT},
+    decode_tb_exit, TranslationBlock, EXCP_ARCH_BASE, EXCP_PRIV_CSR,
+    EXCP_UNDEF, EXIT_TARGET_NONE, TB_EXIT_NOCHAIN,
 };
 use crate::ir::temp::TempKind;
 use crate::translate::{translate, TranslateError};
@@ -273,6 +274,7 @@ where
     C: GuestCpu<IrContext = Context>,
 {
     let mut next_tb_hint: Option<usize> = None;
+    let mut inline_invalidated = false;
 
     'dispatch: loop {
         per_cpu.stats.loop_iters += 1;
@@ -284,6 +286,9 @@ where
         }
 
         let stepping = cpu.gdb_single_step();
+        let func_trace = machina_util::trace::func_trace_enabled();
+        let vtime_budget = cpu.virtual_time_budget();
+        let break_chains = func_trace || vtime_budget.is_some();
 
         // Suppress interrupts during GDB single-step
         // (IRQ delivery would corrupt step semantics).
@@ -291,12 +296,13 @@ where
             cpu.reset_exit_request();
             cpu.handle_interrupt();
             next_tb_hint = None;
-        } else if !stepping && cpu.has_pending_irq() {
-            // Interrupts are pending but not deliverable
-            // (e.g., SIE=0 in a critical section). Keep
-            // neg_align set so goto_tb chains break on
-            // every iteration, letting us re-check once
-            // the guest re-enables interrupts.
+            if break_chains {
+                cpu.set_exit_request();
+            }
+        } else if !stepping && (cpu.has_pending_irq() || break_chains) {
+            // Keep neg_align set so goto_tb chains and pinned self loops break
+            // on every iteration for pending interrupts, function tracing, or
+            // deterministic virtual time accounting.
             cpu.set_exit_request();
         } else {
             cpu.reset_exit_request();
@@ -307,10 +313,14 @@ where
         let flags = cpu.get_flags();
         let cur_epoch = shared.invalidate_epoch.load(Ordering::Acquire);
         let cur_gen = shared.tb_store.global_gen();
-        if stepping || cpu.gdb_enabled() {
-            cpu.invalidate_inline_jmp_cache();
-            per_cpu.last_inline_engine_id = 0;
+        if stepping || cpu.gdb_enabled() || break_chains {
+            if !inline_invalidated || per_cpu.last_inline_engine_id != 0 {
+                cpu.invalidate_inline_jmp_cache();
+                per_cpu.last_inline_engine_id = 0;
+                inline_invalidated = true;
+            }
         } else {
+            inline_invalidated = false;
             cpu.sync_inline_jmp_cache(
                 shared.engine_id,
                 cur_gen,
@@ -382,6 +392,22 @@ where
                         return ExitReason::BufferFull;
                     }
                 }
+            } else if let Some(budget) = vtime_budget {
+                let max_allowed = budget.max(1);
+                if u32::from(tb.icount) > max_allowed {
+                    let cf = CF_USE_ICOUNT | max_allowed.min(CF_COUNT_MASK);
+                    match tb_gen_code(shared, per_cpu, cpu, pc, flags, cf) {
+                        Some(vt_idx) => vt_idx,
+                        None => {
+                            if cpu.check_mem_fault() {
+                                continue;
+                            }
+                            return ExitReason::BufferFull;
+                        }
+                    }
+                } else {
+                    idx
+                }
             } else {
                 idx
             }
@@ -397,6 +423,10 @@ where
                 return ExitReason::Halted;
             }
             continue;
+        }
+
+        if !stepping && func_trace {
+            cpu.on_func_trace(pc);
         }
 
         let raw_exit = if shared.tb_store.get(tb_idx).contains_atomic {
@@ -475,7 +505,9 @@ where
                     }
                 };
 
-                tb_add_jump(shared, per_cpu, src_tb, slot, dst);
+                if !break_chains {
+                    tb_add_jump(shared, per_cpu, src_tb, slot, dst);
+                }
                 next_tb_hint = Some(dst);
             }
             v if v == TB_EXIT_NOCHAIN as usize => {
@@ -540,6 +572,7 @@ where
                     let dst_tb = shared.tb_store.get(cached);
                     if !stepping
                         && !cpu.gdb_enabled()
+                        && !break_chains
                         && !dst_tb.contains_atomic
                     {
                         let host_ptr = shared
@@ -562,7 +595,11 @@ where
                     }
                 };
                 let dst_tb = shared.tb_store.get(dst);
-                if !stepping && !cpu.gdb_enabled() && !dst_tb.contains_atomic {
+                if !stepping
+                    && !cpu.gdb_enabled()
+                    && !break_chains
+                    && !dst_tb.contains_atomic
+                {
                     let host_ptr = shared
                         .code_buf()
                         .ptr_at(dst_tb.host_offset.load(Ordering::Acquire))
@@ -835,7 +872,12 @@ where
     // is captured before fetch and verified before publish so
     // a concurrent global flush cannot stamp stale code with
     // the new generation.
-    let orig_max = TranslationBlock::max_insns(cflags);
+    let mut orig_max = TranslationBlock::max_insns(cflags);
+    if (cflags & CF_USE_ICOUNT) != 0 {
+        if let Some(budget) = cpu.virtual_time_budget() {
+            orig_max = orig_max.min(budget.max(1));
+        }
+    }
     let mut cur_max = orig_max;
     let saved_offset = shared.code_buf().offset();
 
