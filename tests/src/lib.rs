@@ -157,6 +157,8 @@ mod hw_watchdog;
 #[cfg(test)]
 mod integration;
 #[cfg(test)]
+mod interconnect_overlay;
+#[cfg(test)]
 mod jit_abi;
 #[cfg(test)]
 mod loongarch_atomic;
@@ -197,6 +199,8 @@ mod memory_region;
 #[cfg(test)]
 mod monitor;
 #[cfg(test)]
+mod observability;
+#[cfg(test)]
 mod oracle;
 #[cfg(test)]
 mod platform_boot;
@@ -220,6 +224,8 @@ mod platform_run;
 mod platform_serial;
 #[cfg(test)]
 mod platform_validate;
+#[cfg(test)]
+mod regbank;
 #[cfg(test)]
 mod riscv_cpu_model;
 #[cfg(test)]
@@ -255,6 +261,8 @@ mod target_bin;
 #[cfg(test)]
 mod tcb_safety;
 #[cfg(test)]
+mod time_domain;
+#[cfg(test)]
 mod tools;
 #[cfg(test)]
 mod trace;
@@ -262,3 +270,5 @@ mod trace;
 mod virtio;
 #[cfg(all(test, unix))]
 mod virtio_net;
+#[cfg(test)]
+mod vtime;

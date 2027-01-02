@@ -1,0 +1,1374 @@
+//! Regression tests for Machina discrete event virtual time: picosecond
+//! timebase, unified EventQueue, TimeDomain coordination, DeviceClock tree
+//! rescaling, and optional real time pacing.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+use machina_core::event_queue::EventQueue;
+use machina_core::time_domain::TimeDomainCoordinator;
+use machina_core::vtime::{
+    QuantumScheduler, VirtualClock, VirtualTimeConfig, DEFAULT_VTIME_FREQ_HZ,
+    PS_PER_NS, PS_PER_SEC,
+};
+use machina_hw_core::clock::{ClockChange, DeviceClock};
+use machina_hw_core::dt::PowerRequest;
+use machina_hw_core::irq::{InterruptSource, IrqSink};
+use machina_hw_timer::{policy, Ptimer};
+use machina_hw_watchdog::dt::K230WdtDt;
+use machina_hw_watchdog::k230::{
+    K230Wdt, K230WdtMmio, CR, CR_RMOD, CR_WDT_EN, EOI, STAT, STAT_INT, TORR,
+};
+use machina_memory::region::MmioOps;
+use machina_platform::{
+    build_machine_from_dts, MachineOptions, MultiMachineSession,
+    RuntimeBackends, SerialSpec,
+};
+
+struct TestIrqSink {
+    level: AtomicBool,
+}
+
+impl TestIrqSink {
+    fn new() -> Self {
+        Self {
+            level: AtomicBool::new(false),
+        }
+    }
+
+    fn level(&self) -> bool {
+        self.level.load(Ordering::Acquire)
+    }
+}
+
+impl IrqSink for TestIrqSink {
+    fn set_irq(&self, _irq: u32, level: bool) {
+        self.level.store(level, Ordering::Release);
+    }
+}
+
+fn work_tempdir() -> tempfile::TempDir {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-tmp");
+    fs::create_dir_all(&base).expect("create test work directory");
+    tempfile::tempdir_in(&base).expect("create temp directory")
+}
+
+fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, bytes).expect("write fixture file");
+    p
+}
+
+fn make_elf64_riscv(entry: u64, payload: &[u8]) -> Vec<u8> {
+    let header_len: usize = 64 + 56;
+    let mut buf = vec![0u8; header_len + payload.len()];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&243u16.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&entry.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+
+    let ph = &mut buf[64..120];
+    ph[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ph[4..8].copy_from_slice(&7u32.to_le_bytes());
+    ph[8..16].copy_from_slice(&(header_len as u64).to_le_bytes());
+    ph[16..24].copy_from_slice(&entry.to_le_bytes());
+    ph[24..32].copy_from_slice(&entry.to_le_bytes());
+    ph[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    ph[40..48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    ph[48..56].copy_from_slice(&4096u64.to_le_bytes());
+
+    buf[header_len..].copy_from_slice(payload);
+    buf
+}
+
+fn insns_to_bytes(insns: &[u32]) -> Vec<u8> {
+    insns.iter().flat_map(|i| i.to_le_bytes()).collect()
+}
+
+fn rv_lui(rd: u32, imm20: u32) -> u32 {
+    (imm20 << 12) | (rd << 7) | 0x37
+}
+
+fn rv_addi(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+}
+
+fn rv_andi(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xfff) << 20)
+        | (rs1 << 15)
+        | (7 << 12)
+        | (rd << 7)
+        | 0x13
+}
+
+fn rv_lbu(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xfff) << 20)
+        | (rs1 << 15)
+        | (4 << 12)
+        | (rd << 7)
+        | 0x03
+}
+
+fn rv_sb(rs2: u32, rs1: u32, imm12: i32) -> u32 {
+    let imm = (imm12 as u32) & 0xfff;
+    ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((imm & 0x1f) << 7) | 0x23
+}
+
+fn rv_sw(rs2: u32, rs1: u32, imm12: i32) -> u32 {
+    let imm = (imm12 as u32) & 0xfff;
+    ((imm >> 5) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (2 << 12)
+        | ((imm & 0x1f) << 7)
+        | 0x23
+}
+
+fn rv_beq(rs1: u32, rs2: u32, imm13: i32) -> u32 {
+    let imm = imm13 as u32;
+    let b12 = (imm >> 12) & 1;
+    let b11 = (imm >> 11) & 1;
+    let b10_5 = (imm >> 5) & 0x3f;
+    let b4_1 = (imm >> 1) & 0xf;
+    (b12 << 31)
+        | (b10_5 << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (b4_1 << 8)
+        | (b11 << 7)
+        | 0x63
+}
+
+fn rv_bne(rs1: u32, rs2: u32, imm13: i32) -> u32 {
+    let imm = imm13 as u32;
+    let b12 = (imm >> 12) & 1;
+    let b11 = (imm >> 11) & 1;
+    let b10_5 = (imm >> 5) & 0x3f;
+    let b4_1 = (imm >> 1) & 0xf;
+    (b12 << 31)
+        | (b10_5 << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (1 << 12)
+        | (b4_1 << 8)
+        | (b11 << 7)
+        | 0x63
+}
+
+fn rv_jal(rd: u32, imm21: i32) -> u32 {
+    let imm = imm21 as u32;
+    let b20 = (imm >> 20) & 1;
+    let b10_1 = (imm >> 1) & 0x3ff;
+    let b11 = (imm >> 11) & 1;
+    let b19_12 = (imm >> 12) & 0xff;
+    (b20 << 31)
+        | (b10_1 << 21)
+        | (b11 << 20)
+        | (b19_12 << 12)
+        | (rd << 7)
+        | 0x6f
+}
+
+const PEER_RV_DTS: &str = r#"/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "acme,td-peer-rv64";
+
+    aliases {
+        serial0 = &uart0;
+    };
+
+    chosen {
+        stdout-path = "serial0";
+        machina,boot-protocol = "elf";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            riscv,isa = "rv64imafdc";
+            mmu-type = "riscv,sv39";
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x01000000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        uart0: serial@20000000 {
+            compatible = "ns16550a";
+            reg = <0x0 0x20000000 0x0 0x100>;
+        };
+
+        test0: test@20010000 {
+            compatible = "sifive,test0";
+            reg = <0x0 0x20010000 0x0 0x1000>;
+        };
+    };
+};
+"#;
+
+/// Emits a RISC V guest that transmits `tx_first`, polls UART0 to verify
+/// `expect_rx`, optionally transmits `tx_after`, and shuts down via test0.
+fn build_uart_peer_elf(
+    tx_first: &[u8],
+    expect_rx: &[u8],
+    tx_after: &[u8],
+) -> Vec<u8> {
+    let mut insns = Vec::new();
+    insns.push(rv_lui(1, 0x20000));
+    insns.push(rv_lui(3, 0x20010));
+
+    for &b in tx_first {
+        insns.push(rv_addi(2, 0, i32::from(b)));
+        insns.push(rv_sb(2, 1, 0));
+    }
+
+    let mut fail_patches = Vec::new();
+    for &expected in expect_rx {
+        insns.push(rv_lbu(5, 1, 5));
+        insns.push(rv_andi(5, 5, 1));
+        insns.push(rv_beq(5, 0, -8));
+        insns.push(rv_lbu(6, 1, 0));
+        insns.push(rv_addi(7, 0, i32::from(expected)));
+        fail_patches.push(insns.len());
+        insns.push(0);
+    }
+
+    for &b in tx_after {
+        insns.push(rv_addi(2, 0, i32::from(b)));
+        insns.push(rv_sb(2, 1, 0));
+    }
+
+    // PASS: 0x5555.
+    insns.push(rv_lui(4, 0x5));
+    insns.push(rv_addi(4, 4, 0x555));
+    insns.push(rv_sw(4, 3, 0));
+    insns.push(rv_jal(0, 0));
+
+    // FAIL: 0x3333.
+    let fail_idx = insns.len();
+    insns.push(rv_lui(4, 0x3));
+    insns.push(rv_addi(4, 4, 0x333));
+    insns.push(rv_sw(4, 3, 0));
+    insns.push(rv_jal(0, 0));
+
+    for patch_idx in fail_patches {
+        let off = ((fail_idx as isize - patch_idx as isize) * 4) as i32;
+        insns[patch_idx] = rv_bne(6, 7, off);
+    }
+
+    make_elf64_riscv(0x8000_0000, &insns_to_bytes(&insns))
+}
+
+#[test]
+fn picosecond_timebase_multi_frequency_and_heterogeneous_cores() {
+    assert_eq!(PS_PER_SEC, 1_000_000_000_000);
+    assert_eq!(PS_PER_NS, 1_000);
+
+    let freqs: [u64; 4] = [1_000_000_000, 10_000_000, 32_768, 1_843_200];
+
+    // Exact multi frequency round trips with zero drift across integer and
+    // fractional picosecond periods.
+    for &freq in &freqs {
+        let samples = [1u64, 7, 19, freq - 1, freq, freq * 10];
+        for &ticks in &samples {
+            let exact_ps = VirtualClock::ps_for_ticks(ticks, freq);
+            let clk = VirtualClock::new(VirtualTimeConfig::default());
+            clk.advance_ps(exact_ps);
+            assert_eq!(
+                clk.ticks_at_hz(freq),
+                ticks,
+                "ps_for_ticks({ticks}, {freq}) must reach exact tick count"
+            );
+            if exact_ps > 0 {
+                let prev = VirtualClock::new(VirtualTimeConfig::default());
+                prev.advance_ps(exact_ps - 1);
+                assert_eq!(
+                    prev.ticks_at_hz(freq),
+                    ticks - 1,
+                    "one picosecond before {ticks} ticks at {freq} Hz must \
+                     remain at previous tick"
+                );
+            }
+        }
+        assert_eq!(VirtualClock::ps_for_ticks(freq, freq), PS_PER_SEC);
+        assert_eq!(
+            VirtualClock::ps_for_ticks(freq * 60, freq),
+            60 * PS_PER_SEC
+        );
+    }
+
+    // Overflow safe multi year horizon conversions across all four frequencies.
+    let ten_years_secs: u64 = 10 * 365 * 86_400;
+    let long_clk = VirtualClock::new(VirtualTimeConfig::default());
+    long_clk.advance_ps(u128::from(ten_years_secs) * PS_PER_SEC);
+    assert_eq!(long_clk.now_ns(), ten_years_secs * 1_000_000_000);
+    for &freq in &freqs {
+        assert_eq!(long_clk.ticks_at_hz(freq), ten_years_secs * freq);
+    }
+    assert_eq!(long_clk.ticks_at_hz(0), 0);
+    assert_eq!(VirtualClock::ps_for_ticks(100, 0), 0);
+
+    // Heterogeneous core instruction advancement keeps independent fractional
+    // remainders per frequency with zero drift.
+    let hetero = VirtualClock::new(VirtualTimeConfig {
+        freq_hz: DEFAULT_VTIME_FREQ_HZ,
+        cpu_freq_hz: 1_000_000_000,
+        quantum_insns: 64,
+        real_time_pacing: false,
+    });
+
+    // 300 MHz core: 10^12 / 300_000_000 = 3333.333... ps per instruction.
+    // Three single instruction steps must total exactly 10_000 ps.
+    assert_eq!(hetero.advance_by_insns_at_hz(1, 300_000_000), 3_333);
+    assert_eq!(hetero.advance_by_insns_at_hz(1, 300_000_000), 6_666);
+    assert_eq!(hetero.advance_by_insns_at_hz(1, 300_000_000), 10_000);
+
+    // Interleave 1 GHz default core, 32_768 Hz core, and 1_843_200 Hz core.
+    for _ in 0..32 {
+        hetero.advance_by_insns_at_hz(1_024, 32_768);
+    }
+    for _ in 0..1_843 {
+        hetero.advance_by_insns_at_hz(1_000, 1_843_200);
+    }
+    hetero.advance_by_insns_at_hz(200, 1_843_200);
+    hetero.advance_by_insns(5_000);
+
+    let expected_ps = 10_000 + PS_PER_SEC + PS_PER_SEC + 5_000_000;
+    assert_eq!(hetero.now_ps(), expected_ps);
+    assert_eq!(hetero.insns(), 3 + 32_768 + 1_843_200 + 5_000);
+    assert_eq!(hetero.ticks_at_hz(10_000_000), 20_000_050);
+
+    // Estimate instructions until next event across core frequencies.
+    let target = expected_ps + PS_PER_SEC;
+    hetero
+        .event_queue()
+        .schedule_ps(target, Some("est"), Arc::new(|_| {}));
+    assert_eq!(
+        hetero.insns_until_next_event(1_000_000_000),
+        Some(1_000_000_000)
+    );
+    assert_eq!(hetero.insns_until_next_event(10_000_000), Some(10_000_000));
+    assert_eq!(hetero.insns_until_next_event(0), None);
+}
+
+#[test]
+fn event_queue_order_cancel_rescale_reentrancy_and_wfi_warp() {
+    let eq = Arc::new(EventQueue::new());
+    let log = Arc::new(Mutex::new(Vec::<(&'static str, u128)>::new()));
+
+    let push_cb =
+        |label: &'static str, log: &Arc<Mutex<Vec<(&'static str, u128)>>>| {
+            let log = Arc::clone(log);
+            Arc::new(move |now_ps: u128| {
+                log.lock().unwrap().push((label, now_ps));
+            })
+        };
+
+    // Deterministic (at_ps, seq) ordering including equal timestamp ties.
+    let _e_late = eq.schedule_ps(300, Some("ord"), push_cb("t300", &log));
+    let _e_tie1 = eq.schedule_ps(100, Some("ord"), push_cb("t100_1", &log));
+    let _e_tie2 = eq.schedule_ps(100, Some("ord"), push_cb("t100_2", &log));
+    let _e_tie3 = eq.schedule_ps(100, Some("ord"), push_cb("t100_3", &log));
+    let _e_mid = eq.schedule_ps(200, Some("ord"), push_cb("t200", &log));
+    assert_eq!(eq.pending_len(), 5);
+    assert_eq!(eq.next_event_ps(), Some(100));
+
+    assert_eq!(eq.dispatch_due(200), 4);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            ("t100_1", 200),
+            ("t100_2", 200),
+            ("t100_3", 200),
+            ("t200", 200),
+        ]
+    );
+    assert_eq!(eq.pending_len(), 1);
+    assert_eq!(eq.next_event_ps(), Some(300));
+    eq.clear();
+    log.lock().unwrap().clear();
+
+    // Cancel by EventId and cancel_by_tag.
+    let id_a = eq.schedule_ps(500, Some("alpha"), push_cb("a1", &log));
+    let _id_a2 = eq.schedule_ps(600, Some("alpha"), push_cb("a2", &log));
+    let _id_a3 = eq.schedule_ps(700, Some("alpha"), push_cb("a3", &log));
+    let _id_b = eq.schedule_ps(800, Some("beta"), push_cb("b1", &log));
+    let _id_untagged = eq.schedule_ps(900, None, push_cb("u1", &log));
+
+    assert!(eq.cancel(id_a));
+    assert!(!eq.cancel(id_a));
+    assert_eq!(eq.cancel_by_tag("alpha"), 2);
+    assert_eq!(eq.cancel_by_tag("alpha"), 0);
+    assert_eq!(eq.pending_len(), 2);
+    assert_eq!(eq.next_event_ps(), Some(800));
+    assert_eq!(eq.dispatch_due(1_000), 2);
+    assert_eq!(*log.lock().unwrap(), vec![("b1", 1_000), ("u1", 1_000)]);
+    log.lock().unwrap().clear();
+
+    // Proportional rescale_tag across speedup and slowdown without altering
+    // other tags.
+    let now = PS_PER_SEC;
+    eq.schedule_ps(now + 4 * PS_PER_SEC, Some("clk"), push_cb("c1", &log));
+    eq.schedule_ps(now + 8 * PS_PER_SEC, Some("clk"), push_cb("c2", &log));
+    eq.schedule_ps(now + 6 * PS_PER_SEC, Some("keep"), push_cb("k1", &log));
+
+    // Zero frequency arguments are safely ignored.
+    assert_eq!(eq.rescale_tag("clk", now, 0, 65_536), 0);
+    assert_eq!(eq.rescale_tag("clk", now, 32_768, 0), 0);
+
+    // Double frequency: remaining 4s and 8s halve to 2s (t=3s) and 4s (t=5s).
+    assert_eq!(eq.rescale_tag("clk", now, 32_768, 65_536), 2);
+    assert_eq!(eq.next_event_ps(), Some(3 * PS_PER_SEC));
+    assert_eq!(eq.dispatch_due(3 * PS_PER_SEC), 1);
+    assert_eq!(*log.lock().unwrap(), vec![("c1", 3 * PS_PER_SEC)]);
+
+    // Halve frequency at t=3s: remaining 2s on c2 doubles to 4s (t=7s), tying
+    // untouched "keep" at t=7s while preserving deterministic seq order
+    // (c2 seq < k1 seq).
+    assert_eq!(eq.rescale_tag("clk", 3 * PS_PER_SEC, 65_536, 32_768), 1);
+    assert_eq!(eq.next_event_ps(), Some(7 * PS_PER_SEC));
+    assert_eq!(eq.dispatch_due(7 * PS_PER_SEC), 2);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            ("c1", 3 * PS_PER_SEC),
+            ("c2", 7 * PS_PER_SEC),
+            ("k1", 7 * PS_PER_SEC),
+        ]
+    );
+    log.lock().unwrap().clear();
+
+    // Lock free callback reentrancy: a callback inside dispatch_due schedules
+    // an immediate follow up, a future follow up, and cancels another event.
+    let doomed_id =
+        eq.schedule_ps(1_500, Some("doomed"), push_cb("doomed", &log));
+    let eq_cb = Arc::clone(&eq);
+    let log_cb = Arc::clone(&log);
+    eq.schedule_ps(
+        1_000,
+        Some("parent"),
+        Arc::new(move |t| {
+            log_cb.lock().unwrap().push(("parent", t));
+            assert!(eq_cb.cancel(doomed_id));
+            let log_imm = Arc::clone(&log_cb);
+            eq_cb.schedule_ps(
+                t,
+                Some("child-now"),
+                Arc::new(move |t2| {
+                    log_imm.lock().unwrap().push(("child_now", t2));
+                }),
+            );
+            let log_fut = Arc::clone(&log_cb);
+            eq_cb.schedule_ps(
+                t + 500,
+                Some("child-later"),
+                Arc::new(move |t3| {
+                    log_fut.lock().unwrap().push(("child_later", t3));
+                }),
+            );
+        }),
+    );
+
+    assert_eq!(eq.dispatch_due(1_000), 2);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![("parent", 1_000), ("child_now", 1_000)]
+    );
+    assert_eq!(eq.next_event_ps(), Some(1_500));
+    assert_eq!(eq.dispatch_due(1_500), 1);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            ("parent", 1_000),
+            ("child_now", 1_000),
+            ("child_later", 1_500),
+        ]
+    );
+
+    // WFI warp jumps straight to the next EventQueue event with zero sleep.
+    let clock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let sched = Arc::new(QuantumScheduler::new(Arc::clone(&clock), 1));
+    let woken_flag = Arc::new(AtomicBool::new(false));
+    let target_ps = 60 * PS_PER_SEC;
+    let followup_ps = 90 * PS_PER_SEC;
+
+    let clock_cb = Arc::clone(&clock);
+    let woken_cb = Arc::clone(&woken_flag);
+    clock.event_queue().schedule_ps(
+        target_ps,
+        Some("wfi-ev"),
+        Arc::new(move |_| {
+            woken_cb.store(true, Ordering::Release);
+            clock_cb.event_queue().schedule_ps(
+                followup_ps,
+                Some("wfi-followup"),
+                Arc::new(|_| {}),
+            );
+        }),
+    );
+
+    let started = Instant::now();
+    let woken = sched.enter_wfi(0, || woken_flag.load(Ordering::Acquire));
+    assert!(woken);
+    assert!(woken_flag.load(Ordering::Acquire));
+    assert_eq!(clock.now_ps(), target_ps);
+    assert_eq!(clock.next_event_ps(), Some(followup_ps));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "WFI warp to EventQueue event must not sleep"
+    );
+}
+
+#[test]
+fn time_domain_coordinator_lead_bound_parallel_threads_and_clean_exit() {
+    let coord = TimeDomainCoordinator::new();
+    let cfg = VirtualTimeConfig::default();
+    let dom_a = coord.add_domain("dom_a", cfg, 1);
+    let dom_b = coord.add_domain("dom_b", cfg, 1);
+
+    let latency_ps: u128 = 100_000_000; // 100 us
+    let step_ps: u128 = 25_000_000; // 25 us
+    coord.add_link(dom_a.id, dom_b.id, latency_ps);
+
+    // Phase 1: Decoupling within link_latency_ps. Domain A freely advances
+    // four steps up to 100 us while Domain B stays at 0, then blocks on the
+    // fifth step (125 us) until Domain B advances.
+    for step in 1..=4u128 {
+        let now = dom_a.clock.advance_ps(step_ps);
+        assert_eq!(now, step * step_ps);
+        assert!(coord.sync_domain(dom_a.id, now));
+    }
+    assert_eq!(coord.domain_time_ps(dom_a.id), latency_ps);
+    assert_eq!(coord.domain_time_ps(dom_b.id), 0);
+
+    let coord_wait = Arc::clone(&coord);
+    let dom_a_wait = Arc::clone(&dom_a);
+    let unblocked = Arc::new(AtomicBool::new(false));
+    let unblocked_bg = Arc::clone(&unblocked);
+    let blocked_handle = std::thread::spawn(move || {
+        let now = dom_a_wait.clock.advance_ps(step_ps);
+        let ok = coord_wait.sync_domain(dom_a_wait.id, now);
+        unblocked_bg.store(true, Ordering::Release);
+        ok
+    });
+    std::thread::sleep(Duration::from_millis(15));
+    assert!(
+        !unblocked.load(Ordering::Acquire),
+        "dom_a must block beyond dom_b + link_latency_ps"
+    );
+
+    // Advancing dom_b by one step (25 us) raises dom_a's bound to 125 us.
+    let b_now = dom_b.clock.advance_ps(step_ps);
+    assert!(coord.sync_domain(dom_b.id, b_now));
+    assert!(blocked_handle.join().unwrap());
+    assert!(unblocked.load(Ordering::Acquire));
+
+    // Bring dom_b level with dom_a at 125 us before parallel stepping.
+    for _ in 0..4 {
+        let now = dom_b.clock.advance_ps(step_ps);
+        assert!(coord.sync_domain(dom_b.id, now));
+    }
+    assert_eq!(coord.domain_time_ps(dom_a.id), 5 * step_ps);
+    assert_eq!(coord.domain_time_ps(dom_b.id), 5 * step_ps);
+
+    // Phase 2: Parallel execution on separate threads verifying the lead
+    // bound |t_A - t_B| <= link_latency_ps at every synchronization step.
+    let start_barrier = Arc::new(Barrier::new(2));
+    let end_barrier = Arc::new(Barrier::new(2));
+    let steps = 40u128;
+    let max_skew_ps = Arc::new(Mutex::new(0u128));
+
+    std::thread::scope(|scope| {
+        let pairs = [
+            (Arc::clone(&dom_a), dom_b.id),
+            (Arc::clone(&dom_b), dom_a.id),
+        ];
+        for (dom, other_id) in pairs {
+            let c = Arc::clone(&coord);
+            let sb = Arc::clone(&start_barrier);
+            let eb = Arc::clone(&end_barrier);
+            let skew = Arc::clone(&max_skew_ps);
+            scope.spawn(move || {
+                sb.wait();
+                for _ in 0..steps {
+                    let t_self = dom.clock.advance_ps(step_ps);
+                    assert!(c.sync_domain(dom.id, t_self));
+                    let t_other = c.domain_time_ps(other_id);
+                    let diff = t_self.abs_diff(t_other);
+                    assert!(
+                        diff <= latency_ps,
+                        "lead bound violated: |{t_self} - {t_other}| = {diff} \
+                         > {latency_ps}"
+                    );
+                    let mut guard = skew.lock().unwrap();
+                    if diff > *guard {
+                        *guard = diff;
+                    }
+                }
+                eb.wait();
+            });
+        }
+    });
+
+    let expected_end = (5 + steps) * step_ps;
+    assert_eq!(coord.domain_time_ps(dom_a.id), expected_end);
+    assert_eq!(coord.domain_time_ps(dom_b.id), expected_end);
+    assert!(*max_skew_ps.lock().unwrap() <= latency_ps);
+
+    // Phase 3: Cross domain WFI warp advances the globally earliest event
+    // without deadlock.
+    let ev_b_ps = expected_end + 50_000_000;
+    let ev_a_ps = expected_end + 90_000_000;
+    let b_fired = Arc::new(AtomicBool::new(false));
+    let b_fired_cb = Arc::clone(&b_fired);
+    dom_b.clock.event_queue().schedule_ps(
+        ev_b_ps,
+        Some("wfi-b"),
+        Arc::new(move |_| {
+            b_fired_cb.store(true, Ordering::Release);
+        }),
+    );
+    dom_a.clock.event_queue().schedule_ps(
+        ev_a_ps,
+        Some("wfi-a"),
+        Arc::new(|_| {}),
+    );
+    coord.enter_vcpu_wfi(dom_a.id, 0);
+    coord.enter_vcpu_wfi(dom_b.id, 0);
+    assert!(
+        b_fired.load(Ordering::Acquire),
+        "global WFI warp must fire earliest domain event"
+    );
+    assert_eq!(coord.domain_time_ps(dom_b.id), ev_b_ps);
+    coord.leave_vcpu_wfi(dom_a.id, 0);
+    coord.leave_vcpu_wfi(dom_b.id, 0);
+
+    // Phase 4: Clean exit unblocking. Block dom_a far ahead of dom_b, then
+    // exit dom_b and verify dom_a unblocks immediately.
+    let far_ps = dom_a.clock.advance_ps(10 * latency_ps);
+    let coord_exit = Arc::clone(&coord);
+    let dom_a_id = dom_a.id;
+    let exit_waiter =
+        std::thread::spawn(move || coord_exit.sync_domain(dom_a_id, far_ps));
+    std::thread::sleep(Duration::from_millis(15));
+    coord.mark_domain_exited(dom_b.id);
+    assert!(
+        exit_waiter.join().unwrap(),
+        "exiting neighbor domain must unblock sync_domain"
+    );
+    assert_eq!(coord.domain_time_ps(dom_a.id), far_ps);
+
+    // Phase 5: Coordinator stop returns false cleanly.
+    coord.stop();
+    assert!(!coord.sync_domain(dom_a.id, far_ps + step_ps));
+}
+
+#[test]
+fn multi_machine_session_timed_uart_roundtrip_is_deterministic() {
+    let dir = work_tempdir();
+    let dts = write_file(dir.path(), "td_peer.dts", PEER_RV_DTS.as_bytes());
+    let elf_a = build_uart_peer_elf(b"PING", b"PONG", b"");
+    let elf_b = build_uart_peer_elf(b"", b"PING", b"PONG");
+    let kernel_a = write_file(dir.path(), "td_node_a.elf", &elf_a);
+    let kernel_b = write_file(dir.path(), "td_node_b.elf", &elf_b);
+
+    let latency_ps: u128 = 50_000_000; // 50 us per hop
+    let vt_cfg = VirtualTimeConfig {
+        quantum_insns: 64,
+        ..VirtualTimeConfig::default()
+    };
+
+    let run_once = || -> (u128, u128, u64, u64) {
+        let opts_a = MachineOptions {
+            kernel: Some(kernel_a.clone()),
+            serials: vec![SerialSpec::Null],
+            ..MachineOptions::default()
+        };
+        let opts_b = MachineOptions {
+            kernel: Some(kernel_b.clone()),
+            serials: vec![SerialSpec::Null],
+            ..MachineOptions::default()
+        };
+        let backends = RuntimeBackends::new();
+        let machine_a = build_machine_from_dts(&dts, None, &opts_a, &backends)
+            .expect("build machine A");
+        let machine_b = build_machine_from_dts(&dts, None, &opts_b, &backends)
+            .expect("build machine B");
+
+        let mut session = MultiMachineSession::new().with_virtual_time(vt_cfg);
+        session.add_machine("node_a", machine_a).expect("add A");
+        session.add_machine("node_b", machine_b).expect("add B");
+        let link = session
+            .connect_uart_link_with_latency(
+                "node_a", 0, "node_b", 0, latency_ps,
+            )
+            .expect("connect timed virtual UART link");
+
+        let stop_handle = session.stop_handle();
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let timed_out_bg = Arc::clone(&timed_out);
+        let watcher = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !done_bg.load(Ordering::Acquire) {
+                if start.elapsed() >= Duration::from_secs(10) {
+                    timed_out_bg.store(true, Ordering::Release);
+                    stop_handle.stop_all();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let results = session.run_all().expect("run coordinated session");
+        done.store(true, Ordering::Release);
+        watcher.join().expect("join session watchdog");
+        assert!(
+            !timed_out.load(Ordering::Acquire),
+            "coordinated UART round trip timed out"
+        );
+
+        assert_eq!(results["node_a"].power, Some(PowerRequest::Shutdown));
+        assert_eq!(results["node_b"].power, Some(PowerRequest::Shutdown));
+        assert_eq!(link.bytes_a_to_b(), 4);
+        assert_eq!(link.bytes_b_to_a(), 4);
+        assert!(session.coordinator().is_some());
+
+        let clk_a = session.machine_clock("node_a").expect("node_a clock");
+        let clk_b = session.machine_clock("node_b").expect("node_b clock");
+        assert!(clk_a.now_ps() >= 2 * latency_ps);
+        assert!(clk_b.now_ps() >= latency_ps);
+        (clk_a.now_ps(), clk_b.now_ps(), clk_a.insns(), clk_b.insns())
+    };
+
+    let run1 = run_once();
+    let run2 = run_once();
+    assert_eq!(
+        run1, run2,
+        "repeated coordinated virtual time UART round trips must be identical"
+    );
+}
+
+#[test]
+fn device_clock_tree_listeners_dt_registry_and_dynamic_rescaling() {
+    // 1. Parent child propagation and deadlock free listener notifications.
+    let root = Arc::new(Mutex::new(DeviceClock::new(100_000_000)));
+    let child = Arc::new(Mutex::new(DeviceClock::new(50_000_000)));
+    let grandchild = Arc::new(Mutex::new(DeviceClock::new(30_000_000)));
+    {
+        let mut c = child.lock().unwrap();
+        c.divider = 2;
+        c.add_child(&grandchild);
+    }
+    {
+        let mut g = grandchild.lock().unwrap();
+        g.multiplier = 3;
+        g.divider = 5;
+    }
+    root.lock().unwrap().add_child(&child);
+
+    let root_log = Arc::new(Mutex::new(Vec::<ClockChange>::new()));
+    let child_log = Arc::new(Mutex::new(Vec::<ClockChange>::new()));
+    let grand_log = Arc::new(Mutex::new(Vec::<ClockChange>::new()));
+
+    // Listeners reenter clock mutexes to verify locks are released first.
+    let root_ref = Arc::clone(&root);
+    let root_log_cb = Arc::clone(&root_log);
+    let root_lid = root.lock().unwrap().add_listener(Arc::new(move |chg| {
+        let g = root_ref.lock().unwrap();
+        assert_eq!(g.freq_hz(), chg.new_freq_hz);
+        assert_eq!(g.enabled(), chg.new_enabled);
+        root_log_cb.lock().unwrap().push(chg);
+    }));
+
+    let child_ref = Arc::clone(&child);
+    let root_peer = Arc::clone(&root);
+    let child_log_cb = Arc::clone(&child_log);
+    child.lock().unwrap().add_listener(Arc::new(move |chg| {
+        let _parent_hz = root_peer.lock().unwrap().freq_hz();
+        let g = child_ref.lock().unwrap();
+        assert_eq!(g.freq_hz(), chg.new_freq_hz);
+        child_log_cb.lock().unwrap().push(chg);
+    }));
+
+    let grand_ref = Arc::clone(&grandchild);
+    let grand_log_cb = Arc::clone(&grand_log);
+    grandchild
+        .lock()
+        .unwrap()
+        .add_listener(Arc::new(move |chg| {
+            let g = grand_ref.lock().unwrap();
+            assert_eq!(g.freq_hz(), chg.new_freq_hz);
+            grand_log_cb.lock().unwrap().push(chg);
+        }));
+
+    DeviceClock::set_freq(&root, 200_000_000);
+    assert_eq!(child.lock().unwrap().freq_hz(), 100_000_000);
+    assert_eq!(grandchild.lock().unwrap().freq_hz(), 60_000_000);
+    assert_eq!(
+        *root_log.lock().unwrap(),
+        vec![ClockChange {
+            old_freq_hz: 100_000_000,
+            new_freq_hz: 200_000_000,
+            old_enabled: true,
+            new_enabled: true,
+        }]
+    );
+    assert_eq!(
+        *child_log.lock().unwrap(),
+        vec![ClockChange {
+            old_freq_hz: 50_000_000,
+            new_freq_hz: 100_000_000,
+            old_enabled: true,
+            new_enabled: true,
+        }]
+    );
+    assert_eq!(
+        *grand_log.lock().unwrap(),
+        vec![ClockChange {
+            old_freq_hz: 30_000_000,
+            new_freq_hz: 60_000_000,
+            old_enabled: true,
+            new_enabled: true,
+        }]
+    );
+
+    // Setting the same frequency emits no redundant notification.
+    DeviceClock::set_freq(&root, 200_000_000);
+    assert_eq!(root_log.lock().unwrap().len(), 1);
+
+    // Extreme multiplier saturates at u64::MAX instead of wrapping silently.
+    let sat_parent = Arc::new(Mutex::new(DeviceClock::new(1_000_000_000)));
+    let sat_child = Arc::new(Mutex::new(DeviceClock::new(1_000_000_000)));
+    {
+        let mut sc = sat_child.lock().unwrap();
+        sc.multiplier = u64::MAX;
+        sc.divider = 1;
+    }
+    sat_parent.lock().unwrap().add_child(&sat_child);
+    DeviceClock::set_freq(&sat_parent, 2_000_000_000);
+    assert_eq!(sat_child.lock().unwrap().freq_hz(), u64::MAX);
+
+    // Enable gating propagates through all descendants.
+    DeviceClock::set_enabled(&root, false);
+    assert!(!root.lock().unwrap().enabled());
+    assert!(!child.lock().unwrap().enabled());
+    assert!(!grandchild.lock().unwrap().enabled());
+    assert_eq!(grand_log.lock().unwrap().len(), 2);
+
+    // Removing a listener stops further notifications.
+    assert!(root.lock().unwrap().remove_listener(root_lid));
+    DeviceClock::set_enabled(&root, true);
+    assert_eq!(root_log.lock().unwrap().len(), 2);
+    assert_eq!(grand_log.lock().unwrap().len(), 3);
+
+    // 2. Ptimer dynamic rescaling and clock gating with VirtualClock.
+    let vclock_pt = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let ptimer_clk = Arc::new(Mutex::new(DeviceClock::new(1_000_000)));
+    let fires = Arc::new(AtomicUsize::new(0));
+    let fires_cb = Arc::clone(&fires);
+    let ptimer = Ptimer::new(
+        Some(Arc::new(move || {
+            fires_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    ptimer.attach_device_clock(Arc::clone(&ptimer_clk));
+    ptimer.attach_virtual_clock(Arc::clone(&vclock_pt), "ptimer-td");
+
+    // 4_000_000 ticks at 1 MHz = 4 virtual seconds.
+    ptimer.begin();
+    ptimer.set_limit(4_000_000, true);
+    ptimer.run(false);
+    ptimer.commit();
+    assert_eq!(vclock_pt.next_event_ps(), Some(4 * PS_PER_SEC));
+
+    // Advance 1s (3s remaining), halve clock to 500 kHz so remaining doubles
+    // to 6s, moving expiry to 7s.
+    vclock_pt.advance_ps(PS_PER_SEC);
+    DeviceClock::set_freq(&ptimer_clk, 500_000);
+    assert_eq!(vclock_pt.next_event_ps(), Some(7 * PS_PER_SEC));
+
+    // Advance 1s to t=2s (5s remaining at 500 kHz), gate clock, advance 10s
+    // with zero expiry, change frequency to 1 MHz while gated, then ungate at
+    // t=12s so remaining 5s halves to 2.5s, expiring at 14.5s.
+    vclock_pt.advance_ps(PS_PER_SEC);
+    DeviceClock::set_enabled(&ptimer_clk, false);
+    assert_eq!(vclock_pt.next_event_ps(), None);
+    vclock_pt.advance_ps(10 * PS_PER_SEC);
+    assert_eq!(fires.load(Ordering::Acquire), 0);
+
+    DeviceClock::set_freq(&ptimer_clk, 1_000_000);
+    DeviceClock::set_enabled(&ptimer_clk, true);
+    let expected_pt_fire = 12 * PS_PER_SEC + (5 * PS_PER_SEC) / 2;
+    assert_eq!(vclock_pt.next_event_ps(), Some(expected_pt_fire));
+    assert_eq!(vclock_pt.warp_to_next_event(), Some(expected_pt_fire));
+    assert_eq!(fires.load(Ordering::Acquire), 1);
+    // Periodic reload arms the next 4s interval at 1 MHz.
+    assert_eq!(
+        vclock_pt.next_event_ps(),
+        Some(expected_pt_fire + 4 * PS_PER_SEC)
+    );
+
+    // 3. K230Wdt dynamic rescaling and gating driven via a parent DeviceClock.
+    let vclock_wdt = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let wdt_parent = Arc::new(Mutex::new(DeviceClock::new(65_536)));
+    let wdt_clk = Arc::new(Mutex::new(DeviceClock::new(32_768)));
+    wdt_clk.lock().unwrap().divider = 2;
+    wdt_parent.lock().unwrap().add_child(&wdt_clk);
+
+    let wdt = K230Wdt::new_named("k230-wdt-td");
+    let sink = Arc::new(TestIrqSink::new());
+    wdt.connect_irq(InterruptSource::new(
+        Arc::clone(&sink) as Arc<dyn IrqSink>,
+        0,
+    ));
+    wdt.attach_device_clock(Arc::clone(&wdt_clk));
+    wdt.attach_virtual_clock(Arc::clone(&vclock_wdt));
+
+    // TOP=1 gives timeout = 2^17 = 131_072 ticks = 4s at 32_768 Hz.
+    let mmio = K230WdtMmio(Arc::clone(&wdt));
+    mmio.write(TORR, 4, 1);
+    mmio.write(CR, 4, u64::from(CR_RMOD | CR_WDT_EN));
+    assert_eq!(vclock_wdt.next_event_ps(), Some(4 * PS_PER_SEC));
+
+    // Advance 1s and double parent clock so child becomes 65_536 Hz and
+    // remaining 3s halves to 1.5s (expiry at 2.5s).
+    vclock_wdt.advance_ps(PS_PER_SEC);
+    DeviceClock::set_freq(&wdt_parent, 131_072);
+    assert_eq!(
+        vclock_wdt.next_event_ps(),
+        Some(PS_PER_SEC + (3 * PS_PER_SEC) / 2)
+    );
+
+    // Gate parent clock so child gates and pending event disappears.
+    DeviceClock::set_enabled(&wdt_parent, false);
+    assert_eq!(vclock_wdt.next_event_ps(), None);
+    vclock_wdt.advance_ps(10 * PS_PER_SEC);
+    assert!(!sink.level());
+
+    // Ungate parent clock at t=11s so remaining 1.5s resumes and fires at
+    // t=12.5s.
+    DeviceClock::set_enabled(&wdt_parent, true);
+    let expected_wdt_fire = 11 * PS_PER_SEC + (3 * PS_PER_SEC) / 2;
+    assert_eq!(vclock_wdt.next_event_ps(), Some(expected_wdt_fire));
+    assert_eq!(vclock_wdt.warp_to_next_event(), Some(expected_wdt_fire));
+    assert!(sink.level());
+    assert_eq!(
+        mmio.read(STAT, 4) & u64::from(STAT_INT),
+        u64::from(STAT_INT)
+    );
+    mmio.write(EOI, 4, 1);
+    assert!(!sink.level());
+
+    // 4. Devicetree `fixed-clock` phandle resolution through ClockRegistry.
+    let dir = work_tempdir();
+    let wdt_dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "acme,td-wdt-clk";
+    chosen { machina,boot-protocol = "elf"; };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            riscv,isa = "rv64imafdc";
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x00100000>;
+    };
+    sys_clk: clock-sys {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <25000000>;
+    };
+    wdt_clk: clock-wdt {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <65536>;
+        clock-output-names = "wdt_ref";
+    };
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+        wdt0: watchdog@91100000 {
+            compatible = "machina,k230-wdt";
+            reg = <0x0 0x91100000 0x0 0x100>;
+            clocks = <&wdt_clk>;
+        };
+    };
+};
+"#;
+    let dts_path = write_file(dir.path(), "td_wdt_clk.dts", wdt_dts.as_bytes());
+    let elf = make_elf64_riscv(0x8000_0000, &rv_jal(0, 0).to_le_bytes());
+    let kernel = write_file(dir.path(), "td_wdt_nop.elf", &elf);
+    let opts = MachineOptions {
+        kernel: Some(kernel),
+        ..MachineOptions::default()
+    };
+    let backends = RuntimeBackends::new();
+    let machine = build_machine_from_dts(&dts_path, None, &opts, &backends)
+        .expect("build machine with DT fixed-clock nodes");
+
+    let registry = machine.clocks();
+    let listed = registry.list();
+    assert_eq!(
+        listed,
+        vec![
+            (String::from("clock-sys"), 25_000_000, true),
+            (String::from("wdt_ref"), 65_536, true),
+        ]
+    );
+    let reg_wdt_clk = registry
+        .get_by_name("wdt_ref")
+        .expect("wdt_ref registered in ClockRegistry");
+    let wdt_dt = machine
+        .device::<K230WdtDt>("wdt0")
+        .expect("probed K230WdtDt");
+    let resolved_clk = wdt_dt
+        .device()
+        .device_clock()
+        .expect("K230Wdt must resolve DT clocks phandle");
+    assert!(Arc::ptr_eq(&reg_wdt_clk, &resolved_clk));
+    assert_eq!(resolved_clk.lock().unwrap().freq_hz(), 65_536);
+}
+
+#[test]
+fn virtual_clock_real_time_pacing_disabled_enabled_and_abort() {
+    // Unpaced clock warps 10 virtual seconds with negligible host time.
+    let unpaced = VirtualClock::new(VirtualTimeConfig {
+        real_time_pacing: false,
+        ..VirtualTimeConfig::default()
+    });
+    let ten_secs_ps = 10 * PS_PER_SEC;
+    unpaced.event_queue().schedule_ps(
+        ten_secs_ps,
+        Some("unpaced"),
+        Arc::new(|_| {}),
+    );
+    let started = Instant::now();
+    assert_eq!(unpaced.warp_to_next_event(), Some(ten_secs_ps));
+    unpaced.pace_to_host(|| false);
+    let unpaced_elapsed = started.elapsed();
+    assert_eq!(unpaced.now_ps(), ten_secs_ps);
+    assert!(
+        unpaced_elapsed < Duration::from_secs(1),
+        "unpaced 10s warp took too long: {unpaced_elapsed:?}"
+    );
+
+    // Paced clock sleeps approximately 30 ms for a 30 ms virtual interval.
+    let paced = VirtualClock::new(VirtualTimeConfig {
+        real_time_pacing: true,
+        ..VirtualTimeConfig::default()
+    });
+    paced.pace_to_host(|| false);
+    let thirty_ms_ps = 30 * (PS_PER_SEC / 1_000);
+    let pace_start = Instant::now();
+    paced.advance_ps(thirty_ms_ps);
+    paced.pace_to_host(|| false);
+    let pace_elapsed = pace_start.elapsed();
+    assert!(
+        pace_elapsed >= Duration::from_millis(20),
+        "real time pacing returned too early: {pace_elapsed:?}"
+    );
+    assert!(
+        pace_elapsed < Duration::from_secs(1),
+        "real time pacing overslept excessively: {pace_elapsed:?}"
+    );
+
+    // Prompt abort when stop_check becomes true during a long virtual interval.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let spawned = Arc::new(Barrier::new(2));
+    let go = Arc::new(Barrier::new(2));
+    let spawned_bg = Arc::clone(&spawned);
+    let go_bg = Arc::clone(&go);
+    let stopper = std::thread::spawn(move || {
+        spawned_bg.wait();
+        go_bg.wait();
+        std::thread::sleep(Duration::from_millis(20));
+        stop_bg.store(true, Ordering::Release);
+    });
+    paced.advance_ps(5 * PS_PER_SEC);
+    spawned.wait();
+    let abort_start = Instant::now();
+    go.wait();
+    paced.pace_to_host(|| stop.load(Ordering::Acquire));
+    let abort_elapsed = abort_start.elapsed();
+    assert!(
+        stop.load(Ordering::Acquire),
+        "pace_to_host returned before stop_check became true"
+    );
+    stopper.join().unwrap();
+    assert!(
+        abort_elapsed >= Duration::from_millis(10),
+        "pacing should wait until stop_check triggers: {abort_elapsed:?}"
+    );
+    assert!(
+        abort_elapsed < Duration::from_secs(1),
+        "pacing did not abort promptly on stop_check: {abort_elapsed:?}"
+    );
+}
+
+#[test]
+fn time_domain_multi_vcpu_wfi_exit_and_non_irq_warp_wakeup() {
+    let coord = TimeDomainCoordinator::new();
+    let cfg = VirtualTimeConfig::default();
+    let dom_a = coord.add_domain("dom_a", cfg, 2);
+    let dom_b = coord.add_domain("dom_b", cfg, 1);
+    let latency_ps: u128 = 50_000_000;
+    coord.add_link(dom_a.id, dom_b.id, latency_ps);
+
+    // Schedule a non IRQ event on dom_a.
+    let ev_ps = 25_000_000u128;
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    dom_a.clock.event_queue().schedule_ps(
+        ev_ps,
+        Some("non-irq-warp"),
+        Arc::new(move |_| {
+            fired_cb.store(true, Ordering::Release);
+        }),
+    );
+
+    // Entering WFI on only vCPU 0 of dom_a while vCPU 1 is still running must
+    // not trigger a domain warp even when dom_b is in WFI.
+    let wake_seq = dom_a.scheduler.enter_pause_seq(0);
+    coord.enter_vcpu_wfi(dom_a.id, 0);
+    coord.enter_vcpu_wfi(dom_b.id, 0);
+    assert!(
+        !fired.load(Ordering::Acquire),
+        "dom_a must not warp while vCPU 1 is still running"
+    );
+
+    // Spawn vCPU 0 waiting in QuantumScheduler::wait_paused_since with a
+    // predicate that stays false (simulating a warped event with no CPU IRQ).
+    let sched_a = Arc::clone(&dom_a.scheduler);
+    let waiter = std::thread::spawn(move || {
+        sched_a.wait_paused_since(0, wake_seq, || false)
+    });
+
+    // Exiting vCPU 1 makes all remaining vCPUs in dom_a parked in WFI,
+    // triggering the global warp and waking vCPU 0 via sched.wake_all().
+    coord.exit_vcpu(dom_a.id, 1);
+    assert!(
+        waiter.join().unwrap(),
+        "coordinator warp must wake vCPU blocked in wait_paused_since"
+    );
+    assert!(fired.load(Ordering::Acquire));
+    assert_eq!(coord.domain_time_ps(dom_a.id), ev_ps);
+
+    coord.leave_vcpu_wfi(dom_a.id, 0);
+    dom_a.scheduler.leave_pause(0);
+    coord.leave_vcpu_wfi(dom_b.id, 0);
+
+    // wait_for_horizon publishes current_ps without advancing domain_time_ps
+    // to min_target_ps before instructions actually retire.
+    assert_eq!(coord.safe_horizon_ps(dom_a.id), Some(latency_ps));
+    let dom_a_clk = Arc::clone(&dom_a.clock);
+    let now_a = dom_a_clk.advance_ps(latency_ps - ev_ps);
+    assert_eq!(now_a, latency_ps);
+    let coord_h = Arc::clone(&coord);
+    let dom_a_id = dom_a.id;
+    let blocked = std::thread::spawn(move || {
+        coord_h.wait_for_horizon(
+            dom_a_id,
+            latency_ps,
+            latency_ps + 1_000,
+            latency_ps + 64_000,
+        )
+    });
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(coord.domain_time_ps(dom_a.id), latency_ps);
+
+    let now_b = dom_b.clock.advance_ps(10_000);
+    assert!(coord.sync_domain(dom_b.id, now_b));
+    assert!(blocked.join().unwrap());
+    assert_eq!(coord.domain_time_ps(dom_a.id), latency_ps);
+}
+
+#[test]
+fn aclint_detach_virtual_clock_restores_host_wfi_deadline() {
+    use machina_core::wfi::WfiWaker;
+    use machina_hw_intc::aclint::Aclint;
+
+    let aclint = Arc::new(Aclint::new(1));
+    let waker = Arc::new(WfiWaker::new());
+    aclint.connect_hart_wfi_waker(0, Arc::clone(&waker));
+
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    aclint.attach_virtual_clock(Arc::clone(&vclock));
+    assert!(waker.virtual_clock().is_some());
+
+    // Detaching virtual clock must clear WfiWaker's virtual clock so host
+    // clock deadlines work again without hanging.
+    aclint.detach_virtual_clock();
+    assert!(waker.virtual_clock().is_none());
+
+    // Arm a 5 ms host timer (50_000 ticks at 10 MHz) and confirm WFI wakes.
+    let now = aclint.read_mtime();
+    aclint.set_mtimecmp(0, now + 50_000);
+
+    let waker_bg = Arc::clone(&waker);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_bg = Arc::clone(&finished);
+    let waiter = std::thread::spawn(move || {
+        let ok = waker_bg.wait_until(|| false);
+        finished_bg.store(true, Ordering::Release);
+        ok
+    });
+
+    let start = Instant::now();
+    while !finished.load(Ordering::Acquire) {
+        if start.elapsed() > Duration::from_secs(2) {
+            waker.stop();
+            panic!("host clock WFI hung after Aclint::detach_virtual_clock");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(waiter.join().unwrap());
+    aclint.cancel_timers();
+}
+
+#[test]
+fn virtual_can_and_eth_timed_delivery_uses_sender_and_recipient_clocks() {
+    use std::collections::BTreeMap;
+
+    use machina_hw_core::interconnect::{
+        CanFrame, TimedDeliverFn, VirtualCanBus, VirtualEthernetHub,
+    };
+
+    let clk_a = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let clk_b = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let clk_c = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+
+    // Place the three domains at distinct virtual times: B ahead, C behind.
+    clk_a.advance_ps(10_000_000); // 10 us
+    clk_b.advance_ps(40_000_000); // 40 us
+    clk_c.advance_ps(5_000_000); // 5 us
+
+    let mut clocks: BTreeMap<String, Arc<VirtualClock>> = BTreeMap::new();
+    clocks.insert(String::from("ecu_a"), Arc::clone(&clk_a));
+    clocks.insert(String::from("ecu_b"), Arc::clone(&clk_b));
+    clocks.insert(String::from("ecu_c"), Arc::clone(&clk_c));
+
+    let make_sched = |clocks: BTreeMap<String, Arc<VirtualClock>>,
+                      tag: &'static str|
+     -> TimedDeliverFn {
+        Arc::new(move |src, dst, latency_ps, deliver| {
+            let src_clk = &clocks[src];
+            let dst_clk = &clocks[dst];
+            let at_ps = src_clk.now_ps().saturating_add(latency_ps);
+            dst_clk.event_queue().schedule_ps(
+                at_ps,
+                Some(tag),
+                Arc::new(move |_| deliver()),
+            );
+        })
+    };
+
+    let latency_ps: u128 = 50_000_000; // 50 us
+    let expected_at_ps = 60_000_000u128; // sender (10 us) + 50 us
+
+    // CAN broadcast from ecu_a delivers to ecu_b and ecu_c on their own clocks
+    // at sender_now + latency_ps (60 us), not max_now + latency_ps (90 us).
+    let bus = VirtualCanBus::new();
+    bus.set_timed_delivery(
+        latency_ps,
+        Some(make_sched(clocks.clone(), "can-test")),
+    );
+    let ep_a = bus.attach("ecu_a");
+    let ep_b = bus.attach("ecu_b");
+    let ep_c = bus.attach("ecu_c");
+
+    let frame = CanFrame::new(0x222, false, &[0xde, 0xad]);
+    ep_a.send(frame);
+    assert_eq!(bus.frames_sent(), 1);
+    assert_eq!(ep_b.pending(), 0);
+    assert_eq!(ep_c.pending(), 0);
+    assert_eq!(clk_b.next_event_ps(), Some(expected_at_ps));
+    assert_eq!(clk_c.next_event_ps(), Some(expected_at_ps));
+
+    clk_b.advance_ps(expected_at_ps - clk_b.now_ps());
+    assert_eq!(ep_b.recv(), Some(frame));
+    assert_eq!(ep_c.pending(), 0);
+
+    clk_c.advance_ps(expected_at_ps - clk_c.now_ps());
+    assert_eq!(ep_c.recv(), Some(frame));
+
+    // Ethernet hub broadcast schedules each recipient independently on its own
+    // domain clock at sender_now + latency_ps.
+    clk_a.advance_ps(20_000_000); // sender now at 30 us -> arrival at 80 us
+    let expected_eth_ps = 80_000_000u128;
+    let hub = VirtualEthernetHub::new();
+    hub.set_timed_delivery(latency_ps, Some(make_sched(clocks, "eth-test")));
+    let p_a = hub.add_port("ecu_a");
+    let p_b = hub.add_port("ecu_b");
+    let p_c = hub.add_port("ecu_c");
+
+    let mut eth_frame = vec![0xff; 6];
+    eth_frame.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    eth_frame.extend_from_slice(&[0x08, 0x00, 0x42, 0x43]);
+    p_a.send_frame(&eth_frame);
+    assert_eq!(p_b.pending(), 0);
+    assert_eq!(p_c.pending(), 0);
+    assert_eq!(clk_b.next_event_ps(), Some(expected_eth_ps));
+    assert_eq!(clk_c.next_event_ps(), Some(expected_eth_ps));
+
+    clk_b.advance_ps(expected_eth_ps - clk_b.now_ps() - 1);
+    assert_eq!(p_b.pending(), 0);
+    clk_b.advance_ps(1);
+    assert_eq!(p_b.recv_frame(), Some(eth_frame.clone()));
+    assert_eq!(p_c.pending(), 0);
+
+    clk_c.advance_ps(expected_eth_ps - clk_c.now_ps());
+    assert_eq!(p_c.recv_frame(), Some(eth_frame));
+}

@@ -11,11 +11,11 @@ fn test_clock_period() {
 
 #[test]
 fn test_clock_disabled() {
-    let mut clk = DeviceClock::new(100_000_000);
-    clk.set_enabled(false);
-    assert!(!clk.enabled());
+    let clk = Arc::new(Mutex::new(DeviceClock::new(100_000_000)));
+    DeviceClock::set_enabled(&clk, false);
+    assert!(!clk.lock().unwrap().enabled());
     // Frequency is still reported even when disabled.
-    assert_eq!(clk.freq_hz(), 100_000_000);
+    assert_eq!(clk.lock().unwrap().freq_hz(), 100_000_000);
 }
 
 #[test]
@@ -28,27 +28,27 @@ fn test_clock_zero_freq() {
 
 #[test]
 fn test_clock_propagation() {
-    let mut parent = DeviceClock::new(100_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(100_000_000)));
     let child = Arc::new(Mutex::new(DeviceClock::new(0)));
-    parent.add_child(&child);
+    parent.lock().unwrap().add_child(&child);
 
     // Propagate 100 MHz to child (1:1 ratio).
-    parent.propagate();
+    DeviceClock::set_freq(&parent, 100_000_000);
     assert_eq!(child.lock().unwrap().freq_hz(), 100_000_000);
 
     // Change parent and propagate again.
-    parent.set_freq_and_propagate(200_000_000);
+    DeviceClock::set_freq(&parent, 200_000_000);
     assert_eq!(child.lock().unwrap().freq_hz(), 200_000_000);
 }
 
 #[test]
 fn test_clock_multiplier() {
-    let mut parent = DeviceClock::new(50_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(50_000_000)));
     let child = Arc::new(Mutex::new(DeviceClock::new(0)));
     child.lock().unwrap().multiplier = 2;
 
-    parent.add_child(&child);
-    parent.propagate();
+    parent.lock().unwrap().add_child(&child);
+    DeviceClock::set_freq(&parent, 50_000_000);
 
     // Child should get 2x the parent frequency.
     assert_eq!(child.lock().unwrap().freq_hz(), 100_000_000);
@@ -56,38 +56,41 @@ fn test_clock_multiplier() {
 
 #[test]
 fn test_clock_dead_child() {
-    let mut parent = DeviceClock::new(100_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(100_000_000)));
     {
         let child = Arc::new(Mutex::new(DeviceClock::new(0)));
-        parent.add_child(&child);
+        parent.lock().unwrap().add_child(&child);
         // child dropped here
     }
     // Propagating with a dead weak ref must not panic.
-    parent.propagate();
+    DeviceClock::set_freq(&parent, 100_000_000);
 }
 
 // -- Issue #81: extra property and boundary coverage --
 
 #[test]
 fn test_clock_freq_roundtrip() {
-    let mut clk = DeviceClock::new(0);
-    clk.set_freq(123_456_789);
-    assert_eq!(clk.freq_hz(), 123_456_789);
-    clk.set_freq(0);
-    assert_eq!(clk.freq_hz(), 0);
+    let clk = Arc::new(Mutex::new(DeviceClock::new(0)));
+    DeviceClock::set_freq(&clk, 123_456_789);
+    assert_eq!(clk.lock().unwrap().freq_hz(), 123_456_789);
+    DeviceClock::set_freq(&clk, 0);
+    assert_eq!(clk.lock().unwrap().freq_hz(), 0);
 }
 
 #[test]
 fn test_clock_enabled_by_default_then_toggle() {
-    let mut clk = DeviceClock::new(50_000_000);
+    let clk = Arc::new(Mutex::new(DeviceClock::new(50_000_000)));
     assert!(
-        clk.enabled(),
+        clk.lock().unwrap().enabled(),
         "new DeviceClock should be enabled by default"
     );
-    clk.set_enabled(false);
-    assert!(!clk.enabled());
-    clk.set_enabled(true);
-    assert!(clk.enabled(), "set_enabled(true) must re-enable the clock");
+    DeviceClock::set_enabled(&clk, false);
+    assert!(!clk.lock().unwrap().enabled());
+    DeviceClock::set_enabled(&clk, true);
+    assert!(
+        clk.lock().unwrap().enabled(),
+        "set_enabled(true) must re-enable the clock"
+    );
 }
 
 #[test]
@@ -110,12 +113,12 @@ fn test_clock_period_large_frequency_truncates_to_zero() {
 
 #[test]
 fn test_clock_propagate_with_divider() {
-    let mut parent = DeviceClock::new(200_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(200_000_000)));
     let child = Arc::new(Mutex::new(DeviceClock::new(0)));
     child.lock().unwrap().divider = 4;
-    parent.add_child(&child);
+    parent.lock().unwrap().add_child(&child);
 
-    parent.propagate();
+    DeviceClock::set_freq(&parent, 200_000_000);
     assert_eq!(
         child.lock().unwrap().freq_hz(),
         50_000_000,
@@ -125,15 +128,15 @@ fn test_clock_propagate_with_divider() {
 
 #[test]
 fn test_clock_propagate_with_combined_multiplier_and_divider() {
-    let mut parent = DeviceClock::new(48_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(48_000_000)));
     let child = Arc::new(Mutex::new(DeviceClock::new(0)));
     {
         let mut c = child.lock().unwrap();
         c.multiplier = 5;
         c.divider = 3;
     }
-    parent.add_child(&child);
-    parent.propagate();
+    parent.lock().unwrap().add_child(&child);
+    DeviceClock::set_freq(&parent, 48_000_000);
     assert_eq!(
         child.lock().unwrap().freq_hz(),
         80_000_000,
@@ -144,7 +147,7 @@ fn test_clock_propagate_with_combined_multiplier_and_divider() {
 #[test]
 fn test_clock_propagate_recurses_into_grandchildren() {
     // parent (50 MHz) -> child (x2 = 100 MHz) -> grandchild (/5 = 20 MHz)
-    let mut parent = DeviceClock::new(50_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(50_000_000)));
     let child = Arc::new(Mutex::new(DeviceClock::new(0)));
     let grandchild = Arc::new(Mutex::new(DeviceClock::new(0)));
     {
@@ -153,35 +156,34 @@ fn test_clock_propagate_recurses_into_grandchildren() {
         c.add_child(&grandchild);
     }
     grandchild.lock().unwrap().divider = 5;
-    parent.add_child(&child);
+    parent.lock().unwrap().add_child(&child);
 
-    parent.set_freq_and_propagate(50_000_000);
+    DeviceClock::set_freq(&parent, 50_000_000);
 
     assert_eq!(child.lock().unwrap().freq_hz(), 100_000_000);
     assert_eq!(
         grandchild.lock().unwrap().freq_hz(),
         20_000_000,
-        "set_freq_and_propagate must reach grandchildren",
+        "set_freq must reach grandchildren",
     );
 }
 
 #[test]
 fn test_clock_add_child_prunes_dead_refs_on_insert() {
-    let mut parent = DeviceClock::new(100_000_000);
+    let parent = Arc::new(Mutex::new(DeviceClock::new(100_000_000)));
 
-    // Insert and immediately drop a child — leaves a dead Weak in
+    // Insert and immediately drop a child leaving a dead Weak in
     // parent.children.
     {
         let stale = Arc::new(Mutex::new(DeviceClock::new(0)));
-        parent.add_child(&stale);
+        parent.lock().unwrap().add_child(&stale);
     }
 
-    // Inserting a fresh child must prune the stale entry; the only
-    // observable signal is that propagation still updates the live
-    // child correctly without panicking on the dead weak ref.
+    // Inserting a fresh child must prune the stale entry; propagation still
+    // updates the live child correctly without panicking on the dead weak ref.
     let live = Arc::new(Mutex::new(DeviceClock::new(0)));
-    parent.add_child(&live);
+    parent.lock().unwrap().add_child(&live);
 
-    parent.propagate();
+    DeviceClock::set_freq(&parent, 100_000_000);
     assert_eq!(live.lock().unwrap().freq_hz(), 100_000_000);
 }
