@@ -29,6 +29,7 @@ use machina_guest_loongarch::loongarch::cpu::{
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::csr::PrivLevel;
 use machina_hw_char::dt::Uart16550Dt;
+use machina_hw_core::clock::ClockRegistry;
 use machina_hw_core::dt::{CpuResetSlot, CpuResetTarget, PowerRequest};
 use machina_hw_intc::aclint::Aclint;
 use machina_hw_intc::dt::ClintDt;
@@ -37,7 +38,6 @@ use machina_hw_loongarch::iocsr::VirtIocsrBus;
 use machina_hw_misc::dt::MemoryDt;
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_hw_riscv::sbi::SbiBackend;
-use machina_hw_watchdog::k230::K230Wdt;
 use machina_memory::ram::RamBlock;
 use machina_memory::AddressSpace;
 use machina_system::cpus::{
@@ -357,8 +357,7 @@ struct PreparedCluster {
 struct ClusterCleanup {
     riscv_harts: Vec<Arc<RiscvHartDt>>,
     clints: Vec<Arc<Aclint>>,
-    vtime_clints: Vec<Arc<Aclint>>,
-    vtime_watchdogs: Vec<Arc<K230Wdt>>,
+    vtime_clocks: Option<Arc<ClockRegistry>>,
     vtime_stimulus: Option<Arc<StimulusQueue>>,
     loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
     reset_slots: Vec<Arc<CpuResetSlot>>,
@@ -399,11 +398,8 @@ impl Drop for ClusterCleanup {
         for slot in &self.rfence_slots {
             slot.detach_waker();
         }
-        for wdt in &self.vtime_watchdogs {
-            wdt.detach_virtual_clock();
-        }
-        for clint in &self.vtime_clints {
-            clint.detach_virtual_clock();
+        if let Some(ref clocks) = self.vtime_clocks {
+            clocks.bind_virtual_clock(None);
         }
         for clint in &self.clints {
             clint.cancel_timers();
@@ -1087,22 +1083,13 @@ impl Machine {
 
         if let Some(ref vt) = vtime {
             for aclint in self.aclint_devices() {
-                aclint.attach_virtual_clock(Arc::clone(&vt.vclock));
-                if !cleanup.vtime_clints.iter().any(|c| Arc::ptr_eq(c, &aclint))
-                {
-                    cleanup.vtime_clints.push(Arc::clone(&aclint));
-                }
                 if !cleanup.clints.iter().any(|c| Arc::ptr_eq(c, &aclint)) {
                     cleanup.clints.push(aclint);
                 }
             }
-            for wdt in self.watchdog_devices() {
-                wdt.attach_virtual_clock(Arc::clone(&vt.vclock));
-                if !cleanup.vtime_watchdogs.iter().any(|w| Arc::ptr_eq(w, &wdt))
-                {
-                    cleanup.vtime_watchdogs.push(wdt);
-                }
-            }
+            let clocks = Arc::clone(self.clocks());
+            clocks.bind_virtual_clock(Some(Arc::clone(&vt.vclock)));
+            cleanup.vtime_clocks = Some(clocks);
             if let Some(sq) = self.stimulus_queue() {
                 let uart_inj = self.uart_injector();
                 let gpio_inj = self.gpio_injector();

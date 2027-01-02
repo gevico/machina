@@ -38,8 +38,6 @@ use machina_hw_gpio::sifive_gpio::SiFiveGpio;
 use machina_hw_intc::aclint::Aclint;
 use machina_hw_intc::dt::ClintDt;
 use machina_hw_misc::dt::MemoryDt;
-use machina_hw_watchdog::dt::K230WdtDt;
-use machina_hw_watchdog::k230::K230Wdt;
 use machina_memory::fault_inject::FaultInjector;
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
@@ -319,21 +317,6 @@ impl Machine {
                 any.downcast::<ClintDt>()
                     .ok()
                     .map(|c| Arc::clone(c.device()))
-            })
-            .collect()
-    }
-
-    /// Returns every probed K230 watchdog device in this machine.
-    #[must_use]
-    pub fn watchdog_devices(&self) -> Vec<Arc<K230Wdt>> {
-        self.instances
-            .iter()
-            .filter_map(|inst| {
-                let dev = Arc::clone(&inst.device);
-                let any: Arc<dyn std::any::Any + Send + Sync> = dev;
-                any.downcast::<K230WdtDt>()
-                    .ok()
-                    .map(|w| Arc::clone(w.device()))
             })
             .collect()
     }
