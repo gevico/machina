@@ -135,7 +135,7 @@ impl K230Wdt {
             let weak = weak.clone();
             let callback: PtimerCallback = Arc::new(move || {
                 if let Some(wdt) = weak.upgrade() {
-                    wdt.handle_timeout();
+                    wdt.handle_timeout(false);
                 }
             });
             Self {
@@ -247,16 +247,16 @@ impl K230Wdt {
     }
 
     pub fn trigger_timeout(&self) {
-        self.handle_timeout();
+        self.handle_timeout(true);
     }
 
     pub fn step_timer(&self, ticks: u64) -> u64 {
         self.timer.step(ticks)
     }
 
-    fn handle_timeout(&self) {
+    fn handle_timeout(&self, reload_timer: bool) {
         let mut raise = false;
-        {
+        let timeout = {
             let mut regs = self.regs.lock();
             if !regs.enabled {
                 return;
@@ -268,9 +268,12 @@ impl K230Wdt {
             }
             let timeout = regs.timeout_value;
             regs.bank.set_raw(CCVR, u64::from(timeout));
-        }
+            timeout
+        };
 
-        self.update_timer();
+        if reload_timer || self.timer.get_limit() != u64::from(timeout) {
+            self.update_timer();
+        }
         if raise {
             self.raise_irq();
         }
