@@ -312,6 +312,16 @@ The binary loads at `0x80000000` and starts in M-mode.
 | `-drive file=PATH` | Attach VirtIO block device |
 | `-s` | GDB server on `tcp::1234` |
 | `-S` | Freeze CPU at startup (use with GDB) |
+| `--overlay FILE` | Apply Devicetree overlay (`.dts`/`.dtsi`/`.overlay`/`.dtbo`, repeatable) |
+| `--virtual-time [SPEC]` | Deterministic virtual time (`quantum=N,cpu-freq=H,freq=F,pacing=on\|off`) |
+| `--trace-device NAME` | Enable per device MMIO tracing (repeatable; `*` or `all` for all devices) |
+| `--trace-funcs` | Trace ELF function entries from kernel and loader binaries |
+| `--trace-log PATH` | Write shared cross thread trace output to `PATH` |
+
+For detailed workflows covering `RegisterBank`, `DeviceClock`, deterministic
+virtual time (`VirtualClock`, `EventQueue`, `TimeDomain`), monitor fault and
+stimulus injection, and `MultiMachineSession` interconnects, see
+[Verification, Tracing, and Multi Machine Modeling](verification-and-modeling.md).
 
 ### Kernel Command Line
 

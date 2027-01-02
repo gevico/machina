@@ -303,6 +303,15 @@ OpenSBI 获取方式：
 | `-drive file=PATH` | 挂载 VirtIO 块设备 |
 | `-s` | 在 `tcp::1234` 启动 GDB 服务器 |
 | `-S` | 启动时冻结 CPU（配合 GDB 使用） |
+| `--overlay FILE` | 应用设备树覆盖文件（`.dts`/`.dtsi`/`.overlay`/`.dtbo`，可重复指定） |
+| `--virtual-time [SPEC]` | 启用确定性虚拟时间（支持 `quantum=N,cpu-freq=H,freq=F,pacing=on\|off`） |
+| `--trace-device NAME` | 开启指定设备的 MMIO 追踪（可重复指定；`*` 或 `all` 匹配全部设备） |
+| `--trace-funcs` | 追踪内核与 loader ELF 的函数入口 |
+| `--trace-log PATH` | 将跨线程结构化追踪日志输出到 `PATH` |
+
+关于 `RegisterBank` 外设建模、`DeviceClock` 时钟树、确定性虚拟时间（`VirtualClock`、
+`EventQueue`、`TimeDomain`）、监视器故障与激励注入以及 `MultiMachineSession` 多机
+互联的完整说明，请参阅[仿真验证、可观测性与多机建模指南](verification-and-modeling.md)。
 
 ### 内核命令行参数
 
