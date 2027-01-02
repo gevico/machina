@@ -22,11 +22,9 @@ fn dispatch_delivery(
     dst_endpoint: &str,
     deliver: Arc<dyn Fn() + Send + Sync>,
 ) {
-    if timed.latency_ps > 0 {
-        if let Some(scheduler) = timed.scheduler {
-            scheduler(src_endpoint, dst_endpoint, timed.latency_ps, deliver);
-            return;
-        }
+    if let Some(scheduler) = timed.scheduler {
+        scheduler(src_endpoint, dst_endpoint, timed.latency_ps, deliver);
+        return;
     }
     deliver();
 }
@@ -422,7 +420,7 @@ impl CanEndpoint {
                 }
             }
             let timed = state.timed.clone();
-            if timed.latency_ps > 0 && timed.scheduler.is_some() {
+            if timed.scheduler.is_some() {
                 state.frames_sent += 1;
                 let targets: Vec<(usize, String)> = state
                     .slots
@@ -612,12 +610,11 @@ impl VirtualEthernetHub {
         };
     }
 
-    /// Returns `true` when forwarded frames are scheduled via a timed delivery
-    /// callback rather than delivered inline on the sender thread.
+    /// Returns `true` when forwarded frames are scheduled via a virtual time
+    /// delivery callback rather than delivered inline on the sender thread.
     #[must_use]
     pub fn is_timed_delivery(&self) -> bool {
-        let state = self.inner.lock().unwrap();
-        state.timed.latency_ps > 0 && state.timed.scheduler.is_some()
+        self.inner.lock().unwrap().timed.scheduler.is_some()
     }
 
     /// Returns the learned port identifier for `mac`, if known.
@@ -678,7 +675,7 @@ impl EthPort {
                 src_port.fault.corrupt_xor
             };
             let timed = state.timed.clone();
-            if timed.latency_ps > 0 && timed.scheduler.is_some() {
+            if timed.scheduler.is_some() {
                 let target_ids =
                     select_eth_targets(&mut state, self.port_id, frame);
                 let targets: Vec<(usize, String)> = target_ids
