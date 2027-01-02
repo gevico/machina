@@ -17,10 +17,12 @@
 // Arc<Aclint> without an outer Mutex.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use machina_core::device_cell::DeviceRegs;
+use machina_core::event_queue::EventId;
+use machina_core::vtime::VirtualClock;
 use machina_core::wfi::WfiWaker;
 use machina_hw_core::bus::SysBusDeviceState;
 use machina_hw_core::irq::IrqLine;
@@ -33,6 +35,13 @@ const TIMER_WORKER_POLL: Duration = Duration::from_millis(1);
 const TIMER_DISABLED: u64 = u64::MAX;
 
 pub type ExitRequest = Arc<dyn Fn() + Send + Sync>;
+
+struct AttachedVirtualClock {
+    clock: Arc<VirtualClock>,
+    self_weak: Weak<Aclint>,
+    event_ids: Vec<Option<EventId>>,
+    generations: Vec<u64>,
+}
 
 /// Shared timer state for background timer threads.
 struct TimerState {
@@ -130,6 +139,8 @@ pub struct Aclint {
     msi_outputs: parking_lot::Mutex<Vec<Option<IrqLine>>>,
     timer_state: Arc<TimerState>,
     virtual_clock: AtomicBool,
+    has_vclock: AtomicBool,
+    vclock: parking_lot::Mutex<Option<AttachedVirtualClock>>,
 }
 
 impl Aclint {
@@ -171,13 +182,41 @@ impl Aclint {
                 epoch: Instant::now(),
             }),
             virtual_clock: AtomicBool::new(false),
+            has_vclock: AtomicBool::new(false),
+            vclock: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn cancel_virtual_hart_event(&self, hart: usize) {
+        let pending = {
+            let mut guard = self.vclock.lock();
+            guard.as_mut().and_then(|attached| {
+                if hart >= attached.event_ids.len() {
+                    return None;
+                }
+                attached.generations[hart] =
+                    attached.generations[hart].wrapping_add(1);
+                let eid = attached.event_ids[hart].take()?;
+                Some((Arc::clone(&attached.clock), eid))
+            })
+        };
+        if let Some((vc, eid)) = pending {
+            vc.event_queue().cancel(eid);
         }
     }
 
     fn cancel_timer(&self, hart: usize) {
-        let _guard = self.timer_state.fire_locks[hart].lock();
-        self.timer_state.deadline_ns[hart]
-            .store(TIMER_DISABLED, Ordering::Release);
+        {
+            let _guard = self.timer_state.fire_locks[hart].lock();
+            self.timer_state.deadline_ns[hart]
+                .store(TIMER_DISABLED, Ordering::Release);
+        }
+        self.cancel_virtual_hart_event(hart);
+    }
+
+    /// Return the attached deterministic virtual clock, if any.
+    pub fn virtual_clock(&self) -> Option<Arc<VirtualClock>> {
+        self.vclock.lock().as_ref().map(|a| Arc::clone(&a.clock))
     }
 
     pub fn connect_mti(&self, hart: u32, irq: IrqLine) {
@@ -228,6 +267,12 @@ impl Aclint {
     /// Register a per-hart WFI waker for timer and MSIP wakeups.
     pub fn connect_hart_wfi_waker(&self, hart: u32, wk: Arc<WfiWaker>) {
         let idx = hart as usize;
+        if idx >= self.num_harts as usize {
+            return;
+        }
+        if let Some(vc) = self.virtual_clock() {
+            wk.set_virtual_clock(vc);
+        }
         {
             let mut wakers = self.timer_state.wfi_wakers.lock();
             if idx >= wakers.len() {
@@ -243,10 +288,81 @@ impl Aclint {
         self.connect_hart_wfi_waker(0, wk);
     }
 
+    /// Toggle manual virtual tick mode (detaching any shared [`VirtualClock`]).
     pub fn set_virtual_clock(&self, enabled: bool) {
+        self.detach_virtual_clock();
         self.virtual_clock.store(enabled, Ordering::SeqCst);
         self.cancel_timers();
         self.update_mti();
+    }
+
+    /// Attach a shared [`VirtualClock`] and schedule per hart `mtimecmp`
+    /// expiration events directly on its
+    /// [`machina_core::event_queue::EventQueue`].
+    pub fn attach_virtual_clock(self: &Arc<Self>, clock: Arc<VirtualClock>) {
+        self.cancel_timers();
+        self.detach_virtual_clock();
+        self.virtual_clock.store(false, Ordering::SeqCst);
+        let n = self.num_harts as usize;
+        {
+            let mut guard = self.vclock.lock();
+            *guard = Some(AttachedVirtualClock {
+                clock: Arc::clone(&clock),
+                self_weak: Arc::downgrade(self),
+                event_ids: vec![None; n],
+                generations: vec![0; n],
+            });
+            self.has_vclock.store(true, Ordering::Release);
+        }
+        let wakers = self.timer_state.wfi_wakers.lock().clone();
+        for wk in wakers.iter().flatten() {
+            wk.set_virtual_clock(Arc::clone(&clock));
+        }
+        self.update_mti();
+        self.reschedule_all_timers();
+    }
+
+    /// Detach any attached virtual clock, cancel all pending per hart
+    /// expiration events registered on its event queue, and clear virtual
+    /// clock state on all connected WFI wakers.
+    pub fn detach_virtual_clock(&self) {
+        let prev = {
+            let mut guard = self.vclock.lock();
+            self.has_vclock.store(false, Ordering::Release);
+            guard.take()
+        };
+        if let Some(attached) = prev {
+            let eq = attached.clock.event_queue();
+            for eid in attached.event_ids.into_iter().flatten() {
+                eq.cancel(eid);
+            }
+        }
+        let wakers = self.timer_state.wfi_wakers.lock().clone();
+        for wk in wakers.iter().flatten() {
+            wk.clear_virtual_clock();
+        }
+    }
+
+    fn on_virtual_timer_fired(&self, hart: usize) {
+        let pending = {
+            let regs = self.regs.borrow();
+            self.read_mtime_live(&regs) >= regs.mtimecmp[hart]
+        };
+        let line = self.timer_state.mti_outputs.lock()[hart].clone();
+        if let Some(line) = line {
+            line.set(pending);
+        }
+        if pending {
+            let request = self.timer_state.exit_requests.lock()[hart].clone();
+            if let Some(request) = request {
+                request();
+            }
+            let waker = self.timer_state.wfi_wakers.lock()[hart].clone();
+            if let Some(wk) = waker {
+                wk.clear_virtual_deadline();
+                wk.wake();
+            }
+        }
     }
 
     pub fn tick(&self, ticks: u64) {
@@ -305,6 +421,11 @@ impl Aclint {
     }
 
     fn read_mtime_live(&self, regs: &AclintRegs) -> u64 {
+        if self.has_vclock.load(Ordering::Relaxed) {
+            if let Some(vc) = self.virtual_clock() {
+                return vc.ticks().wrapping_add(regs.mtime_base);
+            }
+        }
         if self.virtual_clock.load(Ordering::Relaxed) {
             regs.mtime_base
         } else {
@@ -324,6 +445,70 @@ impl Aclint {
     /// Schedule a background timer for `hart` that will
     /// assert MTI when the wall clock reaches `mtimecmp`.
     fn schedule_timer(&self, hart: usize) {
+        let vclock_info = {
+            let mut guard = self.vclock.lock();
+            guard.as_mut().and_then(|attached| {
+                if hart >= attached.event_ids.len() {
+                    return None;
+                }
+                attached.generations[hart] =
+                    attached.generations[hart].wrapping_add(1);
+                let gen = attached.generations[hart];
+                let prev = attached.event_ids[hart].take();
+                Some((
+                    Arc::clone(&attached.clock),
+                    Weak::clone(&attached.self_weak),
+                    gen,
+                    prev,
+                ))
+            })
+        };
+        if let Some((vc, weak_self, gen, prev)) = vclock_info {
+            let eq = vc.event_queue();
+            if let Some(eid) = prev {
+                eq.cancel(eid);
+            }
+            let vc_now = vc.ticks();
+            let (cmp, now) = {
+                let regs = self.regs.borrow();
+                (regs.mtimecmp[hart], vc_now.wrapping_add(regs.mtime_base))
+            };
+            if cmp == u64::MAX || cmp <= now {
+                return;
+            }
+            let target_tick = vc_now.saturating_add(cmp - now);
+            let at_ps =
+                VirtualClock::ps_for_ticks(target_tick, vc.config().freq_hz);
+            let tag = format!("aclint-hart-{hart}");
+            let eid = eq.schedule_ps(
+                at_ps,
+                Some(&tag),
+                Arc::new(move |_now_ps| {
+                    if let Some(aclint) = weak_self.upgrade() {
+                        aclint.on_virtual_timer_fired(hart);
+                    }
+                }),
+            );
+            let keep = {
+                let mut guard = self.vclock.lock();
+                if let Some(ref mut attached) = *guard {
+                    if Arc::ptr_eq(&attached.clock, &vc)
+                        && attached.generations[hart] == gen
+                    {
+                        attached.event_ids[hart] = Some(eid);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if !keep {
+                eq.cancel(eid);
+            }
+            return;
+        }
         if self.virtual_clock.load(Ordering::Relaxed) {
             return;
         }
@@ -380,8 +565,28 @@ impl Aclint {
         let Some(w) = waker else {
             return;
         };
+        if let Some(vc) = self.virtual_clock() {
+            w.clear_deadline();
+            let vc_now = vc.ticks();
+            let (cmp, now) = {
+                let regs = self.regs.borrow();
+                (regs.mtimecmp[hart], vc_now.wrapping_add(regs.mtime_base))
+            };
+            if cmp == u64::MAX || cmp <= now {
+                w.clear_virtual_deadline();
+            } else {
+                let target_tick = vc_now.saturating_add(cmp - now);
+                let at_ps = VirtualClock::ps_for_ticks(
+                    target_tick,
+                    vc.config().freq_hz,
+                );
+                w.set_virtual_deadline_ps(at_ps);
+            }
+            return;
+        }
         if self.virtual_clock.load(Ordering::Relaxed) {
             w.clear_deadline();
+            w.clear_virtual_deadline();
             return;
         }
         let (cmp, now) = {
@@ -415,12 +620,16 @@ impl Aclint {
 
         let requests = self.timer_state.exit_requests.lock().clone();
         let wakers = self.timer_state.wfi_wakers.lock().clone();
+        let has_vclock = self.virtual_clock().is_some();
         for hart in 0..self.num_harts as usize {
             if pending[hart] {
                 if let Some(ref request) = requests[hart] {
                     request();
                 }
                 if let Some(ref wk) = wakers[hart] {
+                    if has_vclock {
+                        wk.clear_virtual_deadline();
+                    }
                     wk.wake();
                 }
             }
@@ -456,6 +665,7 @@ impl Aclint {
         let wakers = self.timer_state.wfi_wakers.lock().clone();
         for wk in wakers.iter().flatten() {
             wk.clear_deadline();
+            wk.clear_virtual_deadline();
         }
     }
 
@@ -520,15 +730,19 @@ impl Aclint {
             self.cancel_timers();
             {
                 let mut regs = self.regs.borrow();
-                if size == 4 {
+                let new_mtime = if size == 4 {
                     // Preserve the high half of the live mtime,
                     // not the stored mtime_base.
                     let cur = self.read_mtime_live(&regs);
-                    regs.mtime_base =
-                        (cur & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                    (cur & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
                 } else {
-                    regs.mtime_base = val;
-                }
+                    val
+                };
+                regs.mtime_base = if let Some(vc) = self.virtual_clock() {
+                    new_mtime.wrapping_sub(vc.ticks())
+                } else {
+                    new_mtime
+                };
                 regs.epoch = Instant::now();
             }
             self.update_mti();
@@ -543,8 +757,13 @@ impl Aclint {
             {
                 let mut regs = self.regs.borrow();
                 let cur = self.read_mtime_live(&regs);
-                regs.mtime_base =
+                let new_mtime =
                     (cur & 0x0000_0000_FFFF_FFFF) | ((val & 0xFFFF_FFFF) << 32);
+                regs.mtime_base = if let Some(vc) = self.virtual_clock() {
+                    new_mtime.wrapping_sub(vc.ticks())
+                } else {
+                    new_mtime
+                };
                 regs.epoch = Instant::now();
             }
             self.update_mti();
@@ -624,6 +843,7 @@ impl Aclint {
 impl Drop for Aclint {
     fn drop(&mut self) {
         self.cancel_timers();
+        self.detach_virtual_clock();
     }
 }
 
