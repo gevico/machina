@@ -1559,3 +1559,121 @@ fn stimulus_queue_preserves_interleaved_event_queue_order() {
     assert_eq!(*log.lock().unwrap(), vec!["gpio_high", "timer", "gpio_low"]);
     assert_eq!(sq.pending_len(), 0);
 }
+
+#[test]
+fn ptimer_rescale_only_affects_owning_timer_with_shared_tag() {
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let clk_a = Arc::new(Mutex::new(DeviceClock::new(1_000_000)));
+    let clk_b = Arc::new(Mutex::new(DeviceClock::new(1_000_000)));
+    let fires_a = Arc::new(AtomicUsize::new(0));
+    let fires_b = Arc::new(AtomicUsize::new(0));
+
+    let fa = Arc::clone(&fires_a);
+    let timer_a = Ptimer::new(
+        Some(Arc::new(move || {
+            fa.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    let fb = Arc::clone(&fires_b);
+    let timer_b = Ptimer::new(
+        Some(Arc::new(move || {
+            fb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+
+    timer_a.attach_device_clock(Arc::clone(&clk_a));
+    timer_b.attach_device_clock(Arc::clone(&clk_b));
+    // Both timers intentionally share the same tag on one VirtualClock.
+    timer_a.attach_virtual_clock(Arc::clone(&vclock), "shared-wdt");
+    timer_b.attach_virtual_clock(Arc::clone(&vclock), "shared-wdt");
+
+    timer_a.set_limit(1_000_000, true);
+    timer_b.set_limit(1_000_000, true);
+    timer_a.run(true);
+    timer_b.run(true);
+
+    // Double clk_a to 2 MHz: timer_a moves to 0.5s while timer_b stays at 1.0s.
+    DeviceClock::set_freq(&clk_a, 2_000_000);
+    assert_eq!(vclock.warp_to_next_event(), Some(PS_PER_SEC / 2));
+    assert_eq!(fires_a.load(Ordering::Acquire), 1);
+    assert_eq!(fires_b.load(Ordering::Acquire), 0);
+
+    assert_eq!(vclock.warp_to_next_event(), Some(PS_PER_SEC));
+    assert_eq!(fires_b.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn grouped_machines_shutdown_does_not_halt_surviving_peer_in_shared_domain() {
+    let dir = work_tempdir();
+    let dts = write_file(dir.path(), "grouped_rv.dts", PEER_RV_DTS.as_bytes());
+
+    // Fast machine shuts down immediately via sifive,test0.
+    let fast_insns = [
+        rv_lui(3, 0x20010),
+        rv_lui(4, 0x5),
+        rv_addi(4, 4, 0x555),
+        rv_sw(4, 3, 0),
+        rv_jal(0, 0),
+    ];
+    let fast_elf = make_elf64_riscv(0x8000_0000, &insns_to_bytes(&fast_insns));
+    let fast_path = write_file(dir.path(), "fast.elf", &fast_elf);
+
+    // Slow machine spins for 4000 iterations before shutting down.
+    let slow_insns = [
+        rv_lui(1, 1), // x1 = 4096
+        rv_addi(1, 1, -1),
+        rv_bne(1, 0, -4),
+        rv_lui(3, 0x20010),
+        rv_lui(4, 0x5),
+        rv_addi(4, 4, 0x555),
+        rv_sw(4, 3, 0),
+        rv_jal(0, 0),
+    ];
+    let slow_elf = make_elf64_riscv(0x8000_0000, &insns_to_bytes(&slow_insns));
+    let slow_path = write_file(dir.path(), "slow.elf", &slow_elf);
+
+    let backends = RuntimeBackends::new();
+    let m_fast = build_machine_from_dts(
+        &dts,
+        None,
+        &MachineOptions {
+            kernel: Some(fast_path),
+            serials: vec![SerialSpec::Null],
+            ..MachineOptions::default()
+        },
+        &backends,
+    )
+    .expect("build fast machine");
+    let m_slow = build_machine_from_dts(
+        &dts,
+        None,
+        &MachineOptions {
+            kernel: Some(slow_path),
+            serials: vec![SerialSpec::Null],
+            ..MachineOptions::default()
+        },
+        &backends,
+    )
+    .expect("build slow machine");
+
+    let mut session = MultiMachineSession::new();
+    session.add_machine("fast", m_fast).expect("add fast");
+    session.add_machine("slow", m_slow).expect("add slow");
+    session.set_virtual_time(VirtualTimeConfig {
+        quantum_insns: 64,
+        ..VirtualTimeConfig::default()
+    });
+    session
+        .group_machines_in_domain("shared", &["fast", "slow"])
+        .expect("group machines");
+
+    let results = session.run_all().expect("run grouped session");
+    assert_eq!(results["fast"].power, Some(PowerRequest::Shutdown));
+    assert_eq!(results["slow"].power, Some(PowerRequest::Shutdown));
+}

@@ -324,39 +324,25 @@ fn make_eth_frame(dst: [u8; 6], src: [u8; 6], payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn virtual_uart_link_bidirectional_callbacks_and_faults() {
+    // 1. Polling consumer mode (no input callback installed).
     let link = VirtualUartLink::new();
     let mut a = link.endpoint_a();
     let mut b = link.endpoint_b();
 
-    let cb_b = Arc::new(Mutex::new(Vec::new()));
-    let cb_b_clone = Arc::clone(&cb_b);
-    b.start_input(Arc::new(Mutex::new(move |byte| {
-        cb_b_clone.lock().unwrap().push(byte);
-    })));
-
-    let cb_a = Arc::new(Mutex::new(Vec::new()));
-    let cb_a_clone = Arc::clone(&cb_a);
-    a.start_input(Arc::new(Mutex::new(move |byte| {
-        cb_a_clone.lock().unwrap().push(byte);
-    })));
-
     assert!(!a.can_read());
     assert!(!b.can_read());
 
-    // Bidirectional delivery and callback notification.
     a.write(b'H');
     a.write(b'i');
     assert!(b.can_read());
     assert_eq!(b.read(), Some(b'H'));
     assert_eq!(b.read(), Some(b'i'));
     assert_eq!(b.read(), None);
-    assert_eq!(*cb_b.lock().unwrap(), vec![b'H', b'i']);
     assert_eq!(link.bytes_a_to_b(), 2);
 
     b.write(b'!');
     assert!(a.can_read());
     assert_eq!(a.read(), Some(b'!'));
-    assert_eq!(*cb_a.lock().unwrap(), vec![b'!']);
     assert_eq!(link.bytes_b_to_a(), 1);
 
     // Fault injection: disconnect A->B while B->A stays active.
@@ -382,6 +368,26 @@ fn virtual_uart_link_bidirectional_callbacks_and_faults() {
     assert_eq!(b.read(), Some(0x3f));
     assert_eq!(b.read(), None);
     assert_eq!(link.bytes_a_to_b(), 3);
+
+    // 2. Callback delivery consumes bytes without retaining them in rx_queue.
+    link.set_fault_a_to_b(LinkFaultConfig::default());
+    a.write(b'P'); // pre-queued byte flushed on start_input
+    assert!(b.can_read());
+
+    let cb_b = Arc::new(Mutex::new(Vec::new()));
+    let cb_b_clone = Arc::clone(&cb_b);
+    b.start_input(Arc::new(Mutex::new(move |byte| {
+        cb_b_clone.lock().unwrap().push(byte);
+    })));
+    assert!(!b.can_read());
+    assert_eq!(b.read(), None);
+    assert_eq!(*cb_b.lock().unwrap(), vec![b'P']);
+
+    a.write(b'Q');
+    a.write(b'R');
+    assert_eq!(*cb_b.lock().unwrap(), vec![b'P', b'Q', b'R']);
+    assert!(!b.can_read());
+    assert_eq!(b.read(), None);
 }
 
 #[test]
