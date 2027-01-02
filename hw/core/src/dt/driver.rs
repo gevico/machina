@@ -13,7 +13,7 @@ use super::{CpuResetSlot, DtBackends, DtBinding, DtError, PowerHandle};
 use crate::block::BlockBackend;
 use crate::bus::SysBus;
 use crate::chardev::CharFrontend;
-use crate::clock::{ClockRegistry, DeviceClock};
+use crate::clock::{ClockRegistry, ClockSource, DeviceClock};
 use crate::irq::IrqLine;
 
 /// Interrupt domains keyed by the controller node they serve.
@@ -98,6 +98,12 @@ impl<'a> DtProbeCtx<'a> {
         &self.clocks
     }
 
+    /// Returns the unified peripheral [`ClockSource`] for this machine.
+    #[must_use]
+    pub fn clock_source(&self) -> ClockSource {
+        self.clocks.clock_source()
+    }
+
     /// Resolves the input clock for the probed node.
     ///
     /// Looks up the first phandle in the `clocks` property inside
@@ -118,7 +124,23 @@ impl<'a> DtProbeCtx<'a> {
             .map(u64::from)
             .or_else(|_| self.tree.get_u64(self.node, "clock-frequency"))
             .ok()?;
-        Some(Arc::new(Mutex::new(DeviceClock::new(freq_hz))))
+        let mut dev_clk = DeviceClock::new(freq_hz);
+        dev_clk.set_clock_source(self.clock_source());
+        Some(Arc::new(Mutex::new(dev_clk)))
+    }
+
+    /// Resolves the node's input clock or constructs a default [`DeviceClock`]
+    /// at `default_freq_hz` bound to this machine's [`ClockSource`].
+    #[must_use]
+    pub fn resolve_clock_or_default(
+        &self,
+        default_freq_hz: u64,
+    ) -> Arc<Mutex<DeviceClock>> {
+        self.resolve_clock().unwrap_or_else(|| {
+            let mut dev_clk = DeviceClock::new(default_freq_hz);
+            dev_clk.set_clock_source(self.clock_source());
+            Arc::new(Mutex::new(dev_clk))
+        })
     }
 
     /// Registers `bus` as the child bus provided by the probed node.
