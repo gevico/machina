@@ -1,42 +1,42 @@
 // GPIO key device.
 //
 // Models a human keypress: every GPIO input callback raises the
-// outbound IRQ and schedules/rearms a 100ms virtual timer, matching
+// outbound IRQ and schedules/rearms a 100ms timer, matching
 // the reference behavior. Reset cancels the pending timer without
 // lowering the IRQ line.
 
 use std::sync::Arc;
 
-use machina_accel::timer::VirtualClock;
 use machina_hw_core::bus::SysBusDeviceState;
+use machina_hw_core::clock::{ClockSource, TimerToken};
 use machina_hw_core::irq::IrqLine;
 
-const GPIO_KEY_LATENCY_NS: i64 = 100_000_000; // 100ms
+const GPIO_KEY_LATENCY_NS: u64 = 100_000_000; // 100ms
 
 #[derive(machina_hw_core::SysBusDevice)]
 #[mom(state = state, lock = "parking_lot_child")]
 pub struct GpioKey {
     state: parking_lot::Mutex<SysBusDeviceState>,
     irq: IrqLine,
-    clock: Arc<VirtualClock>,
-    timer_id: parking_lot::Mutex<Option<u64>>,
+    clock: ClockSource,
+    timer: parking_lot::Mutex<Option<TimerToken>>,
 }
 
 impl GpioKey {
-    pub fn new(irq: IrqLine, clock: Arc<VirtualClock>) -> Arc<Self> {
+    pub fn new(irq: IrqLine, clock: ClockSource) -> Arc<Self> {
         Self::new_named("gpio_key", irq, clock)
     }
 
     pub fn new_named(
         local_id: &str,
         irq: IrqLine,
-        clock: Arc<VirtualClock>,
+        clock: ClockSource,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
             irq,
             clock,
-            timer_id: parking_lot::Mutex::new(None),
+            timer: parking_lot::Mutex::new(None),
         })
     }
 
@@ -49,13 +49,12 @@ impl GpioKey {
         self.irq.raise();
 
         let irq = self.irq.clone();
-        let clock = self.clock.clone();
-        let expire = self.clock.get_ns() + GPIO_KEY_LATENCY_NS;
-        let id = clock.add_timer(expire, move || {
-            irq.lower();
-        });
+        let token =
+            self.clock.schedule_after_ns(GPIO_KEY_LATENCY_NS, move || {
+                irq.lower();
+            });
 
-        *self.timer_id.lock() = Some(id);
+        *self.timer.lock() = Some(token);
     }
 
     /// Reset: cancel the pending timer without lowering IRQ.
@@ -64,10 +63,9 @@ impl GpioKey {
     }
 
     fn cancel_timer(&self) {
-        let mut tid = self.timer_id.lock();
-        if let Some(id) = *tid {
-            self.clock.remove_timer(id);
-            *tid = None;
+        let mut slot = self.timer.lock();
+        if let Some(token) = slot.take() {
+            token.cancel();
         }
     }
 }
