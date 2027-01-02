@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use machina_core::address::GPA;
+use machina_hw_core::interconnect::EthPort;
 use machina_memory::address_space::AddressSpace;
 
 use crate::mmio::VirtioMmioState;
@@ -107,6 +108,98 @@ impl NetBackend for PipeBackend {
 
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
         self.pipe.write(buf)
+    }
+}
+
+/// Virtual Ethernet hub backend backed by an [`EthPort`] and a Unix wake pipe.
+#[cfg(unix)]
+pub struct HubNetBackend {
+    port: EthPort,
+    wake_pipe: Arc<machina_os::tap::PipePair>,
+    wake_armed: Arc<Mutex<bool>>,
+}
+
+#[cfg(unix)]
+impl HubNetBackend {
+    /// Wrap `port` in a [`NetBackend`] with an immediate wake pipe for `poll`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating the wake pipe fails.
+    pub fn new(port: EthPort) -> std::io::Result<Self> {
+        let wake_pipe = Arc::new(machina_os::tap::PipePair::new()?);
+        let wake_armed = Arc::new(Mutex::new(false));
+        let cb_pipe = Arc::clone(&wake_pipe);
+        let cb_armed = Arc::clone(&wake_armed);
+        port.set_rx_callback(move |_frame| {
+            let mut armed = cb_armed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*armed && cb_pipe.write(&[1u8]).is_ok() {
+                *armed = true;
+            }
+        });
+        if port.pending() > 0 {
+            let mut armed = wake_armed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*armed && wake_pipe.write(&[1u8]).is_ok() {
+                *armed = true;
+            }
+        }
+        Ok(Self {
+            port,
+            wake_pipe,
+            wake_armed,
+        })
+    }
+
+    /// Return a reference to the underlying [`EthPort`].
+    #[must_use]
+    pub fn port(&self) -> &EthPort {
+        &self.port
+    }
+}
+
+#[cfg(unix)]
+impl NetBackend for HubNetBackend {
+    fn fd(&self) -> RawFd {
+        self.wake_pipe.read_fd()
+    }
+
+    fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let frame = self.port.recv_frame();
+        {
+            let mut armed = self
+                .wake_armed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *armed && self.port.pending() == 0 {
+                let mut byte = [0u8; 1];
+                let _ = self.wake_pipe.read(&mut byte);
+                *armed = false;
+                // Rearm if a frame arrived concurrently before draining.
+                if self.port.pending() > 0
+                    && self.wake_pipe.write(&[1u8]).is_ok()
+                {
+                    *armed = true;
+                }
+            }
+        }
+        let Some(frame) = frame else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "no frame queued on hub port",
+            ));
+        };
+        let n = frame.len().min(buf.len());
+        buf[..n].copy_from_slice(&frame[..n]);
+        Ok(n)
+    }
+
+    fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
+        self.port.send_frame(buf);
+        Ok(buf.len())
     }
 }
 
