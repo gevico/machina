@@ -118,14 +118,14 @@ impl ManagedCpu {
 
     fn permanent_stop_waiter(&self) -> WakeCallback {
         let power = self.power_state();
-        let vtime = self.quantum_scheduler();
+        let vtime = self.vtime_sched();
         match self {
             ManagedCpu::Riscv(cpu) => {
                 let wk = cpu.wfi_waker();
                 Arc::new(move || {
                     wk.stop();
-                    if let Some(ref sched) = vtime {
-                        sched.stop();
+                    if let Some((ref sched, vcpu_idx)) = vtime {
+                        sched.mark_exited(vcpu_idx);
                     }
                     power.request_stop();
                 })
@@ -136,8 +136,8 @@ impl ManagedCpu {
                     if let Some(ref state) = intr {
                         state.wake_waiters();
                     }
-                    if let Some(ref sched) = vtime {
-                        sched.stop();
+                    if let Some((ref sched, vcpu_idx)) = vtime {
+                        sched.mark_exited(vcpu_idx);
                     }
                     power.request_stop();
                 })

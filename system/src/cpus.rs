@@ -1684,7 +1684,7 @@ impl GuestCpu for FullSystemCpu {
                         self.stop_flag.store(false, Ordering::SeqCst);
                         self.wfi_waker.stop();
                         if let Some(ref vt) = self.vtime {
-                            vt.sched.stop();
+                            vt.sched.mark_exited(vt.vcpu_idx);
                         }
                         return true;
                     }
