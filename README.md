@@ -30,7 +30,7 @@ Live sequential benchmarks on Apple Silicon (`aarch64-apple-darwin`, **3.35x** g
 
 ### CoreMark 1.0 Live Run (Machina vs. QEMU TCG)
 
-Synchronized 1.0x real time recording running the same GCC 16.1.0 RISC-V binary (90,000 iterations, validated checksums: **7,959** in **11.35s** vs. **2,465** in **36.53s**, **3.22x**):
+Synchronized live recording (4x playback, real wall clock timers) running the same GCC 16.1.0 RISC-V binary (90,000 iterations, validated checksums: **7,833** in **11.53s** vs. **2,423** in **37.17s**, **3.22x**):
 
 <p align="center">
   <img src="docs/assets/demo-coremark.gif" alt="CoreMark 1.0 live comparison between Machina and QEMU TCG" width="900">
