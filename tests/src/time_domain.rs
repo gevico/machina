@@ -2169,3 +2169,170 @@ fn quantum_scheduler_wake_all_publishes_wfi_readiness_before_turn_handoff() {
         ]
     );
 }
+
+#[test]
+fn k230_wdt_preserves_virtual_phase_on_overshoot() {
+    use machina_hw_watchdog::k230::CCVR;
+
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let wdt = K230Wdt::new_named("k230-wdt-phase");
+    let sink = Arc::new(TestIrqSink::new());
+    wdt.connect_irq(InterruptSource::new(
+        Arc::clone(&sink) as Arc<dyn IrqSink>,
+        0,
+    ));
+    wdt.attach_virtual_clock(Arc::clone(&vclock));
+
+    // TOP = 1 -> 2^17 = 131_072 ticks at 32_768 Hz = 4 virtual seconds.
+    let mmio = K230WdtMmio(Arc::clone(&wdt));
+    mmio.write(TORR, 4, 1);
+    mmio.write(CR, 4, u64::from(CR_RMOD | CR_WDT_EN));
+    assert_eq!(vclock.next_event_ps(), Some(4 * PS_PER_SEC));
+
+    // Advance directly to 10 s: 4 s and 8 s expiries fire, next expiry stays
+    // aligned at 12 s (not 14 s), and CCVR reports 2 s remaining (65_536).
+    vclock.advance_ps(10 * PS_PER_SEC);
+    assert!(sink.level());
+    assert_eq!(
+        mmio.read(STAT, 4) & u64::from(STAT_INT),
+        u64::from(STAT_INT)
+    );
+    assert_eq!(vclock.next_event_ps(), Some(12 * PS_PER_SEC));
+    assert_eq!(mmio.read(CCVR, 4), 65_536);
+
+    // Clearing interrupt and advancing 2 s fires the phase aligned 12 s expiry.
+    mmio.write(EOI, 4, 1);
+    assert!(!sink.level());
+    vclock.advance_ps(2 * PS_PER_SEC);
+    assert!(sink.level());
+    assert_eq!(vclock.next_event_ps(), Some(16 * PS_PER_SEC));
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_net_backend_zero_latency_virtual_delivery_is_synchronous() {
+    use machina_core::address::GPA;
+    use machina_hw_core::interconnect::{TimedDeliverFn, VirtualEthernetHub};
+    use machina_hw_core::irq::IrqLine;
+    use machina_hw_virtio::mmio::VirtioMmio;
+    use machina_hw_virtio::net::{
+        HubNetBackend, NetBackend, VirtioNet, VIRTIO_NET_HDR_SIZE_BASE,
+    };
+    use machina_hw_virtio::queue::VirtQueue;
+    use machina_hw_virtio::VirtioDevice;
+    use machina_memory::address_space::AddressSpace;
+    use machina_memory::region::MemoryRegion;
+
+    // Shared domain zero latency Ethernet hub configured with a virtual time
+    // scheduler at latency_ps == 0.
+    let shared_clk = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let hub = VirtualEthernetHub::new();
+    let clk_sched = Arc::clone(&shared_clk);
+    let sched: TimedDeliverFn = Arc::new(move |_src, _dst, lat_ps, deliver| {
+        let at_ps = clk_sched.now_ps().saturating_add(lat_ps);
+        clk_sched.event_queue().schedule_ps(
+            at_ps,
+            Some("eth-zero-lat"),
+            Arc::new(move |_| deliver()),
+        );
+    });
+    hub.set_timed_delivery(0, Some(sched));
+    assert!(hub.is_timed_delivery());
+
+    let backend_a =
+        Arc::new(HubNetBackend::new(hub.add_port("vm0")).expect("hub net a"));
+    let backend_b =
+        Arc::new(HubNetBackend::new(hub.add_port("vm1")).expect("hub net b"));
+
+    const RAM_BASE: u64 = 0x8000_0000;
+    let make_ram = || {
+        let mut root = MemoryRegion::container("dma", u64::MAX);
+        let (ram, _) = MemoryRegion::ram("ram", 2 * 1024 * 1024);
+        root.add_subregion(ram, GPA::new(RAM_BASE));
+        Arc::new(AddressSpace::new(root))
+    };
+    let space_a = make_ram();
+    let space_b = make_ram();
+
+    let mac_a = [0x52, 0x54, 0x00, 0x00, 0x00, 0x21];
+    let mac_b = [0x52, 0x54, 0x00, 0x00, 0x00, 0x22];
+    let mut net_a =
+        VirtioNet::new(Arc::clone(&backend_a) as Arc<dyn NetBackend>, mac_a);
+    let net_b =
+        VirtioNet::new(Arc::clone(&backend_b) as Arc<dyn NetBackend>, mac_b);
+    let sink_b = Arc::new(TestIrqSink::new());
+    let mmio_b = VirtioMmio::new(
+        Box::new(net_b),
+        IrqLine::new(Arc::clone(&sink_b) as Arc<dyn IrqSink>, 1),
+        Arc::clone(&space_b),
+    );
+
+    let rx_desc = 0x10000u64;
+    let rx_avail = 0x11000u64;
+    let rx_used = 0x12000u64;
+    let rx_buf = 0x13000u64;
+    let mut desc = [0u8; 16];
+    desc[0..8].copy_from_slice(&(RAM_BASE + rx_buf).to_le_bytes());
+    desc[8..12].copy_from_slice(&2048u32.to_le_bytes());
+    desc[12..14].copy_from_slice(&2u16.to_le_bytes());
+    assert!(space_b.write_bytes(GPA::new(RAM_BASE + rx_desc), &desc));
+    let mut avail = [0u8; 6];
+    avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(space_b.write_bytes(GPA::new(RAM_BASE + rx_avail), &avail));
+    assert!(space_b.write_bytes(GPA::new(RAM_BASE + rx_used), &[0u8; 4]));
+
+    mmio_b.write(0x030, 4, 0);
+    mmio_b.write(0x038, 4, 16);
+    mmio_b.write(0x080, 4, (RAM_BASE + rx_desc) & 0xffff_ffff);
+    mmio_b.write(0x084, 4, (RAM_BASE + rx_desc) >> 32);
+    mmio_b.write(0x090, 4, (RAM_BASE + rx_avail) & 0xffff_ffff);
+    mmio_b.write(0x094, 4, (RAM_BASE + rx_avail) >> 32);
+    mmio_b.write(0x0a0, 4, (RAM_BASE + rx_used) & 0xffff_ffff);
+    mmio_b.write(0x0a4, 4, (RAM_BASE + rx_used) >> 32);
+    mmio_b.write(0x044, 4, 1);
+    mmio_b.write(0x070, 4, 0x0f); // DRIVER_OK
+
+    let mut wire_frame = Vec::new();
+    wire_frame.extend_from_slice(&mac_b);
+    wire_frame.extend_from_slice(&mac_a);
+    wire_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    wire_frame.extend_from_slice(b"ZERO_LAT_SYNC");
+    let hdr = VIRTIO_NET_HDR_SIZE_BASE;
+    let mut tx_packet = vec![0u8; hdr + wire_frame.len()];
+    tx_packet[hdr..].copy_from_slice(&wire_frame);
+
+    let tx_desc = 0x1000u64;
+    let tx_avail = 0x2000u64;
+    let tx_used = 0x3000u64;
+    let tx_data = 0x4000u64;
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_data), &tx_packet));
+    let mut tdesc = [0u8; 16];
+    tdesc[0..8].copy_from_slice(&(RAM_BASE + tx_data).to_le_bytes());
+    tdesc[8..12].copy_from_slice(&(tx_packet.len() as u32).to_le_bytes());
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_desc), &tdesc));
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_avail), &avail));
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_used), &[0u8; 4]));
+
+    let mut tx_q = VirtQueue::new();
+    tx_q.num = 16;
+    tx_q.ready = true;
+    tx_q.desc_addr = RAM_BASE + tx_desc;
+    tx_q.avail_addr = RAM_BASE + tx_avail;
+    tx_q.used_addr = RAM_BASE + tx_used;
+    assert_eq!(net_a.handle_queue_space(1, &mut tx_q, &space_a), 1);
+
+    // Zero latency event is queued at current time 0 ps and completes RX ring
+    // and IRQ synchronously when dispatched without any host worker sleep.
+    assert_eq!(shared_clk.next_event_ps(), Some(0));
+    assert_eq!(shared_clk.dispatch_due_events(), 1);
+    let mut raw = [0u8; 2];
+    assert!(space_b.read_bytes(GPA::new(RAM_BASE + rx_used + 2), &mut raw));
+    assert_eq!(u16::from_le_bytes(raw), 1);
+    assert!(sink_b.level());
+    let mut received = vec![0u8; hdr + wire_frame.len()];
+    assert!(space_b.read_bytes(GPA::new(RAM_BASE + rx_buf), &mut received));
+    assert_eq!(&received[hdr..], wire_frame.as_slice());
+
+    drop(mmio_b);
+    drop(net_a);
+}
