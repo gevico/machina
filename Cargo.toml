@@ -24,6 +24,7 @@ members = [
     "hw/core/macros",
     "hw/intc",
     "hw/char",
+    "hw/arm",
     "hw/riscv",
     "hw/loongarch",
     "hw/virtio",
@@ -82,6 +83,7 @@ machina-hw-core-macros  = { version = "0.1.2", path = "hw/core/macros" }
 machina-hw-char         = { version = "0.1.2", path = "hw/char" }
 machina-hw-intc         = { version = "0.1.2", path = "hw/intc" }
 machina-hw-virtio       = { version = "0.1.2", path = "hw/virtio" }
+machina-hw-arm          = { version = "0.1.2", path = "hw/arm" }
 machina-hw-riscv        = { version = "0.1.2", path = "hw/riscv" }
 machina-hw-loongarch    = { version = "0.1.2", path = "hw/loongarch" }
 machina-hw-ssi          = { version = "0.1.2", path = "hw/ssi" }

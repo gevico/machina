@@ -1,0 +1,12 @@
+[package]
+name = "machina-hw-arm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "ARMv8/AArch64 CPU and PSCI devicetree drivers for Machina"
+
+[dependencies]
+machina-guest-aarch64 = { workspace = true }
+machina-hw-core = { workspace = true }
