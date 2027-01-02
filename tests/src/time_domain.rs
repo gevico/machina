@@ -2523,3 +2523,91 @@ fn loongarch_idle_timer_advances_virtual_time_in_event_order() {
     assert_eq!(fs_cpu.cpu.pc(), 0x1000);
     assert_eq!(fs_cpu.cpu.csr_read(CSR_TVAL), 0);
 }
+
+#[test]
+fn grouped_machine_early_startup_failure_does_not_hang_peer() {
+    use machina_platform::LoaderSpec;
+
+    let dir = work_tempdir();
+    let dts = write_file(dir.path(), "group_fail.dts", PEER_RV_DTS.as_bytes());
+    let peer_insns = [
+        rv_lui(3, 0x20010),
+        rv_lui(4, 0x5),
+        rv_addi(4, 4, 0x555),
+        rv_sw(4, 3, 0),
+        rv_jal(0, 0),
+    ];
+    let peer_elf = make_elf64_riscv(0x8000_0000, &insns_to_bytes(&peer_insns));
+    let peer_path = write_file(dir.path(), "peer.elf", &peer_elf);
+
+    let backends = RuntimeBackends::new();
+    // Machine "broken" uses a data only loader (no cpu_num), so it has no
+    // powered on CPU and Machine::run fails before preparing CPU managers
+    // while owning slot 0 in the shared QuantumScheduler.
+    let m_broken = build_machine_from_dts(
+        &dts,
+        None,
+        &MachineOptions {
+            kernel: None,
+            loaders: vec![LoaderSpec {
+                file: peer_path.clone(),
+                addr: None,
+                cpu_num: None,
+                force_raw: false,
+            }],
+            serials: vec![SerialSpec::Null],
+            ..MachineOptions::default()
+        },
+        &backends,
+    )
+    .expect("build broken machine");
+    let m_peer = build_machine_from_dts(
+        &dts,
+        None,
+        &MachineOptions {
+            kernel: Some(peer_path),
+            serials: vec![SerialSpec::Null],
+            ..MachineOptions::default()
+        },
+        &backends,
+    )
+    .expect("build peer machine");
+
+    let mut session =
+        MultiMachineSession::new().with_virtual_time(VirtualTimeConfig {
+            quantum_insns: 64,
+            ..VirtualTimeConfig::default()
+        });
+    session.add_machine("broken", m_broken).expect("add broken");
+    session.add_machine("peer", m_peer).expect("add peer");
+    session
+        .group_machines_in_domain("shared", &["broken", "peer"])
+        .expect("group machines");
+
+    let stop_handle = session.stop_handle();
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let timed_out_bg = Arc::clone(&timed_out);
+    let watcher = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !done_bg.load(Ordering::Acquire) {
+            if start.elapsed() >= Duration::from_secs(5) {
+                timed_out_bg.store(true, Ordering::Release);
+                stop_handle.stop_all();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let err = session
+        .run_all()
+        .expect_err("session must surface early startup error");
+    done.store(true, Ordering::Release);
+    watcher.join().expect("join watchdog");
+    assert!(
+        !timed_out.load(Ordering::Acquire),
+        "surviving peer hung after grouped machine startup failure: {err}"
+    );
+}
