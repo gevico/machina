@@ -3,4 +3,5 @@
 // `const { }` syntax is already present (macro-expansion false positive).
 #![allow(clippy::missing_const_for_thread_local)]
 
+pub mod symbols;
 pub mod trace;
