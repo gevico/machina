@@ -1,65 +1,44 @@
 use std::path::Path;
 
-const DEVICE_SOURCE_FILES: &[&str] = &[
-    "hw/char/src/pl011.rs",
-    "hw/char/src/riscv_htif.rs",
-    "hw/char/src/sifive_uart.rs",
-    "hw/char/src/uart.rs",
-    "hw/dma/src/pl080.rs",
-    "hw/dma/src/sifive_pdma.rs",
-    "hw/firmware/src/lib.rs",
-    "hw/gpio/src/gpio_key.rs",
-    "hw/gpio/src/gpio_pwr.rs",
-    "hw/gpio/src/pl061.rs",
-    "hw/gpio/src/sifive_gpio.rs",
-    "hw/i2c/src/eeprom_at24c.rs",
-    "hw/i2c/src/lib.rs",
-    "hw/i2c/src/smbus_eeprom.rs",
-    "hw/intc/src/aclint.rs",
-    "hw/intc/src/aplic.rs",
-    "hw/intc/src/dintc.rs",
-    "hw/intc/src/eiointc.rs",
-    "hw/intc/src/imsic.rs",
-    "hw/intc/src/ipi.rs",
-    "hw/intc/src/liointc.rs",
-    "hw/intc/src/pch_msi.rs",
-    "hw/intc/src/pch_pic.rs",
-    "hw/intc/src/plic.rs",
-    "hw/misc/src/cmgcr.rs",
-    "hw/misc/src/cpc.rs",
-    "hw/misc/src/led.rs",
-    "hw/misc/src/pl050.rs",
-    "hw/misc/src/pvpanic.rs",
-    "hw/misc/src/sifive_e_aon.rs",
-    "hw/misc/src/sifive_e_prci.rs",
-    "hw/misc/src/sifive_u_otp.rs",
-    "hw/misc/src/sifive_u_prci.rs",
-    "hw/misc/src/unimp.rs",
-    "hw/misc/src/virt_ctrl.rs",
-    "hw/riscv/src/sifive_test.rs",
-    "hw/rtc/src/ds1338.rs",
-    "hw/rtc/src/goldfish_rtc.rs",
-    "hw/rtc/src/ls7a_rtc.rs",
-    "hw/rtc/src/pl031.rs",
-    "hw/sd/src/card.rs",
-    "hw/sd/src/lib.rs",
-    "hw/sd/src/pl181.rs",
-    "hw/sd/src/sdhci.rs",
-    "hw/sd/src/ssi_sd.rs",
-    "hw/sensor/src/tmp105.rs",
-    "hw/sensor/src/tmp421.rs",
-    "hw/ssi/src/lib.rs",
-    "hw/ssi/src/m25p80.rs",
-    "hw/ssi/src/pl022.rs",
-    "hw/ssi/src/sifive_spi.rs",
-    "hw/storage/src/lib.rs",
-    "hw/storage/src/pflash.rs",
-    "hw/timer/src/lib.rs",
-    "hw/timer/src/sifive_pwm.rs",
-    "hw/timer/src/sse_counter.rs",
-    "hw/timer/src/sse_timer.rs",
-    "hw/watchdog/src/lib.rs",
-];
+/// Discovers every Rust source file under `hw/<subsystem>/src/` outside the
+/// `hw/core/` framework crate so newly added device models are audited
+/// automatically without maintaining a manual file list.
+fn discover_hw_device_files(repo: &Path) -> Vec<String> {
+    let hw_dir = repo.join("hw");
+    let mut files = Vec::new();
+    let mut stack = vec![hw_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(repo).unwrap_or(&path);
+            if path.is_dir() {
+                if rel == Path::new("hw/core")
+                    || path.file_name().is_some_and(|n| n == "target")
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files.sort();
+    assert!(!files.is_empty(), "expected device source files under hw/");
+    files
+}
+
+/// Files under `hw/` that are permitted to reference the `qemu,fw-cfg-mmio`
+/// standard hardware interface name in their DT binding description.
+const QEMU_COMPAT_DT_FILES: &[&str] = &["hw/firmware/src/dt.rs"];
+
+/// Low level timebase primitives inside `hw/` that bridge `ClockSource` or
+/// architectural CPU timers to the core `VirtualClock`.
+const VTIME_BRIDGE_HW_FILES: &[&str] =
+    &["hw/timer/src/lib.rs", "hw/intc/src/aclint.rs"];
 
 const MOM_CORE_FILES: &[&str] = &[
     "libs/core/src/mobject.rs",
@@ -102,16 +81,17 @@ fn translated_device_sources_do_not_use_unsafe() {
     let repo = repo_root();
     let mut violations = Vec::new();
 
-    for file in DEVICE_SOURCE_FILES {
-        let content = std::fs::read_to_string(repo.join(file)).unwrap();
-        if contains_token(&content, "unsafe") {
-            violations.push(*file);
+    for file in discover_hw_device_files(repo) {
+        let content = std::fs::read_to_string(repo.join(&file)).unwrap();
+        let stripped = strip_rust_comments_and_strings(&content);
+        if contains_token(&stripped, "unsafe") {
+            violations.push(file);
         }
     }
 
     assert!(
         violations.is_empty(),
-        "translated device sources contain unsafe: {violations:#?}"
+        "device sources contain unsafe: {violations:#?}"
     );
 }
 
@@ -120,21 +100,24 @@ fn translated_device_sources_do_not_embed_qemu_references() {
     let repo = repo_root();
     let mut violations = Vec::new();
 
-    for file in DEVICE_SOURCE_FILES {
-        let content = std::fs::read_to_string(repo.join(file)).unwrap();
+    for file in discover_hw_device_files(repo) {
+        if QEMU_COMPAT_DT_FILES.contains(&file.as_str()) {
+            continue;
+        }
+        let content = std::fs::read_to_string(repo.join(&file)).unwrap();
         if content.contains("QEMU")
             || content.contains("~/qemu")
             || content.contains("qemu/")
             || contains_commit_reference(&content)
             || contains_hex_run(&content, 40)
         {
-            violations.push(*file);
+            violations.push(file);
         }
     }
 
     assert!(
         violations.is_empty(),
-        "translated device sources embed QEMU references: {violations:#?}"
+        "device sources embed QEMU references: {violations:#?}"
     );
 }
 
@@ -143,8 +126,8 @@ fn translated_device_registers_use_private_device_regs() {
     let repo = repo_root();
     let mut violations = Vec::new();
 
-    for file in DEVICE_SOURCE_FILES {
-        let content = std::fs::read_to_string(repo.join(file)).unwrap();
+    for file in discover_hw_device_files(repo) {
+        let content = std::fs::read_to_string(repo.join(&file)).unwrap();
         for (line_number, line) in content.lines().enumerate() {
             let trimmed = line.trim_start();
             if trimmed.starts_with("pub struct ") && trimmed.contains("Regs") {
@@ -172,8 +155,61 @@ fn translated_device_registers_use_private_device_regs() {
 
     assert!(
         violations.is_empty(),
-        "translated device register banks should be private and use DeviceRegs<T>: {violations:#?}"
+        "device register banks should be private and use DeviceRegs<T>: {violations:#?}"
     );
+}
+
+#[test]
+fn peripheral_models_use_unified_clock_facade() {
+    let repo = repo_root();
+    let mut violations = Vec::new();
+    const FORBIDDEN_VTIME_TOKENS: &[&str] =
+        &["VirtualClock", "QuantumScheduler", "TimeDomain"];
+
+    for file in discover_hw_device_files(repo) {
+        if VTIME_BRIDGE_HW_FILES.contains(&file.as_str()) {
+            continue;
+        }
+        let content = std::fs::read_to_string(repo.join(&file)).unwrap();
+        let stripped = strip_rust_comments_and_strings(&content);
+        for token in FORBIDDEN_VTIME_TOKENS {
+            if contains_token(&stripped, token) {
+                violations.push(format!(
+                    "{file}: peripheral models must use ClockSource, \
+                     DeviceClock, or Ptimer instead of `{token}`"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "peripheral models bypassed the unified ClockSource/Ptimer facade:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn registered_dt_drivers_have_valid_bindings() {
+    let _registry = machina_platform::driver_registry().expect(
+        "workspace DT driver registry must have no duplicate compatibles",
+    );
+    let entries = machina_platform::list_compatibles();
+    assert!(
+        !entries.is_empty(),
+        "workspace must register devicetree device drivers"
+    );
+    for entry in &entries {
+        assert!(
+            !entry.compatible.trim().is_empty(),
+            "registered compatible string must not be empty"
+        );
+        assert!(
+            !entry.description.trim().is_empty(),
+            "driver for `{}` must provide a non empty description",
+            entry.compatible
+        );
+    }
 }
 
 #[test]
@@ -226,12 +262,8 @@ fn translated_devices_use_mom_accessor_helpers() {
     let repo = repo_root();
     let mut violations = Vec::new();
 
-    for file in DEVICE_SOURCE_FILES
-        .iter()
-        .copied()
-        .chain(["hw/virtio/src/mmio.rs"])
-    {
-        let content = std::fs::read_to_string(repo.join(file)).unwrap();
+    for file in discover_hw_device_files(repo) {
+        let content = std::fs::read_to_string(repo.join(&file)).unwrap();
         for accessor in HAND_WRITTEN_MOM_ACCESSORS {
             if content.contains(accessor) {
                 violations.push(format!("{file}: {accessor}"));
@@ -246,7 +278,7 @@ fn translated_devices_use_mom_accessor_helpers() {
 
     assert!(
         violations.is_empty(),
-        "translated device sources should use MOM derive/attribute wrappers instead of hand-written forwarding or low-level accessor helpers: {violations:#?}"
+        "device sources should use MOM derive/attribute wrappers instead of hand-written forwarding or low-level accessor helpers: {violations:#?}"
     );
 }
 

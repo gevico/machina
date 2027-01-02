@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod session;
+pub use session::MTestSession;
+
 use std::sync::Arc;
 
 use machina_core::stimulus::{StimulusAction, StimulusQueue};
@@ -635,5 +638,899 @@ mod tests {
         assert!(sdk.join("images/little-core/rootfs.cpio.gz").is_file());
         assert!(sdk.join("images/little-core/fw_jump.bin").is_file());
         assert!(sdk.join("little/uboot/u-boot").is_file());
+    }
+
+    // ── Firmware-free QTest equivalent MTest suite ──────────────────────
+
+    #[test]
+    fn mtest_k230_wdt_virtual_clock_step_without_firmware() {
+        use machina_hw_watchdog::k230::{
+            COMP_TYPE, COMP_TYPE_VAL, CR, CR_RMOD, CR_WDT_EN, EOI, STAT,
+            STAT_INT, TORR,
+        };
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        clk_wdt: clock-wdt {
+            compatible = "fixed-clock";
+            #clock-cells = <0>;
+            clock-frequency = <1000000>;
+        };
+
+        wdt0: watchdog@91100000 {
+            compatible = "machina,k230-wdt";
+            reg = <0x0 0x91100000 0x0 0x100>;
+            clocks = <&clk_wdt>;
+        };
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts).expect("assemble mtest");
+        let base = 0x9110_0000u64;
+
+        // Read hardware identification register directly without firmware.
+        assert_eq!(m.readl(base + COMP_TYPE), COMP_TYPE_VAL);
+
+        // Arm K230 watchdog (TORR=0 -> 65536 ticks @ 1 MHz = 65.536 ms).
+        m.writel(base + TORR, 0);
+        m.writel(base + CR, CR_RMOD | CR_WDT_EN);
+        assert_eq!(m.readl(base + STAT) & STAT_INT, 0);
+
+        // Halfway through virtual period: still not expired.
+        m.clock_step_ns(30_000_000);
+        assert_eq!(m.readl(base + STAT) & STAT_INT, 0);
+
+        // Step past deadline: hardware watchdog expires deterministically.
+        m.clock_step_ns(40_000_000);
+        assert_eq!(m.readl(base + STAT) & STAT_INT, STAT_INT);
+
+        // Clear interrupt via EOI and verify reset restores clean state.
+        m.writel(base + EOI, 1);
+        assert_eq!(m.readl(base + STAT) & STAT_INT, 0);
+        m.reset_all();
+        assert_eq!(m.readl(base + CR), 0);
+    }
+
+    #[test]
+    fn mtest_pcie_ecam_enumeration_mdio_phy_and_nic_dma_without_firmware() {
+        use machina_hw_core::net::{
+            BMSR_ANEGCOMPLETE, BMSR_LSTATUS, MII_BMSR, MII_PHYSID1, MII_PHYSID2,
+        };
+        use machina_hw_core::pci::{PciAddress, PCI_DEVICE_ID, PCI_VENDOR_ID};
+        use machina_hw_pci::nic::{
+            CTRL_TX_EN, IRQ_TX_DONE, MDIC_DATA_MASK, MDIC_OP_READ,
+            MDIC_PHY_SHIFT, MDIC_READY, MDIC_REG_SHIFT, PCI_NIC_BAR0_SIZE,
+            PCI_NIC_DEVICE_ID, PCI_NIC_VENDOR_ID, REG_CTRL, REG_IER, REG_ISR,
+            REG_MAC_HI, REG_MAC_LO, REG_MDIC, REG_STATUS, REG_TX_ADDR_HI,
+            REG_TX_ADDR_LO, REG_TX_CMD, REG_TX_LEN, STATUS_LINK_UP,
+            STATUS_TX_DONE,
+        };
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x00100000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        pcie0: pcie@30000000 {
+            compatible = "pci-host-ecam-generic";
+            device_type = "pci";
+            reg = <0x0 0x30000000 0x0 0x00100000
+                   0x0 0x40000000 0x0 0x00100000>;
+            #address-cells = <3>;
+            #size-cells = <2>;
+
+            nic0: ethernet@1,0 {
+                compatible = "machina,pci-nic";
+                reg = <0 1 0>;
+                local-mac-address = "52:54:00:aa:bb:cc";
+            };
+        };
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts).expect("assemble PCI mtest");
+        let ecam = 0x3000_0000u64;
+        let bdf = PciAddress::new(0, 1, 0).unwrap();
+        let empty = PciAddress::new(0, 2, 0).unwrap();
+
+        // Firmware-free ECAM scan: empty slot reads 0xFFFF, NIC matches ID.
+        assert_eq!(m.pci_config_read(ecam, empty, PCI_VENDOR_ID, 2), 0xFFFF);
+        assert_eq!(
+            m.pci_config_read(ecam, bdf, PCI_VENDOR_ID, 2) as u16,
+            PCI_NIC_VENDOR_ID
+        );
+        assert_eq!(
+            m.pci_config_read(ecam, bdf, PCI_DEVICE_ID, 2) as u16,
+            PCI_NIC_DEVICE_ID
+        );
+
+        // Probe BAR0 size and map into PCI outbound MMIO window.
+        assert_eq!(m.pci_probe_bar32(ecam, bdf, 0), PCI_NIC_BAR0_SIZE);
+        let bar0 = 0x4001_0000u64;
+        m.pci_map_bar32_and_enable(ecam, bdf, 0, bar0 as u32);
+
+        // Verify MAC registers and live carrier link via BAR0.
+        assert_eq!(m.readl(bar0 + REG_MAC_LO), 0xAA00_5452);
+        assert_eq!(m.readl(bar0 + REG_MAC_HI), 0x0000_CCBB);
+        assert_eq!(m.readl(bar0 + REG_STATUS) & STATUS_LINK_UP, STATUS_LINK_UP);
+
+        // Probe Clause 22 MDIO PHY via NIC's MDIC register.
+        let mdio_read = |reg: u8| {
+            let cmd = MDIC_OP_READ
+                | (1u32 << MDIC_PHY_SHIFT)
+                | (u32::from(reg) << MDIC_REG_SHIFT);
+            m.writel(bar0 + REG_MDIC, cmd);
+            let res = m.readl(bar0 + REG_MDIC);
+            assert_ne!(res & MDIC_READY, 0);
+            (res & MDIC_DATA_MASK) as u16
+        };
+        assert_eq!(mdio_read(MII_PHYSID1), 0x001C);
+        assert_eq!(mdio_read(MII_PHYSID2), 0xC916);
+        assert_eq!(
+            mdio_read(MII_BMSR) & (BMSR_LSTATUS | BMSR_ANEGCOMPLETE),
+            BMSR_LSTATUS | BMSR_ANEGCOMPLETE
+        );
+
+        // Write raw Ethernet frame into guest RAM and kick DMA TX via BAR0.
+        let tx_gpa = 0x8000_2000u64;
+        let frame =
+            b"\xff\xff\xff\xff\xff\xff\x52\x54\x00\xaa\xbb\xcc\x08\x00MTEST-TX";
+        assert!(m.memwrite(tx_gpa, frame));
+        m.writel(bar0 + REG_IER, IRQ_TX_DONE);
+        m.writel(bar0 + REG_CTRL, CTRL_TX_EN);
+        m.writel(bar0 + REG_TX_ADDR_LO, tx_gpa as u32);
+        m.writel(bar0 + REG_TX_ADDR_HI, (tx_gpa >> 32) as u32);
+        m.writel(bar0 + REG_TX_LEN, frame.len() as u32);
+        m.writel(bar0 + REG_TX_CMD, 1);
+
+        assert_ne!(m.readl(bar0 + REG_STATUS) & STATUS_TX_DONE, 0);
+        assert_eq!(m.readl(bar0 + REG_ISR) & IRQ_TX_DONE, IRQ_TX_DONE);
+
+        // W1C clears ISR; machine reset unmaps BAR0 cleanly.
+        m.writel(bar0 + REG_ISR, IRQ_TX_DONE);
+        assert_eq!(m.readl(bar0 + REG_ISR), 0);
+        m.reset_all();
+        assert_eq!(m.readl(bar0 + REG_STATUS), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn mtest_usb_host_enumeration_and_bt_hci_without_firmware() {
+        use machina_hw_core::usb::{
+            UsbSetupPacket, USB_DT_DEVICE, USB_REQ_GET_DESCRIPTOR,
+            USB_REQ_SET_ADDRESS, USB_REQ_SET_CONFIGURATION,
+        };
+        use machina_hw_core::wireless::{
+            HCI_EVT_CMD_COMPLETE, HCI_OP_READ_BD_ADDR, HCI_OP_RESET,
+        };
+        use machina_hw_usb::bt_hci::{USB_BT_PID, USB_BT_VID};
+        use machina_hw_usb::host::{
+            CMD_CONTROL, CMD_DATA, EP_CTRL_DIR_IN, EP_CTRL_TYPE_SHIFT,
+            PORT_CONNECTED, PORT_ENABLED, REG_BUF_ADDR_HI, REG_BUF_ADDR_LO,
+            REG_BUF_LEN, REG_CAP_PORTS, REG_CMD, REG_DEV_ADDR, REG_EP_CTRL,
+            REG_PORT_SEL, REG_PORT_STATUS, REG_SETUP_HI, REG_SETUP_LO,
+            REG_STATUS, REG_VERSION, REG_XFER_LEN, STATUS_ACK,
+            USB_HOST_VERSION,
+        };
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x00100000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        usb0: usb@50000000 {
+            compatible = "machina,usb-host";
+            reg = <0x0 0x50000000 0x0 0x100>;
+            machina,num-ports = <4>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            bt0: bluetooth@0 {
+                compatible = "machina,usb-bt-hci";
+                reg = <0>;
+                local-bd-address = "aa:bb:cc:dd:ee:01";
+            };
+        };
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts).expect("assemble USB mtest");
+        let base = 0x5000_0000u64;
+        let dma_buf = 0x8000_4000u64;
+
+        assert_eq!(m.readl(base + REG_VERSION), USB_HOST_VERSION);
+        assert_eq!(m.readl(base + REG_CAP_PORTS), 4);
+        m.writel(base + REG_PORT_SEL, 0);
+        let pst = m.readl(base + REG_PORT_STATUS);
+        assert_eq!(
+            pst & (PORT_CONNECTED | PORT_ENABLED),
+            PORT_CONNECTED | PORT_ENABLED
+        );
+
+        let submit_ctrl = |addr: u8, setup: UsbSetupPacket, len: u32| {
+            let raw = setup.to_bytes();
+            m.writel(base + REG_DEV_ADDR, u32::from(addr));
+            m.writel(
+                base + REG_SETUP_LO,
+                u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            );
+            m.writel(
+                base + REG_SETUP_HI,
+                u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            );
+            m.writel(base + REG_BUF_ADDR_LO, dma_buf as u32);
+            m.writel(base + REG_BUF_ADDR_HI, (dma_buf >> 32) as u32);
+            m.writel(base + REG_BUF_LEN, len);
+            m.writel(base + REG_CMD, CMD_CONTROL);
+            assert_eq!(m.readl(base + REG_STATUS), STATUS_ACK);
+        };
+
+        // 1. USB GET_DESCRIPTOR(DEVICE) -> DMA into guest RAM.
+        submit_ctrl(
+            0,
+            UsbSetupPacket {
+                request_type: 0x80,
+                request: USB_REQ_GET_DESCRIPTOR,
+                value: u16::from(USB_DT_DEVICE) << 8,
+                index: 0,
+                length: 18,
+            },
+            18,
+        );
+        assert_eq!(m.readl(base + REG_XFER_LEN), 18);
+        let desc = m.memread(dma_buf, 18);
+        assert_eq!(u16::from_le_bytes([desc[8], desc[9]]), USB_BT_VID);
+        assert_eq!(u16::from_le_bytes([desc[10], desc[11]]), USB_BT_PID);
+
+        // 2. USB SET_ADDRESS(5) + SET_CONFIGURATION(1).
+        submit_ctrl(
+            0,
+            UsbSetupPacket {
+                request_type: 0x00,
+                request: USB_REQ_SET_ADDRESS,
+                value: 5,
+                index: 0,
+                length: 0,
+            },
+            0,
+        );
+        submit_ctrl(
+            5,
+            UsbSetupPacket {
+                request_type: 0x00,
+                request: USB_REQ_SET_CONFIGURATION,
+                value: 1,
+                index: 0,
+                length: 0,
+            },
+            0,
+        );
+
+        // 3. Send HCI_Reset + HCI_Read_BD_ADDR via USB Class Control OUT.
+        for opcode in [HCI_OP_RESET, HCI_OP_READ_BD_ADDR] {
+            let cmd = [(opcode & 0xFF) as u8, (opcode >> 8) as u8, 0];
+            assert!(m.memwrite(dma_buf, &cmd));
+            submit_ctrl(
+                5,
+                UsbSetupPacket {
+                    request_type: 0x20,
+                    request: 0,
+                    value: 0,
+                    index: 0,
+                    length: 3,
+                },
+                3,
+            );
+        }
+
+        // 4. Poll Interrupt EP1 IN to read HCI Command Complete events.
+        let ep1_intr_in = 1u32 | EP_CTRL_DIR_IN | (3u32 << EP_CTRL_TYPE_SHIFT);
+        m.writel(base + REG_DEV_ADDR, 5);
+        m.writel(base + REG_EP_CTRL, ep1_intr_in);
+        m.writel(base + REG_BUF_ADDR_LO, dma_buf as u32);
+        m.writel(base + REG_BUF_ADDR_HI, (dma_buf >> 32) as u32);
+        m.writel(base + REG_BUF_LEN, 64);
+
+        // First event: HCI_Reset Command Complete.
+        m.writel(base + REG_CMD, CMD_DATA);
+        assert_eq!(m.readl(base + REG_STATUS), STATUS_ACK);
+        let ev1 = m.memread(dma_buf, m.readl(base + REG_XFER_LEN) as usize);
+        assert_eq!(ev1[0], HCI_EVT_CMD_COMPLETE);
+        assert_eq!(ev1[5], 0x00);
+
+        // Second event: HCI_Read_BD_ADDR Command Complete with AA:BB:CC:DD:EE:01.
+        m.writel(base + REG_CMD, CMD_DATA);
+        assert_eq!(m.readl(base + REG_STATUS), STATUS_ACK);
+        let ev2 = m.memread(dma_buf, m.readl(base + REG_XFER_LEN) as usize);
+        assert_eq!(ev2[0], HCI_EVT_CMD_COMPLETE);
+        assert_eq!(&ev2[6..12], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01]);
+    }
+
+    #[test]
+    fn mtest_fault_injection_and_device_trace_without_firmware() {
+        use machina_hw_watchdog::k230::{COMP_TYPE, COMP_TYPE_VAL};
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+        wdt0: watchdog@91100000 {
+            compatible = "machina,k230-wdt";
+            reg = <0x0 0x91100000 0x0 0x100>;
+        };
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts).expect("assemble mtest");
+        let base = 0x9110_0000u64;
+        assert_eq!(m.readl(base + COMP_TYPE), COMP_TYPE_VAL);
+
+        let inj = m.fault_injector();
+        let id = crate::inject_read_fault(
+            &inj,
+            "watchdog@91100000",
+            Some(COMP_TYPE),
+            0xDEAD_BEEF,
+        );
+        assert_eq!(m.readl(base + COMP_TYPE), 0xDEAD_BEEF);
+        assert!(inj.remove_rule(id));
+        assert_eq!(m.readl(base + COMP_TYPE), COMP_TYPE_VAL);
+
+        crate::enable_device_trace_capture(&["watchdog@91100000"], 64);
+        let _ = m.readl(base + COMP_TYPE);
+        let events = crate::read_trace_events(16);
+        assert!(
+            events.iter().any(|e| e.contains("watchdog@91100000")),
+            "expected trace event for watchdog@91100000; got {events:?}"
+        );
+        crate::clear_trace_capture();
+    }
+
+    #[test]
+    fn mtest_bochs_vga_pci_modeset_vram_and_surface_render_without_firmware() {
+        use machina_hw_core::pci::{PciAddress, PCI_DEVICE_ID, PCI_VENDOR_ID};
+        use machina_hw_display::dt::BochsVgaDt;
+        use machina_hw_display::vga::{
+            BOCHS_DISPI_MMIO_BASE, BOCHS_VGA_DEVICE_ID, BOCHS_VGA_VENDOR_ID,
+            VBE_DISPI_ENABLED, VBE_DISPI_ID5, VBE_DISPI_INDEX_BPP,
+            VBE_DISPI_INDEX_ENABLE, VBE_DISPI_INDEX_ID, VBE_DISPI_INDEX_XRES,
+            VBE_DISPI_INDEX_YRES, VBE_DISPI_LFB_ENABLED, VGA_MMIO_BAR_SIZE,
+        };
+        use machina_ui::HeadlessDisplaySink;
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        pcie0: pcie@30000000 {
+            compatible = "pci-host-ecam-generic";
+            device_type = "pci";
+            reg = <0x0 0x30000000 0x0 0x00100000
+                   0x0 0x40000000 0x0 0x01000000>;
+            #address-cells = <3>;
+            #size-cells = <2>;
+
+            vga0: display@2,0 {
+                compatible = "bochs,display";
+                reg = <0 2 0>;
+                machina,vram-bytes = <0x100000>;
+            };
+        };
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts).expect("assemble VGA mtest");
+        let sink = HeadlessDisplaySink::new();
+        let vga_dt = m
+            .instances()
+            .iter()
+            .find_map(|i| {
+                (&*i.device as &dyn std::any::Any).downcast_ref::<BochsVgaDt>()
+            })
+            .expect("find BochsVgaDt instance");
+        vga_dt.device().add_sink(Arc::clone(&sink) as _);
+
+        let ecam = 0x3000_0000u64;
+        let bdf = PciAddress::new(0, 2, 0).unwrap();
+        assert_eq!(
+            m.pci_config_read(ecam, bdf, PCI_VENDOR_ID, 2) as u16,
+            BOCHS_VGA_VENDOR_ID
+        );
+        assert_eq!(
+            m.pci_config_read(ecam, bdf, PCI_DEVICE_ID, 2) as u16,
+            BOCHS_VGA_DEVICE_ID
+        );
+        assert_eq!(m.pci_probe_bar32(ecam, bdf, 0), 0x0010_0000);
+        assert_eq!(m.pci_probe_bar32(ecam, bdf, 2), VGA_MMIO_BAR_SIZE);
+
+        let vram_base = 0x4010_0000u64;
+        let mmio_base = 0x4001_0000u64;
+        m.pci_config_write(ecam, bdf, 0x10, 4, vram_base);
+        m.pci_map_bar32_and_enable(ecam, bdf, 2, mmio_base as u32);
+
+        // Verify Bochs VBE DISPI ID (0xB0C5) and modeset 64x48x32bpp.
+        let dispi =
+            |idx: usize| mmio_base + BOCHS_DISPI_MMIO_BASE + (idx as u64) * 2;
+        assert_eq!(m.readw(dispi(VBE_DISPI_INDEX_ID)), VBE_DISPI_ID5);
+        m.writew(dispi(VBE_DISPI_INDEX_XRES), 64);
+        m.writew(dispi(VBE_DISPI_INDEX_YRES), 48);
+        m.writew(dispi(VBE_DISPI_INDEX_BPP), 32);
+        m.writew(
+            dispi(VBE_DISPI_INDEX_ENABLE),
+            VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED,
+        );
+
+        // Write pure red (0x00FF0000) at (0,0) and blue (0x000000FF) at (1,0).
+        m.writel(vram_base, 0x00FF_0000);
+        m.writel(vram_base + 4, 0x0000_00FF);
+
+        let surf = sink.latest_surface();
+        assert_eq!((surf.width(), surf.height()), (64, 48));
+        assert_eq!(surf.pixel_at(0, 0), Some(0x00FF_0000));
+        assert_eq!(surf.pixel_at(1, 0), Some(0x0000_00FF));
+        assert!(sink.update_count() >= 3);
+        let ppm = sink.export_ppm();
+        assert!(ppm.starts_with(b"P6\n64 48\n255\n"));
+    }
+
+    #[test]
+    fn mtest_virtio_blk_pci_and_gpu_pci_dma_without_firmware() {
+        use machina_hw_core::pci::{
+            PciAddress, PCI_CAPABILITY_LIST, PCI_DEVICE_ID, PCI_VENDOR_ID,
+        };
+        use machina_hw_display::dt::VirtioGpuPciDt;
+        use machina_hw_display::virtio_gpu::{
+            VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+            VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+            VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_RESP_OK_DISPLAY_INFO,
+            VIRTIO_GPU_RESP_OK_NODATA,
+        };
+        use machina_hw_virtio::pci::{
+            COMMON_Q_AVAILLO, COMMON_Q_DESCLO, COMMON_Q_ENABLE,
+            COMMON_Q_SELECT, COMMON_Q_SIZE, COMMON_Q_USEDLO, COMMON_STATUS,
+            PCI_CAP_ID_VNDR, VIRTIO_PCI_BAR_INDEX, VIRTIO_PCI_BAR_SIZE,
+            VIRTIO_PCI_COMMON_OFF, VIRTIO_PCI_DEVICE_BASE,
+            VIRTIO_PCI_DEVICE_OFF, VIRTIO_PCI_ISR_OFF, VIRTIO_PCI_NOTIFY_OFF,
+            VIRTIO_PCI_VENDOR_ID,
+        };
+        use machina_ui::HeadlessDisplaySink;
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x00400000>;
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+
+        pcie0: pcie@30000000 {
+            compatible = "pci-host-ecam-generic";
+            device_type = "pci";
+            reg = <0x0 0x30000000 0x0 0x00100000
+                   0x0 0x40000000 0x0 0x00400000>;
+            #address-cells = <3>;
+            #size-cells = <2>;
+
+            blk0: block@1,0 {
+                compatible = "virtio,pci-blk";
+                reg = <0 1 0>;
+                machina,size-bytes = <0x10000>;
+            };
+
+            gpu0: gpu@3,0 {
+                compatible = "virtio,pci-gpu";
+                reg = <0 3 0>;
+                machina,width = <32>;
+                machina,height = <24>;
+            };
+        };
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts)
+            .expect("assemble VirtIO-PCI mtest");
+        let ecam = 0x3000_0000u64;
+
+        // 1. Verify VirtIO-Blk-PCI enumeration, capability list, and DMA I/O.
+        let blk_bdf = PciAddress::new(0, 1, 0).unwrap();
+        assert_eq!(
+            m.pci_config_read(ecam, blk_bdf, PCI_VENDOR_ID, 2) as u16,
+            VIRTIO_PCI_VENDOR_ID
+        );
+        assert_eq!(
+            m.pci_config_read(ecam, blk_bdf, PCI_DEVICE_ID, 2) as u16,
+            VIRTIO_PCI_DEVICE_BASE + 2
+        );
+        let cap0 =
+            m.pci_config_read(ecam, blk_bdf, PCI_CAPABILITY_LIST, 1) as usize;
+        assert_eq!(
+            m.pci_config_read(ecam, blk_bdf, cap0, 1) as u8,
+            PCI_CAP_ID_VNDR
+        );
+        assert_eq!(
+            m.pci_probe_bar32(ecam, blk_bdf, VIRTIO_PCI_BAR_INDEX),
+            VIRTIO_PCI_BAR_SIZE
+        );
+        let blk_bar = 0x4001_0000u64;
+        m.pci_map_bar32_and_enable(
+            ecam,
+            blk_bdf,
+            VIRTIO_PCI_BAR_INDEX,
+            blk_bar as u32,
+        );
+        // Capacity in 512-byte sectors at DEVICE_CFG + 0 (65536 / 512 == 128).
+        assert_eq!(m.readq(blk_bar + VIRTIO_PCI_DEVICE_OFF), 128);
+
+        // Configure VirtQueue 0 on virtio-blk-pci and write + read sector 0.
+        let desc_gpa = 0x8001_0000u64;
+        let avail_gpa = 0x8001_1000u64;
+        let used_gpa = 0x8001_2000u64;
+        let req_gpa = 0x8001_3000u64;
+        let data_gpa = 0x8001_4000u64;
+        let status_gpa = 0x8001_5000u64;
+
+        let setup_vq0 = |bar: u64, d: u64, a: u64, u: u64| {
+            m.writeb(bar + VIRTIO_PCI_COMMON_OFF + COMMON_STATUS, 0x0F);
+            m.writew(bar + VIRTIO_PCI_COMMON_OFF + COMMON_Q_SELECT, 0);
+            m.writew(bar + VIRTIO_PCI_COMMON_OFF + COMMON_Q_SIZE, 16);
+            m.writel(bar + VIRTIO_PCI_COMMON_OFF + COMMON_Q_DESCLO, d as u32);
+            m.writel(bar + VIRTIO_PCI_COMMON_OFF + COMMON_Q_AVAILLO, a as u32);
+            m.writel(bar + VIRTIO_PCI_COMMON_OFF + COMMON_Q_USEDLO, u as u32);
+            m.writew(bar + VIRTIO_PCI_COMMON_OFF + COMMON_Q_ENABLE, 1);
+        };
+        let write_desc = |base: u64,
+                          idx: u64,
+                          addr: u64,
+                          len: u32,
+                          flags: u16,
+                          next: u16| {
+            let off = base + idx * 16;
+            m.writeq(off, addr);
+            m.writel(off + 8, len);
+            m.writew(off + 12, flags);
+            m.writew(off + 14, next);
+        };
+        setup_vq0(blk_bar, desc_gpa, avail_gpa, used_gpa);
+
+        // Write sector 0 with "VIRTIO-PCI-BLK!!".
+        let mut blk_req = [0u8; 16];
+        blk_req[0..4].copy_from_slice(&1u32.to_le_bytes()); // VIRTIO_BLK_T_OUT
+        assert!(m.memwrite(req_gpa, &blk_req));
+        let mut sector_out = [0u8; 512];
+        sector_out[..16].copy_from_slice(b"VIRTIO-PCI-BLK!!");
+        assert!(m.memwrite(data_gpa, &sector_out));
+        assert!(m.memwrite(status_gpa, &[0xFF]));
+        write_desc(desc_gpa, 0, req_gpa, 16, 1, 1);
+        write_desc(desc_gpa, 1, data_gpa, 512, 1, 2);
+        write_desc(desc_gpa, 2, status_gpa, 1, 2, 0);
+        m.writew(avail_gpa + 4, 0);
+        m.writew(avail_gpa + 2, 1);
+        m.writel(blk_bar + VIRTIO_PCI_NOTIFY_OFF, 0);
+        assert_eq!(m.readb(status_gpa), 0);
+        assert_ne!(m.readb(blk_bar + VIRTIO_PCI_ISR_OFF) & 1, 0);
+
+        // Read back sector 0 into a clean buffer.
+        blk_req[0..4].copy_from_slice(&0u32.to_le_bytes()); // VIRTIO_BLK_T_IN
+        assert!(m.memwrite(req_gpa, &blk_req));
+        assert!(m.memwrite(data_gpa, &[0u8; 512]));
+        write_desc(desc_gpa, 1, data_gpa, 512, 3, 2); // NEXT | WRITE
+        m.writew(avail_gpa + 6, 0);
+        m.writew(avail_gpa + 2, 2);
+        m.writel(blk_bar + VIRTIO_PCI_NOTIFY_OFF, 0);
+        assert_eq!(m.readb(status_gpa), 0);
+        assert_eq!(&m.memread(data_gpa, 16), b"VIRTIO-PCI-BLK!!");
+
+        // 2. Verify VirtIO-GPU-PCI 2D scanout + backing DMA + flush.
+        let gpu_bdf = PciAddress::new(0, 3, 0).unwrap();
+        assert_eq!(
+            m.pci_config_read(ecam, gpu_bdf, PCI_DEVICE_ID, 2) as u16,
+            VIRTIO_PCI_DEVICE_BASE + 16
+        );
+        let gpu_bar = 0x4002_0000u64;
+        m.pci_map_bar32_and_enable(
+            ecam,
+            gpu_bdf,
+            VIRTIO_PCI_BAR_INDEX,
+            gpu_bar as u32,
+        );
+        let sink = HeadlessDisplaySink::new();
+        let gpu_dt = m
+            .instances()
+            .iter()
+            .find_map(|i| {
+                (&*i.device as &dyn std::any::Any)
+                    .downcast_ref::<VirtioGpuPciDt>()
+            })
+            .expect("find VirtioGpuPciDt");
+        gpu_dt.display().add_sink(Arc::clone(&sink) as _);
+
+        let g_desc = 0x8002_0000u64;
+        let g_avail = 0x8002_1000u64;
+        let g_used = 0x8002_2000u64;
+        let g_cmd = 0x8002_3000u64;
+        let g_resp = 0x8002_4000u64;
+        let g_fb = 0x8003_0000u64;
+        setup_vq0(gpu_bar, g_desc, g_avail, g_used);
+
+        let mut avail_idx = 0u16;
+        let mut run_gpu_cmd = |cmd: &[u8], resp_len: u32| -> Vec<u8> {
+            assert!(m.memwrite(g_cmd, cmd));
+            assert!(m.memwrite(g_resp, &vec![0u8; resp_len as usize]));
+            write_desc(g_desc, 0, g_cmd, cmd.len() as u32, 1, 1);
+            write_desc(g_desc, 1, g_resp, resp_len, 2, 0);
+            m.writew(g_avail + 4 + u64::from(avail_idx % 16) * 2, 0);
+            avail_idx = avail_idx.wrapping_add(1);
+            m.writew(g_avail + 2, avail_idx);
+            m.writel(gpu_bar + VIRTIO_PCI_NOTIFY_OFF, 0);
+            m.memread(g_resp, resp_len as usize)
+        };
+
+        let make_hdr = |ty: u32| {
+            let mut h = vec![0u8; 24];
+            h[0..4].copy_from_slice(&ty.to_le_bytes());
+            h
+        };
+
+        // GET_DISPLAY_INFO -> 32x24 enabled scanout 0.
+        let disp_resp =
+            run_gpu_cmd(&make_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO), 408);
+        assert_eq!(
+            u32::from_le_bytes([
+                disp_resp[0],
+                disp_resp[1],
+                disp_resp[2],
+                disp_resp[3]
+            ]),
+            VIRTIO_GPU_RESP_OK_DISPLAY_INFO
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                disp_resp[32],
+                disp_resp[33],
+                disp_resp[34],
+                disp_resp[35]
+            ]),
+            32
+        );
+
+        // RESOURCE_CREATE_2D (id=1, 32x24 BGRX8888).
+        let mut c_create = make_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
+        c_create.extend_from_slice(&1u32.to_le_bytes());
+        c_create
+            .extend_from_slice(&VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM.to_le_bytes());
+        c_create.extend_from_slice(&32u32.to_le_bytes());
+        c_create.extend_from_slice(&24u32.to_le_bytes());
+        let r = run_gpu_cmd(&c_create, 24);
+        assert_eq!(
+            u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        // Fill guest backing memory with pure green (0x0000FF00) at pixel (0,0).
+        let mut fb = vec![0u8; 32 * 24 * 4];
+        fb[0..4].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        assert!(m.memwrite(g_fb, &fb));
+
+        // RESOURCE_ATTACH_BACKING.
+        let mut c_att = make_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
+        c_att.extend_from_slice(&1u32.to_le_bytes());
+        c_att.extend_from_slice(&1u32.to_le_bytes()); // nr_entries
+        c_att.extend_from_slice(&g_fb.to_le_bytes());
+        c_att.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+        c_att.extend_from_slice(&0u32.to_le_bytes());
+        let r = run_gpu_cmd(&c_att, 24);
+        assert_eq!(
+            u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        // SET_SCANOUT (scanout 0 -> res 1).
+        let mut c_scan = make_hdr(VIRTIO_GPU_CMD_SET_SCANOUT);
+        c_scan.extend_from_slice(&0u32.to_le_bytes());
+        c_scan.extend_from_slice(&0u32.to_le_bytes());
+        c_scan.extend_from_slice(&32u32.to_le_bytes());
+        c_scan.extend_from_slice(&24u32.to_le_bytes());
+        c_scan.extend_from_slice(&0u32.to_le_bytes()); // scanout_id
+        c_scan.extend_from_slice(&1u32.to_le_bytes()); // resource_id
+        let r = run_gpu_cmd(&c_scan, 24);
+        assert_eq!(
+            u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        // TRANSFER_TO_HOST_2D + RESOURCE_FLUSH.
+        let mut c_xfer = make_hdr(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
+        c_xfer.extend_from_slice(&0u32.to_le_bytes());
+        c_xfer.extend_from_slice(&0u32.to_le_bytes());
+        c_xfer.extend_from_slice(&32u32.to_le_bytes());
+        c_xfer.extend_from_slice(&24u32.to_le_bytes());
+        c_xfer.extend_from_slice(&0u64.to_le_bytes());
+        c_xfer.extend_from_slice(&1u32.to_le_bytes());
+        c_xfer.extend_from_slice(&0u32.to_le_bytes());
+        let r = run_gpu_cmd(&c_xfer, 24);
+        assert_eq!(
+            u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        let mut c_flush = make_hdr(VIRTIO_GPU_CMD_RESOURCE_FLUSH);
+        c_flush.extend_from_slice(&0u32.to_le_bytes());
+        c_flush.extend_from_slice(&0u32.to_le_bytes());
+        c_flush.extend_from_slice(&32u32.to_le_bytes());
+        c_flush.extend_from_slice(&24u32.to_le_bytes());
+        c_flush.extend_from_slice(&1u32.to_le_bytes());
+        c_flush.extend_from_slice(&0u32.to_le_bytes());
+        let r = run_gpu_cmd(&c_flush, 24);
+        assert_eq!(
+            u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        let surf = sink.latest_surface();
+        assert_eq!((surf.width(), surf.height()), (32, 24));
+        assert_eq!(surf.pixel_at(0, 0), Some(0x0000_FF00));
+    }
+
+    #[test]
+    fn mtest_gicv3_and_arm_generic_timer_without_firmware() {
+        use machina_hw_intc::dt::GicV3Dt;
+        use machina_hw_intc::gicv3::GIC_SPURIOUS_INTID;
+        use machina_hw_timer::arm_generic::TIMER_CTL_ENABLE;
+        use machina_hw_timer::dt::ArmGenericTimerDt;
+
+        let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a72";
+            reg = <0>;
+            enable-method = "psci";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-0.2";
+        method = "hvc";
+    };
+
+    intc: intc@8000000 {
+        compatible = "arm,gic-v3";
+        interrupt-controller;
+        #interrupt-cells = <3>;
+        reg = <0x0 0x08000000 0x0 0x00010000
+               0x0 0x080a0000 0x0 0x00020000>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupt-parent = <&intc>;
+        interrupts = <1 13 0x4
+                      1 14 0x4
+                      1 11 0x4
+                      1 10 0x4>;
+        clock-frequency = <1000000>;
+    };
+};
+"#;
+        let m = crate::MTestSession::from_dts(dts)
+            .expect("assemble ARM64 GICv3 + Generic Timer mtest");
+        let gicd = 0x0800_0000u64;
+        let gicr = 0x080A_0000u64;
+
+        // Verify GICv3 PIDR2 architecture revision == 3 (0x30).
+        assert_eq!(m.readl(gicd + 0xFFE8), 0x30);
+        assert_eq!(m.readl(gicr + 0xFFE8), 0x30);
+
+        // Wake Redistributor 0 and enable Group 1 on GICD.
+        m.writel(gicr + 0x0014, 0);
+        assert_eq!(m.readl(gicr + 0x0014), 0);
+        m.writel(gicd + 0x0000, 0x32); // ARE_NS | EnableGrp1NS
+
+        // Enable PPI 30 (EL1 phys timer) + SGI 5 on GICR SGI_base (+0x10000).
+        m.writel(gicr + 0x10100, (1 << 30) | (1 << 5));
+        // Enable SPI 33 on GICD_ISENABLER1 (+0x104, bit 1).
+        m.writel(gicd + 0x0104, 1 << 1);
+
+        let gic = m
+            .instances()
+            .iter()
+            .find_map(|i| {
+                (&*i.device as &dyn std::any::Any)
+                    .downcast_ref::<GicV3Dt>()
+                    .map(|d| d.device().clone())
+            })
+            .expect("GicV3Dt probed");
+        let timer = m
+            .instances()
+            .iter()
+            .find_map(|i| {
+                (&*i.device as &dyn std::any::Any)
+                    .downcast_ref::<ArmGenericTimerDt>()
+                    .map(|d| d.device().clone())
+            })
+            .expect("ArmGenericTimerDt probed");
+
+        // Arm EL1 Physical Timer for 10,000 ticks @ 1 MHz = 10 ms.
+        timer.write_tval(false, 10_000);
+        timer.write_ctl(false, TIMER_CTL_ENABLE);
+        assert_eq!(gic.ack_irq(0), GIC_SPURIOUS_INTID);
+
+        // Step halfway (5 ms): not yet expired.
+        m.clock_step_ns(5_000_000);
+        assert_eq!(gic.ack_irq(0), GIC_SPURIOUS_INTID);
+
+        // Step past 10 ms deadline -> PPI 30 fires in GICv3!
+        m.clock_step_ns(6_000_000);
+        assert_eq!(gic.ack_irq(0), 30);
+        timer.write_ctl(false, 0); // disarm timer
+        gic.eoi_irq(0, 30);
+        assert_eq!(gic.ack_irq(0), GIC_SPURIOUS_INTID);
+
+        // Test SGI 5 delivery and SPI 33 assertion without firmware.
+        gic.send_sgi(0, (5u64 << 24) | 1);
+        assert_eq!(gic.ack_irq(0), 5);
+        gic.eoi_irq(0, 5);
+
+        gic.set_spi(33, true);
+        assert_eq!(gic.ack_irq(0), 33);
+        gic.set_spi(33, false);
+        gic.eoi_irq(0, 33);
+        assert_eq!(gic.ack_irq(0), GIC_SPURIOUS_INTID);
     }
 }

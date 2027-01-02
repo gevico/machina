@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 machina-accel = { workspace = true }
+machina-guest-aarch64 = { workspace = true }
 machina-guest-riscv = { workspace = true }
 machina-guest-loongarch = { workspace = true }
 machina-decode = { workspace = true }
@@ -13,6 +14,7 @@ machina-system = { workspace = true }
 machina-memory = { workspace = true }
 machina-core = { workspace = true }
 machina-hw-core = { workspace = true }
+machina-hw-arm = { workspace = true }
 machina-hw-intc = { workspace = true }
 machina-hw-char = { workspace = true }
 machina-hw-loongarch = { workspace = true }
@@ -29,6 +31,10 @@ machina-hw-watchdog = { workspace = true }
 machina-hw-misc = { workspace = true }
 machina-hw-gpio = { workspace = true }
 machina-hw-rtc = { workspace = true }
+machina-hw-pci = { workspace = true }
+machina-hw-usb = { workspace = true }
+machina-hw-display = { workspace = true }
+machina-ui = { workspace = true }
 machina-dt = { workspace = true }
 machina-platform = { workspace = true }
 machina-oracle = { workspace = true }
