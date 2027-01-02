@@ -11,7 +11,7 @@ use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
 use machina_core::time_domain::TimeDomainCoordinator;
-use machina_core::vtime::{QuantumScheduler, VirtualClock};
+use machina_core::vtime::{QuantumScheduler, VirtualClock, PS_PER_SEC};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, LoongArchCpuInterruptState, FAST_TLB_PTR_OFFSET,
     FAULT_PC_OFFSET, MEM_FAULT_CAUSE_OFFSET,
@@ -464,21 +464,141 @@ impl LoongArchFullSystemCpu {
         self.interrupts.as_ref().map(Arc::clone)
     }
 
+    fn wait_for_interrupt_inner(
+        &self,
+        extra_wake: Option<&AtomicBool>,
+    ) -> bool {
+        if let Some(ref vt) = self.vtime {
+            let has_wake = || {
+                self.pending_interrupt()
+                    || self.async_has_pending_irq()
+                    || self.should_exit()
+                    || extra_wake
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+            };
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                if has_wake() {
+                    return !self.should_exit();
+                }
+                struct CoordWfiGuard<'a> {
+                    sched: &'a QuantumScheduler,
+                    vcpu_idx: usize,
+                    coord: &'a TimeDomainCoordinator,
+                    domain_id: usize,
+                }
+                impl Drop for CoordWfiGuard<'_> {
+                    fn drop(&mut self) {
+                        self.coord
+                            .leave_vcpu_wfi(self.domain_id, self.vcpu_idx);
+                        self.sched.leave_pause(self.vcpu_idx);
+                    }
+                }
+                vt.holds_turn.store(false, Ordering::Relaxed);
+                let wake_seq = vt.sched.enter_pause_seq(vt.vcpu_idx);
+                let _guard = CoordWfiGuard {
+                    sched: &vt.sched,
+                    vcpu_idx: vt.vcpu_idx,
+                    coord,
+                    domain_id,
+                };
+                coord.enter_vcpu_wfi(domain_id, vt.vcpu_idx);
+                let woken =
+                    vt.sched.wait_paused_since(vt.vcpu_idx, wake_seq, has_wake);
+                if woken {
+                    return !self.should_exit();
+                }
+                return false;
+            }
+            vt.holds_turn.store(false, Ordering::Relaxed);
+            let woken = vt.sched.enter_wfi(vt.vcpu_idx, has_wake);
+            if woken {
+                return !self.should_exit();
+            }
+            return false;
+        }
+        self.interrupts.as_ref().is_some_and(|interrupts| {
+            interrupts.wait_for_irq_until(|| self.should_exit())
+        })
+    }
+
     fn handle_wfi(&mut self) -> ArchExitAction {
         self.cpu.set_halted_flag(true);
+        self.apply_async_interrupts();
         if !self.cpu.pending_interrupt() {
             let tcfg = self.cpu.csr_read(CSR_TCFG);
             let tval = self.cpu.tval();
-            if tcfg & 1 != 0 && tval != 0 {
-                self.cpu.timer_tick(tval);
+            let timer_active = tcfg & 1 != 0 && tval != 0;
+            if let Some(ref vt) = self.vtime {
+                if timer_active {
+                    let clock = Arc::clone(&vt.clock);
+                    let sched = Arc::clone(&vt.sched);
+                    let cpu_freq_hz = vt.cpu_freq_hz;
+                    let start_ps = clock.now_ps();
+                    let deadline_ps = start_ps.saturating_add(
+                        VirtualClock::ps_for_ticks(tval, cpu_freq_hz),
+                    );
+                    let timer_fired = Arc::new(AtomicBool::new(false));
+                    let fired_cb = Arc::clone(&timer_fired);
+                    let sched_cb = Arc::clone(&sched);
+                    let eid = clock.event_queue().schedule_ps(
+                        deadline_ps,
+                        Some("loongarch-idle-timer"),
+                        Arc::new(move |_| {
+                            fired_cb.store(true, Ordering::Release);
+                            sched_cb.wake_all();
+                        }),
+                    );
+                    let mut halted = false;
+                    while !self.cpu.pending_interrupt()
+                        && !timer_fired.load(Ordering::Acquire)
+                    {
+                        if !self.wait_for_interrupt_inner(Some(&timer_fired)) {
+                            halted = true;
+                            break;
+                        }
+                        self.apply_async_interrupts();
+                    }
+                    clock.event_queue().cancel(eid);
+                    if halted {
+                        self.cpu.set_halted_flag(false);
+                        return ArchExitAction::Halted;
+                    }
+                    if timer_fired.load(Ordering::Acquire) {
+                        self.cpu.timer_tick(tval);
+                    } else {
+                        let elapsed_ps =
+                            clock.now_ps().saturating_sub(start_ps);
+                        let f = u128::from(cpu_freq_hz);
+                        let secs = elapsed_ps / PS_PER_SEC;
+                        let rem = elapsed_ps % PS_PER_SEC;
+                        let elapsed_ticks = secs
+                            .saturating_mul(f)
+                            .saturating_add((rem * f) / PS_PER_SEC)
+                            .min(u128::from(tval.saturating_sub(1)))
+                            as u64;
+                        if elapsed_ticks > 0 {
+                            self.cpu.timer_tick(elapsed_ticks);
+                        }
+                    }
+                } else {
+                    if !self.wait_for_interrupt_inner(None) {
+                        self.cpu.set_halted_flag(false);
+                        return ArchExitAction::Halted;
+                    }
+                    self.apply_async_interrupts();
+                }
+            } else {
+                if timer_active {
+                    self.cpu.timer_tick(tval);
+                }
+                if !self.cpu.pending_interrupt() {
+                    if !self.wait_for_interrupt_inner(None) {
+                        self.cpu.set_halted_flag(false);
+                        return ArchExitAction::Halted;
+                    }
+                    self.apply_async_interrupts();
+                }
             }
-        }
-        if !self.cpu.pending_interrupt() {
-            if !self.wait_for_interrupt() {
-                self.cpu.set_halted_flag(false);
-                return ArchExitAction::Halted;
-            }
-            self.apply_async_interrupts();
         }
         self.cpu.set_halted_flag(false);
         if self.cpu.pending_interrupt() {
@@ -620,55 +740,7 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn wait_for_interrupt(&self) -> bool {
-        if let Some(ref vt) = self.vtime {
-            let has_wake = || {
-                self.pending_interrupt()
-                    || self.async_has_pending_irq()
-                    || self.should_exit()
-            };
-            if let Some((ref coord, domain_id)) = vt.coordinator {
-                if has_wake() {
-                    return !self.should_exit();
-                }
-                struct CoordWfiGuard<'a> {
-                    sched: &'a QuantumScheduler,
-                    vcpu_idx: usize,
-                    coord: &'a TimeDomainCoordinator,
-                    domain_id: usize,
-                }
-                impl Drop for CoordWfiGuard<'_> {
-                    fn drop(&mut self) {
-                        self.coord
-                            .leave_vcpu_wfi(self.domain_id, self.vcpu_idx);
-                        self.sched.leave_pause(self.vcpu_idx);
-                    }
-                }
-                vt.holds_turn.store(false, Ordering::Relaxed);
-                let wake_seq = vt.sched.enter_pause_seq(vt.vcpu_idx);
-                let _guard = CoordWfiGuard {
-                    sched: &vt.sched,
-                    vcpu_idx: vt.vcpu_idx,
-                    coord,
-                    domain_id,
-                };
-                coord.enter_vcpu_wfi(domain_id, vt.vcpu_idx);
-                let woken =
-                    vt.sched.wait_paused_since(vt.vcpu_idx, wake_seq, has_wake);
-                if woken {
-                    return !self.should_exit();
-                }
-                return false;
-            }
-            vt.holds_turn.store(false, Ordering::Relaxed);
-            let woken = vt.sched.enter_wfi(vt.vcpu_idx, has_wake);
-            if woken {
-                return !self.should_exit();
-            }
-            return false;
-        }
-        self.interrupts.as_ref().is_some_and(|interrupts| {
-            interrupts.wait_for_irq_until(|| self.should_exit())
-        })
+        self.wait_for_interrupt_inner(None)
     }
 
     fn acquire_vtime_turn(&mut self) -> bool {
