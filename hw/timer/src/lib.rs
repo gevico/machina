@@ -800,7 +800,7 @@ impl Ptimer {
         enum Action {
             None,
             Cancel(Arc<CoreVirtualClock>, EventId),
-            Rescale(Arc<CoreVirtualClock>, String, u128, u64, u64),
+            Rescale(Arc<CoreVirtualClock>, EventId, u128, u64, u64),
             Arm(
                 Arc<CoreVirtualClock>,
                 Option<EventId>,
@@ -895,9 +895,10 @@ impl Ptimer {
                         (Some(vc), Some(eid)) => Action::Cancel(vc, eid),
                         _ => Action::None,
                     }
-                } else if change.old_freq_hz > 0 && s.scheduled_event.is_some()
-                {
-                    if let (Some(vc), Some(now)) = (s.vclock.clone(), now_ps) {
+                } else if change.old_freq_hz > 0 {
+                    if let (Some(vc), Some(now), Some(eid)) =
+                        (s.vclock.clone(), now_ps, s.scheduled_event)
+                    {
                         s.armed_start_ps = Some(now);
                         if let Some(expiry) = s.armed_expiry_ps {
                             let rem = expiry.saturating_sub(now);
@@ -911,13 +912,15 @@ impl Ptimer {
                         }
                         Action::Rescale(
                             vc,
-                            s.event_tag.clone(),
+                            eid,
                             now,
                             change.old_freq_hz,
                             change.new_freq_hz,
                         )
-                    } else {
+                    } else if s.scheduled_event.is_some() {
                         Action::None
+                    } else {
+                        Action::Resync
                     }
                 } else {
                     Action::Resync
@@ -947,8 +950,8 @@ impl Ptimer {
             Action::Cancel(vc, eid) => {
                 vc.event_queue().cancel(eid);
             }
-            Action::Rescale(vc, tag, now, old_hz, new_hz) => {
-                vc.event_queue().rescale_tag(&tag, now, old_hz, new_hz);
+            Action::Rescale(vc, eid, now, old_hz, new_hz) => {
+                vc.event_queue().rescale_event(eid, now, old_hz, new_hz);
             }
             Action::Arm(vc, prev, gen, now, dur_ps, tag, weak) => {
                 let eq = vc.event_queue();
