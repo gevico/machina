@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use machina_accel::timer::{ClockType, VirtualClock};
 use machina_core::address::GPA;
 use machina_core::mobject::MObjectInfo;
+use machina_hw_core::clock::ClockSource;
 use machina_hw_core::dt::{
     CpuResetSlot, DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError,
     DtInstance, DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec,
@@ -369,7 +369,7 @@ struct SifiveEAonDriver;
 /// A SiFive E310 AON instance built from a devicetree node.
 pub struct SifiveEAonDt {
     aon: Arc<SiFiveEAon>,
-    clock: Arc<VirtualClock>,
+    clock: ClockSource,
 }
 
 impl SifiveEAonDt {
@@ -379,9 +379,9 @@ impl SifiveEAonDt {
         &self.aon
     }
 
-    /// Returns the virtual clock driving the AON watchdog counter.
+    /// Returns the unified clock source driving the AON watchdog counter.
     #[must_use]
-    pub fn clock(&self) -> &Arc<VirtualClock> {
+    pub fn clock(&self) -> &ClockSource {
         &self.clock
     }
 }
@@ -405,10 +405,10 @@ impl DtDriver for SifiveEAonDriver {
         }
         let (base, size) = ctx.mmio_min(0, SIFIVE_E_AON_MIN_SIZE)?;
 
-        let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+        let clock = ctx.clock_source();
         let aon = Arc::new(SiFiveEAon::new_named_with_freq(
             &name,
-            Arc::clone(&clock),
+            clock.clone(),
             u64::from(freq),
         ));
         aon.attach_to_bus(ctx.sysbus())
