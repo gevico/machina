@@ -612,6 +612,14 @@ impl VirtualEthernetHub {
         };
     }
 
+    /// Returns `true` when forwarded frames are scheduled via a timed delivery
+    /// callback rather than delivered inline on the sender thread.
+    #[must_use]
+    pub fn is_timed_delivery(&self) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.timed.latency_ps > 0 && state.timed.scheduler.is_some()
+    }
+
     /// Returns the learned port identifier for `mac`, if known.
     #[must_use]
     pub fn learned_port(&self, mac: [u8; 6]) -> Option<usize> {
@@ -637,6 +645,19 @@ impl EthPort {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the parent [`VirtualEthernetHub`].
+    #[must_use]
+    pub fn hub(&self) -> Arc<VirtualEthernetHub> {
+        Arc::clone(&self.hub)
+    }
+
+    /// Returns `true` when the parent hub delivers frames through a scheduled
+    /// virtual time callback.
+    #[must_use]
+    pub fn is_timed_delivery(&self) -> bool {
+        self.hub.is_timed_delivery()
     }
 
     /// Transmits an Ethernet frame into the hub from this port.
@@ -699,8 +720,12 @@ impl EthPort {
                                 &mut delivered,
                                 dst_port.fault.corrupt_xor,
                             );
-                            dst_port.rx_queue.push_back(delivered.clone());
-                            dst_port.rx_cb.clone().map(|cb| (cb, delivered))
+                            if let Some(ref cb) = dst_port.rx_cb {
+                                Some((Arc::clone(cb), delivered))
+                            } else {
+                                dst_port.rx_queue.push_back(delivered);
+                                None
+                            }
                         };
                         if let Some((cb, delivered)) = delivery {
                             if let Ok(mut f) = cb.lock() {
@@ -739,9 +764,10 @@ impl EthPort {
                 }
                 let mut delivered = base_frame.clone();
                 apply_eth_corrupt(&mut delivered, dst_port.fault.corrupt_xor);
-                dst_port.rx_queue.push_back(delivered.clone());
                 if let Some(ref cb) = dst_port.rx_cb {
                     out.push((Arc::clone(cb), delivered));
+                } else {
+                    dst_port.rx_queue.push_back(delivered);
                 }
             }
             out
@@ -765,10 +791,26 @@ impl EthPort {
     }
 
     /// Registers a callback invoked when a frame arrives on this port.
+    ///
+    /// Any frames already buffered in the port queue are drained into `cb`
+    /// immediately outside the hub lock.
     pub fn set_rx_callback(&self, cb: impl FnMut(Vec<u8>) + Send + 'static) {
-        let mut state = self.hub.inner.lock().unwrap();
-        if let Some(port) = state.ports.get_mut(self.port_id) {
-            port.rx_cb = Some(Arc::new(Mutex::new(cb)));
+        let cb: EthRxCallback = Arc::new(Mutex::new(cb));
+        let drained: Vec<Vec<u8>> = {
+            let mut state = self.hub.inner.lock().unwrap();
+            if let Some(port) = state.ports.get_mut(self.port_id) {
+                port.rx_cb = Some(Arc::clone(&cb));
+                port.rx_queue.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !drained.is_empty() {
+            if let Ok(mut f) = cb.lock() {
+                for frame in drained {
+                    f(frame);
+                }
+            }
         }
     }
 
