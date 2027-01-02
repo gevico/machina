@@ -1104,32 +1104,29 @@ impl Machine {
                 }
             }
             if let Some(sq) = self.stimulus_queue() {
-                let sq_cb = Arc::clone(&sq);
                 let uart_inj = self.uart_injector();
                 let gpio_inj = self.gpio_injector();
-                sq.set_on_due(Some(Arc::new(move |now_ps| {
-                    for event in sq_cb.drain_due(now_ps) {
-                        match event.action {
-                            StimulusAction::UartRx { serial, bytes } => {
-                                let _ = uart_inj(serial, &bytes);
-                            }
-                            StimulusAction::GpioPin { device, pin, level } => {
-                                let _ = gpio_inj(&device, pin, level);
-                            }
-                            StimulusAction::Message { target, payload } => {
-                                machina_util::trace::trace_reg_diag(
-                                    &target,
-                                    0,
-                                    u32::try_from(payload.len())
-                                        .unwrap_or(u32::MAX),
-                                    0,
-                                    true,
-                                    "stimulus_message",
-                                );
-                            }
+                sq.set_on_due(Some(Arc::new(
+                    move |event, _now_ps| match event.action {
+                        StimulusAction::UartRx { serial, bytes } => {
+                            let _ = uart_inj(serial, &bytes);
                         }
-                    }
-                })));
+                        StimulusAction::GpioPin { device, pin, level } => {
+                            let _ = gpio_inj(&device, pin, level);
+                        }
+                        StimulusAction::Message { target, payload } => {
+                            machina_util::trace::trace_reg_diag(
+                                &target,
+                                0,
+                                u32::try_from(payload.len())
+                                    .unwrap_or(u32::MAX),
+                                0,
+                                true,
+                                "stimulus_message",
+                            );
+                        }
+                    },
+                )));
                 sq.attach_virtual_clock(Arc::clone(&vt.vclock));
                 cleanup.vtime_stimulus = Some(sq);
             }
