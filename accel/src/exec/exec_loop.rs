@@ -285,6 +285,10 @@ where
             return ExitReason::Halted;
         }
 
+        if !cpu.acquire_vtime_turn() {
+            return ExitReason::Halted;
+        }
+
         let stepping = cpu.gdb_single_step();
         let func_trace = machina_util::trace::func_trace_enabled();
         let vtime_budget = cpu.virtual_time_budget();
