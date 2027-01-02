@@ -373,6 +373,7 @@ enum VcpuPhase {
     Running,
     AtBarrier,
     InWfi,
+    CoordWfi,
     Paused,
     Exited,
 }
@@ -750,6 +751,7 @@ impl QuantumScheduler {
                         return false;
                     }
                     state.wake_seq = state.wake_seq.wrapping_add(1);
+                    Self::mark_wfi_running_locked(&mut state);
                     if state.phases[vcpu_id] != VcpuPhase::Exited {
                         state.phases[vcpu_id] = VcpuPhase::Running;
                     }
@@ -770,6 +772,7 @@ impl QuantumScheduler {
                 }
                 if warped.is_some() {
                     state.wake_seq = state.wake_seq.wrapping_add(1);
+                    Self::mark_wfi_running_locked(&mut state);
                     if state.phases[vcpu_id] != VcpuPhase::Exited {
                         state.phases[vcpu_id] = VcpuPhase::Running;
                     }
@@ -841,31 +844,49 @@ impl QuantumScheduler {
         }
     }
 
+    fn mark_wfi_running_locked(state: &mut SchedulerState) {
+        for phase in &mut state.phases {
+            if matches!(*phase, VcpuPhase::InWfi | VcpuPhase::CoordWfi) {
+                *phase = VcpuPhase::Running;
+            }
+        }
+    }
+
     /// Wake vCPUs parked in WFI after an interrupt, monitor pause, or external
     /// event arrives.
+    ///
+    /// Transitions parked WFI slots back to running immediately under the
+    /// scheduler lock so subsequent turn handoffs deterministically select
+    /// awakened siblings regardless of host thread wakeup latency.
     pub fn wake_all(&self) {
         let mut state = self.shared.state.lock();
         state.wake_seq = state.wake_seq.wrapping_add(1);
+        Self::mark_wfi_running_locked(&mut state);
         self.shared.cv.notify_all();
     }
 
     /// Park `vcpu_id` in paused state (for monitor or GDB pause) so it cannot
     /// block sibling vCPUs at quantum barriers.
     pub fn enter_pause(&self, vcpu_id: usize) {
-        let _ = self.enter_pause_seq(vcpu_id);
+        let _ = self.enter_pause_phase(vcpu_id, VcpuPhase::Paused);
     }
 
-    /// Park `vcpu_id` in paused state and return the current wake sequence
-    /// number so a coordinated caller can register WFI externally before
-    /// blocking in [`Self::wait_paused_since`] without missing a wakeup.
+    /// Park `vcpu_id` in coordinated WFI state and return the current wake
+    /// sequence number so a coordinated caller can register WFI externally
+    /// before blocking in [`Self::wait_paused_since`] without missing a
+    /// wakeup.
     pub fn enter_pause_seq(&self, vcpu_id: usize) -> u64 {
+        self.enter_pause_phase(vcpu_id, VcpuPhase::CoordWfi)
+    }
+
+    fn enter_pause_phase(&self, vcpu_id: usize, phase: VcpuPhase) -> u64 {
         let mut state = self.shared.state.lock();
         if vcpu_id >= state.phases.len()
             || state.phases[vcpu_id] == VcpuPhase::Exited
         {
             return state.wake_seq;
         }
-        state.phases[vcpu_id] = VcpuPhase::Paused;
+        state.phases[vcpu_id] = phase;
         if state.turn == vcpu_id {
             self.shared.turn_active.store(false, Ordering::Release);
             Self::advance_turn_locked(&mut state, vcpu_id);
@@ -929,7 +950,10 @@ impl QuantumScheduler {
         {
             return;
         }
-        if state.phases[vcpu_id] == VcpuPhase::Paused {
+        if matches!(
+            state.phases[vcpu_id],
+            VcpuPhase::Paused | VcpuPhase::CoordWfi
+        ) {
             state.phases[vcpu_id] = VcpuPhase::Running;
             self.shared.cv.notify_all();
         }
@@ -1027,7 +1051,10 @@ impl QuantumScheduler {
             match phase {
                 VcpuPhase::Running => return false,
                 VcpuPhase::AtBarrier => any_waiting = true,
-                VcpuPhase::InWfi | VcpuPhase::Paused | VcpuPhase::Exited => {}
+                VcpuPhase::InWfi
+                | VcpuPhase::CoordWfi
+                | VcpuPhase::Paused
+                | VcpuPhase::Exited => {}
             }
         }
         any_waiting
@@ -1066,6 +1093,7 @@ impl QuantumScheduler {
             match phase {
                 VcpuPhase::Running
                 | VcpuPhase::AtBarrier
+                | VcpuPhase::CoordWfi
                 | VcpuPhase::Paused => return false,
                 VcpuPhase::InWfi => any_wfi = true,
                 VcpuPhase::Exited => {}
