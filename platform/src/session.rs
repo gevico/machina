@@ -689,7 +689,7 @@ impl MultiMachineSession {
                         coordinator.add_link(ids[i], ids[j], entry.latency_ps);
                     }
                 }
-                if entry.latency_ps > 0 && !domains_by_id.is_empty() {
+                if !domains_by_id.is_empty() {
                     entry.hub.set_timed_delivery(
                         entry.latency_ps,
                         Some(make_bus_timed_deliver(
