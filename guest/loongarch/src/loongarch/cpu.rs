@@ -156,6 +156,7 @@ pub struct LoongArchCpuInterruptState {
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
     exit_request: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for LoongArchCpuInterruptState {
@@ -166,6 +167,7 @@ impl Default for LoongArchCpuInterruptState {
             wait_lock: Mutex::new(()),
             wait_cv: Condvar::new(),
             exit_request: Mutex::new(None),
+            wake_hook: Mutex::new(None),
         }
     }
 }
@@ -175,6 +177,13 @@ impl LoongArchCpuInterruptState {
     /// an asynchronous HWI or IPI is asserted.
     pub fn set_exit_request(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.exit_request.lock().unwrap() = cb;
+    }
+
+    /// Installs or clears an external wake hook invoked outside internal locks
+    /// whenever `wake_waiters` is called (for example to wake virtual time
+    /// WFI waiters).
+    pub fn set_wake_hook(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.wake_hook.lock().unwrap() = cb;
     }
 
     fn request_exit(&self) {
@@ -242,9 +251,14 @@ impl LoongArchCpuInterruptState {
     }
 
     pub fn wake_waiters(&self) {
-        let guard = self.wait_lock.lock().unwrap();
-        self.wait_cv.notify_all();
-        drop(guard);
+        {
+            let _guard = self.wait_lock.lock().unwrap();
+            self.wait_cv.notify_all();
+        }
+        let hook = self.wake_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     #[must_use]
