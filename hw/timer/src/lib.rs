@@ -1,15 +1,9 @@
-//! General-purpose periodic/one-shot countdown timer.
+//! General purpose periodic and one shot countdown timer.
 //!
-//! Provides [`Ptimer`], a virtual-clock-driven countdown timer with
-//! policy flags, limit-reload semantics, and a transaction-based API
-//! for batched state modifications.
-//!
-//! ## Integration with VirtualClock
-//!
-//! Ptimer can be driven by a [`VirtualClock`] via [`Ptimer::schedule_on`].
-//! The clock steps virtual nanoseconds forward and fires expired
-//! callbacks; each callback calls `Ptimer::tick()`. For periodic
-//! timers the callback re-schedules itself.
+//! Provides [`Ptimer`], a countdown timer with policy flags, limit reload
+//! semantics, [`DeviceClock`] frequency scaling and gating, and a unified
+//! [`ClockSource`] integration so peripheral models never manage simulator
+//! virtual clocks directly.
 
 #![forbid(unsafe_code)]
 
@@ -21,13 +15,14 @@ pub mod sse_timer;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use machina_accel::timer::VirtualClock;
 use machina_core::device_cell::DeviceRefCell;
 use machina_core::event_queue::EventId;
 use machina_core::vtime::{
     VirtualClock as CoreVirtualClock, PS_PER_NS, PS_PER_SEC,
 };
-use machina_hw_core::clock::{ClockChange, ClockListenerId, DeviceClock};
+use machina_hw_core::clock::{
+    ClockChange, ClockListenerId, ClockSource, DeviceClock, TimerToken,
+};
 
 static NEXT_PTIMER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -75,6 +70,7 @@ struct PtimerState {
     residual_ns: u64,
     clock_gated: bool,
     vclock: Option<Arc<CoreVirtualClock>>,
+    clock_source: Option<(ClockSource, ClockListenerId)>,
     self_weak: Weak<Ptimer>,
     event_tag: String,
     scheduled_event: Option<EventId>,
@@ -85,12 +81,11 @@ struct PtimerState {
     device_clock: Option<(Arc<Mutex<DeviceClock>>, ClockListenerId)>,
 }
 
-/// Handle for a scheduled ptimer on a VirtualClock.
+/// Handle for a scheduled ptimer on a [`ClockSource`].
 ///
 /// Dropping the handle cancels any pending timer callback.
 pub struct PtimerHandle {
-    clock: Arc<VirtualClock>,
-    timer_id: std::sync::Mutex<Option<u64>>,
+    token: std::sync::Mutex<Option<TimerToken>>,
 }
 
 /// A general-purpose periodic/one-shot countdown timer.
@@ -111,6 +106,18 @@ impl Ptimer {
     #[must_use]
     pub fn new(callback: Option<PtimerCallback>, policy_mask: u8) -> Arc<Self> {
         let id = NEXT_PTIMER_ID.fetch_add(1, Ordering::Relaxed);
+        Self::new_named(format!("ptimer-{id}"), callback, policy_mask)
+    }
+
+    /// Create a new ptimer with an explicit event tag, callback, and policy
+    /// mask.
+    #[must_use]
+    pub fn new_named(
+        tag: impl Into<String>,
+        callback: Option<PtimerCallback>,
+        policy_mask: u8,
+    ) -> Arc<Self> {
+        let event_tag = tag.into();
         Arc::new_cyclic(|weak| Self {
             inner: DeviceRefCell::new(PtimerState {
                 enabled: Enabled::Disabled,
@@ -126,8 +133,9 @@ impl Ptimer {
                 residual_ns: 0,
                 clock_gated: false,
                 vclock: None,
+                clock_source: None,
                 self_weak: Weak::clone(weak),
-                event_tag: format!("ptimer-{id}"),
+                event_tag,
                 scheduled_event: None,
                 event_gen: 0,
                 armed_start_ps: None,
@@ -138,25 +146,51 @@ impl Ptimer {
         })
     }
 
-    /// Attach a canonical [`machina_core::vtime::VirtualClock`] and schedule
-    /// expiry events directly on its event queue under `tag`.
-    pub fn attach_virtual_clock(
+    /// Attach a unified [`ClockSource`] so this timer automatically follows
+    /// machine level virtual time bindings without exposing virtual clocks to
+    /// peripheral models.
+    pub fn attach_clock_source(
         &self,
-        clock: Arc<CoreVirtualClock>,
+        source: ClockSource,
         tag: impl Into<String>,
     ) {
-        self.detach_virtual_clock();
+        self.detach_clock_source();
+        let weak = self.inner.borrow().self_weak.clone();
+        let bound = source.bound_virtual_clock();
+        let listener_id = source.add_rebind_listener(Arc::new(move |vc| {
+            if let Some(ptimer) = weak.upgrade() {
+                ptimer.apply_virtual_clock(vc);
+            }
+        }));
         {
             let mut s = self.inner.borrow();
-            s.vclock = Some(clock);
             s.event_tag = tag.into();
+            s.clock_source = Some((source, listener_id));
         }
-        self.sync_virtual_event();
+        self.apply_virtual_clock(bound);
     }
 
-    /// Detach any attached canonical virtual clock and cancel pending expiry
-    /// events.
-    pub fn detach_virtual_clock(&self) {
+    /// Detach any attached [`ClockSource`], materialize elapsed countdown
+    /// ticks, and cancel pending expiry events.
+    pub fn detach_clock_source(&self) {
+        let prev_source = self.inner.borrow().clock_source.take();
+        if let Some((source, id)) = prev_source {
+            source.remove_rebind_listener(id);
+        }
+        self.apply_virtual_clock(None);
+    }
+
+    /// Return the attached [`ClockSource`], if any.
+    #[must_use]
+    pub fn clock_source(&self) -> Option<ClockSource> {
+        self.inner
+            .borrow()
+            .clock_source
+            .as_ref()
+            .map(|(src, _)| src.clone())
+    }
+
+    fn apply_virtual_clock(&self, clock: Option<Arc<CoreVirtualClock>>) {
         let now_ps = self.vclock_now_ps();
         let prev = {
             let mut s = self.inner.borrow();
@@ -167,42 +201,45 @@ impl Ptimer {
             s.paused_remaining_ps = None;
             let eid = s.scheduled_event.take();
             let vc = s.vclock.take();
+            s.vclock = clock;
             (vc, eid)
         };
         if let (Some(vc), Some(eid)) = prev {
             vc.event_queue().cancel(eid);
         }
-    }
-
-    /// Return the attached canonical virtual clock, if any.
-    #[must_use]
-    pub fn virtual_clock(&self) -> Option<Arc<CoreVirtualClock>> {
-        self.inner.borrow().vclock.clone()
+        self.sync_virtual_event();
     }
 
     /// Attach a [`DeviceClock`] so frequency changes rescale pending event
-    /// queue expirations and clock gating pauses or resumes countdown cleanly.
+    /// queue expirations, clock gating pauses or resumes countdown cleanly,
+    /// and any [`ClockSource`] carried by `clock` is bound automatically.
     pub fn attach_device_clock(&self, clock: Arc<Mutex<DeviceClock>>) {
         self.detach_device_clock();
         let weak = self.inner.borrow().self_weak.clone();
-        let (freq_hz, enabled, listener_id) = {
+        let (freq_hz, enabled, clock_source, listener_id) = {
             let mut guard = clock.lock().expect("DeviceClock lock poisoned");
             let freq_hz = guard.freq_hz();
             let enabled = guard.enabled();
+            let clock_source = guard.clock_source();
             let listener_id = guard.add_listener(Arc::new(move |change| {
                 if let Some(ptimer) = weak.upgrade() {
                     ptimer.on_device_clock_change(change);
                 }
             }));
-            (freq_hz, enabled, listener_id)
+            (freq_hz, enabled, clock_source, listener_id)
         };
-        {
+        let tag = {
             let mut s = self.inner.borrow();
             s.set_freq_hz_inner(freq_hz);
             s.clock_gated = !enabled;
             s.device_clock = Some((clock, listener_id));
+            s.event_tag.clone()
+        };
+        if let Some(source) = clock_source {
+            self.attach_clock_source(source, tag);
+        } else {
+            self.sync_virtual_event();
         }
-        self.sync_virtual_event();
     }
 
     /// Detach any attached [`DeviceClock`] and remove its change listener.
@@ -553,16 +590,20 @@ fn scale_u128_by_u64_ratio(value: u128, num: u64, den: u64) -> u128 {
 
 impl Drop for Ptimer {
     fn drop(&mut self) {
-        let (vclock, eid, dev_clock) = {
+        let (vclock, eid, clock_source, dev_clock) = {
             let mut s = self.inner.borrow();
             (
                 s.vclock.take(),
                 s.scheduled_event.take(),
+                s.clock_source.take(),
                 s.device_clock.take(),
             )
         };
         if let (Some(vc), Some(eid)) = (vclock, eid) {
             vc.event_queue().cancel(eid);
+        }
+        if let Some((source, id)) = clock_source {
+            source.remove_rebind_listener(id);
         }
         if let Some((clk, id)) = dev_clock {
             if let Ok(mut guard) = clk.lock() {
@@ -572,25 +613,25 @@ impl Drop for Ptimer {
     }
 }
 
-/// Drive a Ptimer from a VirtualClock step.
+/// Drive a Ptimer from a [`ClockSource`] step.
 ///
 /// Advances the clock by `delta_ns`, then ticks the ptimer once
-/// for each full period elapsed. Accumulates sub-period residual
+/// for each full period elapsed. Accumulates sub period residual
 /// across calls so repeated partial advances eventually fire.
 pub fn drive_ptimer(
     ptimer: &Ptimer,
-    clock: &VirtualClock,
-    delta_ns: i64,
+    clock: &ClockSource,
+    delta_ns: u64,
 ) -> u64 {
-    clock.step(delta_ns);
-    let period_ns = ptimer.period_ns() as i64;
-    if period_ns <= 0 || !ptimer.is_enabled() || ptimer.is_clock_gated() {
+    clock.advance_ns(delta_ns);
+    let period_ns = ptimer.period_ns();
+    if period_ns == 0 || !ptimer.is_enabled() || ptimer.is_clock_gated() {
         return 0;
     }
     let mut s = ptimer.inner.borrow();
-    let total_ns = s.residual_ns as i64 + delta_ns;
-    let elapsed = (total_ns / period_ns) as u64;
-    s.residual_ns = (total_ns % period_ns) as u64;
+    let total_ns = s.residual_ns.saturating_add(delta_ns);
+    let elapsed = total_ns / period_ns;
+    s.residual_ns = total_ns % period_ns;
     drop(s);
     if elapsed == 0 {
         return 0;
@@ -598,22 +639,17 @@ pub fn drive_ptimer(
     ptimer.step(elapsed)
 }
 
-/// Schedule a ptimer on a VirtualClock for periodic or one-shot
-/// callback-driven execution.
+/// Schedule a ptimer on a [`ClockSource`] for periodic or one shot
+/// callback driven execution.
 ///
 /// Returns a [`PtimerHandle`] that can cancel the scheduling.
 /// Dropping the handle also cancels any pending timer.
-///
-/// For periodic timers, the callback re-schedules itself after
-/// each expiry. For one-shot timers, the callback fires once and
-/// the scheduling chain stops.
 pub fn schedule_ptimer(
     ptimer: Arc<Ptimer>,
-    clock: Arc<VirtualClock>,
+    clock: ClockSource,
 ) -> Arc<PtimerHandle> {
     let handle = Arc::new(PtimerHandle {
-        clock: clock.clone(),
-        timer_id: std::sync::Mutex::new(None),
+        token: std::sync::Mutex::new(None),
     });
     schedule_next(&ptimer, &clock, &handle);
     handle
@@ -625,23 +661,21 @@ pub fn schedule_ptimer(
 /// all external `Arc<PtimerHandle>` refs triggers cancellation.
 fn schedule_next(
     ptimer: &Arc<Ptimer>,
-    clock: &Arc<VirtualClock>,
+    clock: &ClockSource,
     handle: &Arc<PtimerHandle>,
 ) {
     if !ptimer.is_enabled() {
         return;
     }
-    let period_ns = ptimer.period_ns() as i64;
-    if period_ns <= 0 {
+    let period_ns = ptimer.period_ns();
+    if period_ns == 0 {
         return;
     }
-    let now = clock.get_ns();
-    let expire = now + period_ns;
     let ptimer_clone = Arc::clone(ptimer);
-    let clock_clone = Arc::clone(clock);
+    let clock_clone = clock.clone();
     let handle_weak = Arc::downgrade(handle);
 
-    let id = clock.add_timer(expire, move || {
+    let token = clock.schedule_after_ns(period_ns, move || {
         let _ = ptimer_clone.tick();
         if ptimer_clone.is_enabled() {
             if let Some(h) = handle_weak.upgrade() {
@@ -649,7 +683,7 @@ fn schedule_next(
             }
         }
     });
-    *handle.timer_id.lock().unwrap() = Some(id);
+    *handle.token.lock().unwrap() = Some(token);
 }
 
 impl PtimerHandle {
@@ -658,11 +692,9 @@ impl PtimerHandle {
     /// Returns `true` if a timer was cancelled, `false` if no
     /// timer was scheduled.
     pub fn cancel(&self) -> bool {
-        let mut tid = self.timer_id.lock().unwrap();
-        if let Some(id) = *tid {
-            let removed = self.clock.remove_timer(id);
-            *tid = None;
-            removed
+        let mut slot = self.token.lock().unwrap();
+        if let Some(token) = slot.take() {
+            token.cancel()
         } else {
             false
         }
