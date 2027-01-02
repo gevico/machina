@@ -2116,3 +2116,56 @@ fn hub_net_backend_timed_delivery_completes_rx_synchronously_in_event() {
     drop(mmio_b);
     drop(net_a);
 }
+
+#[test]
+fn quantum_scheduler_wake_all_publishes_wfi_readiness_before_turn_handoff() {
+    let clock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let sched = Arc::new(QuantumScheduler::new(Arc::clone(&clock), 2));
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let v0_wake = Arc::new(AtomicBool::new(false));
+    let v0_in_wfi = Arc::new(AtomicBool::new(false));
+
+    let sched_v0 = Arc::clone(&sched);
+    let log_v0 = Arc::clone(&log);
+    let v0_wk = Arc::clone(&v0_wake);
+    let v0_parked = Arc::clone(&v0_in_wfi);
+    let t0 = std::thread::spawn(move || {
+        assert!(sched_v0.acquire_turn(0, || false));
+        log_v0.lock().unwrap().push("v0_enter_wfi");
+        v0_parked.store(true, Ordering::Release);
+        assert!(sched_v0.enter_wfi(0, || v0_wk.load(Ordering::Acquire)));
+        // Artificially delay vCPU 0's host wakeup before acquiring its turn;
+        // vCPU 1 must still have handed the turn to vCPU 0 deterministically.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(sched_v0.acquire_turn(0, || false));
+        log_v0.lock().unwrap().push("v0_after_wake");
+        sched_v0.yield_turn(0);
+        sched_v0.mark_exited(0);
+    });
+
+    // Wait for vCPU 0 to park in WFI and hand the turn to vCPU 1.
+    while !v0_in_wfi.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    assert!(sched.acquire_turn(1, || false));
+    log.lock().unwrap().push("v1_wake_and_yield");
+    v0_wake.store(true, Ordering::Release);
+    sched.wake_all();
+    // Yield and immediately request the next turn without waiting for vCPU 0's
+    // host thread to run; vCPU 1 must block until vCPU 0 completes its turn.
+    sched.yield_turn(1);
+    assert!(sched.acquire_turn(1, || false));
+    log.lock().unwrap().push("v1_second_turn");
+    sched.mark_exited(1);
+
+    t0.join().unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "v0_enter_wfi",
+            "v1_wake_and_yield",
+            "v0_after_wake",
+            "v1_second_turn",
+        ]
+    );
+}
