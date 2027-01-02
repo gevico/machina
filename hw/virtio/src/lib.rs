@@ -2,9 +2,11 @@
 
 pub mod block;
 pub mod dt;
+pub mod input;
 pub mod mmio;
 #[cfg(unix)]
 pub mod net;
+pub mod pci;
 pub mod queue;
 
 use machina_memory::address_space::AddressSpace;

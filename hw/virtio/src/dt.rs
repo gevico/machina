@@ -9,6 +9,7 @@ use machina_hw_core::dt::{
 };
 
 use crate::block::VirtioBlk;
+use crate::input::VirtioInput;
 use crate::mmio::VirtioMmio;
 use crate::VirtioDevice;
 
@@ -83,7 +84,8 @@ fn net_device(
     path: &str,
     opts: &machina_core::machine::NetdevOpts,
 ) -> Result<Box<dyn VirtioDevice>, DtError> {
-    use crate::net::{parse_mac, TapBackend, VirtioNet, DEFAULT_MAC};
+    use crate::net::VirtioNet;
+    use machina_hw_core::net::{parse_mac, TapBackend, DEFAULT_MAC};
 
     let tap = TapBackend::new(&opts.ifname)
         .map_err(|e| device_error(path.to_string(), e.to_string()))?;
@@ -201,8 +203,256 @@ impl DtDevice for VirtioMmioDt {
     }
 }
 
+static PCI_BLK_BINDING: DtBinding = DtBinding {
+    compatible: &["virtio,pci-blk"],
+    description: "VirtIO 1.0 Modern PCI block device",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "PCI BDF [bus device function] on parent PCIe bridge",
+        },
+        DtPropSpec {
+            name: "machina,drive",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Optional host -drive index; falls back to RAM disk",
+        },
+        DtPropSpec {
+            name: "machina,size-bytes",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "In-memory disk size when machina,drive is omitted",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: Some("pci"),
+    provides_bus: None,
+    device_type: None,
+};
+
+struct VirtioPciBlkDriver;
+
+/// A `virtio-blk-pci` endpoint instantiated from devicetree.
+pub struct VirtioPciBlkDt {
+    transport: Arc<crate::pci::VirtioPciTransport>,
+}
+
+impl VirtioPciBlkDt {
+    /// Return the probed [`crate::pci::VirtioPciTransport`].
+    #[must_use]
+    pub fn transport(&self) -> &Arc<crate::pci::VirtioPciTransport> {
+        &self.transport
+    }
+}
+
+struct InMemBlockBackend {
+    data: Mutex<Vec<u8>>,
+}
+
+impl InMemBlockBackend {
+    fn new(size: usize) -> Self {
+        Self {
+            data: Mutex::new(vec![0u8; size]),
+        }
+    }
+}
+
+impl machina_hw_core::block::BlockBackend for InMemBlockBackend {
+    fn read(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, machina_hw_core::block::StorageError> {
+        let data = self.data.lock().unwrap();
+        let off = offset as usize;
+        if off >= data.len() {
+            return Err(machina_hw_core::block::StorageError::OutOfRange);
+        }
+        let n = buf.len().min(data.len() - off);
+        buf[..n].copy_from_slice(&data[off..off + n]);
+        Ok(n)
+    }
+
+    fn write(
+        &self,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<usize, machina_hw_core::block::StorageError> {
+        let mut data = self.data.lock().unwrap();
+        let off = offset as usize;
+        if off >= data.len() {
+            return Err(machina_hw_core::block::StorageError::OutOfRange);
+        }
+        let n = buf.len().min(data.len() - off);
+        data[off..off + n].copy_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&self) -> Result<(), machina_hw_core::block::StorageError> {
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.data.lock().unwrap().len() as u64
+    }
+
+    fn readonly(&self) -> bool {
+        false
+    }
+}
+
+impl DtDriver for VirtioPciBlkDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &PCI_BLK_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        use machina_hw_core::pci::{PciAddress, PciDevice, PciHostBridge};
+
+        let path = ctx.path();
+        let bridge = ctx.parent_bus::<PciHostBridge>()?;
+        let reg = ctx.u32_list("reg")?;
+        if reg.len() < 3 {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: "reg".into(),
+                reason: "expected [bus device function]".into(),
+            });
+        }
+        let bdf = PciAddress::new(reg[0] as u8, reg[1] as u8, reg[2] as u8)
+            .ok_or_else(|| DtError::InvalidProperty {
+                node: path.clone(),
+                prop: "reg".into(),
+                reason: "invalid PCI BDF".into(),
+            })?;
+        let backend: Arc<dyn machina_hw_core::block::BlockBackend> =
+            if let Some(drive) = ctx.drive()? {
+                drive
+            } else {
+                let sz = ctx.u32_or("machina,size-bytes", 65536)? as usize;
+                Arc::new(InMemBlockBackend::new(sz.max(512)))
+            };
+        let blk = Box::new(
+            VirtioBlk::from_backend(backend)
+                .map_err(|e| device_error(path.clone(), e.to_string()))?,
+        );
+        let transport = crate::pci::VirtioPciTransport::new(&path, blk);
+        bridge
+            .attach_device(bdf, Arc::clone(&transport) as Arc<dyn PciDevice>)
+            .map_err(|e| device_error(path, e))?;
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(VirtioPciBlkDt { transport }),
+        })
+    }
+}
+
+impl DtDevice for VirtioPciBlkDt {
+    fn reset(&self) {
+        machina_hw_core::pci::PciDevice::reset(self.transport.as_ref());
+    }
+}
+
+static PCI_INPUT_BINDING: DtBinding = DtBinding {
+    compatible: &["virtio,pci-input"],
+    description: "VirtIO 1.0 Modern PCI keyboard/tablet input device",
+    properties: &[DtPropSpec {
+        name: "reg",
+        kind: DtPropKind::U32List,
+        required: true,
+        description: "PCI BDF [bus device function]",
+    }],
+    phandle_deps: &[],
+    on_bus: Some("pci"),
+    provides_bus: None,
+    device_type: None,
+};
+
+struct VirtioPciInputDriver;
+
+/// Devicetree-probed VirtIO Input PCI device instance.
+pub struct VirtioPciInputDt {
+    transport: Arc<crate::pci::VirtioPciTransport>,
+    input: Arc<machina_hw_core::input::InputDeviceBase>,
+}
+
+impl VirtioPciInputDt {
+    /// Returns the underlying VirtIO PCI transport.
+    #[must_use]
+    pub fn transport(&self) -> &Arc<crate::pci::VirtioPciTransport> {
+        &self.transport
+    }
+
+    /// Returns the shared [`InputDeviceBase`] for host UI event injection.
+    #[must_use]
+    pub fn input(&self) -> &Arc<machina_hw_core::input::InputDeviceBase> {
+        &self.input
+    }
+}
+
+impl DtDriver for VirtioPciInputDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &PCI_INPUT_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        use machina_hw_core::input::InputDeviceBase;
+        use machina_hw_core::pci::{PciAddress, PciDevice, PciHostBridge};
+
+        let path = ctx.path();
+        let bridge = ctx.parent_bus::<PciHostBridge>()?;
+        let reg = ctx.u32_list("reg")?;
+        if reg.len() < 3 {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: "reg".into(),
+                reason: "expected [bus device function]".into(),
+            });
+        }
+        let bdf = PciAddress::new(reg[0] as u8, reg[1] as u8, reg[2] as u8)
+            .ok_or_else(|| DtError::InvalidProperty {
+                node: path.clone(),
+                prop: "reg".into(),
+                reason: "invalid PCI BDF".into(),
+            })?;
+        let base = Arc::new(InputDeviceBase::new("Machina VirtIO Input", 256));
+        let dev = Box::new(VirtioInput::new(
+            "Machina VirtIO Keyboard/Tablet",
+            Arc::clone(&base),
+        ));
+        let transport = crate::pci::VirtioPciTransport::new(&path, dev);
+        let weak_transport = Arc::downgrade(&transport);
+        base.set_notify_callback(move || {
+            if let Some(t) = weak_transport.upgrade() {
+                t.kick_queue(0);
+            }
+        });
+        bridge
+            .attach_device(bdf, Arc::clone(&transport) as Arc<dyn PciDevice>)
+            .map_err(|e| device_error(path, e))?;
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(VirtioPciInputDt {
+                transport,
+                input: base,
+            }),
+        })
+    }
+}
+
+impl DtDevice for VirtioPciInputDt {
+    fn reset(&self) {
+        machina_hw_core::pci::PciDevice::reset(self.transport.as_ref());
+    }
+}
+
 static DRIVER: VirtioMmioDriver = VirtioMmioDriver;
-static DRIVERS: [&dyn DtDriver; 1] = [&DRIVER];
+static PCI_BLK_DRIVER: VirtioPciBlkDriver = VirtioPciBlkDriver;
+static PCI_INPUT_DRIVER: VirtioPciInputDriver = VirtioPciInputDriver;
+static DRIVERS: [&dyn DtDriver; 3] =
+    [&DRIVER, &PCI_BLK_DRIVER, &PCI_INPUT_DRIVER];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

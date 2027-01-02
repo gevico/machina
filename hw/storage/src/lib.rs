@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub mod dt;
+pub mod nvme;
 pub mod pflash;
 
 pub use machina_hw_core::block::{BlockBackend, StorageError};

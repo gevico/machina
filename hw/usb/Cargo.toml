@@ -1,0 +1,19 @@
+[package]
+name = "machina-hw-usb"
+version.workspace = true
+edition.workspace = true
+description = "USB host controller and function device models for Machina"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["riscv", "emulator", "usb", "bluetooth"]
+categories = ["emulators", "hardware-support"]
+
+[dependencies]
+machina-core = { workspace = true }
+machina-hw-core = { workspace = true }
+machina-memory = { workspace = true }
+parking_lot = { workspace = true }
+
+[lints]
+workspace = true

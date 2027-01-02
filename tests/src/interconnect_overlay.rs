@@ -579,10 +579,9 @@ fn virtual_ethernet_hub_mac_learning_unicast_broadcast_and_faults() {
 fn hub_net_backend_integrates_with_virtio_net_rx_tx() {
     use machina_core::address::GPA;
     use machina_hw_core::irq::{IrqLine, IrqSink};
+    use machina_hw_core::net::{HubNetBackend, NetBackend};
     use machina_hw_virtio::mmio::VirtioMmio;
-    use machina_hw_virtio::net::{
-        HubNetBackend, NetBackend, VirtioNet, VIRTIO_NET_HDR_SIZE_BASE,
-    };
+    use machina_hw_virtio::net::{VirtioNet, VIRTIO_NET_HDR_SIZE_BASE};
     use machina_hw_virtio::queue::VirtQueue;
     use machina_hw_virtio::VirtioDevice;
     use machina_memory::address_space::AddressSpace;

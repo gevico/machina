@@ -1,4 +1,4 @@
-//! Devicetree driver for the CFI parallel flash.
+//! Devicetree drivers for CFI parallel flash and NVMe 1.4 PCIe SSD.
 
 use std::sync::Arc;
 
@@ -8,8 +8,10 @@ use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
     DtProbeCtx, DtPropKind, DtPropSpec,
 };
+use machina_hw_core::pci::{PciAddress, PciDevice, PciHostBridge};
 use machina_memory::region::MemoryRegion;
 
+use crate::nvme::NvmeController;
 use crate::pflash::{PFlashCfi01, PFlashCfi01Config, PFlashCfi01Mmio};
 use crate::{FlashMedia, MemBackend};
 
@@ -193,8 +195,106 @@ impl DtDevice for PFlashDt {
     }
 }
 
+static NVME_BINDING: DtBinding = DtBinding {
+    compatible: &["machina,pci-nvme"],
+    description: "NVMe 1.4 PCIe SSD controller",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description:
+                "PCI BDF [bus device function] on parent PCIe host bridge",
+        },
+        DtPropSpec {
+            name: "machina,drive",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Optional host -drive index; falls back to RAM disk",
+        },
+        DtPropSpec {
+            name: "machina,size-bytes",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "In-memory disk size when machina,drive is omitted",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: Some("pci"),
+    provides_bus: None,
+    device_type: None,
+};
+
+struct NvmePciDriver;
+
+/// Devicetree-probed NVMe 1.4 PCIe controller instance.
+pub struct NvmePciDt {
+    controller: Arc<NvmeController>,
+}
+
+impl NvmePciDt {
+    /// Return the probed [`NvmeController`].
+    #[must_use]
+    pub fn controller(&self) -> &Arc<NvmeController> {
+        &self.controller
+    }
+}
+
+fn device_error(path: String, err: impl std::fmt::Display) -> DtError {
+    DtError::Device {
+        node: path,
+        reason: err.to_string(),
+    }
+}
+
+impl DtDriver for NvmePciDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &NVME_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let bridge = ctx.parent_bus::<PciHostBridge>()?;
+        let reg = ctx.u32_list("reg")?;
+        if reg.len() < 3 {
+            return Err(invalid(path, "reg", "expected [bus device function]"));
+        }
+        let bdf = PciAddress::new(reg[0] as u8, reg[1] as u8, reg[2] as u8)
+            .ok_or_else(|| {
+                invalid(
+                    path.clone(),
+                    "reg",
+                    "invalid PCI BDF (device < 32, function < 8)",
+                )
+            })?;
+        let backend: Arc<dyn BlockBackend> = if let Some(drive) = ctx.drive()? {
+            drive
+        } else {
+            let requested = ctx.u32_or("machina,size-bytes", 65536)? as usize;
+            let aligned = requested.clamp(512, MemBackend::MAX_SIZE);
+            let size = aligned.div_ceil(512) * 512;
+            Arc::new(MemBackend::new(vec![0u8; size], false))
+        };
+        let controller = NvmeController::new(&path, backend);
+        bridge
+            .attach_device(bdf, Arc::clone(&controller) as Arc<dyn PciDevice>)
+            .map_err(|e| device_error(path, e))?;
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(NvmePciDt { controller }),
+        })
+    }
+}
+
+impl DtDevice for NvmePciDt {
+    fn reset(&self) {
+        self.controller.reset();
+    }
+}
+
 static DRIVER: PFlashDriver = PFlashDriver;
-static DRIVERS: [&dyn DtDriver; 1] = [&DRIVER];
+static NVME_DRIVER: NvmePciDriver = NvmePciDriver;
+static DRIVERS: [&dyn DtDriver; 2] = [&DRIVER, &NVME_DRIVER];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

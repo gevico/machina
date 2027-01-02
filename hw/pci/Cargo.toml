@@ -1,0 +1,19 @@
+[package]
+name = "machina-hw-pci"
+version.workspace = true
+edition.workspace = true
+description = "PCIe host bridge and endpoint device models for Machina"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["riscv", "emulator", "pcie", "pci"]
+categories = ["emulators", "hardware-support"]
+
+[dependencies]
+machina-core = { workspace = true }
+machina-hw-core = { workspace = true }
+machina-memory = { workspace = true }
+parking_lot = { workspace = true }
+
+[lints]
+workspace = true

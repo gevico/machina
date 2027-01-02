@@ -245,7 +245,11 @@ impl<B: BlockBackend> PFlashCfi01<B> {
                 }
             }
             0xe8 => {
-                regs.counter = mask_width(value, size);
+                // Interleaved CFI flash chips receive the count replicated
+                // across each device lane; mask to one device width.
+                let lane_width =
+                    u32::from(self.config.device_width.max(1)).min(size);
+                regs.counter = mask_width(value, lane_width);
                 regs.wcycle = 2;
             }
             _ => Self::cfi01_read_array(regs),

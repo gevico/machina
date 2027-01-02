@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use machina_hw_core::net::{parse_mac, NetBackend, PipeBackend, DEFAULT_MAC};
 use machina_hw_virtio::net::{
-    parse_mac, NetBackend, PipeBackend, VirtioNet, DEFAULT_MAC,
-    VIRTIO_NET_HDR_SIZE_BASE, VIRTIO_NET_HDR_SIZE_MRG,
+    VirtioNet, VIRTIO_NET_HDR_SIZE_BASE, VIRTIO_NET_HDR_SIZE_MRG,
 };
 use machina_hw_virtio::VirtioDevice;
 
@@ -12,7 +12,7 @@ use machina_hw_virtio::VirtioDevice;
 #[cfg(target_os = "linux")]
 #[test]
 fn test_tap_backend_invalid_ifname() {
-    use machina_hw_virtio::net::TapBackend;
+    use machina_hw_core::net::TapBackend;
     let result = TapBackend::new("nonexistent_xyz99");
     assert!(result.is_err());
 }
@@ -227,8 +227,7 @@ fn test_net_drop_joins_rx_thread() {
 fn test_net_reset_does_not_deadlock() {
     let pipe = PipeBackend::new().unwrap();
     let backend = Arc::new(pipe);
-    let net_backend: Arc<dyn machina_hw_virtio::net::NetBackend> =
-        Arc::clone(&backend) as _;
+    let net_backend: Arc<dyn NetBackend> = Arc::clone(&backend) as _;
     let net = VirtioNet::new_default(net_backend);
     let sink = Arc::new(DummySink {
         level: AtomicBool::new(false),
@@ -265,8 +264,7 @@ fn test_net_stop_within_200ms() {
 fn test_net_reset_contention_via_shared_state() {
     let pipe = PipeBackend::new().unwrap();
     let backend = Arc::new(pipe);
-    let nb: Arc<dyn machina_hw_virtio::net::NetBackend> =
-        Arc::clone(&backend) as _;
+    let nb: Arc<dyn NetBackend> = Arc::clone(&backend) as _;
     let net = VirtioNet::new_default(nb);
     let sink = Arc::new(DummySink {
         level: AtomicBool::new(false),
@@ -358,8 +356,7 @@ fn test_net_tx_strips_header_and_sends() {
     let space = make_guest_ram_space();
     let pipe = PipeBackend::new().unwrap();
     let pipe_arc = Arc::new(pipe);
-    let nb: Arc<dyn machina_hw_virtio::net::NetBackend> =
-        Arc::clone(&pipe_arc) as _;
+    let nb: Arc<dyn NetBackend> = Arc::clone(&pipe_arc) as _;
     let mut net = VirtioNet::new_default(nb);
 
     let desc_off: u64 = 0x1000;

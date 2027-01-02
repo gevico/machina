@@ -1,0 +1,22 @@
+[package]
+name = "machina-ui"
+version.workspace = true
+edition.workspace = true
+description = "Native host window and headless framebuffer display frontend for Machina"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["emulator", "display", "framebuffer", "gui"]
+categories = ["emulators", "gui"]
+
+[features]
+default = []
+native-window = ["dep:winit", "dep:softbuffer"]
+
+[dependencies]
+machina-hw-core = { workspace = true }
+softbuffer = { version = "0.4", optional = true }
+winit = { version = "0.30", optional = true }
+
+[lints]
+workspace = true
