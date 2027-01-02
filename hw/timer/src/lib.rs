@@ -157,8 +157,10 @@ impl Ptimer {
     /// Detach any attached canonical virtual clock and cancel pending expiry
     /// events.
     pub fn detach_virtual_clock(&self) {
+        let now_ps = self.vclock_now_ps();
         let prev = {
             let mut s = self.inner.borrow();
+            s.materialize_elapsed(now_ps);
             s.event_gen = s.event_gen.wrapping_add(1);
             s.armed_start_ps = None;
             s.armed_expiry_ps = None;
