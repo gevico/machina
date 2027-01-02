@@ -1,6 +1,7 @@
 // VirtIO network device with TAP (Linux only) and pipe
 // backends.
 
+use std::collections::VecDeque;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -31,11 +32,25 @@ pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 // ── Backend trait ──────────────────────────────────────
 
+/// Synchronous RX callback invoked directly on frame arrival for push driven
+/// virtual time backends.
+pub type SyncRxHandler = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 /// Pluggable network I/O backend.
 pub trait NetBackend: Send + Sync {
     fn fd(&self) -> RawFd;
     fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize>;
+
+    /// Install or clear a synchronous RX handler invoked directly when a
+    /// timed virtual delivery arrives.
+    ///
+    /// Returning `true` indicates all incoming frames will be delivered
+    /// synchronously through `handler` and no background RX polling thread is
+    /// required.
+    fn set_sync_rx_handler(&self, _handler: Option<SyncRxHandler>) -> bool {
+        false
+    }
 }
 
 // ── TAP backend ────────────────────────────────────────
@@ -115,23 +130,46 @@ impl NetBackend for PipeBackend {
 #[cfg(unix)]
 pub struct HubNetBackend {
     port: EthPort,
+    rx_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     wake_pipe: Arc<machina_os::tap::PipePair>,
     wake_armed: Arc<Mutex<bool>>,
+    sync_rx: Arc<Mutex<Option<SyncRxHandler>>>,
 }
 
 #[cfg(unix)]
 impl HubNetBackend {
-    /// Wrap `port` in a [`NetBackend`] with an immediate wake pipe for `poll`.
+    /// Wrap `port` in a [`NetBackend`] with synchronous timed event delivery
+    /// and a wake pipe fallback for untimed host clock polling.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if creating the wake pipe fails.
     pub fn new(port: EthPort) -> std::io::Result<Self> {
+        let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
         let wake_pipe = Arc::new(machina_os::tap::PipePair::new()?);
         let wake_armed = Arc::new(Mutex::new(false));
+        let sync_rx: Arc<Mutex<Option<SyncRxHandler>>> =
+            Arc::new(Mutex::new(None));
+        let hub = port.hub();
+        let cb_queue = Arc::clone(&rx_queue);
         let cb_pipe = Arc::clone(&wake_pipe);
         let cb_armed = Arc::clone(&wake_armed);
-        port.set_rx_callback(move |_frame| {
+        let cb_sync = Arc::clone(&sync_rx);
+        port.set_rx_callback(move |frame| {
+            if hub.is_timed_delivery() {
+                let handler = cb_sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(handler) = handler {
+                    handler(&frame);
+                    return;
+                }
+            }
+            cb_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_back(frame);
             let mut armed = cb_armed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -139,18 +177,12 @@ impl HubNetBackend {
                 *armed = true;
             }
         });
-        if port.pending() > 0 {
-            let mut armed = wake_armed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !*armed && wake_pipe.write(&[1u8]).is_ok() {
-                *armed = true;
-            }
-        }
         Ok(Self {
             port,
+            rx_queue,
             wake_pipe,
             wake_armed,
+            sync_rx,
         })
     }
 
@@ -168,20 +200,29 @@ impl NetBackend for HubNetBackend {
     }
 
     fn read_packet(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let frame = self.port.recv_frame();
+        let (frame, empty) = {
+            let mut q = self
+                .rx_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (q.pop_front(), q.is_empty())
+        };
         {
             let mut armed = self
                 .wake_armed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *armed && self.port.pending() == 0 {
+            if *armed && empty {
                 let mut byte = [0u8; 1];
                 let _ = self.wake_pipe.read(&mut byte);
                 *armed = false;
                 // Rearm if a frame arrived concurrently before draining.
-                if self.port.pending() > 0
-                    && self.wake_pipe.write(&[1u8]).is_ok()
-                {
+                let has_more = !self
+                    .rx_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if has_more && self.wake_pipe.write(&[1u8]).is_ok() {
                     *armed = true;
                 }
             }
@@ -200,6 +241,15 @@ impl NetBackend for HubNetBackend {
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
         self.port.send_frame(buf);
         Ok(buf.len())
+    }
+
+    fn set_sync_rx_handler(&self, handler: Option<SyncRxHandler>) -> bool {
+        let enabled = handler.is_some();
+        *self
+            .sync_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handler;
+        enabled && self.port.is_timed_delivery()
     }
 }
 
@@ -409,17 +459,26 @@ impl VirtioNet {
 // ── RX worker lifecycle ──────────────────────────────
 
 impl VirtioNet {
-    /// Spawn the RX worker thread that polls the backend
-    /// fd and injects received packets into the RX queue.
+    /// Spawn the RX worker thread or register synchronous virtual time RX
+    /// delivery for timed push backends.
     pub fn start_rx_worker(&mut self, mmio_state: Arc<Mutex<VirtioMmioState>>) {
         self.stop_rx_worker();
         self.mmio_state = Some(Arc::downgrade(&mmio_state));
+
+        let weak_mmio = Arc::downgrade(&mmio_state);
+        let sync_mmio = Weak::clone(&weak_mmio);
+        let sync_only =
+            self.backend.set_sync_rx_handler(Some(Arc::new(move |pkt| {
+                inject_rx_packet(&sync_mmio, pkt);
+            })));
+        if sync_only {
+            return;
+        }
 
         self.stop_flag.store(false, Ordering::SeqCst);
         let stop = Arc::clone(&self.stop_flag);
         let backend = Arc::clone(&self.backend);
 
-        let weak_mmio = Arc::downgrade(&mmio_state);
         let handle = std::thread::Builder::new()
             .name("virtio-net-rx".into())
             .spawn(move || {
@@ -432,11 +491,44 @@ impl VirtioNet {
 
     /// Signal the RX worker to stop and join it.
     fn stop_rx_worker(&mut self) {
+        self.backend.set_sync_rx_handler(None);
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.rx_handle.take() {
             let _ = handle.join();
         }
     }
+}
+
+fn inject_rx_packet(mmio_weak: &Weak<Mutex<VirtioMmioState>>, packet: &[u8]) {
+    let Some(mmio_arc) = mmio_weak.upgrade() else {
+        return;
+    };
+    let mut state = mmio_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    deliver_rx_locked(&mut state, packet);
+}
+
+fn deliver_rx_locked(state: &mut VirtioMmioState, packet: &[u8]) {
+    if !state.is_driver_ok() {
+        return;
+    }
+    let Some(space) = state.dma_space() else {
+        return;
+    };
+    let feats = state.negotiated_features();
+    let hdr_size = if feats & VIRTIO_NET_F_MRG_RXBUF != 0 {
+        VIRTIO_NET_HDR_SIZE_MRG
+    } else {
+        VIRTIO_NET_HDR_SIZE_BASE
+    };
+    let queue = match state.queue_mut(0) {
+        Some(q) if q.ready && q.num > 0 => q,
+        _ => return,
+    };
+    let total_len = hdr_size + packet.len();
+    let used = fill_rx_queue_space(hdr_size, queue, &space, packet, total_len);
+    state.inject_rx(0, used);
 }
 
 /// RX worker loop: poll backend fd, read packets, and
@@ -484,26 +576,7 @@ fn rx_worker_loop(
                 }
             }
         };
-        if !state.is_driver_ok() {
-            continue;
-        }
-        let Some(space) = state.dma_space() else {
-            continue;
-        };
-        let feats = state.negotiated_features();
-        let hdr_size = if feats & VIRTIO_NET_F_MRG_RXBUF != 0 {
-            VIRTIO_NET_HDR_SIZE_MRG
-        } else {
-            VIRTIO_NET_HDR_SIZE_BASE
-        };
-        let queue = match state.queue_mut(0) {
-            Some(q) if q.ready && q.num > 0 => q,
-            _ => continue,
-        };
-        let total_len = hdr_size + packet.len();
-        let used =
-            fill_rx_queue_space(hdr_size, queue, &space, packet, total_len);
-        state.inject_rx(0, used);
+        deliver_rx_locked(&mut state, packet);
     }
 }
 
