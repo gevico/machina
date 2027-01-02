@@ -25,6 +25,7 @@ use machina_core::event_queue::EventId;
 use machina_core::vtime::VirtualClock;
 use machina_core::wfi::WfiWaker;
 use machina_hw_core::bus::SysBusDeviceState;
+use machina_hw_core::clock::{ClockListenerId, ClockSource};
 use machina_hw_core::irq::IrqLine;
 use machina_memory::region::MmioOps;
 
@@ -141,6 +142,7 @@ pub struct Aclint {
     virtual_clock: AtomicBool,
     has_vclock: AtomicBool,
     vclock: parking_lot::Mutex<Option<AttachedVirtualClock>>,
+    clock_source: parking_lot::Mutex<Option<(ClockSource, ClockListenerId)>>,
 }
 
 impl Aclint {
@@ -184,6 +186,7 @@ impl Aclint {
             virtual_clock: AtomicBool::new(false),
             has_vclock: AtomicBool::new(false),
             vclock: parking_lot::Mutex::new(None),
+            clock_source: parking_lot::Mutex::new(None),
         }
     }
 
@@ -294,6 +297,34 @@ impl Aclint {
         self.virtual_clock.store(enabled, Ordering::SeqCst);
         self.cancel_timers();
         self.update_mti();
+    }
+
+    /// Attach a unified [`ClockSource`] so ACLINT automatically binds and
+    /// detaches whenever the machine enables or clears virtual time.
+    pub fn attach_clock_source(self: &Arc<Self>, source: ClockSource) {
+        self.detach_clock_source();
+        let weak = Arc::downgrade(self);
+        let bound = source.bound_virtual_clock();
+        let listener_id = source.add_rebind_listener(Arc::new(move |vc| {
+            if let Some(aclint) = weak.upgrade() {
+                if let Some(clock) = vc {
+                    aclint.attach_virtual_clock(clock);
+                } else {
+                    aclint.detach_virtual_clock();
+                }
+            }
+        }));
+        *self.clock_source.lock() = Some((source, listener_id));
+        if let Some(clock) = bound {
+            self.attach_virtual_clock(clock);
+        }
+    }
+
+    /// Detach any attached [`ClockSource`] listener.
+    pub fn detach_clock_source(&self) {
+        if let Some((source, id)) = self.clock_source.lock().take() {
+            source.remove_rebind_listener(id);
+        }
     }
 
     /// Attach a shared [`VirtualClock`] and schedule per hart `mtimecmp`
@@ -842,6 +873,7 @@ impl Aclint {
 
 impl Drop for Aclint {
     fn drop(&mut self) {
+        self.detach_clock_source();
         self.cancel_timers();
         self.detach_virtual_clock();
     }
