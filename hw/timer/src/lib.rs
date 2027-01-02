@@ -254,10 +254,17 @@ impl Ptimer {
         self.sync_virtual_event();
     }
 
+    fn vclock_now_ps(&self) -> Option<u128> {
+        let vc = self.inner.borrow().vclock.clone();
+        vc.map(|c| c.now_ps())
+    }
+
     /// Set the timer period in nanoseconds.
     pub fn set_period(&self, period_ns: u64) {
+        let now_ps = self.vclock_now_ps();
         let in_tx = {
             let mut s = self.inner.borrow();
+            s.materialize_elapsed(now_ps);
             s.freq_hz = 0;
             s.period_ns = period_ns;
             s.period_frac = 0;
@@ -270,8 +277,10 @@ impl Ptimer {
 
     /// Set the timer frequency in Hz.
     pub fn set_freq(&self, freq_hz: u32) {
+        let now_ps = self.vclock_now_ps();
         let in_tx = {
             let mut s = self.inner.borrow();
+            s.materialize_elapsed(now_ps);
             s.set_freq_hz_inner(u64::from(freq_hz));
             s.in_transaction
         };
@@ -290,11 +299,15 @@ impl Ptimer {
     ///
     /// If `reload` is true, also resets the counter to the new limit.
     pub fn set_limit(&self, limit: u64, reload: bool) {
+        let now_ps = if reload { None } else { self.vclock_now_ps() };
         let in_tx = {
             let mut s = self.inner.borrow();
             s.limit = limit;
             if reload {
                 s.delta = limit;
+                s.armed_start_ps = None;
+            } else {
+                s.materialize_elapsed(now_ps);
             }
             if s.delta == 0 && s.need_reload_if_enabled() {
                 s.need_reload = true;
@@ -334,6 +347,7 @@ impl Ptimer {
         let in_tx = {
             let mut s = self.inner.borrow();
             s.delta = count;
+            s.armed_start_ps = None;
             if s.delta == 0 && s.need_reload_if_enabled() {
                 s.need_reload = true;
             }
@@ -368,8 +382,10 @@ impl Ptimer {
 
     /// Stop the timer.
     pub fn stop(&self) {
+        let now_ps = self.vclock_now_ps();
         let in_tx = {
             let mut s = self.inner.borrow();
+            s.materialize_elapsed(now_ps);
             s.enabled = Enabled::Disabled;
             s.in_transaction
         };
@@ -448,6 +464,17 @@ impl Ptimer {
 }
 
 impl PtimerState {
+    fn materialize_elapsed(&mut self, now_ps: Option<u128>) {
+        if !self.clock_gated {
+            if let (Some(now), Some(start)) =
+                (now_ps, self.armed_start_ps.take())
+            {
+                let elapsed = self.elapsed_ticks(now.saturating_sub(start));
+                self.delta = self.delta.saturating_sub(elapsed);
+            }
+        }
+    }
+
     fn need_reload_if_enabled(&self) -> bool {
         self.enabled != Enabled::Disabled
             && self.policy_mask & policy::NO_IMMEDIATE_TRIGGER == 0
@@ -655,6 +682,7 @@ impl Ptimer {
     fn sync_virtual_event_at(&self, base_ps: u128) {
         let plan = {
             let mut s = self.inner.borrow();
+            s.materialize_elapsed(Some(base_ps));
             s.event_gen = s.event_gen.wrapping_add(1);
             let gen = s.event_gen;
             let prev = s.scheduled_event.take();
