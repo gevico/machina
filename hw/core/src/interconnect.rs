@@ -187,8 +187,12 @@ impl VirtualUartLink {
                     UartSide::B => (&mut state.bytes_b_to_a, &mut state.side_a),
                 };
                 *counter += 1;
-                dst.rx_queue.push_back(out);
-                dst.rx_cb.clone()
+                if let Some(cb) = dst.rx_cb.clone() {
+                    Some(cb)
+                } else {
+                    dst.rx_queue.push_back(out);
+                    None
+                }
             };
 
             // Invoke callback outside the link lock so callbacks may write
@@ -223,10 +227,21 @@ impl VirtualUartLink {
     }
 
     fn set_input_cb(&self, side: UartSide, cb: ByteCb) {
-        let mut state = self.inner.lock().unwrap();
-        match side {
-            UartSide::A => state.side_a.rx_cb = Some(cb),
-            UartSide::B => state.side_b.rx_cb = Some(cb),
+        let pending: Vec<u8> = {
+            let mut state = self.inner.lock().unwrap();
+            let slot = match side {
+                UartSide::A => &mut state.side_a,
+                UartSide::B => &mut state.side_b,
+            };
+            slot.rx_cb = Some(Arc::clone(&cb));
+            slot.rx_queue.drain(..).collect()
+        };
+        if !pending.is_empty() {
+            if let Ok(mut f) = cb.lock() {
+                for byte in pending {
+                    f(byte);
+                }
+            }
         }
     }
 }
