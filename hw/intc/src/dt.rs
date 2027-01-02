@@ -378,6 +378,7 @@ impl DtDriver for ClintDriver {
         let (base, size) = ctx.mmio_min(0, MTIME_OFFSET + 8)?;
 
         let clint = Arc::new(Aclint::new_named(&name, num_harts));
+        clint.attach_clock_source(ctx.clock_source());
         clint
             .attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;

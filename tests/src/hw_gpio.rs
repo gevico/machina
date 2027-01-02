@@ -2,9 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use machina_accel::timer::{ClockType, VirtualClock};
 use machina_core::address::GPA;
 use machina_hw_core::bus::SysBus;
+use machina_hw_core::clock::ClockSource;
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_hw_gpio::pl061::{Pl061, Pl061Mmio};
 use machina_hw_gpio::sifive_gpio::{SiFiveGpio, SiFiveGpioMmio};
@@ -48,7 +48,7 @@ fn make_test_aspace() -> (AddressSpace, SysBus) {
 
 #[test]
 fn test_gpio_key_trigger_raises_irq() {
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let sink = Arc::new(TestSink::new());
     let irq = IrqLine::new(Arc::clone(&sink) as Arc<dyn IrqSink>, 0);
 
@@ -59,7 +59,7 @@ fn test_gpio_key_trigger_raises_irq() {
 
 #[test]
 fn test_gpio_key_trigger_on_low_level() {
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let sink = Arc::new(TestSink::new());
     let irq = IrqLine::new(Arc::clone(&sink) as Arc<dyn IrqSink>, 0);
 
@@ -71,7 +71,7 @@ fn test_gpio_key_trigger_on_low_level() {
 
 #[test]
 fn test_gpio_key_irq_lowers_after_timer() {
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let sink = Arc::new(TestSink::new());
     let irq = IrqLine::new(Arc::clone(&sink) as Arc<dyn IrqSink>, 0);
 
@@ -80,13 +80,13 @@ fn test_gpio_key_irq_lowers_after_timer() {
     assert!(sink.level());
 
     // Advance past 100ms
-    clock.step(200_000_000);
+    clock.advance_ns(200_000_000);
     assert!(!sink.level());
 }
 
 #[test]
 fn test_gpio_key_multiple_presses() {
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let sink = Arc::new(TestSink::new());
     let irq = IrqLine::new(Arc::clone(&sink) as Arc<dyn IrqSink>, 0);
 
@@ -95,22 +95,22 @@ fn test_gpio_key_multiple_presses() {
     assert!(sink.level());
 
     // Second press before timer expires (rearms timer)
-    clock.step(50_000_000);
+    clock.advance_ns(50_000_000);
     key.set_gpio(true);
     assert!(sink.level());
 
     // 60ms from retrigger — timer hasn't fired yet
-    clock.step(60_000_000);
+    clock.advance_ns(60_000_000);
     assert!(sink.level());
 
     // Past the retriggered timer
-    clock.step(50_000_000);
+    clock.advance_ns(50_000_000);
     assert!(!sink.level());
 }
 
 #[test]
 fn test_gpio_key_reset_cancels_timer() {
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let sink = Arc::new(TestSink::new());
     let irq = IrqLine::new(Arc::clone(&sink) as Arc<dyn IrqSink>, 0);
 
@@ -123,13 +123,13 @@ fn test_gpio_key_reset_cancels_timer() {
     assert!(sink.level());
 
     // Advance past 100ms — timer was cancelled, IRQ stays high
-    clock.step(200_000_000);
+    clock.advance_ns(200_000_000);
     assert!(sink.level());
 }
 
 #[test]
 fn test_gpio_key_lifecycle_and_mom_identity() {
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let sink = Arc::new(TestSink::new());
     let irq = IrqLine::new(Arc::clone(&sink) as Arc<dyn IrqSink>, 0);
 

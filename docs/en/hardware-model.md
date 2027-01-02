@@ -79,7 +79,11 @@ Inside a project directory, Machina automatically discovers and applies:
 3. `app.overlay` (fallback when neither of the above is present)
 
 Explicit `--overlay <file>` and `--snippet <name>` options are applied after
-auto-discovered project overlays.
+auto-discovered project overlays. You can also use `--overlay` to replace a
+peripheral node with the configurable `machina,fault-stub` driver for fault
+injection and MMIO logging without changing board files; see
+[Verification, Tracing, and Multi Machine Modeling](verification-and-modeling.md)
+for details.
 
 ## System Installation
 

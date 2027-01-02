@@ -11,6 +11,8 @@ categories = ["emulators", "development-tools::debugging"]
 
 [dependencies]
 machina-core = { workspace = true }
+machina-memory = { workspace = true }
+machina-util = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

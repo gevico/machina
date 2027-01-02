@@ -111,6 +111,7 @@ serde         = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 include_dir   = "0.7"
 dirs          = "7"
+object        = { version = "0.36", default-features = false, features = ["read_core", "elf"] }
 
 [profile.release]
 debug = 1

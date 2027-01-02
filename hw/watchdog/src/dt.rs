@@ -10,7 +10,7 @@ use machina_hw_core::dt::{
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
-use crate::k230::{K230Wdt, K230WdtMmio, MMIO_SIZE};
+use crate::k230::{K230Wdt, K230WdtMmio, DEFAULT_FREQ, MMIO_SIZE};
 
 static BINDING: DtBinding = DtBinding {
     compatible: &["machina,k230-wdt"],
@@ -27,6 +27,18 @@ static BINDING: DtBinding = DtBinding {
             kind: DtPropKind::U32List,
             required: false,
             description: "Interrupt specifier of the watchdog timeout",
+        },
+        DtPropSpec {
+            name: "clocks",
+            kind: DtPropKind::U32List,
+            required: false,
+            description: "Clock phandle specifier driving the watchdog",
+        },
+        DtPropSpec {
+            name: "clock-frequency",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Fallback watchdog input clock frequency in Hz",
         },
     ],
     phandle_deps: &[],
@@ -77,6 +89,8 @@ impl DtDriver for K230WdtDriver {
         let (base, size) = ctx.mmio_min(0, MMIO_SIZE)?;
 
         let wdt = K230Wdt::new_named(&name);
+        let clock = ctx.resolve_clock_or_default(u64::from(DEFAULT_FREQ));
+        wdt.attach_device_clock(clock);
         wdt.attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
         let region = MemoryRegion::io(

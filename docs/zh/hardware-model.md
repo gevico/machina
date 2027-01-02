@@ -73,7 +73,9 @@ machina -B ./my-projects --list-boards
 3. 若上述文件均不存在，则回退查找 `app.overlay`
 
 命令行显式传入的 `--overlay <file>` 与 `--snippet <name>` 会叠加在自动发现的
-工程 overlay 之后。
+工程 overlay 之后。借助 `--overlay` 可在不修改内置板卡文件的前提下，将任意外设
+节点替换为可配置的 `machina,fault-stub` 故障桩设备以进行故障注入与 MMIO 追踪，
+详见[仿真验证、可观测性与多机建模指南](verification-and-modeling.md)。
 
 ## 系统安装
 

@@ -14,6 +14,7 @@ mod registry;
 mod root;
 mod runtime;
 mod serial;
+mod session;
 mod validate;
 
 pub use boot::{
@@ -32,8 +33,9 @@ pub use fixup::{apply, CliFixups};
 pub use loader::{apply_loaders, LoaderError, LoaderSpec};
 pub use machine::{
     build_machine, build_machine_from_dtb, build_machine_from_dts, dump_dts,
-    dump_dts_from_dtb, dump_dts_from_dts, Machine, MachineOptions,
-    RuntimeBackends,
+    dump_dts_from_dtb, dump_dts_from_dts, load_elf_symbols,
+    load_elf_symbols_from_options, CustomSerialSlot, GpioInjectorFn, Machine,
+    MachineOptions, RuntimeBackends, UartInjectorFn,
 };
 pub use model::{
     Board, BoardFile, CpuCluster, Machina, SmpRule, SnippetAppend, SnippetFile,
@@ -50,4 +52,5 @@ pub use runtime::{
 pub use serial::{
     parse_serial_specs, resolve_serials, SerialBackends, SerialSpec,
 };
+pub use session::{MultiMachineSession, SessionStopHandle};
 pub use validate::{validate_memory, SkippedNode, ValidationReport};

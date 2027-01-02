@@ -83,11 +83,21 @@ pub fn plan_build(
     let mut order: Vec<(NodeId, &'static dyn DtDriver)> = Vec::new();
     let mut emitted: HashSet<NodeId> = HashSet::new();
     while order.len() < bound.len() {
-        // Stable Kahn step: lowest tree order among ready nodes first.
-        let pick = bound.iter().position(|(node, _)| {
-            !emitted.contains(node)
-                && deps[node].iter().all(|dep| emitted.contains(dep))
-        });
+        // Stable Kahn step: ready fixed clock providers probe before other
+        // ready nodes; within each group preserve tree order.
+        let pick = bound
+            .iter()
+            .position(|(node, driver)| {
+                !emitted.contains(node)
+                    && driver.binding().compatible.contains(&"fixed-clock")
+                    && deps[node].iter().all(|dep| emitted.contains(dep))
+            })
+            .or_else(|| {
+                bound.iter().position(|(node, _)| {
+                    !emitted.contains(node)
+                        && deps[node].iter().all(|dep| emitted.contains(dep))
+                })
+            });
         let Some(index) = pick else {
             let mut nodes = Vec::new();
             for (node, _) in &bound {
@@ -185,6 +195,37 @@ fn node_dependencies(
         if let Some(controller) = controller {
             if controller != node {
                 deps.insert(controller);
+            }
+        }
+    }
+
+    if tree.property(node, "clocks").is_ok() {
+        let cells = tree.get_u32_list(node, "clocks").map_err(|err| {
+            DtError::InvalidProperty {
+                node: path.clone(),
+                prop: String::from("clocks"),
+                reason: err.to_string(),
+            }
+        })?;
+        let mut cursor = 0;
+        while cursor < cells.len() {
+            let phandle = cells[cursor];
+            cursor += 1;
+            let Some(target) = tree.node_by_phandle(phandle) else {
+                break;
+            };
+            let clock_cells =
+                tree.get_u32(target, "#clock-cells").unwrap_or(0) as usize;
+            cursor = cursor.saturating_add(clock_cells);
+            let provider = if bound.contains(&target) {
+                Some(target)
+            } else {
+                nearest_bound_ancestor(tree, bound, target)?
+            };
+            if let Some(provider) = provider {
+                if provider != node {
+                    deps.insert(provider);
+                }
             }
         }
     }

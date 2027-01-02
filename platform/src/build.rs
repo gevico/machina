@@ -20,10 +20,18 @@ use crate::validate::validate_memory;
 /// An overlay file split by how it joins the board tree.
 #[derive(Default)]
 struct Overlays {
-    /// DTS sources compiled together with the board source.
+    /// DTS fragment sources compiled together with the board source.
     sources: Vec<PathBuf>,
-    /// Compiled blobs applied after compilation.
-    blobs: Vec<PathBuf>,
+    /// Plugin DTS sources (`/plugin/;`) and compiled `.dtbo` blobs applied
+    /// in order after base compilation.
+    post_overlays: Vec<PostOverlay>,
+}
+
+enum PostOverlay {
+    /// DTS overlay containing `/plugin/;`, compiled standalone to a `.dtbo`.
+    PluginSource(PathBuf),
+    /// Prebuilt `.dtbo` blob.
+    Blob(PathBuf),
 }
 
 impl Overlays {
@@ -32,12 +40,96 @@ impl Overlays {
             return Err(PlatformError::OverlayMissing { path });
         }
         match path.extension().and_then(|e| e.to_str()) {
-            Some("dts" | "dtsi" | "overlay") => self.sources.push(path),
-            Some("dtbo") => self.blobs.push(path),
+            Some("dts" | "dtsi" | "overlay") => {
+                if is_plugin_dts(&path)? {
+                    self.post_overlays.push(PostOverlay::PluginSource(path));
+                } else {
+                    self.sources.push(path);
+                }
+            }
+            Some("dtbo") => self.post_overlays.push(PostOverlay::Blob(path)),
             _ => return Err(PlatformError::OverlayKind { path }),
         }
         Ok(())
     }
+
+    fn first_source(&self) -> Option<&PathBuf> {
+        if let Some(src) = self.sources.first() {
+            return Some(src);
+        }
+        self.post_overlays.iter().find_map(|item| match item {
+            PostOverlay::PluginSource(p) => Some(p),
+            PostOverlay::Blob(_) => None,
+        })
+    }
+
+    fn apply_post(
+        &self,
+        mut dtb: Vec<u8>,
+        include_dirs: &[&Path],
+    ) -> Result<Vec<u8>, PlatformError> {
+        for item in &self.post_overlays {
+            match item {
+                PostOverlay::PluginSource(path) => {
+                    let input = DtsInput {
+                        file: path,
+                        fragments: &[],
+                        include_dirs,
+                        defines: &[],
+                    };
+                    let blob = machina_dt::compile(&input)
+                        .map_err(|e| dt_compile_err(path, e))?;
+                    dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
+                        .map_err(|e| dt_compile_err(path, e))?;
+                }
+                PostOverlay::Blob(path) => {
+                    let blob =
+                        fs::read(path).map_err(|source| PlatformError::Io {
+                            path: path.clone(),
+                            source,
+                        })?;
+                    dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
+                        .map_err(|e| dt_compile_err(path, e))?;
+                }
+            }
+        }
+        Ok(dtb)
+    }
+}
+
+/// Returns whether a DTS source declares `/plugin/;` outside comments.
+fn is_plugin_dts(path: &Path) -> Result<bool, PlatformError> {
+    let text =
+        fs::read_to_string(path).map_err(|source| PlatformError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut cleaned = String::with_capacity(text.len());
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len()
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'*'
+        {
+            i += 2;
+            while i + 1 < bytes.len()
+                && !(bytes[i] == b'*' && bytes[i + 1] == b'/')
+            {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            cleaned.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Ok(cleaned.contains("/plugin/;"))
 }
 
 fn dt_compile_err(what: &Path, source: DtError) -> PlatformError {
@@ -139,17 +231,9 @@ pub fn build_devicetree(
         include_dirs: &include_dirs,
         defines: &[],
     };
-    let mut dtb =
+    let dtb =
         machina_dt::compile(&input).map_err(|e| dt_compile_err(&board, e))?;
-
-    for path in &overlays.blobs {
-        let blob = fs::read(path).map_err(|source| PlatformError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
-            .map_err(|e| dt_compile_err(path, e))?;
-    }
+    let dtb = overlays.apply_post(dtb, &include_dirs)?;
 
     let mut tree =
         DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(&board, e))?;
@@ -307,17 +391,9 @@ pub fn build_devicetree_from_dts(
         include_dirs: &include_dirs,
         defines: &[],
     };
-    let mut dtb =
+    let dtb =
         machina_dt::compile(&input).map_err(|e| dt_compile_err(dts_path, e))?;
-
-    for path in &overlays.blobs {
-        let blob = fs::read(path).map_err(|source| PlatformError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
-            .map_err(|e| dt_compile_err(path, e))?;
-    }
+    let dtb = overlays.apply_post(dtb, &include_dirs)?;
 
     let mut tree =
         DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(dts_path, e))?;
@@ -349,7 +425,7 @@ pub fn build_devicetree_from_dtb(
             reason: "snippets cannot be applied to a prebuilt .dtb input",
         });
     }
-    let mut dtb = fs::read(dtb_path).map_err(|source| PlatformError::Io {
+    let dtb = fs::read(dtb_path).map_err(|source| PlatformError::Io {
         path: dtb_path.to_path_buf(),
         source,
     })?;
@@ -357,17 +433,10 @@ pub fn build_devicetree_from_dtb(
     for path in extra_overlays {
         overlays.add(path.clone())?;
     }
-    if let Some(src) = overlays.sources.first() {
+    if let Some(src) = overlays.first_source() {
         return Err(PlatformError::DtbSourceOverlay { path: src.clone() });
     }
-    for path in &overlays.blobs {
-        let blob = fs::read(path).map_err(|source| PlatformError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        dtb = machina_dt::apply_overlays(&dtb, &[blob.as_slice()])
-            .map_err(|e| dt_compile_err(path, e))?;
-    }
+    let dtb = overlays.apply_post(dtb, &[])?;
 
     let mut tree =
         DeviceTree::from_dtb(&dtb).map_err(|e| dt_compile_err(dtb_path, e))?;

@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use machina_accel::timer::{ClockType, VirtualClock};
 use machina_core::address::GPA;
 use machina_core::mobject::MObjectInfo;
+use machina_hw_core::clock::ClockSource;
 use machina_hw_core::dt::{
     CpuResetSlot, DtBinding, DtConnectCtx, DtDevice, DtDriver, DtError,
     DtInstance, DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec,
@@ -15,8 +15,13 @@ use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 use machina_memory::RamBlock;
 
+pub use crate::clock_dt::FixedClockDt;
+use crate::clock_dt::FIXED_CLOCK_DRIVER;
 use crate::cpu_reset_ctrl::{
     CpuResetCtrl, CpuResetCtrlMmio, CPU_RESET_CTRL_SIZE,
+};
+use crate::fault_stub::{
+    FaultStubConfig, FaultStubDevice, DEFAULT_FAULT_READ_VALUE,
 };
 use crate::pl050::{Pl050, Pl050Mmio};
 use crate::pvpanic::{
@@ -364,7 +369,7 @@ struct SifiveEAonDriver;
 /// A SiFive E310 AON instance built from a devicetree node.
 pub struct SifiveEAonDt {
     aon: Arc<SiFiveEAon>,
-    clock: Arc<VirtualClock>,
+    clock: ClockSource,
 }
 
 impl SifiveEAonDt {
@@ -374,9 +379,9 @@ impl SifiveEAonDt {
         &self.aon
     }
 
-    /// Returns the virtual clock driving the AON watchdog counter.
+    /// Returns the unified clock source driving the AON watchdog counter.
     #[must_use]
-    pub fn clock(&self) -> &Arc<VirtualClock> {
+    pub fn clock(&self) -> &ClockSource {
         &self.clock
     }
 }
@@ -400,10 +405,10 @@ impl DtDriver for SifiveEAonDriver {
         }
         let (base, size) = ctx.mmio_min(0, SIFIVE_E_AON_MIN_SIZE)?;
 
-        let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+        let clock = ctx.clock_source();
         let aon = Arc::new(SiFiveEAon::new_named_with_freq(
             &name,
-            Arc::clone(&clock),
+            clock.clone(),
             u64::from(freq),
         ));
         aon.attach_to_bus(ctx.sysbus())
@@ -1002,6 +1007,150 @@ impl DtDevice for CpuResetCtrlDt {
     }
 }
 
+static FAULT_STUB_BINDING: DtBinding = DtBinding {
+    compatible: &["machina,fault-stub"],
+    description: "Configurable MMIO fault injection stub device",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "MMIO windows of the fault stub device",
+        },
+        DtPropSpec {
+            name: "machina,read-value",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Default 32 bit value returned on MMIO reads",
+        },
+        DtPropSpec {
+            name: "machina,sticky-read",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Always return read value even after guest writes",
+        },
+        DtPropSpec {
+            name: "machina,ignore-writes",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Drop all writes while still recording counters",
+        },
+        DtPropSpec {
+            name: "machina,log-access",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Emit diagnostic trace records for every MMIO access",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct FaultStubDriver;
+
+/// Fault injection stub instance(s) instantiated from one devicetree node.
+pub struct FaultStubDt {
+    devices: Vec<Arc<FaultStubDevice>>,
+}
+
+impl FaultStubDt {
+    /// Returns the primary fault stub device for the first `reg` entry.
+    #[must_use]
+    pub fn device(&self) -> &Arc<FaultStubDevice> {
+        &self.devices[0]
+    }
+
+    /// Returns all fault stub devices instantiated for the node `reg` entries.
+    #[must_use]
+    pub fn devices(&self) -> &[Arc<FaultStubDevice>] {
+        &self.devices
+    }
+}
+
+impl DtDriver for FaultStubDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &FAULT_STUB_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let count = ctx.mmio_count()?;
+        if count == 0 {
+            return Err(DtError::InvalidProperty {
+                node: path,
+                prop: String::from("reg"),
+                reason: String::from("no MMIO window is listed"),
+            });
+        }
+
+        let read_value =
+            ctx.u32_or("machina,read-value", DEFAULT_FAULT_READ_VALUE)?;
+        let sticky_read = ctx.bool("machina,sticky-read");
+        let ignore_writes = ctx.bool("machina,ignore-writes");
+        let log_access =
+            match ctx.tree.get_bytes(ctx.node, "machina,log-access") {
+                Ok(bytes) => bytes.is_empty() || bytes.iter().any(|b| *b != 0),
+                Err(_) => true,
+            };
+        let config = FaultStubConfig {
+            read_value,
+            sticky_read,
+            ignore_writes,
+            log_access,
+        };
+
+        let mut devices = Vec::with_capacity(count);
+        for index in 0..count {
+            let (base, size) = ctx.mmio(index)?;
+            if size == 0 {
+                return Err(DtError::InvalidProperty {
+                    node: path,
+                    prop: String::from("reg"),
+                    reason: format!("entry {index} has a zero size"),
+                });
+            }
+            let dev_name = if count == 1 {
+                name.clone()
+            } else {
+                format!("{name}.{index}")
+            };
+            let dev = FaultStubDevice::new(&dev_name, size, config);
+            dev.attach_to_bus(ctx.sysbus())
+                .map_err(|e| bus_error(path.clone(), e))?;
+            let region = dev.memory_region();
+            dev.register_mmio(region, GPA::new(base))
+                .map_err(|e| bus_error(path.clone(), e))?;
+            devices.push(dev);
+        }
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(FaultStubDt { devices }),
+        })
+    }
+}
+
+impl DtDevice for FaultStubDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        let (sysbus, space) = ctx.bus_and_space();
+        for dev in &self.devices {
+            dev.realize_onto(sysbus, space)
+                .map_err(|e| bus_error(path.clone(), e))?;
+        }
+        Ok(())
+    }
+
+    fn reset(&self) {
+        for dev in &self.devices {
+            dev.reset_runtime();
+        }
+    }
+}
+
 static SRAM_DRIVER: MemoryDriver = MemoryDriver {
     binding: &SRAM_BINDING,
     access: Access::ReadWrite,
@@ -1023,7 +1172,9 @@ static PVPANIC_DRIVER: PvpanicDriver = PvpanicDriver;
 static PL050_DRIVER: Pl050Driver = Pl050Driver;
 static VIRT_CTRL_DRIVER: VirtCtrlDriver = VirtCtrlDriver;
 static CPU_RESET_CTRL_DRIVER: CpuResetCtrlDriver = CpuResetCtrlDriver;
-static DRIVERS: [&dyn DtDriver; 12] = [
+static FAULT_STUB_DRIVER: FaultStubDriver = FaultStubDriver;
+static DRIVERS: [&dyn DtDriver; 14] = [
+    &FIXED_CLOCK_DRIVER,
     &SRAM_DRIVER,
     &ROM_DRIVER,
     &MEMORY_DRIVER,
@@ -1036,6 +1187,7 @@ static DRIVERS: [&dyn DtDriver; 12] = [
     &PL050_DRIVER,
     &VIRT_CTRL_DRIVER,
     &CPU_RESET_CTRL_DRIVER,
+    &FAULT_STUB_DRIVER,
 ];
 
 /// Returns the devicetree drivers provided by this crate.

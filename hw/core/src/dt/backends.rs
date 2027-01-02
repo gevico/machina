@@ -6,6 +6,7 @@ use machina_core::machine::NetdevOpts;
 
 use crate::block::BlockBackend;
 use crate::chardev::{ByteCb, CharFrontend};
+use crate::clock::ClockRegistry;
 
 /// A request from the guest to change the power state of the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,12 @@ pub trait DtBackends: Send + Sync {
     /// Optional byte callback invoked when the user toggles Ctrl+A C monitor
     /// mode on stdio.
     fn stdio_monitor_cb(&self) -> Option<ByteCb> {
+        None
+    }
+
+    /// Optional shared clock registry for devicetree clock providers and
+    /// consumers.
+    fn clocks(&self) -> Option<Arc<ClockRegistry>> {
         None
     }
 }

@@ -3,6 +3,9 @@ use std::sync::Arc;
 use machina_core::device_cell::DeviceRegs;
 use machina_hw_core::bus::SysBusDeviceState;
 use machina_hw_core::irq::InterruptSource;
+use machina_hw_core::regbank::{
+    FieldAccess, RegWidth, RegisterBank, RegisterSpec,
+};
 use machina_memory::region::MmioOps;
 
 const SIFIVE_GPIO_PINS: usize = 32;
@@ -90,71 +93,47 @@ fn aligned_chunk_size(offset: u64, remaining: u32) -> u32 {
 }
 
 struct SiFiveGpioRegs {
-    value: u32,
-    input_en: u32,
-    output_en: u32,
-    port: u32,
-    pue: u32,
-    ds: u32,
-    rise_ie: u32,
-    rise_ip: u32,
-    fall_ie: u32,
-    fall_ip: u32,
-    high_ie: u32,
-    high_ip: u32,
-    low_ie: u32,
-    low_ip: u32,
-    iof_en: u32,
-    iof_sel: u32,
-    out_xor: u32,
+    bank: RegisterBank,
     // External input
     input_mask: u32,
     ext_input: u32,
 }
 
 impl SiFiveGpioRegs {
-    fn new() -> Self {
+    fn new(name: &str) -> Self {
+        let reg = |reg_name, offset, access| {
+            RegisterSpec::new(reg_name, offset, RegWidth::U32)
+                .access(access)
+                .allow_sizes(&[1, 2, 4])
+        };
+        let specs = vec![
+            reg("VALUE", REG_VALUE, FieldAccess::Ro),
+            reg("INPUT_EN", REG_INPUT_EN, FieldAccess::Rw),
+            reg("OUTPUT_EN", REG_OUTPUT_EN, FieldAccess::Rw),
+            reg("PORT", REG_PORT, FieldAccess::Rw),
+            reg("PUE", REG_PUE, FieldAccess::Rw),
+            reg("DS", REG_DS, FieldAccess::Rw),
+            reg("RISE_IE", REG_RISE_IE, FieldAccess::Rw),
+            reg("RISE_IP", REG_RISE_IP, FieldAccess::W1c),
+            reg("FALL_IE", REG_FALL_IE, FieldAccess::Rw),
+            reg("FALL_IP", REG_FALL_IP, FieldAccess::W1c),
+            reg("HIGH_IE", REG_HIGH_IE, FieldAccess::Rw),
+            reg("HIGH_IP", REG_HIGH_IP, FieldAccess::W1c),
+            reg("LOW_IE", REG_LOW_IE, FieldAccess::Rw),
+            reg("LOW_IP", REG_LOW_IP, FieldAccess::W1c),
+            reg("IOF_EN", REG_IOF_EN, FieldAccess::Rw),
+            reg("IOF_SEL", REG_IOF_SEL, FieldAccess::Rw),
+            reg("OUT_XOR", REG_OUT_XOR, FieldAccess::Rw),
+        ];
         Self {
-            value: 0,
-            input_en: 0,
-            output_en: 0,
-            port: 0,
-            pue: 0,
-            ds: 0,
-            rise_ie: 0,
-            rise_ip: 0,
-            fall_ie: 0,
-            fall_ip: 0,
-            high_ie: 0,
-            high_ip: 0,
-            low_ie: 0,
-            low_ip: 0,
-            iof_en: 0,
-            iof_sel: 0,
-            out_xor: 0,
+            bank: RegisterBank::new(name, specs),
             input_mask: 0,
             ext_input: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.value = 0;
-        self.input_en = 0;
-        self.output_en = 0;
-        self.port = 0;
-        self.pue = 0;
-        self.ds = 0;
-        self.rise_ie = 0;
-        self.rise_ip = 0;
-        self.fall_ie = 0;
-        self.fall_ip = 0;
-        self.high_ie = 0;
-        self.high_ip = 0;
-        self.low_ie = 0;
-        self.low_ip = 0;
-        self.iof_en = 0;
-        self.iof_sel = 0;
-        self.out_xor = 0;
+        self.bank.reset();
         self.input_mask = 0;
         self.ext_input = 0;
     }
@@ -172,15 +151,26 @@ impl SiFiveGpioRegs {
     }
 
     fn update(&mut self) {
+        let mut value = self.bank.raw(REG_VALUE) as u32;
+        let input_en_reg = self.bank.raw(REG_INPUT_EN) as u32;
+        let output_en_reg = self.bank.raw(REG_OUTPUT_EN) as u32;
+        let port_reg = self.bank.raw(REG_PORT) as u32;
+        let pue_reg = self.bank.raw(REG_PUE) as u32;
+        let out_xor_reg = self.bank.raw(REG_OUT_XOR) as u32;
+        let mut high_ip_reg = self.bank.raw(REG_HIGH_IP) as u32;
+        let mut low_ip_reg = self.bank.raw(REG_LOW_IP) as u32;
+        let mut rise_ip_reg = self.bank.raw(REG_RISE_IP) as u32;
+        let mut fall_ip_reg = self.bank.raw(REG_FALL_IP) as u32;
+
         for i in 0..SIFIVE_GPIO_PINS {
-            let prev_ival = Self::extract_bit(self.value, i);
+            let prev_ival = Self::extract_bit(value, i);
             let input = Self::extract_bit(self.ext_input, i);
             let in_mask = Self::extract_bit(self.input_mask, i);
-            let port = Self::extract_bit(self.port, i);
-            let out_xor = Self::extract_bit(self.out_xor, i);
-            let pull = Self::extract_bit(self.pue, i);
-            let output_en = Self::extract_bit(self.output_en, i);
-            let input_en = Self::extract_bit(self.input_en, i);
+            let port = Self::extract_bit(port_reg, i);
+            let out_xor = Self::extract_bit(out_xor_reg, i);
+            let pull = Self::extract_bit(pue_reg, i);
+            let output_en = Self::extract_bit(output_en_reg, i);
+            let input_en = Self::extract_bit(input_en_reg, i);
 
             let oval = output_en && (port ^ out_xor);
             let actual_value = if in_mask {
@@ -193,31 +183,41 @@ impl SiFiveGpioRegs {
 
             let ival = input_en && actual_value;
 
-            // Edge/level interrupts
-            let high_ip = Self::extract_bit(self.high_ip, i) || ival;
-            self.high_ip = Self::deposit_bit(self.high_ip, i, high_ip);
+            // Edge and level interrupts
+            let high_ip = Self::extract_bit(high_ip_reg, i) || ival;
+            high_ip_reg = Self::deposit_bit(high_ip_reg, i, high_ip);
 
-            let low_ip = Self::extract_bit(self.low_ip, i) || !ival;
-            self.low_ip = Self::deposit_bit(self.low_ip, i, low_ip);
+            let low_ip = Self::extract_bit(low_ip_reg, i) || !ival;
+            low_ip_reg = Self::deposit_bit(low_ip_reg, i, low_ip);
 
             let rise_ip =
-                Self::extract_bit(self.rise_ip, i) || (ival && !prev_ival);
-            self.rise_ip = Self::deposit_bit(self.rise_ip, i, rise_ip);
+                Self::extract_bit(rise_ip_reg, i) || (ival && !prev_ival);
+            rise_ip_reg = Self::deposit_bit(rise_ip_reg, i, rise_ip);
 
             let fall_ip =
-                Self::extract_bit(self.fall_ip, i) || (!ival && prev_ival);
-            self.fall_ip = Self::deposit_bit(self.fall_ip, i, fall_ip);
+                Self::extract_bit(fall_ip_reg, i) || (!ival && prev_ival);
+            fall_ip_reg = Self::deposit_bit(fall_ip_reg, i, fall_ip);
 
-            self.value = Self::deposit_bit(self.value, i, ival);
+            value = Self::deposit_bit(value, i, ival);
         }
+
+        self.bank.set_raw(REG_VALUE, u64::from(value));
+        self.bank.set_raw(REG_HIGH_IP, u64::from(high_ip_reg));
+        self.bank.set_raw(REG_LOW_IP, u64::from(low_ip_reg));
+        self.bank.set_raw(REG_RISE_IP, u64::from(rise_ip_reg));
+        self.bank.set_raw(REG_FALL_IP, u64::from(fall_ip_reg));
     }
 
     fn irq_pending(&self, i: usize) -> bool {
         let pin = 1u32 << i;
-        let mut pending = self.high_ip & self.high_ie;
-        pending |= self.low_ip & self.low_ie;
-        pending |= self.rise_ip & self.rise_ie;
-        pending |= self.fall_ip & self.fall_ie;
+        let mut pending = (self.bank.raw(REG_HIGH_IP) as u32)
+            & (self.bank.raw(REG_HIGH_IE) as u32);
+        pending |= (self.bank.raw(REG_LOW_IP) as u32)
+            & (self.bank.raw(REG_LOW_IE) as u32);
+        pending |= (self.bank.raw(REG_RISE_IP) as u32)
+            & (self.bank.raw(REG_RISE_IE) as u32);
+        pending |= (self.bank.raw(REG_FALL_IP) as u32)
+            & (self.bank.raw(REG_FALL_IE) as u32);
         (pending & pin) != 0
     }
 }
@@ -240,7 +240,7 @@ impl SiFiveGpio {
     pub fn new_named(local_id: &str) -> Self {
         Self {
             state: parking_lot::Mutex::new(SysBusDeviceState::new(local_id)),
-            regs: DeviceRegs::new(SiFiveGpioRegs::new()),
+            regs: DeviceRegs::new(SiFiveGpioRegs::new(local_id)),
             outputs: parking_lot::Mutex::new(
                 [const { None }; SIFIVE_GPIO_PINS],
             ),
@@ -304,28 +304,8 @@ impl MmioOps for SiFiveGpioMmio {
             return lo | (hi << 32);
         }
 
-        let regs = self.0.regs.borrow();
-        let value = match offset {
-            REG_VALUE => u64::from(regs.value),
-            REG_INPUT_EN => u64::from(regs.input_en),
-            REG_OUTPUT_EN => u64::from(regs.output_en),
-            REG_PORT => u64::from(regs.port),
-            REG_PUE => u64::from(regs.pue),
-            REG_DS => u64::from(regs.ds),
-            REG_RISE_IE => u64::from(regs.rise_ie),
-            REG_RISE_IP => u64::from(regs.rise_ip),
-            REG_FALL_IE => u64::from(regs.fall_ie),
-            REG_FALL_IP => u64::from(regs.fall_ip),
-            REG_HIGH_IE => u64::from(regs.high_ie),
-            REG_HIGH_IP => u64::from(regs.high_ip),
-            REG_LOW_IE => u64::from(regs.low_ie),
-            REG_LOW_IP => u64::from(regs.low_ip),
-            REG_IOF_EN => u64::from(regs.iof_en),
-            REG_IOF_SEL => u64::from(regs.iof_sel),
-            REG_OUT_XOR => u64::from(regs.out_xor),
-            _ => 0,
-        };
-        value & access_mask(size)
+        let mut regs = self.0.regs.borrow();
+        regs.bank.read(offset, size).unwrap_or(0)
     }
 
     fn write(&self, offset: u64, size: u32, val: u64) {
@@ -339,26 +319,13 @@ impl MmioOps for SiFiveGpioMmio {
             return;
         }
 
-        let value = (val & access_mask(size)) as u32;
+        if offset == REG_VALUE {
+            return;
+        }
+
         let mut regs = self.0.regs.borrow();
-        match offset {
-            REG_INPUT_EN => regs.input_en = value,
-            REG_OUTPUT_EN => regs.output_en = value,
-            REG_PORT => regs.port = value,
-            REG_PUE => regs.pue = value,
-            REG_DS => regs.ds = value,
-            REG_RISE_IE => regs.rise_ie = value,
-            REG_RISE_IP => regs.rise_ip &= !value,
-            REG_FALL_IE => regs.fall_ie = value,
-            REG_FALL_IP => regs.fall_ip &= !value,
-            REG_HIGH_IE => regs.high_ie = value,
-            REG_HIGH_IP => regs.high_ip &= !value,
-            REG_LOW_IE => regs.low_ie = value,
-            REG_LOW_IP => regs.low_ip &= !value,
-            REG_IOF_EN => regs.iof_en = value,
-            REG_IOF_SEL => regs.iof_sel = value,
-            REG_OUT_XOR => regs.out_xor = value,
-            _ => return,
+        if regs.bank.write(offset, size, val).is_none() {
+            return;
         }
         regs.update();
         drop(regs);

@@ -25,6 +25,7 @@ pub struct FlatRange {
     pub size: u64,
     pub kind: FlatRangeKind,
     pub offset_in_region: u64,
+    pub name: Arc<str>,
 }
 
 impl FlatRange {
@@ -51,6 +52,7 @@ struct RawRange {
     priority: i32,
     kind: FlatRangeKind,
     offset_in_region: u64,
+    name: Arc<str>,
 }
 
 impl FlatView {
@@ -119,6 +121,7 @@ impl FlatView {
                             block: Arc::clone(block),
                         },
                         offset_in_region: 0,
+                        name: Arc::from(region.name.as_str()),
                     });
                 }
             }
@@ -133,6 +136,7 @@ impl FlatView {
                             block: Arc::clone(block),
                         },
                         offset_in_region: 0,
+                        name: Arc::from(region.name.as_str()),
                     });
                 }
             }
@@ -145,6 +149,7 @@ impl FlatView {
                         ops: Arc::clone(ops),
                     },
                     offset_in_region: 0,
+                    name: Arc::from(region.name.as_str()),
                 });
             }
             RegionType::Alias {
@@ -196,6 +201,7 @@ impl FlatView {
                             block: Arc::clone(block),
                         },
                         offset_in_region: alias_off,
+                        name: Arc::from(target.name.as_str()),
                     });
                 }
             }
@@ -211,6 +217,7 @@ impl FlatView {
                             block: Arc::clone(block),
                         },
                         offset_in_region: alias_off,
+                        name: Arc::from(target.name.as_str()),
                     });
                 }
             }
@@ -223,6 +230,7 @@ impl FlatView {
                         ops: Arc::clone(ops),
                     },
                     offset_in_region: alias_off,
+                    name: Arc::from(target.name.as_str()),
                 });
             }
             RegionType::Alias {
@@ -321,6 +329,7 @@ impl FlatView {
             size: end - start,
             kind,
             offset_in_region: raw.offset_in_region + offset_delta,
+            name: Arc::clone(&raw.name),
         });
     }
 }

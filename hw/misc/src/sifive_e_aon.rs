@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use machina_accel::timer::VirtualClock;
 use machina_core::device_cell::DeviceRegs;
 use machina_hw_core::bus::SysBusDeviceState;
+use machina_hw_core::clock::ClockSource;
 use machina_hw_core::irq::InterruptSource;
 use machina_memory::region::MmioOps;
 
@@ -36,7 +36,7 @@ struct SiFiveEAonRegs {
     wdogcmp0: u16,
     wdogcount: u32,
     wdogunlock: u8,
-    restart_time: i64,
+    restart_time: u64,
     wdogclk_freq: u64,
 }
 
@@ -66,24 +66,24 @@ pub struct SiFiveEAon {
     state: parking_lot::Mutex<SysBusDeviceState>,
     regs: DeviceRegs<SiFiveEAonRegs>,
     irq: parking_lot::Mutex<Option<InterruptSource>>,
-    clock: Arc<VirtualClock>,
+    clock: ClockSource,
 }
 
 impl SiFiveEAon {
     #[must_use]
-    pub fn new(clock: Arc<VirtualClock>) -> Self {
+    pub fn new(clock: ClockSource) -> Self {
         Self::with_freq(clock, SIFIVE_E_LFCLK_DEFAULT_FREQ)
     }
 
     #[must_use]
-    pub fn with_freq(clock: Arc<VirtualClock>, wdogclk_freq: u64) -> Self {
+    pub fn with_freq(clock: ClockSource, wdogclk_freq: u64) -> Self {
         Self::new_named_with_freq("sifive_e_aon", clock, wdogclk_freq)
     }
 
     #[must_use]
     pub fn new_named_with_freq(
         local_id: &str,
-        clock: Arc<VirtualClock>,
+        clock: ClockSource,
         wdogclk_freq: u64,
     ) -> Self {
         Self {
@@ -112,14 +112,12 @@ impl SiFiveEAon {
 
 impl Default for SiFiveEAon {
     fn default() -> Self {
-        Self::new(Arc::new(VirtualClock::new(
-            machina_accel::timer::ClockType::Virtual,
-        )))
+        Self::new(ClockSource::new())
     }
 }
 
-fn muldiv64(val: i64, num: u64, den: u64) -> i64 {
-    (val * num as i64) / den as i64
+fn muldiv64(val: u64, num: u64, den: u64) -> u64 {
+    ((u128::from(val) * u128::from(num)) / u128::from(den)) as u64
 }
 
 fn field_get(val: u32, pos: u8) -> u32 {
@@ -139,20 +137,20 @@ fn field_set(val: u32, pos: u8, bit: u32) -> u32 {
     }
 }
 
-fn update_wdogcount(regs: &mut SiFiveEAonRegs, now: i64) {
+fn update_wdogcount(regs: &mut SiFiveEAonRegs, now: u64) {
     let en_always = field_get(regs.wdogcfg, WDOGCFG_EN_ALWAYS);
     let en_core_awake = field_get(regs.wdogcfg, WDOGCFG_EN_CORE_AWAKE);
     if en_always == 0 && en_core_awake == 0 {
         return;
     }
-    let delta_ns = now - regs.restart_time;
+    let delta_ns = now.saturating_sub(regs.restart_time);
     let ticks = muldiv64(delta_ns, regs.wdogclk_freq, 1_000_000_000);
     regs.wdogcount =
         regs.wdogcount.wrapping_add(ticks as u32) & WDOGCOUNT_VALUE_MASK;
     regs.restart_time = now;
 }
 
-fn update_state(regs: &mut SiFiveEAonRegs, now: i64) {
+fn update_state(regs: &mut SiFiveEAonRegs, now: u64) {
     update_wdogcount(regs, now);
 
     let scale = scale_get(regs.wdogcfg);
@@ -180,7 +178,7 @@ impl MmioOps for SiFiveEAonMmio {
         }
         // WDT region
         if offset < SIFIVE_E_AON_RTC {
-            let now = self.0.clock.get_ns();
+            let now = self.0.clock.now_ns();
             let mut regs = self.0.regs.borrow();
             match offset {
                 AON_WDT_WDOGCFG => u64::from(regs.wdogcfg),
@@ -218,7 +216,7 @@ impl MmioOps for SiFiveEAonMmio {
         }
 
         let value = val as u32;
-        let now = self.0.clock.get_ns();
+        let now = self.0.clock.now_ns();
         let mut regs = self.0.regs.borrow();
 
         match offset {

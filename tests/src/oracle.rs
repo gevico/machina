@@ -1122,7 +1122,7 @@ fn test_oracle_batch1_led() {
 
 #[test]
 fn test_oracle_batch1_gpio_key() {
-    use machina_accel::timer::{ClockType, VirtualClock};
+    use machina_hw_core::clock::ClockSource;
     use machina_hw_core::irq::{IrqLine, IrqSink};
     use machina_hw_gpio::GpioKey;
     use std::sync::Arc;
@@ -1138,7 +1138,7 @@ fn test_oracle_batch1_gpio_key() {
     }
 
     let sink = Arc::new(KeySink::default());
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 0);
     let key = GpioKey::new(irq, clock.clone());
     let key2 = key.clone();
@@ -2503,7 +2503,7 @@ fn gpio_key_irq_oracle_regs(
 
 #[test]
 fn test_gpio_key_runtime_oracle_matches_arm_virt_press_release() {
-    use machina_accel::timer::{ClockType, VirtualClock};
+    use machina_hw_core::clock::ClockSource;
     use machina_hw_core::irq::{IrqLine, IrqSink};
     use machina_hw_gpio::GpioKey;
     use std::sync::Mutex;
@@ -2539,12 +2539,12 @@ fn test_gpio_key_runtime_oracle_matches_arm_virt_press_release() {
         };
 
     let sink = Arc::new(KeySink::default());
-    let clock = Arc::new(VirtualClock::new(ClockType::Virtual));
+    let clock = ClockSource::new();
     let irq = IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 3);
     let key = GpioKey::new(irq, clock.clone());
 
     key.set_gpio(true);
-    clock.step(100_000_000);
+    clock.advance_ns(100_000_000);
 
     let (actual_regs, actual_irqs) =
         gpio_key_irq_oracle_regs(&sink.events.lock().unwrap());
