@@ -129,10 +129,10 @@ flowchart LR
   * `pace_to_host(stop_check)` 在开启 `real_time_pacing` 时以不超过 5 ms 的可中断分片将虚拟时间限速到宿主机实时时钟。
 * **`QuantumScheduler`**（`machina_core::vtime`）：协调单个 `TimeDomain` 内的多核 vCPU 按时间片同步执行（`arrive_quantum` / `arrive_quantum_with_insns`），支持调试暂停让出栅栏（`enter_pause` / `leave_pause`）；当所有活跃 vCPU 都进入 WFI（`enter_wfi` / `enter_wfi_with_insns`）时直接调用 `warp_to_next_event()` 跃迁时间，并通过内部事件观察者在有新事件入队或重算时立即唤醒等待线程。
 * **`TimeDomain` 与 `TimeDomainCoordinator`**（`machina_core::time_domain`）：每个 `TimeDomain` 封装独立的一组 `VirtualClock` 与 `QuantumScheduler`；`TimeDomainCoordinator` 管理多个时间域以及通过 `add_link(domain_a, domain_b, link_latency_ps)` 建立的双向链路，通过 `safe_horizon_ps`、`wait_for_horizon` 与 `sync_domain` 严格执行保守延迟上界约束 `current_ps <= min_neighbor(neighbor_ps + link_latency_ps)`。协调器在内部互斥锁下统一维护各 vCPU 的 WFI 与退出状态（`enter_vcpu_wfi`、`leave_vcpu_wfi`、`exit_vcpu`、`mark_vcpu_running`），当全部活跃时间域均处于 WFI 或同步等待状态时，选择全局最早且满足安全约束的待触发事件所在时间域执行跃迁，彻底消除跨时间域死锁。
-* **定时器与看门狗集成**：
-  * `Aclint` 通过 `Aclint::attach_virtual_clock` 绑定 `VirtualClock`，以 `aclint-hart-<N>` 标签将各核 `mtimecmp` 到期事件直接注册到 `EventQueue`，并同步皮秒级 WFI 唤醒截止时刻（`WfiWaker`）。
-  * RISC-V Sstc（`stimecmp`）到期事件以 `sstc-hart-<N>` 标签直接调度到 `EventQueue`。
-  * `Ptimer`（`hw/timer/src/lib.rs`）与 `K230Wdt`（`hw/watchdog/src/k230.rs`）通过 `attach_virtual_clock` 接入 `EventQueue` 实现确定性超时派发。
+* **统一外设时钟与定时器抽象**：
+  * 外设模型只需调用 `ClockSource`、`DeviceClock` 与 `Ptimer`（`machina_hw_core::clock` 与 `machina_hw_timer`），无需引入或感知底层的 `VirtualClock`、`QuantumScheduler` 或 `TimeDomain` 实现。
+  * `ClockRegistry` 持有共享的 `ClockSource`，并通过 `DtProbeCtx::clock_source()` 以及 `resolve_clock()` / `resolve_clock_or_default()` 自动注入到外设时钟中；机器启动时仅需调用 `ClockRegistry::bind_virtual_clock`，即可统一将 `Aclint`、`Ptimer`、`K230Wdt`、`SiFiveEAon`、`GpioKey` 及后续外设自动接入当前 `EventQueue`。
+  * RISC-V Sstc（`stimecmp`）与 LoongArch 架构定时器的 `IDLE` 到期事件直接以 `sstc-hart-<N>` 与 `loongarch-idle-timer` 标签调度到 `EventQueue`。
 * **Rust 接口配置**：构建机器前设置 `MachineOptions::virtual_time`，或运行前调用 `Machine::set_virtual_time(Some(cfg))`。多机协同场景可通过 `Machine::set_time_domain` 绑定统一时间域。运行期间可通过 `Machine::virtual_clock()`、`Machine::time_domain()` 或监视器命令（`info vtime` / `query-vtime`）查询虚拟时间状态。
 
 ## 3. 层级设备时钟树（`DeviceClock` 与 `ClockRegistry`）
