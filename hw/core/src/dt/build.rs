@@ -18,6 +18,7 @@ use super::{
     IrqDomainMap,
 };
 use crate::bus::SysBus;
+use crate::clock::ClockRegistry;
 
 /// The planned and probed devices of one device tree.
 ///
@@ -36,6 +37,8 @@ pub struct DtBuild<'t> {
     irq_domains: IrqDomainMap,
     /// Child buses registered during probe, keyed by controller node.
     buses: BusMap,
+    /// Shared clock registry populated during probe.
+    clocks: Arc<ClockRegistry>,
 }
 
 impl<'t> DtBuild<'t> {
@@ -60,6 +63,7 @@ impl<'t> DtBuild<'t> {
         let plan = plan_build(tree, registry)?;
         let mut irq_domains = IrqDomainMap::new();
         let mut buses = BusMap::new();
+        let clocks = backends.clocks().unwrap_or_default();
         let mut instances = Vec::new();
         for (node, driver) in &plan.order {
             validate(driver.binding(), tree, *node)?;
@@ -71,7 +75,8 @@ impl<'t> DtBuild<'t> {
                 backends,
             )
             .with_instances(&instances)
-            .with_buses(&mut buses);
+            .with_buses(&mut buses)
+            .with_clocks(Arc::clone(&clocks));
             instances.push(driver.probe(&mut ctx)?);
         }
         Ok(Self {
@@ -80,6 +85,7 @@ impl<'t> DtBuild<'t> {
             instances,
             irq_domains,
             buses,
+            clocks,
         })
     }
 
@@ -174,5 +180,11 @@ impl<'t> DtBuild<'t> {
         self.buses
             .get(&node)
             .and_then(|bus| Arc::clone(bus).downcast::<T>().ok())
+    }
+
+    /// Returns the shared clock registry populated during probe.
+    #[must_use]
+    pub fn clocks(&self) -> &Arc<ClockRegistry> {
+        &self.clocks
     }
 }

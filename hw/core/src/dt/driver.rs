@@ -1,7 +1,7 @@
 //! Driver and device traits of the devicetree driver framework.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use machina_core::mobject::MObjectInfo;
 use machina_dt::{DeviceTree, NodeId};
@@ -13,6 +13,7 @@ use super::{CpuResetSlot, DtBackends, DtBinding, DtError, PowerHandle};
 use crate::block::BlockBackend;
 use crate::bus::SysBus;
 use crate::chardev::CharFrontend;
+use crate::clock::{ClockRegistry, DeviceClock};
 use crate::irq::IrqLine;
 
 /// Interrupt domains keyed by the controller node they serve.
@@ -41,6 +42,8 @@ pub struct DtProbeCtx<'a> {
     instances: &'a [DtInstance],
     /// Buses registered by parent controllers probed so far.
     buses: Option<&'a mut BusMap>,
+    /// Shared clock registry for devicetree clock providers and consumers.
+    pub clocks: Arc<ClockRegistry>,
 }
 
 impl<'a> DtProbeCtx<'a> {
@@ -53,6 +56,7 @@ impl<'a> DtProbeCtx<'a> {
         irq_domains: &'a mut IrqDomainMap,
         backends: &'a dyn DtBackends,
     ) -> Self {
+        let clocks = backends.clocks().unwrap_or_default();
         Self {
             tree,
             node,
@@ -61,6 +65,7 @@ impl<'a> DtProbeCtx<'a> {
             backends,
             instances: &[],
             buses: None,
+            clocks,
         }
     }
 
@@ -78,6 +83,42 @@ impl<'a> DtProbeCtx<'a> {
     pub fn with_buses(mut self, buses: &'a mut BusMap) -> Self {
         self.buses = Some(buses);
         self
+    }
+
+    /// Attaches a shared [`ClockRegistry`] to this probe context.
+    #[must_use]
+    pub fn with_clocks(mut self, clocks: Arc<ClockRegistry>) -> Self {
+        self.clocks = clocks;
+        self
+    }
+
+    /// Returns the shared [`ClockRegistry`] attached to this probe context.
+    #[must_use]
+    pub fn clocks(&self) -> &Arc<ClockRegistry> {
+        &self.clocks
+    }
+
+    /// Resolves the input clock for the probed node.
+    ///
+    /// Looks up the first phandle in the `clocks` property inside
+    /// [`ClockRegistry`], falling back to creating a [`DeviceClock`] from the
+    /// node's `clock-frequency` property when present.
+    #[must_use]
+    pub fn resolve_clock(&self) -> Option<Arc<Mutex<DeviceClock>>> {
+        if let Ok(cells) = self.tree.get_u32_list(self.node, "clocks") {
+            if let Some(&phandle) = cells.first() {
+                if let Some(clock) = self.clocks.get_by_phandle(phandle) {
+                    return Some(clock);
+                }
+            }
+        }
+        let freq_hz = self
+            .tree
+            .get_u32(self.node, "clock-frequency")
+            .map(u64::from)
+            .or_else(|_| self.tree.get_u64(self.node, "clock-frequency"))
+            .ok()?;
+        Some(Arc::new(Mutex::new(DeviceClock::new(freq_hz))))
     }
 
     /// Registers `bus` as the child bus provided by the probed node.

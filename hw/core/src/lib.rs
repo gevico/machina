@@ -6,11 +6,13 @@ pub mod chardev;
 pub mod clock;
 pub mod dt;
 pub mod fdt;
+pub mod interconnect;
 pub mod irq;
 pub mod loader;
 pub mod mdev;
 pub mod property;
 pub mod qdev;
+pub mod regbank;
 pub mod reset;
 pub mod typeinfo;
 
