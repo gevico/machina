@@ -1797,3 +1797,42 @@ fn time_domain_idle_wfi_advance_respects_inbound_causal_bound() {
     coord3.mark_domain_exited(d_b.id);
     assert!(c_waiter.join().unwrap());
 }
+
+#[test]
+fn quantum_scheduler_wfi_handoff_wakes_turn_waiter() {
+    let clock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let sched = Arc::new(QuantumScheduler::new(Arc::clone(&clock), 2));
+    let v1_acquired = Arc::new(AtomicBool::new(false));
+    let v0_wake = Arc::new(AtomicBool::new(false));
+
+    // vCPU 0 holds the initial turn while vCPU 1 blocks in acquire_turn.
+    assert!(sched.acquire_turn(0, || false));
+
+    let sched_v1 = Arc::clone(&sched);
+    let clock_v1 = Arc::clone(&clock);
+    let v1_acq = Arc::clone(&v1_acquired);
+    let v0_wk = Arc::clone(&v0_wake);
+    let t1 = std::thread::spawn(move || {
+        assert!(sched_v1.acquire_turn(1, || false));
+        v1_acq.store(true, Ordering::Release);
+        clock_v1.advance_by_insns(5);
+        v0_wk.store(true, Ordering::Release);
+        sched_v1.wake_all();
+        sched_v1.mark_exited(1);
+    });
+
+    std::thread::sleep(Duration::from_millis(15));
+    assert!(
+        !v1_acquired.load(Ordering::Acquire),
+        "vCPU 1 must wait while vCPU 0 holds the turn"
+    );
+
+    // vCPU 0 enters WFI directly without yielding first; this must hand off
+    // the turn and wake vCPU 1 without deadlocking.
+    let woken = sched.enter_wfi(0, || v0_wake.load(Ordering::Acquire));
+    assert!(woken);
+    t1.join().unwrap();
+    assert!(v1_acquired.load(Ordering::Acquire));
+    assert_eq!(clock.insns(), 5);
+    sched.mark_exited(0);
+}
