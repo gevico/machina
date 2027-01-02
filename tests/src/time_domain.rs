@@ -1836,3 +1836,82 @@ fn quantum_scheduler_wfi_handoff_wakes_turn_waiter() {
     assert_eq!(clock.insns(), 5);
     sched.mark_exited(0);
 }
+
+#[test]
+fn ptimer_tick_drive_and_schedule_honor_device_clock_gating() {
+    use machina_accel::timer::{ClockType, VirtualClock as TimerClock};
+    use machina_hw_timer::{drive_ptimer, schedule_ptimer};
+
+    // 1. Direct tick() / step() and drive_ptimer() honor clock gating without
+    // decrementing counter or accumulating residual ticks while gated.
+    let clk = Arc::new(Mutex::new(DeviceClock::new(1_000_000))); // 1 us period
+    let fires = Arc::new(AtomicUsize::new(0));
+    let fires_cb = Arc::clone(&fires);
+    let ptimer = Ptimer::new(
+        Some(Arc::new(move || {
+            fires_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    ptimer.attach_device_clock(Arc::clone(&clk));
+    ptimer.set_limit(4, true);
+    ptimer.run(true);
+
+    // Gate off the device clock: tick(), step(), and drive_ptimer() must be
+    // complete no ops.
+    DeviceClock::set_enabled(&clk, false);
+    assert!(ptimer.is_clock_gated());
+    assert!(!ptimer.tick());
+    assert_eq!(ptimer.step(10), 0);
+    let legacy_clk = TimerClock::new(ClockType::Virtual);
+    assert_eq!(drive_ptimer(&ptimer, &legacy_clk, 10_500), 0);
+    assert_eq!(ptimer.get_count(), 4);
+    assert_eq!(fires.load(Ordering::Acquire), 0);
+
+    // Ungate and confirm full 4 ticks remain with no leaked residual.
+    DeviceClock::set_enabled(&clk, true);
+    assert!(!ptimer.is_clock_gated());
+    assert_eq!(drive_ptimer(&ptimer, &legacy_clk, 3_500), 0);
+    assert_eq!(ptimer.get_count(), 1);
+    assert_eq!(fires.load(Ordering::Acquire), 0);
+    assert_eq!(drive_ptimer(&ptimer, &legacy_clk, 500), 1);
+    assert_eq!(fires.load(Ordering::Acquire), 1);
+
+    // 2. schedule_ptimer() pauses countdown while gated and resumes cleanly
+    // once the device clock is reenabled.
+    let sched_fires = Arc::new(AtomicUsize::new(0));
+    let sched_fires_cb = Arc::clone(&sched_fires);
+    let sched_ptimer = Ptimer::new(
+        Some(Arc::new(move || {
+            sched_fires_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    let sched_clk = Arc::new(Mutex::new(DeviceClock::new(1_000_000)));
+    sched_ptimer.attach_device_clock(Arc::clone(&sched_clk));
+    sched_ptimer.set_limit(3, true);
+    sched_ptimer.run(true);
+
+    let timer_clock = Arc::new(TimerClock::new(ClockType::Virtual));
+    let _handle =
+        schedule_ptimer(Arc::clone(&sched_ptimer), Arc::clone(&timer_clock));
+
+    DeviceClock::set_enabled(&sched_clk, false);
+    for _ in 0..5 {
+        timer_clock.step(1_000);
+    }
+    assert_eq!(sched_ptimer.get_count(), 3);
+    assert_eq!(sched_fires.load(Ordering::Acquire), 0);
+
+    DeviceClock::set_enabled(&sched_clk, true);
+    timer_clock.step(1_000);
+    timer_clock.step(1_000);
+    assert_eq!(sched_ptimer.get_count(), 1);
+    assert_eq!(sched_fires.load(Ordering::Acquire), 0);
+    timer_clock.step(1_000);
+    assert_eq!(sched_fires.load(Ordering::Acquire), 1);
+}
