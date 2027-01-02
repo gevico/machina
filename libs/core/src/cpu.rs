@@ -230,6 +230,15 @@ pub trait GuestCpu {
         false
     }
 
+    /// Optional remaining instruction budget for deterministic virtual
+    /// time slices. Returns `None` in wall clock mode.
+    fn virtual_time_budget(&self) -> Option<u32> {
+        None
+    }
+
+    /// Hook invoked when tracing guest function entries at `pc`.
+    fn on_func_trace(&mut self, _pc: u64) {}
+
     // -- GDB support (default no-op) --
 
     /// Check if GDB single-step mode is active.
