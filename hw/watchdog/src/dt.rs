@@ -28,6 +28,18 @@ static BINDING: DtBinding = DtBinding {
             required: false,
             description: "Interrupt specifier of the watchdog timeout",
         },
+        DtPropSpec {
+            name: "clocks",
+            kind: DtPropKind::U32List,
+            required: false,
+            description: "Clock phandle specifier driving the watchdog",
+        },
+        DtPropSpec {
+            name: "clock-frequency",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Fallback watchdog input clock frequency in Hz",
+        },
     ],
     phandle_deps: &[],
     on_bus: None,
@@ -77,6 +89,9 @@ impl DtDriver for K230WdtDriver {
         let (base, size) = ctx.mmio_min(0, MMIO_SIZE)?;
 
         let wdt = K230Wdt::new_named(&name);
+        if let Some(clock) = ctx.resolve_clock() {
+            wdt.attach_device_clock(clock);
+        }
         wdt.attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
         let region = MemoryRegion::io(
