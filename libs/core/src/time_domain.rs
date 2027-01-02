@@ -78,7 +78,12 @@ impl DomainState {
         let running = self.running_vcpu_count();
         let waiters = self.parked_waiter_count();
         let wfi = self.wfi_vcpu_count();
-        waiters >= running && (wfi > 0 || waiters > 0)
+        let required = if self.scheduler.has_turn_holder() {
+            running.min(1)
+        } else {
+            running
+        };
+        waiters >= required && (wfi > 0 || waiters > 0)
     }
 
     fn earliest_waiter(&self) -> Option<&DomainWaiter> {
@@ -619,6 +624,7 @@ impl TimeDomainCoordinator {
     }
 
     fn pick_earliest_safe_wfi_warp(state: &CoordinatorState) -> Option<usize> {
+        let all_wfi = Self::all_active_in_wfi(state);
         let mut best: Option<(u128, usize)> = None;
         for (id, d) in state.domains.iter().enumerate() {
             if !d.is_in_wfi() {
@@ -627,20 +633,7 @@ impl TimeDomainCoordinator {
             let Some(ev_ps) = d.clock.next_event_ps() else {
                 continue;
             };
-            let mut safe = true;
-            for (&nb_id, &lat) in &d.links {
-                let nb = &state.domains[nb_id];
-                if nb.exited {
-                    continue;
-                }
-                if let Some(w) = nb.earliest_waiter() {
-                    if ev_ps > w.min_target_ps.saturating_add(lat) {
-                        safe = false;
-                        break;
-                    }
-                }
-            }
-            if !safe {
+            if !all_wfi && !Self::can_advance_to(state, id, ev_ps) {
                 continue;
             }
             if best.is_none_or(|(best_ps, best_id)| {
@@ -670,6 +663,23 @@ impl TimeDomainCoordinator {
         best.map(|(_, id, wid)| (id, wid))
     }
 
+    fn inbound_causal_bound(
+        state: &CoordinatorState,
+        domain_id: usize,
+    ) -> Option<u128> {
+        let domain = &state.domains[domain_id];
+        let mut bound: Option<u128> = None;
+        for (&m_id, &m_lat) in &domain.links {
+            let m = &state.domains[m_id];
+            if m.exited {
+                continue;
+            }
+            let cand = m.time_ps.saturating_add(m_lat);
+            bound = Some(bound.map_or(cand, |cur| cur.min(cand)));
+        }
+        bound
+    }
+
     fn pick_idle_wfi_advance(
         state: &CoordinatorState,
     ) -> Option<(usize, u128)> {
@@ -689,7 +699,12 @@ impl TimeDomainCoordinator {
             if min_needed <= nb.time_ps {
                 continue;
             }
-            let mut advance_to = w.desired_target_ps.saturating_sub(lat);
+            let Some(inbound_bound) = Self::inbound_causal_bound(state, nb_id)
+            else {
+                continue;
+            };
+            let mut advance_to =
+                w.desired_target_ps.saturating_sub(lat).min(inbound_bound);
             if let Some(ev) = nb.clock.next_event_ps() {
                 if min_needed >= ev {
                     continue;
@@ -705,6 +720,36 @@ impl TimeDomainCoordinator {
                 best = Some((nb_id, advance_to));
             }
         }
-        best
+        if best.is_some() {
+            return best;
+        }
+        // Transitive multi hop WFI chains: advance the earliest lagging WFI
+        // domain within its own inbound causal bound so downstream WFI
+        // neighbors and the blocked waiter can make progress.
+        let mut fallback: Option<(u128, usize, u128)> = None;
+        for (nb_id, nb) in state.domains.iter().enumerate() {
+            if !nb.is_in_wfi() {
+                continue;
+            }
+            let Some(inbound_bound) = Self::inbound_causal_bound(state, nb_id)
+            else {
+                continue;
+            };
+            let mut advance_to = inbound_bound;
+            if let Some(ev) = nb.clock.next_event_ps() {
+                if advance_to >= ev {
+                    advance_to = ev.saturating_sub(1);
+                }
+            }
+            if advance_to <= nb.time_ps {
+                continue;
+            }
+            if fallback.is_none_or(|(best_t, best_id, _)| {
+                (nb.time_ps, nb_id) < (best_t, best_id)
+            }) {
+                fallback = Some((nb.time_ps, nb_id, advance_to));
+            }
+        }
+        fallback.map(|(_, id, target)| (id, target))
     }
 }
