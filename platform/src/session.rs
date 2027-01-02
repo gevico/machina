@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use machina_core::time_domain::{TimeDomain, TimeDomainCoordinator};
-use machina_core::vtime::{VirtualClock, VirtualTimeConfig};
+use machina_core::vtime::{QuantumScheduler, VirtualClock, VirtualTimeConfig};
 use machina_hw_core::interconnect::{
     TimedDeliverFn, VirtualCanBus, VirtualEthernetHub, VirtualUartLink,
 };
@@ -116,12 +116,18 @@ fn make_bus_timed_deliver(
 
 struct MachineDomainExitGuard {
     coordinator: Arc<TimeDomainCoordinator>,
+    scheduler: Arc<QuantumScheduler>,
     domain_id: usize,
+    vcpu_range: std::ops::Range<usize>,
     remaining_machines: Arc<AtomicUsize>,
 }
 
 impl Drop for MachineDomainExitGuard {
     fn drop(&mut self) {
+        for vcpu_idx in self.vcpu_range.clone() {
+            self.coordinator.exit_vcpu(self.domain_id, vcpu_idx);
+            self.scheduler.mark_exited(vcpu_idx);
+        }
         if self.remaining_machines.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.coordinator.mark_domain_exited(self.domain_id);
         }
@@ -508,10 +514,8 @@ impl MultiMachineSession {
             return Ok(BTreeMap::new());
         }
 
-        let mut exit_bindings: HashMap<
-            String,
-            (Arc<TimeDomainCoordinator>, usize, Arc<AtomicUsize>),
-        > = HashMap::new();
+        let mut exit_bindings: HashMap<String, MachineDomainExitGuard> =
+            HashMap::new();
 
         let coordinated = if let Some(cfg) = self.vtime_config {
             let coordinator = TimeDomainCoordinator::new();
@@ -580,13 +584,19 @@ impl MultiMachineSession {
                     Arc::clone(&assigned.domain),
                     assigned.base_vcpu_idx,
                 );
+                let count = vcpu_counts.get(name).copied().unwrap_or(0);
                 exit_bindings.insert(
                     name.clone(),
-                    (
-                        Arc::clone(&coordinator),
-                        assigned.domain.id,
-                        Arc::clone(&assigned.remaining_machines),
-                    ),
+                    MachineDomainExitGuard {
+                        coordinator: Arc::clone(&coordinator),
+                        scheduler: Arc::clone(&assigned.domain.scheduler),
+                        domain_id: assigned.domain.id,
+                        vcpu_range: assigned.base_vcpu_idx
+                            ..(assigned.base_vcpu_idx + count),
+                        remaining_machines: Arc::clone(
+                            &assigned.remaining_machines,
+                        ),
+                    },
                 );
             }
 
@@ -722,15 +732,7 @@ impl MultiMachineSession {
             let mut handles = Vec::with_capacity(self.machines.len());
             for (name, machine) in &mut self.machines {
                 let name_ref = name.as_str();
-                let exit_guard = exit_bindings.remove(name).map(
-                    |(coordinator, domain_id, remaining_machines)| {
-                        MachineDomainExitGuard {
-                            coordinator,
-                            domain_id,
-                            remaining_machines,
-                        }
-                    },
-                );
+                let exit_guard = exit_bindings.remove(name);
                 handles.push((
                     name_ref,
                     scope.spawn(move || {
