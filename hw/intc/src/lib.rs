@@ -5,6 +5,7 @@ pub mod aplic;
 pub mod dintc;
 pub mod dt;
 pub mod eiointc;
+pub mod gicv3;
 pub mod imsic;
 pub mod ipi;
 pub mod liointc;

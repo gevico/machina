@@ -44,6 +44,7 @@ Machina 将编码与代码审查标准按五个职责视角组织。每次改动
 - **指令集精确性**：指令译码、CSR 权限检查、MMU/PMP 异常与中断投递须符合 RISC-V
   与 LoongArch 架构手册，并通过 QEMU difftest 与 oracle 校验。
 - **复位与多核一致**：设备须完整实现复位、校验 MMIO 访问宽度并按核精确路由中断与唤醒。
+- **外设建模与测试标准**：新增外设模型须遵循 [外设建模规范与测试标准](device-modeling.md) 中的 crate 归属、统一 `ClockSource` / `DeviceClock` / `Ptimer` 接口与六层一致性测试要求。
 
 ## 5. 文档与测试（Documentation & Testing）
 

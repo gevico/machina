@@ -22,24 +22,44 @@ use machina_core::stimulus::{StimulusAction, StimulusQueue};
 use machina_core::time_domain::TimeDomainCoordinator;
 use machina_core::vtime::{QuantumScheduler, VirtualClock};
 use machina_dt::NodeId;
+use machina_guest_aarch64::aarch64::cpu::{
+    Aarch64Cpu, Aarch64CpuInterruptState,
+    EXIT_FLAG_PTR_OFFSET as AARCH64_EXIT_FLAG_PTR_OFFSET,
+    GUEST_BASE_OFFSET as AARCH64_GUEST_BASE_OFFSET,
+};
+use machina_guest_aarch64::aarch64::sysreg::{
+    SYS_CNTFRQ_EL0, SYS_CNTPCT_EL0, SYS_CNTP_CTL_EL0, SYS_CNTP_CVAL_EL0,
+    SYS_CNTP_TVAL_EL0, SYS_CNTVCT_EL0, SYS_CNTV_CTL_EL0, SYS_CNTV_CVAL_EL0,
+    SYS_CNTV_TVAL_EL0, SYS_ICC_EOIR1_EL1, SYS_ICC_IAR1_EL1,
+    SYS_ICC_IGRPEN1_EL1, SYS_ICC_PMR_EL1, SYS_ICC_SGI1R_EL1,
+};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, LoongArchCpuInterruptState, EXIT_FLAG_PTR_CPU_OFFSET,
     GUEST_BASE_CPU_OFFSET,
 };
 use machina_guest_riscv::riscv::cpu::RiscvCpu;
 use machina_guest_riscv::riscv::csr::PrivLevel;
+use machina_hw_arm::dt::ArmCpuDt;
 use machina_hw_char::dt::Uart16550Dt;
 use machina_hw_core::clock::ClockRegistry;
 use machina_hw_core::dt::{CpuResetSlot, CpuResetTarget, PowerRequest};
+use machina_hw_core::irq::{InterruptSource, IrqSink};
 use machina_hw_intc::aclint::Aclint;
-use machina_hw_intc::dt::ClintDt;
+use machina_hw_intc::dt::{ClintDt, GicV3Dt};
+use machina_hw_intc::gicv3::GicV3;
 use machina_hw_loongarch::dt::{EiointcDt, LoongArchCpuDt, LoongArchIpiDt};
 use machina_hw_loongarch::iocsr::VirtIocsrBus;
 use machina_hw_misc::dt::MemoryDt;
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_hw_riscv::sbi::SbiBackend;
+use machina_hw_timer::arm_generic::ArmGenericTimer;
+use machina_hw_timer::dt::ArmGenericTimerDt;
 use machina_memory::ram::RamBlock;
 use machina_memory::AddressSpace;
+use machina_system::aarch64_cpu::{
+    aarch64_soft_mmu_config, Aarch64FullSystemCpu, PsciCpuOnCallback,
+    RealtimeClockSync,
+};
 use machina_system::cpus::{
     exit_flag_ptr_offset, riscv_soft_mmu_config, FullSystemCpu,
 };
@@ -81,11 +101,13 @@ pub struct MachineRunResult {
 enum ClusterIsa {
     Riscv,
     LoongArch,
+    Aarch64,
 }
 
 enum ResolvedCpu {
     Riscv(Arc<RiscvHartDt>),
     LoongArch(Arc<LoongArchCpuDt>),
+    Aarch64(Arc<ArmCpuDt>),
 }
 
 impl ResolvedCpu {
@@ -93,6 +115,7 @@ impl ResolvedCpu {
         match self {
             Self::Riscv(_) => ClusterIsa::Riscv,
             Self::LoongArch(_) => ClusterIsa::LoongArch,
+            Self::Aarch64(_) => ClusterIsa::Aarch64,
         }
     }
 }
@@ -172,6 +195,10 @@ fn discover_clusters(
             downcast_instance::<LoongArchCpuDt>(machine, cpu_ref.node)
         {
             ResolvedCpu::LoongArch(la)
+        } else if let Some(arm) =
+            downcast_instance::<ArmCpuDt>(machine, cpu_ref.node)
+        {
+            ResolvedCpu::Aarch64(arm)
         } else {
             return Err(PlatformError::Runtime {
                 reason: format!(
@@ -188,6 +215,7 @@ fn discover_clusters(
                 .unwrap_or_else(|| match resolved.isa() {
                     ClusterIsa::Riscv => String::from("riscv"),
                     ClusterIsa::LoongArch => String::from("loongarch"),
+                    ClusterIsa::Aarch64 => String::from("aarch64"),
                 });
         grouped
             .entry(cname)
@@ -360,6 +388,7 @@ struct ClusterCleanup {
     vtime_clocks: Option<Arc<ClockRegistry>>,
     vtime_stimulus: Option<Arc<StimulusQueue>>,
     loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
+    aarch64_irqs: Vec<Arc<Aarch64CpuInterruptState>>,
     reset_slots: Vec<Arc<CpuResetSlot>>,
     rfence_slots: Vec<Arc<RemoteFenceSlot>>,
     monitor_state: Option<Arc<MonitorState>>,
@@ -411,6 +440,10 @@ impl Drop for ClusterCleanup {
             hart.wfi_waker().clear_virtual_clock();
         }
         for irq_state in &self.loongarch_irqs {
+            irq_state.set_exit_request(None);
+            irq_state.set_wake_hook(None);
+        }
+        for irq_state in &self.aarch64_irqs {
             irq_state.set_exit_request(None);
             irq_state.set_wake_hook(None);
         }
@@ -695,6 +728,276 @@ fn prepare_loongarch_cluster(
         mgr,
         env,
         _iocsr_bus: iocsr_bus,
+    }
+}
+
+struct Aarch64CpuIrqSink(Arc<Aarch64CpuInterruptState>);
+
+impl IrqSink for Aarch64CpuIrqSink {
+    fn set_irq(&self, _irq: u32, level: bool) {
+        self.0.set_irq(level);
+    }
+}
+
+struct GicPpiSink {
+    gic: Arc<GicV3>,
+    cpu: usize,
+    ppi: u32,
+}
+
+impl IrqSink for GicPpiSink {
+    fn set_irq(&self, _irq: u32, level: bool) {
+        self.gic.set_ppi(self.cpu, self.ppi, level);
+    }
+}
+
+fn apply_aarch64_boot_state(cpu: &mut Aarch64Cpu, boot: &CpuBootState) {
+    cpu.pc = boot.entry;
+    for &(reg, val) in &boot.gprs {
+        if (reg as usize) < cpu.xregs.len() {
+            cpu.xregs[reg as usize] = val;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_aarch64_cluster(
+    machine: &Machine,
+    members: Vec<(usize, ResolvedCpu)>,
+    ram: &(u64, Arc<RamBlock>),
+    address_space: &Arc<AddressSpace>,
+    consistency: PlatformConsistency,
+    vtime: &mut Option<VtimeRuntime>,
+    realtime_clock: Option<&Arc<RealtimeClockSync>>,
+    symbol_table: Option<&Arc<SymbolTable>>,
+    cleanup: &mut ClusterCleanup,
+) -> PreparedCluster {
+    let mut backend = new_host_backend();
+    backend.set_guest_base_offset(AARCH64_GUEST_BASE_OFFSET);
+    backend.set_fflags_offset(0);
+    backend.mmio = Some(aarch64_soft_mmu_config());
+    backend.exit_flag_ptr_off = i32::try_from(AARCH64_EXIT_FLAG_PTR_OFFSET)
+        .expect("AArch64 exit_flag_ptr offset fits in i32");
+    let env = ExecEnv::new_with_consistency(backend, consistency);
+    let shared = env.shared.clone();
+
+    let stop_signal = Arc::clone(machine.stop_signal());
+    let running_flag = stop_signal.running_flag();
+    let psci_stop = Arc::clone(&stop_signal);
+    let power_slot = machine.power_request_slot();
+    let psci_cb: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |kind| {
+        let req = match kind {
+            0 => PowerRequest::Shutdown,
+            1 => PowerRequest::Reset,
+            other => PowerRequest::Fail(other),
+        };
+        *power_slot.lock().expect("power_request lock") = Some(req);
+        psci_stop.stop();
+    });
+    let mut mgr = CpuManager::with_stop_signal(stop_signal);
+
+    let gic =
+        find_first_instance::<GicV3Dt>(machine).map(|d| Arc::clone(d.device()));
+    let timer = find_first_instance::<ArmGenericTimerDt>(machine)
+        .map(|d| Arc::clone(d.device()));
+
+    let mut cpu_reset_map: HashMap<u64, Arc<CpuResetSlot>> = HashMap::new();
+    for (_, resolved) in &members {
+        if let ResolvedCpu::Aarch64(arm_dt) = resolved {
+            cpu_reset_map.insert(
+                u64::from(arm_dt.cpu_id() & 0xFF),
+                Arc::clone(arm_dt.reset_slot()),
+            );
+        }
+    }
+    let psci_cpu_on_cb: PsciCpuOnCallback =
+        Arc::new(move |target_mpidr, entry_pc, context_id| {
+            let aff0 = target_mpidr & 0xFF;
+            let Some(slot) = cpu_reset_map.get(&aff0) else {
+                return -2; // PSCI_INVALID_PARAMETERS
+            };
+            if slot.try_power_on_with_arg(entry_pc, context_id) {
+                0 // PSCI_SUCCESS
+            } else {
+                -4 // PSCI_ALREADY_ON
+            }
+        });
+
+    let mut irq_states: Vec<Arc<Aarch64CpuInterruptState>> =
+        Vec::with_capacity(members.len());
+    for (local_idx, (cpu_idx, resolved)) in members.into_iter().enumerate() {
+        let ResolvedCpu::Aarch64(arm_dt) = resolved else {
+            unreachable!("AArch64 cluster contains only AArch64 CPUs");
+        };
+        let boot_cpu = &machine.boot().cpus[cpu_idx];
+        let mut cpu = Aarch64Cpu::new();
+        cpu.set_cpu_id(arm_dt.cpu_id());
+        apply_aarch64_boot_state(&mut cpu, boot_cpu);
+
+        if let Some(ref gic_dev) = gic {
+            let gic_ref = Arc::clone(gic_dev);
+            let cpu_slot = local_idx;
+            cpu.gic_hook =
+                Some(Arc::new(move |id, write_val| match (id, write_val) {
+                    (SYS_ICC_IAR1_EL1, None) => {
+                        u64::from(gic_ref.ack_irq(cpu_slot))
+                    }
+                    (SYS_ICC_EOIR1_EL1, Some(v)) => {
+                        gic_ref.eoi_irq(cpu_slot, v as u32);
+                        0
+                    }
+                    (SYS_ICC_SGI1R_EL1, Some(v)) => {
+                        gic_ref.send_sgi(cpu_slot, v);
+                        0
+                    }
+                    (SYS_ICC_PMR_EL1, Some(v)) => {
+                        gic_ref.set_cpu_pmr(cpu_slot, v as u8);
+                        0
+                    }
+                    (SYS_ICC_IGRPEN1_EL1, Some(v)) => {
+                        gic_ref.set_cpu_igrpen1(cpu_slot, (v & 1) != 0);
+                        0
+                    }
+                    _ => 0,
+                }));
+        }
+
+        if let Some(ref timer_dev) = timer {
+            let t_ref = if local_idx == 0 {
+                Arc::clone(timer_dev)
+            } else {
+                let cpu_timer = ArmGenericTimer::new(
+                    timer_dev.freq_hz(),
+                    machine.clocks().clock_source(),
+                );
+                if let Some(ref gic_dev) = gic {
+                    cpu_timer.connect_phys_irq(InterruptSource::new(
+                        Arc::new(GicPpiSink {
+                            gic: Arc::clone(gic_dev),
+                            cpu: local_idx,
+                            ppi: 30,
+                        }),
+                        0,
+                    ));
+                    cpu_timer.connect_virt_irq(InterruptSource::new(
+                        Arc::new(GicPpiSink {
+                            gic: Arc::clone(gic_dev),
+                            cpu: local_idx,
+                            ppi: 27,
+                        }),
+                        0,
+                    ));
+                }
+                cpu_timer
+            };
+            let rt_hook = realtime_clock.map(Arc::clone);
+            cpu.cntfrq_el0 = t_ref.freq_hz();
+            cpu.timer_hook = Some(Arc::new(move |id, write_val| {
+                if let Some(ref rt) = rt_hook {
+                    rt.sync();
+                }
+                match (id, write_val) {
+                    (SYS_CNTFRQ_EL0, None) => t_ref.freq_hz(),
+                    (SYS_CNTPCT_EL0 | SYS_CNTVCT_EL0, None) => {
+                        t_ref.counter_ticks()
+                    }
+                    (SYS_CNTP_CTL_EL0, None) => t_ref.read_ctl(false),
+                    (SYS_CNTP_CTL_EL0, Some(v)) => {
+                        t_ref.write_ctl(false, v);
+                        0
+                    }
+                    (SYS_CNTP_CVAL_EL0, None) => t_ref.read_cval(false),
+                    (SYS_CNTP_CVAL_EL0, Some(v)) => {
+                        t_ref.write_cval(false, v);
+                        0
+                    }
+                    (SYS_CNTP_TVAL_EL0, None) => t_ref.read_tval(false),
+                    (SYS_CNTP_TVAL_EL0, Some(v)) => {
+                        t_ref.write_tval(false, v);
+                        0
+                    }
+                    (SYS_CNTV_CTL_EL0, None) => t_ref.read_ctl(true),
+                    (SYS_CNTV_CTL_EL0, Some(v)) => {
+                        t_ref.write_ctl(true, v);
+                        0
+                    }
+                    (SYS_CNTV_CVAL_EL0, None) => t_ref.read_cval(true),
+                    (SYS_CNTV_CVAL_EL0, Some(v)) => {
+                        t_ref.write_cval(true, v);
+                        0
+                    }
+                    (SYS_CNTV_TVAL_EL0, None) => t_ref.read_tval(true),
+                    (SYS_CNTV_TVAL_EL0, Some(v)) => {
+                        t_ref.write_tval(true, v);
+                        0
+                    }
+                    _ => 0,
+                }
+            }));
+        }
+
+        let interrupts = Arc::clone(arm_dt.interrupt_state());
+        if let Some(ref gic_dev) = gic {
+            gic_dev.connect_cpu_output(
+                local_idx,
+                InterruptSource::new(
+                    Arc::new(Aarch64CpuIrqSink(Arc::clone(&interrupts))),
+                    0,
+                ),
+            );
+        }
+
+        let mut fs_cpu = Aarch64FullSystemCpu::new_with_interrupts(
+            cpu,
+            Arc::clone(&ram.1),
+            ram.0,
+            Some(Arc::clone(address_space)),
+            Arc::clone(&running_flag),
+            Arc::clone(&interrupts),
+        );
+        fs_cpu.set_psci_power_callback(Arc::clone(&psci_cb));
+        fs_cpu.set_psci_cpu_on_callback(Arc::clone(&psci_cpu_on_cb));
+        if let Some(rt) = realtime_clock {
+            fs_cpu.set_realtime_clock(Arc::clone(rt));
+        }
+        let power_state = power_state_for(boot_cpu);
+        arm_dt
+            .reset_slot()
+            .attach(Arc::new(PowerStateResetTarget(Arc::clone(&power_state))));
+        cleanup.reset_slots.push(Arc::clone(arm_dt.reset_slot()));
+        fs_cpu.set_power_state(power_state);
+        fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
+        fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
+        if let Some(ref mut vt) = vtime {
+            let slot = vt.next_vcpu_idx;
+            vt.next_vcpu_idx += 1;
+            fs_cpu.set_virtual_time(
+                Arc::clone(&vt.vclock),
+                Arc::clone(&vt.sched),
+                slot,
+            );
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                fs_cpu
+                    .set_time_domain_coordinator(Arc::clone(coord), domain_id);
+            }
+        }
+        if let Some(sym) = symbol_table {
+            fs_cpu.set_symbol_table(Arc::clone(sym));
+        }
+        mgr.add_aarch64_cpu(fs_cpu);
+        irq_states.push(interrupts);
+    }
+
+    for (local_idx, irq_state) in irq_states.iter().enumerate() {
+        let exit_req = mgr.aarch64_cpu(local_idx).exit_request_handle();
+        irq_state.set_exit_request(Some(exit_req));
+    }
+    cleanup.aarch64_irqs.extend(irq_states);
+
+    PreparedCluster {
+        mgr,
+        env,
+        _iocsr_bus: None,
     }
 }
 
@@ -1121,6 +1424,16 @@ impl Machine {
 
         let symbol_table = self.symbol_table();
 
+        let realtime_clock = if vtime.is_none()
+            && clusters.iter().any(|c| c.isa == ClusterIsa::Aarch64)
+        {
+            Some(Arc::new(RealtimeClockSync::new(
+                self.clocks().clock_source().active_clock(),
+            )))
+        } else {
+            None
+        };
+
         let mut next_gdb_cpu_idx = 0usize;
         let mut riscv_cluster_indices: Vec<usize> = Vec::new();
         let mut rfence_slots: HashMap<u32, Arc<RemoteFenceSlot>> =
@@ -1150,6 +1463,17 @@ impl Machine {
                     &address_space,
                     consistency.clone(),
                     &mut vtime,
+                    symbol_table.as_ref(),
+                    &mut cleanup,
+                ),
+                ClusterIsa::Aarch64 => prepare_aarch64_cluster(
+                    self,
+                    cluster.members,
+                    &ram,
+                    &address_space,
+                    consistency.clone(),
+                    &mut vtime,
+                    realtime_clock.as_ref(),
                     symbol_table.as_ref(),
                     &mut cleanup,
                 ),
@@ -1243,6 +1567,16 @@ impl Machine {
         let mut panic_msg: Option<String> = None;
 
         std::thread::scope(|scope| {
+            let pacemaker = realtime_clock.as_ref().map(|rt| {
+                let rt = Arc::clone(rt);
+                let running = Arc::clone(&running_flag);
+                scope.spawn(move || {
+                    while running.load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        rt.sync();
+                    }
+                })
+            });
             let mut handles = Vec::with_capacity(prepared.len());
             for cluster in &mut prepared {
                 let stop = Arc::clone(&stop_signal);
@@ -1264,6 +1598,9 @@ impl Machine {
                         });
                     }
                 }
+            }
+            if let Some(handle) = pacemaker {
+                let _ = handle.join();
             }
         });
 

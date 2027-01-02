@@ -10,6 +10,7 @@ use machina_hw_core::dt::{
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
+use crate::arm_generic::{ArmGenericTimer, ARM_TIMER_DEFAULT_FREQ_HZ};
 use crate::sifive_pwm::{SiFivePwm, SiFivePwmMmio};
 use crate::sse_counter::{
     SseCounter, SseCounterControlMmio, SseCounterStatusMmio,
@@ -455,11 +456,108 @@ impl DtDevice for SseTimerDt {
     }
 }
 
+static ARM_GENERIC_TIMER_BINDING: DtBinding = DtBinding {
+    compatible: &["arm,armv8-timer", "arm,armv7-timer"],
+    description: "ARM Architected Generic Timer",
+    properties: &[
+        DtPropSpec {
+            name: "interrupts",
+            kind: DtPropKind::U32List,
+            required: false,
+            description:
+                "PPI specifiers (secure phys, non-secure phys, virt, hyp)",
+        },
+        DtPropSpec {
+            name: "clock-frequency",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Architectural counter frequency in Hz",
+        },
+        DtPropSpec {
+            name: "always-on",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Timer remains active across low-power states",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct ArmGenericTimerDriver;
+
+/// Devicetree-probed ARMv8 Architected Generic Timer.
+pub struct ArmGenericTimerDt {
+    timer: Arc<ArmGenericTimer>,
+}
+
+impl ArmGenericTimerDt {
+    /// Returns the underlying [`ArmGenericTimer`] instance.
+    #[must_use]
+    pub fn device(&self) -> &Arc<ArmGenericTimer> {
+        &self.timer
+    }
+}
+
+impl DtDriver for ArmGenericTimerDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &ARM_GENERIC_TIMER_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let freq_hz = ctx
+            .tree
+            .get_u32(ctx.node, "clock-frequency")
+            .map(u64::from)
+            .unwrap_or(ARM_TIMER_DEFAULT_FREQ_HZ);
+        let timer = ArmGenericTimer::new(freq_hz, ctx.clock_source());
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(ArmGenericTimerDt { timer }),
+        })
+    }
+}
+
+impl DtDevice for ArmGenericTimerDt {
+    fn connect(&self, ctx: &mut DtConnectCtx<'_>) -> Result<(), DtError> {
+        let count = ctx.irq_count()?;
+        // Standard DT order: 0 = secure phys, 1 = non-secure phys, 2 = virt.
+        if count >= 2 {
+            let line = ctx.irq(1)?;
+            let irq = line.irq_num();
+            self.timer.connect_phys_irq(InterruptSource::new(
+                Arc::new(LineSink(line)),
+                irq,
+            ));
+        }
+        if count >= 3 {
+            let line = ctx.irq(2)?;
+            let irq = line.irq_num();
+            self.timer.connect_virt_irq(InterruptSource::new(
+                Arc::new(LineSink(line)),
+                irq,
+            ));
+        }
+        Ok(())
+    }
+
+    fn reset(&self) {
+        self.timer.reset();
+    }
+}
+
 static SIFIVE_PWM_DRIVER: SifivePwmDriver = SifivePwmDriver;
 static SSE_COUNTER_DRIVER: SseCounterDriver = SseCounterDriver;
 static SSE_TIMER_DRIVER: SseTimerDriver = SseTimerDriver;
-static DRIVERS: [&dyn DtDriver; 3] =
-    [&SIFIVE_PWM_DRIVER, &SSE_COUNTER_DRIVER, &SSE_TIMER_DRIVER];
+static ARM_GENERIC_TIMER_DRIVER: ArmGenericTimerDriver = ArmGenericTimerDriver;
+static DRIVERS: [&dyn DtDriver; 4] = [
+    &SIFIVE_PWM_DRIVER,
+    &SSE_COUNTER_DRIVER,
+    &SSE_TIMER_DRIVER,
+    &ARM_GENERIC_TIMER_DRIVER,
+];
 
 /// Returns the devicetree drivers provided by this crate.
 #[must_use]

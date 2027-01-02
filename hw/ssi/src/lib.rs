@@ -165,6 +165,33 @@ impl Default for SpiBus {
     }
 }
 
+impl machina_hw_core::bus::MBus for SpiBus {
+    fn bus_name(&self) -> &str {
+        "spi"
+    }
+
+    fn bus_type(&self) -> &'static str {
+        machina_hw_core::typeinfo::TYPE_SPI_BUS
+    }
+
+    fn child_count(&self) -> usize {
+        self.slaves.lock().unwrap().len()
+    }
+
+    fn reset_bus(&self) {
+        let mut slaves = self.slaves.lock().unwrap();
+        for entry in slaves.iter_mut() {
+            entry.cs_state = None;
+            let inactive = match entry.slave.cs_polarity() {
+                SpiCsPolarity::High => false,
+                SpiCsPolarity::Low | SpiCsPolarity::None => true,
+            };
+            entry.slave.set_cs(inactive);
+        }
+        *self.last_result.lock().unwrap() = 0;
+    }
+}
+
 /// Errors that can occur during SPI bus operations.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SpiBusError {

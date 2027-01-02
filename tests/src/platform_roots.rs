@@ -97,6 +97,7 @@ fn extra_root_boards_are_listed_and_resolvable() {
         names(&root),
         [
             "k230",
+            "aarch64-virt",
             "hetero-demo",
             "loongarch64-ref",
             "riscv64-ref",
@@ -149,6 +150,7 @@ fn board_root_env_adds_each_listed_root() {
         names(&root),
         [
             "k230",
+            "aarch64-virt",
             "hetero-demo",
             "loongarch64-ref",
             "riscv64-ref",

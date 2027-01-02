@@ -1,15 +1,16 @@
 //! Devicetree driver for the QEMU firmware configuration interface.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use machina_core::address::GPA;
 use machina_hw_core::dt::{
     DtBinding, DtDevice, DtDriver, DtError, DtInstance, DtPostBuildCtx,
     DtProbeCtx, DtPropKind, DtPropSpec,
 };
+use machina_memory::address_space::AddressSpace;
 use machina_memory::region::MemoryRegion;
 
-use crate::{FwCfg, FwCfgMmio};
+use crate::{FwCfg, FwCfgDmaAccess, FwCfgMmio};
 
 static BINDING: DtBinding = DtBinding {
     compatible: &["qemu,fw-cfg-mmio"],
@@ -27,6 +28,13 @@ static BINDING: DtBinding = DtBinding {
             required: false,
             description: "The DMA interface is cache coherent",
         },
+        DtPropSpec {
+            name: "big-endian",
+            kind: DtPropKind::Bool,
+            required: false,
+            description:
+                "Use big-endian MMIO selector and DMA address registers",
+        },
     ],
     phandle_deps: &[],
     on_bus: None,
@@ -39,9 +47,36 @@ const REG_BLOCK_LEN: u64 = 0x18;
 
 struct FwCfgDriver;
 
+struct AddressSpaceDma(Weak<AddressSpace>);
+
+impl FwCfgDmaAccess for AddressSpaceDma {
+    fn dma_read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let Some(space) = self.0.upgrade() else {
+            return Ok(0);
+        };
+        if space.read_bytes(GPA::new(addr), buf) {
+            Ok(buf.len())
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn dma_write(&self, addr: u64, buf: &[u8]) -> Result<usize, String> {
+        let Some(space) = self.0.upgrade() else {
+            return Ok(0);
+        };
+        if space.write_bytes(GPA::new(addr), buf) {
+            Ok(buf.len())
+        } else {
+            Ok(0)
+        }
+    }
+}
+
 /// Instance of the firmware configuration device built from a node.
 pub struct FwCfgDt {
     fw_cfg: Arc<FwCfg>,
+    mmio: Arc<FwCfgMmio>,
 }
 
 fn bus_error(path: String, err: impl std::fmt::Display) -> DtError {
@@ -66,10 +101,14 @@ impl DtDriver for FwCfgDriver {
         fw_cfg
             .attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
+        let mmio = Arc::new(FwCfgMmio::new(Arc::clone(&fw_cfg)));
+        if ctx.bool("big-endian") {
+            mmio.set_big_endian_mmio(true);
+        }
         let region = MemoryRegion::io(
             &name,
             size,
-            Arc::new(FwCfgMmio::new(Arc::clone(&fw_cfg))),
+            Arc::clone(&mmio) as Arc<dyn machina_memory::region::MmioOps>,
         );
         fw_cfg
             .register_mmio(region, GPA::new(base))
@@ -77,7 +116,7 @@ impl DtDriver for FwCfgDriver {
 
         Ok(DtInstance {
             node: ctx.node,
-            device: Arc::new(FwCfgDt { fw_cfg }),
+            device: Arc::new(FwCfgDt { fw_cfg, mmio }),
         })
     }
 }
@@ -87,6 +126,19 @@ impl FwCfgDt {
     #[must_use]
     pub fn device(&self) -> &Arc<FwCfg> {
         &self.fw_cfg
+    }
+
+    /// Attaches a guest [`AddressSpace`] to the `fw_cfg` MMIO DMA engine and
+    /// advertises `FW_CFG_VERSION_DMA`.
+    pub fn attach_dma_space(&self, space: &Arc<AddressSpace>) {
+        self.mmio
+            .set_dma_access(Arc::new(AddressSpaceDma(Arc::downgrade(space))));
+        self.fw_cfg.set_dma_enabled(true);
+    }
+
+    /// Configures big endian MMIO register byte order on the MMIO window.
+    pub fn set_big_endian_mmio(&self, be: bool) {
+        self.mmio.set_big_endian_mmio(be);
     }
 }
 

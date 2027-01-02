@@ -1,0 +1,19 @@
+[package]
+name = "machina-guest-aarch64"
+version.workspace = true
+edition.workspace = true
+description = "AArch64 (ARMv8-A) guest frontend: A64 DBT translation, system registers, and VMSAv8-64 MMU"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["aarch64", "arm64", "emulator", "frontend", "translation"]
+categories = ["emulators"]
+
+[dependencies]
+machina-accel = { workspace = true }
+machina-memory = { workspace = true }
+machina-softfloat = { workspace = true }
+machina-util = { workspace = true }
+
+[lints]
+workspace = true

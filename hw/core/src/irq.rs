@@ -110,6 +110,7 @@ pub fn empty_sink() -> Arc<dyn IrqSink> {
 /// thread with `&self`. Uses the underlying `IrqSink`
 /// which operates atomically (e.g. AtomicU64 for CPU
 /// mip bits).
+#[derive(Clone)]
 pub struct InterruptSource {
     sink: Arc<dyn IrqSink>,
     irq_num: u32,

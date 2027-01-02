@@ -2,15 +2,14 @@
 //!
 //! The K230 KPU is Canaan's AI/NPU inference accelerator. Its
 //! register/command interface is undocumented and driven by the
-//! closed-source `nncase` runtime, so mainline QEMU models the two KPU
-//! windows as `create_unimplemented_device` stubs ("kpu.l2-cache" and
-//! "kpu_cfg"). This model promotes them to a real SysBus device:
+//! closed source `nncase` runtime. This SysBus model exposes the two
+//! KPU MMIO windows safely:
 //!
 //! - The CFG window (`0x8040_0000`, 2 KiB) is modelled as a plain
 //!   scratch register file: written values are retained and read back,
-//!   with no invented per-register semantics.
-//! - The L2-cache window (`0x8000_0000`, 2 MiB) is a read-as-zero,
-//!   writes-ignored stub, matching QEMU's unimplemented-device.
+//!   with no invented per register semantics.
+//! - The L2 cache window (`0x8000_0000`, 2 MiB) is a read as zero,
+//!   writes ignored stub.
 //!
 //! No KPU register offsets, IRQ, or DMA behaviour is invented here; the
 //! real command/descriptor format is sealed inside `nncase`.
@@ -74,8 +73,7 @@ impl K230Kpu {
         write_bytes_le(&mut regs.cfg, offset, size, value);
     }
 
-    /// L2-cache window: a faithful unimplemented-device stub. Reads
-    /// return zero and writes are dropped, matching mainline QEMU.
+    /// L2 cache window: a read as zero, writes ignored stub.
     fn read_l2(&self, _offset: u64, _size: u32) -> u64 {
         0
     }

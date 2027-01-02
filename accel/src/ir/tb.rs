@@ -204,6 +204,12 @@ pub const EXCP_LOONGARCH_DONE: u64 = EXCP_LOONGARCH_BASE;
 pub const EXCP_LOONGARCH_WFI: u64 = EXCP_LOONGARCH_BASE + 1;
 pub const EXCP_LOONGARCH_END: u64 = EXCP_LOONGARCH_BASE + 16;
 
+pub const EXCP_AARCH64_BASE: u64 = EXCP_LOONGARCH_END;
+pub const EXCP_AARCH64_DONE: u64 = EXCP_AARCH64_BASE;
+pub const EXCP_AARCH64_WFI: u64 = EXCP_AARCH64_BASE + 1;
+pub const EXCP_AARCH64_PSCI: u64 = EXCP_AARCH64_BASE + 2;
+pub const EXCP_AARCH64_END: u64 = EXCP_AARCH64_BASE + 16;
+
 // Compatibility aliases for existing RISC-V frontend tests
 // and call sites. New architecture-specific code should use
 // the `EXCP_RISCV_*` or `EXCP_LOONGARCH_*` names above.

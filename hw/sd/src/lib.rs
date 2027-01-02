@@ -341,3 +341,24 @@ impl Default for SdBus {
         Self::new()
     }
 }
+
+impl machina_hw_core::bus::MBus for SdBus {
+    fn bus_name(&self) -> &str {
+        "sd"
+    }
+
+    fn bus_type(&self) -> &'static str {
+        machina_hw_core::typeinfo::TYPE_SD_BUS
+    }
+
+    fn child_count(&self) -> usize {
+        self.cards.lock().unwrap().len()
+    }
+
+    fn reset_bus(&self) {
+        if let Some(card) = self.card() {
+            let mut resp = [0u8; 16];
+            let _ = card.do_command(&SdRequest::new(0, 0), &mut resp);
+        }
+    }
+}

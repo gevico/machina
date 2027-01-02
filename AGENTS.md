@@ -30,6 +30,9 @@ Use these specialized skills for common tasks:
 
 - `machina-code-explorer`: Find definitions, call sites, crate boundaries,
   device models, target code, or QEMU-inspired subsystem mappings.
+- `machina-device-modeling`: Standardize and dynamically synthesize new
+  peripheral device models from DTS, driver source code, or specs, then build,
+  test, and run them live.
 - `machina-build`: Build Machina, run `cargo check`, or debug Rust build
   failures.
 - `machina-testing`: Choose, add, list, or run Machina tests, including
@@ -126,9 +129,14 @@ Individual crates expose `pub` interfaces for the test crate to call.
 
 ### Device Models
 
-- Device-model work usually starts in `hw/`, then crosses into `memory/` and
-  `system/`.
-- Preserve reset behavior, MMIO access width, IRQ delivery, and CPU affinity.
+- Follow `docs/en/guidelines/device-modeling.md` /
+  `docs/zh/guidelines/device-modeling.md` and the `machina-device-modeling`
+  skill when adding or synthesizing new peripherals.
+- Discover missing DTS devices with `machina --inspect-dts <path> --json` and
+  verify against `tests/src/device_conformance.rs` and `source_cleanliness::`.
+- Use `RegisterBank`, `DeviceRegs<T>`, `#[derive(SysBusDevice)]`, and the
+  unified `ClockSource` / `DeviceClock` / `Ptimer` facade; preserve reset
+  behavior, MMIO access width, IRQ delivery, and CPU affinity.
 - Use `machina-qemu-oracle` when behavior should match QEMU.
 
 ### QEMU Parity

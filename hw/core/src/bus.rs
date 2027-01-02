@@ -10,6 +10,23 @@ use machina_memory::region::MemoryRegion;
 
 use crate::irq::IrqLine;
 use crate::mdev::{MDevice, MDeviceError, MDeviceState};
+use crate::typeinfo::TYPE_SYS_BUS;
+
+/// Unified MOM bus abstraction implemented by [`SysBus`] and every protocol
+/// bus (`PciHostBridge`, `UsbBus`, `MdioBus`, `I2cBus`, `SpiBus`, `SdBus`).
+pub trait MBus: Send + Sync {
+    /// Instance name of this bus (for example `"sysbus0"` or `"pcie0"`).
+    fn bus_name(&self) -> &str;
+
+    /// Canonical MOM bus class name (for example [`TYPE_SYS_BUS`]).
+    fn bus_type(&self) -> &'static str;
+
+    /// Number of child devices or active endpoints currently attached.
+    fn child_count(&self) -> usize;
+
+    /// Reset all child devices or protocol state attached to this bus.
+    fn reset_bus(&self);
+}
 use crate::qdev::Device;
 
 /// A device that can be attached to a memory-mapped bus.
@@ -1317,6 +1334,22 @@ impl SysBus {
     pub fn mappings(&self) -> &[SysBusMapping] {
         &self.mappings
     }
+}
+
+impl MBus for SysBus {
+    fn bus_name(&self) -> &str {
+        &self.name
+    }
+
+    fn bus_type(&self) -> &'static str {
+        TYPE_SYS_BUS
+    }
+
+    fn child_count(&self) -> usize {
+        self.object.child_paths().len()
+    }
+
+    fn reset_bus(&self) {}
 }
 
 impl MObject for SysBus {

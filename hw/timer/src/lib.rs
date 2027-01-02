@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arm_generic;
 pub mod dt;
 pub mod sifive_pwm;
 pub mod sse_counter;

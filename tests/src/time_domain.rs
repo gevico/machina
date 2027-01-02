@@ -1979,10 +1979,9 @@ fn hub_net_backend_timed_delivery_completes_rx_synchronously_in_event() {
     use machina_core::address::GPA;
     use machina_hw_core::interconnect::{TimedDeliverFn, VirtualEthernetHub};
     use machina_hw_core::irq::IrqLine;
+    use machina_hw_core::net::{HubNetBackend, NetBackend};
     use machina_hw_virtio::mmio::VirtioMmio;
-    use machina_hw_virtio::net::{
-        HubNetBackend, NetBackend, VirtioNet, VIRTIO_NET_HDR_SIZE_BASE,
-    };
+    use machina_hw_virtio::net::{VirtioNet, VIRTIO_NET_HDR_SIZE_BASE};
     use machina_hw_virtio::queue::VirtQueue;
     use machina_hw_virtio::VirtioDevice;
     use machina_memory::address_space::AddressSpace;
@@ -2238,10 +2237,9 @@ fn hub_net_backend_zero_latency_virtual_delivery_is_synchronous() {
     use machina_core::address::GPA;
     use machina_hw_core::interconnect::{TimedDeliverFn, VirtualEthernetHub};
     use machina_hw_core::irq::IrqLine;
+    use machina_hw_core::net::{HubNetBackend, NetBackend};
     use machina_hw_virtio::mmio::VirtioMmio;
-    use machina_hw_virtio::net::{
-        HubNetBackend, NetBackend, VirtioNet, VIRTIO_NET_HDR_SIZE_BASE,
-    };
+    use machina_hw_virtio::net::{VirtioNet, VIRTIO_NET_HDR_SIZE_BASE};
     use machina_hw_virtio::queue::VirtQueue;
     use machina_hw_virtio::VirtioDevice;
     use machina_memory::address_space::AddressSpace;

@@ -9,12 +9,20 @@ use machina_hw_core::dt::{
     DtPostBuildCtx, DtProbeCtx, DtPropKind, DtPropSpec, IrqDomain,
 };
 use machina_hw_core::irq::{empty_sink, InterruptSource, IrqLine, IrqSink};
+use machina_hw_core::pci::{
+    register_dt_irq_domain, register_dt_msi_target, PciMsiTarget,
+};
 use machina_memory::region::MemoryRegion;
 
 use crate::aclint::{Aclint, AclintMmio, MTIME_OFFSET};
 use crate::aplic::{
     RiscvAplic, RiscvAplicIrqSink, RiscvAplicMmio, APLIC_IDC_BASE,
     APLIC_IDC_SIZE,
+};
+use crate::gicv3::{
+    GicV3, GicV3DistMmio, GicV3IrqSink, GicV3Its, GicV3ItsMmio,
+    GicV3RedistMmio, GICD_SIZE, GICR_STRIDE, GIC_PPI_BASE, GIC_SPI_BASE,
+    GITS_SIZE, GITS_TRANSLATER_OFFSET,
 };
 use crate::imsic::{
     RiscvImsic, RiscvImsicMmio, IMSIC_MAX_ID, IMSIC_MIN_ID, IMSIC_MMIO_PAGE_SZ,
@@ -1031,17 +1039,339 @@ impl DtDevice for RiscvImsicDt {
     }
 }
 
+static GICV3_BINDING: DtBinding = DtBinding {
+    compatible: &["arm,gic-v3"],
+    description: "ARM Generic Interrupt Controller v3",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "MMIO windows for GICD and GICR",
+        },
+        DtPropSpec {
+            name: "interrupt-controller",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Marks the node as an interrupt controller",
+        },
+        DtPropSpec {
+            name: "#interrupt-cells",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Cells of an interrupt specifier (typically 3)",
+        },
+        DtPropSpec {
+            name: "#redistributor-regions",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Number of redistributor MMIO regions",
+        },
+        DtPropSpec {
+            name: "ranges",
+            kind: DtPropKind::U32List,
+            required: false,
+            description:
+                "Child address translation ranges (for ITS child node)",
+        },
+    ],
+    phandle_deps: &[],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct GicV3Driver;
+
+/// Devicetree-probed ARM GICv3 controller.
+pub struct GicV3Dt {
+    gic: Arc<GicV3>,
+}
+
+impl GicV3Dt {
+    /// Returns the underlying [`GicV3`] device instance.
+    #[must_use]
+    pub fn device(&self) -> &Arc<GicV3> {
+        &self.gic
+    }
+}
+
+/// Maps ARM 3-cell interrupt specifiers `<type intid flags>` to GICv3 INTIDs.
+struct GicV3Domain {
+    sink: Arc<dyn IrqSink>,
+    num_irqs: u32,
+    path: String,
+}
+
+impl IrqDomain for GicV3Domain {
+    fn map(&self, cells: &[u32]) -> Result<IrqLine, DtError> {
+        if cells.len() != 3 {
+            return Err(DtError::InvalidProperty {
+                node: self.path.clone(),
+                prop: String::from("interrupts"),
+                reason: format!(
+                    "expected 3 ARM GIC interrupt cells, found {}",
+                    cells.len()
+                ),
+            });
+        }
+        let intid = match cells[0] {
+            0 => GIC_SPI_BASE.saturating_add(cells[1]),
+            1 => GIC_PPI_BASE.saturating_add(cells[1]),
+            other => {
+                return Err(DtError::InvalidProperty {
+                    node: self.path.clone(),
+                    prop: String::from("interrupts"),
+                    reason: format!("unsupported GIC interrupt type {other}"),
+                });
+            }
+        };
+        if intid >= self.num_irqs {
+            return Err(DtError::InvalidProperty {
+                node: self.path.clone(),
+                prop: String::from("interrupts"),
+                reason: format!("GIC INTID {intid} out of range"),
+            });
+        }
+        Ok(IrqLine::new(Arc::clone(&self.sink), intid))
+    }
+}
+
+impl DtDriver for GicV3Driver {
+    fn binding(&self) -> &'static DtBinding {
+        &GICV3_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (gicd_base, gicd_size) = ctx.mmio_min(0, GICD_SIZE)?;
+        let (gicr_base, gicr_size) = ctx.mmio_min(1, GICR_STRIDE)?;
+        let num_cpus = ((gicr_size / GICR_STRIDE).clamp(1, 64)) as u32;
+        let num_irqs = 256u32;
+
+        let gic = Arc::new(GicV3::new_named(&name, num_cpus, num_irqs));
+        gic.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let dist_region = MemoryRegion::io(
+            &format!("{name}-gicd"),
+            gicd_size,
+            Arc::new(GicV3DistMmio(Arc::clone(&gic))),
+        );
+        gic.register_mmio(dist_region, GPA::new(gicd_base))
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let redist_region = MemoryRegion::io(
+            &format!("{name}-gicr"),
+            gicr_size,
+            Arc::new(GicV3RedistMmio(Arc::clone(&gic))),
+        );
+        gic.register_mmio(redist_region, GPA::new(gicr_base))
+            .map_err(|e| bus_error(path.clone(), e))?;
+
+        let domain: Arc<dyn IrqDomain> = Arc::new(GicV3Domain {
+            sink: Arc::new(GicV3IrqSink::new(Arc::clone(&gic))),
+            num_irqs,
+            path,
+        });
+        register_dt_irq_domain(ctx.tree, ctx.node, Arc::downgrade(&domain));
+        ctx.register_irq_domain(domain)?;
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(GicV3Dt { gic }),
+        })
+    }
+}
+
+impl DtDevice for GicV3Dt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        self.gic.attach_dma_space(ctx.dma_address_space());
+        let (sysbus, space) = ctx.bus_and_space();
+        self.gic
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.gic.reset_runtime();
+    }
+}
+
+static GICV3_ITS_BINDING: DtBinding = DtBinding {
+    compatible: &["arm,gic-v3-its"],
+    description: "ARM GICv3 Interrupt Translation Service",
+    properties: &[
+        DtPropSpec {
+            name: "reg",
+            kind: DtPropKind::U32List,
+            required: true,
+            description: "MMIO window for ITS control and translation frames",
+        },
+        DtPropSpec {
+            name: "msi-controller",
+            kind: DtPropKind::Bool,
+            required: false,
+            description: "Marks the node as an MSI controller",
+        },
+        DtPropSpec {
+            name: "#msi-cells",
+            kind: DtPropKind::U32,
+            required: false,
+            description: "Cells of an MSI specifier",
+        },
+        DtPropSpec {
+            name: "interrupt-parent",
+            kind: DtPropKind::Phandle,
+            required: false,
+            description: "Parent GICv3 controller phandle",
+        },
+    ],
+    phandle_deps: &["interrupt-parent"],
+    on_bus: None,
+    provides_bus: None,
+    device_type: None,
+};
+
+struct GicV3ItsDriver;
+
+struct GicV3ItsMsiTarget {
+    its: Arc<GicV3Its>,
+    translater_addr: u64,
+}
+
+impl PciMsiTarget for GicV3ItsMsiTarget {
+    fn deliver_msi(&self, device_id: u32, msi_addr: u64, msi_data: u32) {
+        if (msi_addr & !0x3) == self.translater_addr {
+            self.its.translate_msi(device_id, msi_data);
+        }
+    }
+}
+
+/// Devicetree-probed ARM GICv3 Interrupt Translation Service.
+pub struct GicV3ItsDt {
+    its: Arc<GicV3Its>,
+    base: u64,
+    _msi_target: Arc<dyn PciMsiTarget>,
+}
+
+impl GicV3ItsDt {
+    /// Returns the underlying [`GicV3Its`] device instance.
+    #[must_use]
+    pub fn device(&self) -> &Arc<GicV3Its> {
+        &self.its
+    }
+
+    /// Returns the guest physical base address of the ITS control frame.
+    #[must_use]
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Returns the guest physical address of `GITS_TRANSLATER`.
+    #[must_use]
+    pub const fn translater_addr(&self) -> u64 {
+        self.base + GITS_TRANSLATER_OFFSET
+    }
+}
+
+fn find_gicv3_for_its(ctx: &DtProbeCtx<'_>) -> Option<Arc<GicV3>> {
+    // 1. Check parent / ancestor nodes (standard child-of-GICv3 placement).
+    let mut anc = ctx.tree.parent(ctx.node).ok().flatten();
+    while let Some(node) = anc {
+        if let Ok(gic_dt) = ctx.device_as::<GicV3Dt>(node) {
+            return Some(Arc::clone(gic_dt.device()));
+        }
+        anc = ctx.tree.parent(node).ok().flatten();
+    }
+    // 2. Check explicit `interrupt-parent` phandle.
+    if let Ok(phandle) = ctx.tree.get_u32(ctx.node, "interrupt-parent") {
+        if let Some(target) = ctx.tree.node_by_phandle(phandle) {
+            if let Ok(gic_dt) = ctx.device_as::<GicV3Dt>(target) {
+                return Some(Arc::clone(gic_dt.device()));
+            }
+        }
+    }
+    // 3. Fallback to any already-probed sibling `arm,gic-v3` controller.
+    for gic_node in ctx.tree.find_compatible("arm,gic-v3") {
+        if let Ok(gic_dt) = ctx.device_as::<GicV3Dt>(gic_node) {
+            return Some(Arc::clone(gic_dt.device()));
+        }
+    }
+    None
+}
+
+impl DtDriver for GicV3ItsDriver {
+    fn binding(&self) -> &'static DtBinding {
+        &GICV3_ITS_BINDING
+    }
+
+    fn probe(&self, ctx: &mut DtProbeCtx<'_>) -> Result<DtInstance, DtError> {
+        let path = ctx.path();
+        let name = ctx.tree.name(ctx.node)?.to_string();
+        let (base, size) = ctx.mmio_min(0, GITS_SIZE)?;
+
+        let its = Arc::new(GicV3Its::new_named(&name));
+        if let Some(gic) = find_gicv3_for_its(ctx) {
+            its.attach_gic(gic);
+        }
+        its.attach_to_bus(ctx.sysbus())
+            .map_err(|e| bus_error(path.clone(), e))?;
+        let region = MemoryRegion::io(
+            &name,
+            size,
+            Arc::new(GicV3ItsMmio(Arc::clone(&its))),
+        );
+        its.register_mmio(region, GPA::new(base))
+            .map_err(|e| bus_error(path, e))?;
+
+        let msi_target: Arc<dyn PciMsiTarget> = Arc::new(GicV3ItsMsiTarget {
+            its: Arc::clone(&its),
+            translater_addr: base + GITS_TRANSLATER_OFFSET,
+        });
+        register_dt_msi_target(ctx.tree, ctx.node, Arc::downgrade(&msi_target));
+
+        Ok(DtInstance {
+            node: ctx.node,
+            device: Arc::new(GicV3ItsDt {
+                its,
+                base,
+                _msi_target: msi_target,
+            }),
+        })
+    }
+}
+
+impl DtDevice for GicV3ItsDt {
+    fn post_build(&self, ctx: &mut DtPostBuildCtx<'_>) -> Result<(), DtError> {
+        let path = ctx.path();
+        self.its.attach_dma_space(ctx.dma_address_space());
+        let (sysbus, space) = ctx.bus_and_space();
+        self.its
+            .realize_onto(sysbus, space)
+            .map_err(|e| bus_error(path, e))
+    }
+
+    fn reset(&self) {
+        self.its.reset_runtime();
+    }
+}
+
 static DRIVER: PlicDriver = PlicDriver;
 static CLINT_DRIVER: ClintDriver = ClintDriver;
 static LIOINTC_DRIVER: LiointcDriver = LiointcDriver;
 static APLIC_DRIVER: RiscvAplicDriver = RiscvAplicDriver;
 static IMSIC_DRIVER: RiscvImsicDriver = RiscvImsicDriver;
-static DRIVERS: [&dyn DtDriver; 5] = [
+static GICV3_DRIVER: GicV3Driver = GicV3Driver;
+static GICV3_ITS_DRIVER: GicV3ItsDriver = GicV3ItsDriver;
+static DRIVERS: [&dyn DtDriver; 7] = [
     &DRIVER,
     &CLINT_DRIVER,
     &LIOINTC_DRIVER,
     &APLIC_DRIVER,
     &IMSIC_DRIVER,
+    &GICV3_DRIVER,
+    &GICV3_ITS_DRIVER,
 ];
 
 /// Returns the devicetree drivers provided by this crate.

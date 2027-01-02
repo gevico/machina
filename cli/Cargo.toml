@@ -14,6 +14,7 @@ path = "src/main.rs"
 [features]
 default = ["embed-firmware"]
 embed-firmware = ["machina-hw-riscv/embed-firmware"]
+native-window = ["machina-ui/native-window"]
 
 [dependencies]
 machina-core = { workspace = true }
@@ -25,7 +26,10 @@ machina-hw-loongarch = { workspace = true }
 machina-guest-riscv = { workspace = true }
 machina-guest-loongarch = { workspace = true }
 machina-hw-char = { workspace = true }
+machina-hw-display = { workspace = true }
 machina-hw-intc = { workspace = true }
+machina-hw-virtio = { workspace = true }
+machina-ui = { workspace = true }
 machina-system = { workspace = true }
 machina-monitor = { workspace = true }
 machina-hw-core = { workspace = true }
@@ -33,6 +37,7 @@ machina-hw-storage = { workspace = true }
 machina-platform = { workspace = true }
 machina-gdbstub = { workspace = true }
 machina-util = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

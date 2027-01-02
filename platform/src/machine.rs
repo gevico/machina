@@ -1040,6 +1040,15 @@ fn build_machine_from_tree(
         unbound.push(path.to_string());
     }
 
+    let address_space = Arc::new(address_space);
+    for inst in &instances {
+        let dev = Arc::clone(&inst.device);
+        let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+        if let Ok(fw_cfg_dt) = any.downcast::<FwCfgDt>() {
+            fw_cfg_dt.attach_dma_space(&address_space);
+        }
+    }
+
     let cpus = enabled_cpus(&tree)?;
     let boot =
         prepare_boot_state(&tree, &address_space, &instances, &cpus, options)?;
@@ -1062,7 +1071,7 @@ fn build_machine_from_tree(
         board,
         tree,
         sysbus,
-        address_space: Arc::new(address_space),
+        address_space,
         clocks,
         instances,
         irq_domains,
@@ -1105,11 +1114,43 @@ fn populate_fw_cfg(
         .filter(|m| m.is_writable())
         .map(|m| m.ranges().iter().map(|(_, b)| b.size()).sum::<u64>())
         .sum();
-    fw_cfg.add_i16(
-        fw_cfg_keys::NB_CPUS,
-        u16::try_from(cpus.len()).unwrap_or(u16::MAX),
-    );
+    let cpu_count = u16::try_from(cpus.len()).unwrap_or(u16::MAX);
+    fw_cfg.add_i16(fw_cfg_keys::NB_CPUS, cpu_count);
+    fw_cfg.add_i16(fw_cfg_keys::MAX_CPUS, cpu_count);
+    fw_cfg.add_i16(fw_cfg_keys::NOGRAPHIC, 1);
     fw_cfg.add_i64(fw_cfg_keys::RAM_SIZE, ram_total);
+    fw_cfg.add_file(0x0020, "etc/boot-fail-wait", 0u32.to_le_bytes().to_vec());
+
+    // Populate ARM64 ACPI 6.3 tables + BIOS linker/loader script for EDK2
+    // AcpiPlatformDxe when the machine uses ARM64 CPUs.
+    let has_arm_cpu = instances.iter().any(|inst| {
+        let dev = Arc::clone(&inst.device);
+        let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+        any.downcast::<machina_hw_arm::dt::ArmCpuDt>().is_ok()
+    });
+    if has_arm_cpu {
+        let acpi_cfg = crate::acpi::Arm64AcpiConfig {
+            num_cpus: u32::try_from(cpus.len()).unwrap_or(1).max(1),
+            gicd_base: 0x0800_0000,
+            gicr_base: 0x080A_0000,
+            gicr_size: 0x0008_0000,
+            its_base: Some(0x0808_0000),
+            uart_base: 0x0900_0000,
+            uart_gsiv: 33,
+            rtc_base: Some(0x0901_0000),
+            rtc_gsiv: 34,
+            pcie_ecam_base: 0x3000_0000,
+            pcie_ecam_size: 0x0100_0000,
+            pcie_mmio32_base: 0x1000_0000,
+            pcie_mmio32_size: 0x2000_0000,
+            pcie_mmio64_base: Some((0x80_0000_0000, 0x8000_0000)),
+            pcie_irq_base: 35,
+        };
+        let blobs = crate::acpi::build_arm64_acpi(&acpi_cfg);
+        fw_cfg.add_file(0x0021, "etc/acpi/tables", blobs.tables);
+        fw_cfg.add_file(0x0022, "etc/acpi/rsdp", blobs.rsdp);
+        fw_cfg.add_file(0x0023, "etc/table-loader", blobs.table_loader);
+    }
 
     if let Some(ref kernel_path) = options.kernel {
         let data =

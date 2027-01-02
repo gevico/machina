@@ -53,6 +53,10 @@ Every change must satisfy the checks of each role whose scope it touches.
   pass QEMU difftest/oracle checks.
 - **Reset & multi-hart parity**: Every device must implement clean reset,
   honor MMIO access width, and route per-hart IRQs and wakeups accurately.
+- **Canonical device modeling standard**: Follow
+  [Device Modeling Standard](device-modeling.md) for crate placement,
+  `RegisterBank`, unified `ClockSource` / `DeviceClock` / `Ptimer` integration,
+  and the six layer conformance test requirements.
 
 ## 5. Documentation & Testing
 

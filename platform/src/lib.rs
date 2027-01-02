@@ -2,11 +2,13 @@
 
 //! Board, SoC, and snippet catalog with devicetree-driven machine assembly.
 
+pub mod acpi;
 mod boot;
 mod build;
 mod embedded;
 mod error;
 mod fixup;
+mod inspect;
 pub mod loader;
 mod machine;
 mod model;
@@ -30,6 +32,10 @@ pub use build::{
 pub use embedded::{catalog_version_stamp, materialise_embedded};
 pub use error::PlatformError;
 pub use fixup::{apply, CliFixups};
+pub use inspect::{
+    inspect_board, inspect_devicetree, inspect_dtb, inspect_dts, BoundNodeInfo,
+    DtInspection, RegWindowInfo, UnboundKind, UnboundNodeInfo,
+};
 pub use loader::{apply_loaders, LoaderError, LoaderSpec};
 pub use machine::{
     build_machine, build_machine_from_dtb, build_machine_from_dts, dump_dts,

@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod aarch64_isa;
+#[cfg(test)]
 mod accel_timer;
 #[cfg(test)]
 mod arch_exit;
@@ -36,6 +38,8 @@ mod dbt_round7;
 mod dbt_round8;
 #[cfg(test)]
 mod decode;
+#[cfg(test)]
+mod device_conformance;
 #[cfg(test)]
 mod disas_bitmanip;
 #[cfg(test)]
@@ -100,6 +104,8 @@ mod hw_eiointc;
 mod hw_fdt;
 #[cfg(test)]
 mod hw_firmware;
+#[cfg(test)]
+mod hw_functional;
 #[cfg(test)]
 mod hw_gpio;
 #[cfg(test)]

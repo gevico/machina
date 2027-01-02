@@ -7,6 +7,7 @@ members = [
     "accel/macros",
     "guest/riscv",
     "guest/loongarch",
+    "guest/aarch64",
     "memory",
     "system",
     "platform",
@@ -24,6 +25,7 @@ members = [
     "hw/core/macros",
     "hw/intc",
     "hw/char",
+    "hw/arm",
     "hw/riscv",
     "hw/loongarch",
     "hw/virtio",
@@ -39,6 +41,10 @@ members = [
     "hw/misc",
     "hw/gpio",
     "hw/rtc",
+    "hw/pci",
+    "hw/usb",
+    "hw/display",
+    "ui",
     "tools/irdump",
     "tools/irbackend",
     "tools/oracle",
@@ -68,6 +74,7 @@ machina-accel           = { version = "0.1.2", path = "accel" }
 machina-accel-macros    = { version = "0.1.2", path = "accel/macros" }
 machina-guest-riscv     = { version = "0.1.2", path = "guest/riscv" }
 machina-guest-loongarch = { version = "0.1.2", path = "guest/loongarch" }
+machina-guest-aarch64   = { version = "0.1.2", path = "guest/aarch64" }
 machina-system          = { version = "0.1.2", path = "system" }
 machina-platform        = { version = "0.1.2", path = "platform" }
 machina-catalog         = { version = "0.1.2", path = "catalog" }
@@ -78,6 +85,7 @@ machina-hw-core-macros  = { version = "0.1.2", path = "hw/core/macros" }
 machina-hw-char         = { version = "0.1.2", path = "hw/char" }
 machina-hw-intc         = { version = "0.1.2", path = "hw/intc" }
 machina-hw-virtio       = { version = "0.1.2", path = "hw/virtio" }
+machina-hw-arm          = { version = "0.1.2", path = "hw/arm" }
 machina-hw-riscv        = { version = "0.1.2", path = "hw/riscv" }
 machina-hw-loongarch    = { version = "0.1.2", path = "hw/loongarch" }
 machina-hw-ssi          = { version = "0.1.2", path = "hw/ssi" }
@@ -92,6 +100,10 @@ machina-hw-watchdog     = { version = "0.1.2", path = "hw/watchdog" }
 machina-hw-misc         = { version = "0.1.2", path = "hw/misc" }
 machina-hw-gpio         = { version = "0.1.2", path = "hw/gpio" }
 machina-hw-rtc          = { version = "0.1.2", path = "hw/rtc" }
+machina-hw-pci          = { version = "0.1.2", path = "hw/pci" }
+machina-hw-usb          = { version = "0.1.2", path = "hw/usb" }
+machina-hw-display      = { version = "0.1.2", path = "hw/display" }
+machina-ui              = { version = "0.1.2", path = "ui" }
 machina-difftest        = { version = "0.1.2", path = "tools/difftest" }
 machina-oracle          = { version = "0.1.2", path = "tools/oracle" }
 

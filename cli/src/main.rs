@@ -20,9 +20,10 @@ use machina_hw_storage::FileBackend;
 use machina_platform::{
     build_machine, build_machine_from_dtb, build_machine_from_dts,
     discover_project_overlays, dump_dts, dump_dts_from_dtb, dump_dts_from_dts,
-    list_compatibles, load_elf_symbols_from_options, parse_serial_specs,
-    BiosMode, CliFixups, HwRoot, LoaderSpec as PlatformLoaderSpec,
-    MachineOptions, RunHooks, RuntimeBackends,
+    inspect_board, inspect_dtb, inspect_dts, list_compatibles,
+    load_elf_symbols_from_options, parse_serial_specs, BiosMode, CliFixups,
+    DtInspection, HwRoot, LoaderSpec as PlatformLoaderSpec, MachineOptions,
+    RunHooks, RuntimeBackends, UnboundKind,
 };
 use machina_system::cpus::LAST_TB_PC;
 
@@ -54,7 +55,14 @@ fn usage() {
         "  -serial spec      Serial backend (stdio|null|file:..|pipe:..)"
     );
     eprintln!("  --dump-dts        Print final fixed-up DTS and exit");
+    eprintln!(
+        "  --inspect-dts [path]  Report bound and missing DT drivers and exit"
+    );
     eprintln!("  --list-compatibles  List registered DT device drivers");
+    eprintln!(
+        "  --json            Emit JSON output for --inspect-dts or \
+         --list-compatibles"
+    );
     eprintln!("  -m size       RAM size in MiB (default: 128)");
     eprintln!("  -smp cpus     Number of virtual CPUs (default: 1)");
     eprintln!("  -cpu model    CPU model override (rv64|c908|rva22|rva23|max)");
@@ -66,6 +74,8 @@ fn usage() {
     eprintln!("  -kernel path  Kernel binary");
     eprintln!("  -dtb path     Device tree blob");
     eprintln!("  -nographic    Disable graphical output");
+    eprintln!("  --display m   Display mode: none | native (winit window)");
+    eprintln!("  --screenshot path  Save final display framebuffer as PPM");
     eprintln!("  -append args  Kernel command line arguments");
     #[cfg(unix)]
     eprintln!(
@@ -132,9 +142,11 @@ struct CliArgs {
     dtb: Option<PathBuf>,
     append: Option<String>,
     nographic: bool,
+    display_native: bool,
+    screenshot: Option<PathBuf>,
     #[cfg(unix)]
     difftest: bool,
-    drive: Option<PathBuf>,
+    drives: Vec<PathBuf>,
     monitor: Option<String>,
     gdb: Option<String>,
     start_paused: bool,
@@ -146,6 +158,8 @@ struct CliArgs {
     snippets: Vec<String>,
     serials: Vec<String>,
     dump_dts: bool,
+    inspect_dts: bool,
+    json_output: bool,
     list_boards: bool,
     list_roots: bool,
     catalog_version: bool,
@@ -177,9 +191,11 @@ impl Default for CliArgs {
             dtb: None,
             append: None,
             nographic: false,
+            display_native: false,
+            screenshot: None,
             #[cfg(unix)]
             difftest: false,
-            drive: None,
+            drives: Vec::new(),
             monitor: None,
             gdb: None,
             start_paused: false,
@@ -191,6 +207,8 @@ impl Default for CliArgs {
             snippets: Vec::new(),
             serials: Vec::new(),
             dump_dts: false,
+            inspect_dts: false,
+            json_output: false,
             list_boards: false,
             list_roots: false,
             catalog_version: false,
@@ -360,6 +378,18 @@ fn parse_args() -> Result<CliArgs, String> {
             "--dump-dts" => {
                 cli.dump_dts = true;
             }
+            "--inspect-dts" => {
+                cli.inspect_dts = true;
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        i += 1;
+                        cli.machine = next.clone();
+                    }
+                }
+            }
+            "--json" => {
+                cli.json_output = true;
+            }
             "--list-compatibles" => {
                 cli.list_compatibles = true;
             }
@@ -416,6 +446,30 @@ fn parse_args() -> Result<CliArgs, String> {
             "-nographic" => {
                 cli.nographic = true;
             }
+            "--display" => {
+                i += 1;
+                let mode = args.get(i).ok_or("--display requires argument")?;
+                match mode.as_str() {
+                    "none" => {
+                        cli.display_native = false;
+                    }
+                    "native" => {
+                        cli.display_native = true;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown --display mode '{other}' \
+                             (expected none or native)"
+                        ));
+                    }
+                }
+            }
+            "--screenshot" => {
+                i += 1;
+                let path =
+                    args.get(i).ok_or("--screenshot requires argument")?;
+                cli.screenshot = Some(PathBuf::from(path));
+            }
             "-append" => {
                 i += 1;
                 cli.append = Some(
@@ -448,9 +502,11 @@ fn parse_args() -> Result<CliArgs, String> {
                         );
                     }
                 }
-                cli.drive = path.map(PathBuf::from);
-                if cli.drive.is_none() {
-                    return Err("-drive: missing file=<path>".to_string());
+                match path {
+                    Some(p) => cli.drives.push(PathBuf::from(p)),
+                    None => {
+                        return Err("-drive: missing file=<path>".to_string());
+                    }
                 }
             }
             #[cfg(target_os = "linux")]
@@ -768,8 +824,8 @@ fn build_platform_options(
     let mut overlays = auto_overlays.to_vec();
     overlays.extend(cli.overlays.iter().cloned());
     let mut drives = std::collections::BTreeSet::new();
-    if cli.drive.is_some() {
-        drives.insert(0);
+    for idx in 0..cli.drives.len() {
+        drives.insert(idx as u32);
     }
     let mut netdevs = std::collections::BTreeSet::new();
     if netdev_present {
@@ -942,6 +998,30 @@ fn run_platform_cli(
             }
         };
 
+    if cli.inspect_dts {
+        let report = match &target {
+            PlatformTarget::Dts { path, .. } => {
+                let inc_root =
+                    open_hw_root(&cli.board_roots, cli.isolated).ok();
+                inspect_dts(path, inc_root.as_ref(), &options)
+            }
+            PlatformTarget::Dtb(path) => inspect_dtb(path, &options),
+            PlatformTarget::Catalog { root, target, .. } => {
+                inspect_board(root, target, &options)
+            }
+        };
+        return match report {
+            Ok(inspection) => {
+                print_dt_inspection(&inspection, cli.json_output);
+                0
+            }
+            Err(e) => {
+                eprintln!("machina: {e}");
+                1
+            }
+        };
+    }
+
     if cli.dump_dts {
         let rendered = match &target {
             PlatformTarget::Dts { path, .. } => {
@@ -1025,7 +1105,7 @@ fn run_platform_cli(
         backends.stdio_monitor_cb =
             Some(build_stdio_monitor_cb(Arc::clone(&monitor_svc)));
     }
-    if let Some(ref drive_path) = cli.drive {
+    for drive_path in &cli.drives {
         match FileBackend::open(drive_path, false) {
             Ok(fb) => backends.drives.push(Arc::new(fb)),
             Err(e) => {
@@ -1202,12 +1282,139 @@ fn run_platform_cli(
         gdb_state,
     };
 
+    let screenshot_sink = cli.screenshot.as_ref().map(|_| {
+        let sink = machina_ui::HeadlessDisplaySink::new();
+        attach_display_sink(
+            machine,
+            Arc::clone(&sink) as Arc<dyn machina_hw_core::display::DisplaySink>,
+        );
+        sink
+    });
+
+    let code = if cli.display_native && !cli.nographic {
+        run_machine_with_native_display(machine, &options, &hooks)
+    } else {
+        run_machine_headless_loop(machine, &options, &hooks)
+    };
+
+    if let (Some(path), Some(sink)) = (&cli.screenshot, &screenshot_sink) {
+        let ppm = sink.export_ppm();
+        if let Err(e) = std::fs::write(path, &ppm) {
+            eprintln!("machina: --screenshot {}: {e}", path.display());
+        } else {
+            let surf = sink.latest_surface();
+            eprintln!(
+                "machina: saved screenshot {} ({}x{}, {} updates)",
+                path.display(),
+                surf.width(),
+                surf.height(),
+                sink.update_count()
+            );
+        }
+    }
+
+    code
+}
+
+fn attach_display_sink(
+    machine: &machina_platform::Machine,
+    sink: Arc<dyn machina_hw_core::display::DisplaySink>,
+) -> bool {
+    use machina_hw_display::dt::{BochsVgaDt, VirtioGpuPciDt};
+
+    let mut attached = false;
+    for inst in machine.instances() {
+        let any: &dyn std::any::Any = &*inst.device;
+        if let Some(vga) = any.downcast_ref::<BochsVgaDt>() {
+            vga.device().add_sink(Arc::clone(&sink));
+            attached = true;
+        }
+        if let Some(gpu) = any.downcast_ref::<VirtioGpuPciDt>() {
+            gpu.display().add_sink(Arc::clone(&sink));
+            attached = true;
+        }
+    }
+    attached
+}
+
+#[cfg(feature = "native-window")]
+fn run_machine_with_native_display(
+    machine: &mut machina_platform::Machine,
+    options: &MachineOptions,
+    hooks: &RunHooks,
+) -> i32 {
+    use machina_hw_core::display::DisplaySink;
+    use machina_hw_display::dt::{BochsVgaDt, VirtioGpuPciDt};
+    use machina_hw_virtio::dt::VirtioPciInputDt;
+    use machina_ui::{run_native_window, NativeWindowSink};
+
+    let sink = NativeWindowSink::new(1024, 768);
+    let mut attached = false;
+    let mut input_dev = None;
+    for inst in machine.instances() {
+        let any: &dyn std::any::Any = &*inst.device;
+        if let Some(vga) = any.downcast_ref::<BochsVgaDt>() {
+            vga.device()
+                .add_sink(Arc::clone(&sink) as Arc<dyn DisplaySink>);
+            attached = true;
+        }
+        if let Some(gpu) = any.downcast_ref::<VirtioGpuPciDt>() {
+            gpu.display()
+                .add_sink(Arc::clone(&sink) as Arc<dyn DisplaySink>);
+            attached = true;
+        }
+        if input_dev.is_none() {
+            if let Some(inp) = any.downcast_ref::<VirtioPciInputDt>() {
+                input_dev = Some(Arc::clone(inp.input()));
+            }
+        }
+    }
+    if !attached {
+        eprintln!(
+            "machina: --display native requested, but board has no display \
+             device; running headless"
+        );
+        return run_machine_headless_loop(machine, options, hooks);
+    }
+    let title = format!("Machina — {}", machine.board());
+    let stop_sig = Arc::clone(machine.stop_signal());
+    let exit_code = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let exit_code_bg = Arc::clone(&exit_code);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let code = run_machine_headless_loop(machine, options, hooks);
+            exit_code_bg.store(code, std::sync::atomic::Ordering::Release);
+        });
+        let _ = run_native_window(&title, sink, input_dev);
+        stop_sig.stop();
+    });
+    exit_code.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(not(feature = "native-window"))]
+fn run_machine_with_native_display(
+    _machine: &mut machina_platform::Machine,
+    _options: &MachineOptions,
+    _hooks: &RunHooks,
+) -> i32 {
+    eprintln!(
+        "machina: --display native requires rebuilding with \
+         `cargo build -p machina-emu --features native-window`"
+    );
+    1
+}
+
+fn run_machine_headless_loop(
+    machine: &mut machina_platform::Machine,
+    options: &MachineOptions,
+    hooks: &RunHooks,
+) -> i32 {
     loop {
-        match machine.run_with_hooks(&hooks) {
+        match machine.run_with_hooks(hooks) {
             Ok(res) => match res.power {
                 Some(PowerRequest::Reset) => {
                     eprintln!("machina: reset, rebooting...");
-                    if let Err(e) = machine.reset_and_reload(&options) {
+                    if let Err(e) = machine.reset_and_reload(options) {
                         eprintln!("machina: reset failed: {e}");
                         return 1;
                     }
@@ -1237,6 +1444,83 @@ fn run_platform_cli(
     }
 }
 
+fn print_dt_inspection(inspection: &DtInspection, json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(inspection)
+                .expect("serialize devicetree inspection")
+        );
+        return;
+    }
+
+    println!("Bound devices ({}):", inspection.bound.len());
+    for node in &inspection.bound {
+        let compat = node.compatible.join(", ");
+        if node.reg.is_empty() {
+            println!(
+                "  {:<36} [{}] {}",
+                node.path, compat, node.driver_description
+            );
+        } else {
+            let regs: Vec<String> = node
+                .reg
+                .iter()
+                .map(|r| format!("0x{:x}+0x{:x}", r.addr, r.size))
+                .collect();
+            println!(
+                "  {:<36} [{}] {} ({})",
+                node.path,
+                compat,
+                node.driver_description,
+                regs.join(", ")
+            );
+        }
+    }
+
+    let missing: Vec<_> = inspection.missing_devices().collect();
+    println!("\nMissing devices ({}):", missing.len());
+    if missing.is_empty() {
+        println!("  (none)");
+    } else {
+        for node in missing {
+            let compat = node.compatible.join(", ");
+            let regs: Vec<String> = node
+                .reg
+                .iter()
+                .map(|r| format!("0x{:x}+0x{:x}", r.addr, r.size))
+                .collect();
+            let reg_str = if regs.is_empty() {
+                String::from("no reg")
+            } else {
+                regs.join(", ")
+            };
+            println!("  {:<36} [{}] ({})", node.path, compat, reg_str);
+        }
+    }
+
+    let other_unbound: Vec<_> = inspection
+        .unbound
+        .iter()
+        .filter(|n| n.kind != UnboundKind::MissingDevice)
+        .collect();
+    if !other_unbound.is_empty() {
+        println!("\nTransparent / root nodes ({}):", other_unbound.len());
+        for node in other_unbound {
+            let kind = match node.kind {
+                UnboundKind::Root => "root",
+                UnboundKind::TransparentBus => "bus",
+                UnboundKind::MissingDevice => "missing",
+            };
+            println!(
+                "  {:<36} [{}] ({kind})",
+                node.path,
+                node.compatible.join(", ")
+            );
+        }
+    }
+}
+
 fn main() {
     install_crash_handler();
     let cli = match parse_args() {
@@ -1250,8 +1534,17 @@ fn main() {
     };
 
     if cli.list_compatibles {
-        for entry in list_compatibles() {
-            println!("{:<36} {}", entry.compatible, entry.description);
+        let entries = list_compatibles();
+        if cli.json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&entries)
+                    .expect("serialize compatible entries")
+            );
+        } else {
+            for entry in entries {
+                println!("{:<36} {}", entry.compatible, entry.description);
+            }
         }
         machina_hw_core::chardev::restore_terminal();
         process::exit(0);

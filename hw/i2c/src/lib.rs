@@ -261,3 +261,21 @@ impl Default for I2cBus {
         Self::new()
     }
 }
+
+impl machina_hw_core::bus::MBus for I2cBus {
+    fn bus_name(&self) -> &str {
+        "i2c"
+    }
+
+    fn bus_type(&self) -> &'static str {
+        machina_hw_core::typeinfo::TYPE_I2C_BUS
+    }
+
+    fn child_count(&self) -> usize {
+        self.slave_count()
+    }
+
+    fn reset_bus(&self) {
+        self.end_transfer();
+    }
+}

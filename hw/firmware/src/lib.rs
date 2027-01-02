@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use machina_core::device_cell::DeviceRefCell;
@@ -170,7 +171,9 @@ pub struct FwCfg {
 /// MMIO wrapper for the fw_cfg register window.
 pub struct FwCfgMmio {
     fw: Arc<FwCfg>,
-    dma_access: Option<Arc<dyn FwCfgDmaAccess>>,
+    dma_access: Mutex<Option<Arc<dyn FwCfgDmaAccess>>>,
+    dma_addr_hi: Mutex<u32>,
+    big_endian_mmio: AtomicBool,
 }
 
 impl FwCfgMmio {
@@ -179,7 +182,9 @@ impl FwCfgMmio {
     pub fn new(fw: Arc<FwCfg>) -> Self {
         Self {
             fw,
-            dma_access: None,
+            dma_access: Mutex::new(None),
+            dma_addr_hi: Mutex::new(0),
+            big_endian_mmio: AtomicBool::new(false),
         }
     }
 
@@ -191,8 +196,26 @@ impl FwCfgMmio {
     ) -> Self {
         Self {
             fw,
-            dma_access: Some(dma_access),
+            dma_access: Mutex::new(Some(dma_access)),
+            dma_addr_hi: Mutex::new(0),
+            big_endian_mmio: AtomicBool::new(false),
         }
+    }
+
+    /// Attach or replace the DMA memory accessor at runtime.
+    pub fn set_dma_access(&self, dma_access: Arc<dyn FwCfgDmaAccess>) {
+        *self.dma_access.lock().unwrap() = Some(dma_access);
+    }
+
+    /// Enable or disable big endian MMIO selector and DMA address registers.
+    pub fn set_big_endian_mmio(&self, be: bool) {
+        self.big_endian_mmio.store(be, Ordering::Relaxed);
+    }
+
+    /// Return true when big endian MMIO mode is enabled.
+    #[must_use]
+    pub fn big_endian_mmio(&self) -> bool {
+        self.big_endian_mmio.load(Ordering::Relaxed)
     }
 }
 
@@ -410,6 +433,14 @@ impl FwCfg {
         u32::from_be_bytes([b0, b1, b2, b3])
     }
 
+    /// Read a 64-bit qword from the current entry (big-endian byte order).
+    #[must_use]
+    pub fn read_data_qword(&self) -> u64 {
+        let hi = u64::from(self.read_data_dword());
+        let lo = u64::from(self.read_data_dword());
+        (hi << 32) | lo
+    }
+
     // -- DMA --
 
     /// Enable or disable DMA.
@@ -567,21 +598,67 @@ impl FwCfg {
 
 impl MmioOps for FwCfgMmio {
     fn read(&self, offset: u64, size: u32) -> u64 {
+        let be = self.big_endian_mmio.load(Ordering::Relaxed);
         match (offset, size) {
             (REG_DATA, 1) => u64::from(self.fw.read_data_byte()),
-            (REG_DATA, 2) => u64::from(self.fw.read_data_word()),
-            (REG_DATA, 4) => u64::from(self.fw.read_data_dword()),
+            (REG_DATA, 2) => {
+                let v = self.fw.read_data_word();
+                u64::from(if be { v.swap_bytes() } else { v })
+            }
+            (REG_DATA, 4) => {
+                let v = self.fw.read_data_dword();
+                u64::from(if be { v.swap_bytes() } else { v })
+            }
+            (REG_DATA, 8) => {
+                let v = self.fw.read_data_qword();
+                if be {
+                    v.swap_bytes()
+                } else {
+                    v
+                }
+            }
             _ => 0,
         }
     }
 
     fn write(&self, offset: u64, size: u32, value: u64) {
+        let be = self.big_endian_mmio.load(Ordering::Relaxed);
         match (offset, size) {
             (REG_SELECTOR, 1) => self.fw.write_selector_byte(value as u8),
-            (REG_SELECTOR, 2) => self.fw.set_selector(value as u16),
+            (REG_SELECTOR, 2) => {
+                let key = if be {
+                    (value as u16).swap_bytes()
+                } else {
+                    value as u16
+                };
+                self.fw.set_selector(key);
+            }
+            (REG_DMA_ADDR, 4) => {
+                let hi = if be {
+                    (value as u32).swap_bytes()
+                } else {
+                    value as u32
+                };
+                *self.dma_addr_hi.lock().unwrap() = hi;
+            }
+            (0x14, 4) => {
+                let hi = u64::from(*self.dma_addr_hi.lock().unwrap());
+                let lo = if be {
+                    u64::from((value as u32).swap_bytes())
+                } else {
+                    value & 0xFFFF_FFFF
+                };
+                let addr = (hi << 32) | lo;
+                let access = self.dma_access.lock().unwrap().clone();
+                if let Some(access) = access {
+                    let _ = self.fw.do_dma(addr, access.as_ref());
+                }
+            }
             (REG_DMA_ADDR, 8) => {
-                if let Some(access) = &self.dma_access {
-                    let _ = self.fw.do_dma(value, access.as_ref());
+                let addr = if be { value.swap_bytes() } else { value };
+                let access = self.dma_access.lock().unwrap().clone();
+                if let Some(access) = access {
+                    let _ = self.fw.do_dma(addr, access.as_ref());
                 }
             }
             _ => {}

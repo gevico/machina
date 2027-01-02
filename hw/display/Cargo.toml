@@ -1,0 +1,20 @@
+[package]
+name = "machina-hw-display"
+version.workspace = true
+edition.workspace = true
+description = "PCIe VGA (Bochs VBE DISPI) and VirtIO-GPU 2D display models for Machina"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["riscv", "emulator", "vga", "virtio-gpu", "display"]
+categories = ["emulators", "hardware-support"]
+
+[dependencies]
+machina-core = { workspace = true }
+machina-hw-core = { workspace = true }
+machina-hw-virtio = { workspace = true }
+machina-memory = { workspace = true }
+parking_lot = { workspace = true }
+
+[lints]
+workspace = true

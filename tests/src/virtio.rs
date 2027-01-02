@@ -6,10 +6,10 @@ use machina_core::address::GPA;
 use machina_core::mobject::MObject;
 use machina_hw_core::bus::SysBus;
 use machina_hw_core::irq::{IrqLine, IrqSink};
+#[cfg(unix)]
+use machina_hw_core::net::PipeBackend;
 use machina_hw_virtio::block::VirtioBlk;
 use machina_hw_virtio::mmio::VirtioMmio;
-#[cfg(unix)]
-use machina_hw_virtio::net::PipeBackend;
 #[cfg(unix)]
 use machina_hw_virtio::net::VirtioNet;
 use machina_hw_virtio::queue::VirtQueue;
