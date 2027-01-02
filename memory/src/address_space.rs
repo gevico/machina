@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 
 use machina_core::address::GPA;
 
+use crate::fault_inject::FaultInjector;
 use crate::flat_view::{FlatRangeKind, FlatView};
 use crate::region::MemoryRegion;
 
@@ -18,6 +19,7 @@ pub struct AddressSpace {
     root: MemoryRegion,
     flat_view: RwLock<FlatView>,
     write_observer: Arc<RwLock<Option<WriteObserver>>>,
+    fault_injector: Arc<FaultInjector>,
 }
 
 impl AddressSpace {
@@ -27,7 +29,13 @@ impl AddressSpace {
             root,
             flat_view: RwLock::new(flat_view),
             write_observer: Arc::new(RwLock::new(None)),
+            fault_injector: Arc::new(FaultInjector::new()),
         }
+    }
+
+    /// Return the shared MMIO fault injector attached to this address space.
+    pub fn fault_injector(&self) -> Arc<FaultInjector> {
+        Arc::clone(&self.fault_injector)
     }
 
     /// Install a callback invoked after RAM/ROM writes through this address
@@ -108,8 +116,16 @@ impl AddressSpace {
                 block.read_atomic(region_off, size).unwrap_or(0)
             }
             FlatRangeKind::Io { ops } => {
-                let val = ops.read(region_off, size);
+                let mut val = ops.read(region_off, size);
+                if self.fault_injector.is_active() {
+                    val = self
+                        .fault_injector
+                        .apply_read(&fr.name, region_off, val);
+                }
                 machina_util::trace::trace_mmio(addr.0, size, val, false);
+                machina_util::trace::trace_device_mmio(
+                    &fr.name, addr.0, region_off, size, val, false,
+                );
                 val
             }
         }
@@ -147,8 +163,41 @@ impl AddressSpace {
                     false
                 }
                 FlatRangeKind::Io { ops } => {
-                    machina_util::trace::trace_mmio(addr.0, size, val, true);
-                    ops.write(region_off, size, val);
+                    let effective = if self.fault_injector.is_active() {
+                        self.fault_injector
+                            .apply_write(&fr.name, region_off, val)
+                    } else {
+                        Some(val)
+                    };
+                    if let Some(effective_val) = effective {
+                        machina_util::trace::trace_mmio(
+                            addr.0,
+                            size,
+                            effective_val,
+                            true,
+                        );
+                        machina_util::trace::trace_device_mmio(
+                            &fr.name,
+                            addr.0,
+                            region_off,
+                            size,
+                            effective_val,
+                            true,
+                        );
+                        ops.write(region_off, size, effective_val);
+                    } else {
+                        machina_util::trace::trace_device_mmio(
+                            &fr.name, addr.0, region_off, size, val, true,
+                        );
+                        machina_util::trace::trace_reg_diag(
+                            &fr.name,
+                            region_off,
+                            size,
+                            val,
+                            true,
+                            "fault_drop_write",
+                        );
+                    }
                     false
                 }
             }
@@ -384,6 +433,7 @@ impl AddressSpace {
             root,
             flat_view: RwLock::new(dma_fv),
             write_observer: Arc::clone(&self.write_observer),
+            fault_injector: Arc::clone(&self.fault_injector),
         })
     }
 
