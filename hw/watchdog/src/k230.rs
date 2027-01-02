@@ -1,9 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use machina_core::device_cell::DeviceRegs;
-use machina_core::vtime::VirtualClock;
 use machina_hw_core::bus::SysBusDeviceState;
-use machina_hw_core::clock::DeviceClock;
+use machina_hw_core::clock::{ClockSource, DeviceClock};
 use machina_hw_core::irq::InterruptSource;
 use machina_hw_core::regbank::{
     FieldAccess, FieldSpec, RegWidth, RegisterBank, RegisterSpec,
@@ -144,7 +143,8 @@ impl K230Wdt {
                 )),
                 regs: DeviceRegs::new(K230WdtRegs::new(local_id)),
                 irq: parking_lot::Mutex::new(None),
-                timer: Ptimer::new(
+                timer: Ptimer::new_named(
+                    local_id,
                     Some(callback),
                     policy::NO_IMMEDIATE_TRIGGER
                         | policy::NO_IMMEDIATE_RELOAD
@@ -164,22 +164,22 @@ impl K230Wdt {
         *self.irq.lock() = Some(irq);
     }
 
-    /// Attach a [`VirtualClock`] so watchdog expirations are scheduled on its
-    /// discrete event queue under this device's local identifier.
-    pub fn attach_virtual_clock(&self, clock: Arc<VirtualClock>) {
+    /// Attach a unified [`ClockSource`] so watchdog expirations follow the
+    /// machine's active timebase automatically.
+    pub fn attach_clock_source(&self, source: ClockSource) {
         let tag = self.object_info().local_id;
-        self.timer.attach_virtual_clock(clock, tag);
+        self.timer.attach_clock_source(source, tag);
     }
 
-    /// Detach any attached [`VirtualClock`] and cancel pending expirations.
-    pub fn detach_virtual_clock(&self) {
-        self.timer.detach_virtual_clock();
+    /// Detach any attached [`ClockSource`] and cancel pending expirations.
+    pub fn detach_clock_source(&self) {
+        self.timer.detach_clock_source();
     }
 
-    /// Return the attached [`VirtualClock`], if any.
+    /// Return the attached [`ClockSource`], if any.
     #[must_use]
-    pub fn virtual_clock(&self) -> Option<Arc<VirtualClock>> {
-        self.timer.virtual_clock()
+    pub fn clock_source(&self) -> Option<ClockSource> {
+        self.timer.clock_source()
     }
 
     /// Attach a [`DeviceClock`] so frequency scaling and clock gating control

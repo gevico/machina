@@ -10,7 +10,7 @@ use machina_hw_core::dt::{
 use machina_hw_core::irq::{InterruptSource, IrqLine, IrqSink};
 use machina_memory::region::MemoryRegion;
 
-use crate::k230::{K230Wdt, K230WdtMmio, MMIO_SIZE};
+use crate::k230::{K230Wdt, K230WdtMmio, DEFAULT_FREQ, MMIO_SIZE};
 
 static BINDING: DtBinding = DtBinding {
     compatible: &["machina,k230-wdt"],
@@ -89,9 +89,8 @@ impl DtDriver for K230WdtDriver {
         let (base, size) = ctx.mmio_min(0, MMIO_SIZE)?;
 
         let wdt = K230Wdt::new_named(&name);
-        if let Some(clock) = ctx.resolve_clock() {
-            wdt.attach_device_clock(clock);
-        }
+        let clock = ctx.resolve_clock_or_default(u64::from(DEFAULT_FREQ));
+        wdt.attach_device_clock(clock);
         wdt.attach_to_bus(ctx.sysbus())
             .map_err(|e| bus_error(path.clone(), e))?;
         let region = MemoryRegion::io(
