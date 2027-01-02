@@ -15,6 +15,8 @@ use machina_memory::AddressSpace;
 
 use crate::boot::{enabled_cpus, BootState, CpuPower};
 
+/// ELF `e_machine` constant for AArch64.
+const EM_AARCH64: u16 = 183;
 /// ELF `e_machine` constant for RISC-V.
 const EM_RISCV: u16 = 243;
 /// ELF `e_machine` constant for LoongArch.
@@ -297,6 +299,9 @@ fn expected_e_machine(
         }
         if compat.starts_with("loongarch,") || compat.starts_with("loongson,") {
             return Some(EM_LOONGARCH);
+        }
+        if compat.starts_with("arm,") {
+            return Some(EM_AARCH64);
         }
     }
     None

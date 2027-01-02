@@ -2,6 +2,7 @@
 
 // machina-system: CPU management, power state, and GuestCpu bridge.
 
+pub mod aarch64_cpu;
 pub mod builtin;
 pub mod cpus;
 pub mod gdb;
@@ -25,6 +26,7 @@ use machina_core::time_domain::TimeDomainCoordinator;
 use machina_core::vtime::QuantumScheduler;
 use machina_core::wfi::WfiWaker;
 
+use crate::aarch64_cpu::Aarch64FullSystemCpu;
 use crate::loongarch_cpu::LoongArchFullSystemCpu;
 
 /// Post-join cleanup callback invoked at step 5 of the WP5 stop protocol
@@ -34,6 +36,7 @@ pub type StopHookFn = Box<dyn FnMut() + Send>;
 enum ManagedCpu {
     Riscv(Box<FullSystemCpu>),
     LoongArch(Box<LoongArchFullSystemCpu>),
+    Aarch64(Box<Aarch64FullSystemCpu>),
 }
 
 impl ManagedCpu {
@@ -41,6 +44,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.set_run_gate(run_gate),
             ManagedCpu::LoongArch(cpu) => cpu.set_run_gate(run_gate),
+            ManagedCpu::Aarch64(cpu) => cpu.set_run_gate(run_gate),
         }
     }
 
@@ -48,6 +52,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.power_state(),
             ManagedCpu::LoongArch(cpu) => cpu.power_state(),
+            ManagedCpu::Aarch64(cpu) => cpu.power_state(),
         }
     }
 
@@ -55,6 +60,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.exit_request_handle(),
             ManagedCpu::LoongArch(cpu) => cpu.exit_request_handle(),
+            ManagedCpu::Aarch64(cpu) => cpu.exit_request_handle(),
         }
     }
 
@@ -62,6 +68,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.vtime_sched(),
             ManagedCpu::LoongArch(cpu) => cpu.vtime_sched(),
+            ManagedCpu::Aarch64(cpu) => cpu.vtime_sched(),
         }
     }
 
@@ -71,6 +78,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.vtime_coordinator(),
             ManagedCpu::LoongArch(cpu) => cpu.vtime_coordinator(),
+            ManagedCpu::Aarch64(cpu) => cpu.vtime_coordinator(),
         }
     }
 
@@ -78,6 +86,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.quantum_scheduler(),
             ManagedCpu::LoongArch(cpu) => cpu.quantum_scheduler(),
+            ManagedCpu::Aarch64(cpu) => cpu.quantum_scheduler(),
         }
     }
 
@@ -85,6 +94,7 @@ impl ManagedCpu {
         match self {
             ManagedCpu::Riscv(cpu) => cpu.clear_vtime_turn(),
             ManagedCpu::LoongArch(cpu) => cpu.clear_vtime_turn(),
+            ManagedCpu::Aarch64(cpu) => cpu.clear_vtime_turn(),
         }
     }
 
@@ -105,6 +115,17 @@ impl ManagedCpu {
                 Arc::new(move || {
                     if let Some(ref state) = intr {
                         state.wake_waiters();
+                    }
+                    if let Some(ref sched) = vtime {
+                        sched.wake_all();
+                    }
+                })
+            }
+            ManagedCpu::Aarch64(cpu) => {
+                let intr = cpu.interrupt_state();
+                Arc::new(move || {
+                    if let Some(ref state) = intr {
+                        state.wake();
                     }
                     if let Some(ref sched) = vtime {
                         sched.wake_all();
@@ -149,6 +170,18 @@ impl ManagedCpu {
                     power.request_stop();
                 })
             }
+            ManagedCpu::Aarch64(cpu) => {
+                let intr = cpu.interrupt_state();
+                Arc::new(move || {
+                    if let Some(ref state) = intr {
+                        state.wake();
+                    }
+                    if let Some((ref sched, vcpu_idx)) = vtime {
+                        sched.mark_exited(vcpu_idx);
+                    }
+                    power.request_stop();
+                })
+            }
         }
     }
 
@@ -158,6 +191,9 @@ impl ManagedCpu {
                 cpu.apply_power_on_entry(entry_pc, opaque);
             }
             ManagedCpu::LoongArch(cpu) => cpu.apply_power_on_entry(entry_pc),
+            ManagedCpu::Aarch64(cpu) => {
+                cpu.apply_power_on_entry(entry_pc, opaque);
+            }
         }
     }
 }
@@ -316,11 +352,38 @@ impl CpuManager {
         self.cpus.push(ManagedCpu::LoongArch(Box::new(cpu)));
     }
 
+    /// Add an AArch64 CPU to be managed. Ownership is transferred.
+    pub fn add_aarch64_cpu(&mut self, cpu: Aarch64FullSystemCpu) {
+        assert!(
+            self.cpus
+                .iter()
+                .all(|c| matches!(c, ManagedCpu::Aarch64(_))),
+            "CpuManager cannot mix different ISAs in one cluster"
+        );
+        self.cpus.push(ManagedCpu::Aarch64(Box::new(cpu)));
+    }
+
+    /// Access a managed AArch64 CPU by index.
+    pub fn aarch64_cpu(&self, idx: usize) -> &Aarch64FullSystemCpu {
+        match &self.cpus[idx] {
+            ManagedCpu::Aarch64(cpu) => cpu.as_ref(),
+            _ => panic!("managed CPU {idx} is not an AArch64 CPU"),
+        }
+    }
+
+    /// Access a managed AArch64 CPU mutably by index.
+    pub fn aarch64_cpu_mut(&mut self, idx: usize) -> &mut Aarch64FullSystemCpu {
+        match &mut self.cpus[idx] {
+            ManagedCpu::Aarch64(cpu) => cpu.as_mut(),
+            _ => panic!("managed CPU {idx} is not an AArch64 CPU"),
+        }
+    }
+
     /// Access a managed LoongArch CPU by index.
     pub fn loongarch_cpu(&self, idx: usize) -> &LoongArchFullSystemCpu {
         match &self.cpus[idx] {
             ManagedCpu::LoongArch(cpu) => cpu.as_ref(),
-            ManagedCpu::Riscv(_) => {
+            ManagedCpu::Riscv(_) | ManagedCpu::Aarch64(_) => {
                 panic!("managed CPU {idx} is not a LoongArch CPU")
             }
         }
@@ -333,7 +396,7 @@ impl CpuManager {
     ) -> &mut LoongArchFullSystemCpu {
         match &mut self.cpus[idx] {
             ManagedCpu::LoongArch(cpu) => cpu.as_mut(),
-            ManagedCpu::Riscv(_) => {
+            ManagedCpu::Riscv(_) | ManagedCpu::Aarch64(_) => {
                 panic!("managed CPU {idx} is not a LoongArch CPU")
             }
         }
@@ -343,7 +406,7 @@ impl CpuManager {
     pub fn cpu(&self, idx: usize) -> &FullSystemCpu {
         match &self.cpus[idx] {
             ManagedCpu::Riscv(cpu) => cpu.as_ref(),
-            ManagedCpu::LoongArch(_) => {
+            ManagedCpu::LoongArch(_) | ManagedCpu::Aarch64(_) => {
                 panic!("managed CPU {idx} is not a RISC-V CPU")
             }
         }
@@ -353,7 +416,7 @@ impl CpuManager {
     pub fn cpu_mut(&mut self, idx: usize) -> &mut FullSystemCpu {
         match &mut self.cpus[idx] {
             ManagedCpu::Riscv(cpu) => cpu.as_mut(),
-            ManagedCpu::LoongArch(_) => {
+            ManagedCpu::LoongArch(_) | ManagedCpu::Aarch64(_) => {
                 panic!("managed CPU {idx} is not a RISC-V CPU")
             }
         }
@@ -650,7 +713,7 @@ impl CpuManager {
         };
         let rfence_slot = match cpu {
             ManagedCpu::Riscv(rv) => rv.rfence_slot(),
-            ManagedCpu::LoongArch(_) => None,
+            ManagedCpu::LoongArch(_) | ManagedCpu::Aarch64(_) => None,
         };
         let mut rfence_guard = RfenceActiveGuard {
             slot: rfence_slot,
@@ -751,6 +814,9 @@ impl CpuManager {
                 }
                 ManagedCpu::LoongArch(la) => {
                     cpu_exec_loop(shared, &mut per_cpu, la.as_mut())
+                }
+                ManagedCpu::Aarch64(arm) => {
+                    cpu_exec_loop(shared, &mut per_cpu, arm.as_mut())
                 }
             };
             cpu.clear_vtime_turn();

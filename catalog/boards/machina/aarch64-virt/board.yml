@@ -1,0 +1,13 @@
+board:
+  name: aarch64-virt
+  full_name: Machina AArch64 virtual desktop and UEFI board
+  vendor: machina
+  socs:
+    - name: virt-a64
+machina:
+  smp:
+    cluster: cluster0
+    max: 4
+  aliases:
+    - aarch64
+    - arm64-virt

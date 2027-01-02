@@ -25,12 +25,14 @@ use machina_memory::AddressSpace;
 
 use crate::error::PlatformError;
 
+mod aarch64_uefi;
 mod elf;
 mod k230_sdk;
 mod loongarch_linux;
 mod riscv_common;
 mod riscv_fw_dynamic;
 
+pub use aarch64_uefi::Aarch64UefiBoot;
 pub use elf::ElfBoot;
 pub use k230_sdk::K230SdkBoot;
 pub use loongarch_linux::LoongarchLinuxBoot;
@@ -52,15 +54,18 @@ pub enum BootProtocolId {
     K230Sdk,
     /// LoongArch direct Linux kernel boot with EFI hand-over data.
     LoongarchLinux,
+    /// ARM64 UEFI flash firmware or ELF kernel boot.
+    Aarch64Uefi,
 }
 
 impl BootProtocolId {
     /// Every protocol, in the order they are listed in messages.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Elf,
         Self::RiscvFwDynamic,
         Self::K230Sdk,
         Self::LoongarchLinux,
+        Self::Aarch64Uefi,
     ];
 
     /// The protocol used when the devicetree names none.
@@ -74,6 +79,7 @@ impl BootProtocolId {
             Self::RiscvFwDynamic => "riscv-fw-dynamic",
             Self::K230Sdk => "k230-sdk",
             Self::LoongarchLinux => "loongarch-linux",
+            Self::Aarch64Uefi => "aarch64-uefi",
         }
     }
 
@@ -399,6 +405,7 @@ pub fn boot_protocol(
         BootProtocolId::RiscvFwDynamic => Ok(Box::new(RiscvFwDynamicBoot)),
         BootProtocolId::K230Sdk => Ok(Box::new(K230SdkBoot)),
         BootProtocolId::LoongarchLinux => Ok(Box::new(LoongarchLinuxBoot)),
+        BootProtocolId::Aarch64Uefi => Ok(Box::new(Aarch64UefiBoot)),
     }
 }
 

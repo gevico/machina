@@ -1,0 +1,8 @@
+family:
+  - name: machina-virt
+    series:
+      - name: virt
+        socs:
+          - name: virt-a64
+            cpuclusters:
+              - name: cluster0
