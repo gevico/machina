@@ -1,7 +1,7 @@
 //! Deterministic picosecond virtual clock and multi vCPU quantum scheduler.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -380,6 +380,7 @@ enum VcpuPhase {
 struct SchedulerState {
     phases: Vec<VcpuPhase>,
     pending_insns: Vec<u64>,
+    turn: usize,
     generation: u64,
     wake_seq: u64,
     event_seq: u64,
@@ -391,12 +392,14 @@ struct SchedulerState {
 struct SchedulerShared {
     state: Mutex<SchedulerState>,
     cv: Condvar,
+    turn_active: AtomicBool,
 }
 
 /// Deterministic quantum barrier and WFI coordinator for multiple vCPUs inside
 /// a single [`crate::time_domain::TimeDomain`].
 pub struct QuantumScheduler {
     clock: Arc<VirtualClock>,
+    num_vcpus: usize,
     shared: Arc<SchedulerShared>,
     _event_observer: Arc<dyn Fn() + Send + Sync>,
 }
@@ -419,6 +422,7 @@ impl QuantumScheduler {
             state: Mutex::new(SchedulerState {
                 phases: vec![VcpuPhase::Running; num_vcpus],
                 pending_insns: vec![0u64; num_vcpus],
+                turn: 0,
                 generation: 0,
                 wake_seq: 0,
                 event_seq: 0,
@@ -427,6 +431,7 @@ impl QuantumScheduler {
                 stopped: false,
             }),
             cv: Condvar::new(),
+            turn_active: AtomicBool::new(false),
         });
 
         let weak_shared = Arc::downgrade(&shared);
@@ -443,6 +448,7 @@ impl QuantumScheduler {
 
         Self {
             clock,
+            num_vcpus,
             shared,
             _event_observer: observer,
         }
@@ -453,9 +459,109 @@ impl QuantumScheduler {
         Arc::clone(&self.clock)
     }
 
+    /// Number of vCPU slots tracked by this scheduler.
+    pub fn vcpu_count(&self) -> usize {
+        self.num_vcpus
+    }
+
+    /// Return `true` while a vCPU holds exclusive turn ownership.
+    pub fn has_turn_holder(&self) -> bool {
+        self.shared.turn_active.load(Ordering::Acquire)
+    }
+
     /// Configured instruction budget per scheduling quantum.
     pub fn quantum_insns(&self) -> u64 {
         self.clock.config().quantum_insns
+    }
+
+    fn advance_turn_locked(state: &mut SchedulerState, after: usize) {
+        let n = state.phases.len();
+        if n <= 1 {
+            return;
+        }
+        for step in 1..=n {
+            let idx = (after + step) % n;
+            if state.phases[idx] == VcpuPhase::Running {
+                state.turn = idx;
+                return;
+            }
+        }
+    }
+
+    /// Acquire deterministic round robin turn ownership for `vcpu_id` before
+    /// executing instructions on a shared [`VirtualClock`].
+    ///
+    /// Returns `true` once `vcpu_id` holds the turn, or `false` if the
+    /// scheduler stopped, `vcpu_id` exited, or `should_abort()` became `true`.
+    pub fn acquire_turn(
+        &self,
+        vcpu_id: usize,
+        should_abort: impl Fn() -> bool,
+    ) -> bool {
+        let mut state = self.shared.state.lock();
+        let n = state.phases.len();
+        if state.stopped
+            || (vcpu_id < n && state.phases[vcpu_id] == VcpuPhase::Exited)
+        {
+            return false;
+        }
+        if n <= 1 || vcpu_id >= n {
+            if !should_abort() {
+                self.shared.turn_active.store(true, Ordering::Release);
+                return true;
+            }
+            return false;
+        }
+        loop {
+            if state.stopped || state.phases[vcpu_id] == VcpuPhase::Exited {
+                return false;
+            }
+            if state.phases[state.turn] != VcpuPhase::Running {
+                let cur = state.turn;
+                Self::advance_turn_locked(&mut state, cur);
+            }
+            if state.turn == vcpu_id {
+                self.shared.turn_active.store(true, Ordering::Release);
+                return true;
+            }
+            let seq = state.wake_seq;
+            drop(state);
+            if should_abort() {
+                return false;
+            }
+            state = self.shared.state.lock();
+            if state.stopped || state.phases[vcpu_id] == VcpuPhase::Exited {
+                return false;
+            }
+            if state.phases[state.turn] != VcpuPhase::Running {
+                let cur = state.turn;
+                Self::advance_turn_locked(&mut state, cur);
+            }
+            if state.turn == vcpu_id {
+                self.shared.turn_active.store(true, Ordering::Release);
+                return true;
+            }
+            if state.wake_seq != seq {
+                continue;
+            }
+            self.shared.cv.wait(&mut state);
+        }
+    }
+
+    /// Release turn ownership at the end of `vcpu_id`'s quantum and advance
+    /// the turn deterministically to the next active vCPU.
+    pub fn yield_turn(&self, vcpu_id: usize) {
+        let mut state = self.shared.state.lock();
+        let n = state.phases.len();
+        if n <= 1 || vcpu_id >= n {
+            self.shared.turn_active.store(false, Ordering::Release);
+            return;
+        }
+        if state.turn == vcpu_id {
+            self.shared.turn_active.store(false, Ordering::Release);
+            Self::advance_turn_locked(&mut state, vcpu_id);
+            self.shared.cv.notify_all();
+        }
     }
 
     /// Synchronize active vCPUs at the end of a quantum slice.
@@ -593,6 +699,10 @@ impl QuantumScheduler {
             }
 
             state.phases[vcpu_id] = VcpuPhase::InWfi;
+            if state.turn == vcpu_id {
+                self.shared.turn_active.store(false, Ordering::Release);
+                Self::advance_turn_locked(&mut state, vcpu_id);
+            }
             state = self.release_barrier_if_ready(state);
             if state.stopped {
                 if state.phases[vcpu_id] != VcpuPhase::Exited {
@@ -755,6 +865,10 @@ impl QuantumScheduler {
             return state.wake_seq;
         }
         state.phases[vcpu_id] = VcpuPhase::Paused;
+        if state.turn == vcpu_id {
+            self.shared.turn_active.store(false, Ordering::Release);
+            Self::advance_turn_locked(&mut state, vcpu_id);
+        }
         let state = self.release_barrier_if_ready(state);
         self.shared.cv.notify_all();
         state.wake_seq
@@ -852,6 +966,10 @@ impl QuantumScheduler {
             return;
         }
         state.phases[vcpu_id] = VcpuPhase::Exited;
+        if state.turn == vcpu_id {
+            self.shared.turn_active.store(false, Ordering::Release);
+            Self::advance_turn_locked(&mut state, vcpu_id);
+        }
         state = self.release_barrier_if_ready(state);
         let all_exited = state.phases.iter().all(|&p| p == VcpuPhase::Exited);
         if (all_exited || state.stopped) && !state.committing {
@@ -870,6 +988,7 @@ impl QuantumScheduler {
     pub fn stop(&self) {
         let mut state = self.shared.state.lock();
         state.stopped = true;
+        self.shared.turn_active.store(false, Ordering::Release);
         self.shared.cv.notify_all();
     }
 
@@ -879,6 +998,8 @@ impl QuantumScheduler {
         state.stopped = false;
         state.warping = false;
         state.committing = false;
+        state.turn = 0;
+        self.shared.turn_active.store(false, Ordering::Release);
         state.generation = state.generation.wrapping_add(1);
         state.wake_seq = state.wake_seq.wrapping_add(1);
         state.event_seq = state.event_seq.wrapping_add(1);

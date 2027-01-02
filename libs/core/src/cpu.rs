@@ -230,6 +230,14 @@ pub trait GuestCpu {
         false
     }
 
+    /// Acquire deterministic virtual time turn ownership before executing a
+    /// translation block when multiple vCPUs share a virtual clock.
+    ///
+    /// Returns `false` if the CPU should halt instead of executing.
+    fn acquire_vtime_turn(&mut self) -> bool {
+        true
+    }
+
     /// Optional remaining instruction budget for deterministic virtual
     /// time slices. Returns `None` in wall clock mode.
     fn virtual_time_budget(&self) -> Option<u32> {
