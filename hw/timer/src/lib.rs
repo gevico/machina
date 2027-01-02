@@ -400,6 +400,12 @@ impl Ptimer {
         self.inner.borrow().enabled != Enabled::Disabled
     }
 
+    /// Return true if an attached [`DeviceClock`] is currently gated off.
+    #[must_use]
+    pub fn is_clock_gated(&self) -> bool {
+        self.inner.borrow().clock_gated
+    }
+
     /// Step the timer forward by one tick (one period).
     ///
     /// Decrements the counter and triggers the callback if it reaches
@@ -407,7 +413,7 @@ impl Ptimer {
     #[must_use]
     pub fn tick(&self) -> bool {
         let s = self.inner.borrow();
-        if s.enabled == Enabled::Disabled || s.period_ns == 0 {
+        if s.enabled == Enabled::Disabled || s.clock_gated || s.period_ns == 0 {
             return false;
         }
         if s.delta == 0 {
@@ -450,12 +456,15 @@ impl Ptimer {
     /// Returns the number of times the callback was invoked.
     #[must_use]
     pub fn step(&self, ticks: u64) -> u64 {
+        if self.is_clock_gated() {
+            return 0;
+        }
         let mut count = 0;
         for _ in 0..ticks {
             if self.tick() {
                 count += 1;
             }
-            if !self.is_enabled() {
+            if !self.is_enabled() || self.is_clock_gated() {
                 break;
             }
         }
@@ -573,7 +582,7 @@ pub fn drive_ptimer(
 ) -> u64 {
     clock.step(delta_ns);
     let period_ns = ptimer.period_ns() as i64;
-    if period_ns <= 0 || !ptimer.is_enabled() {
+    if period_ns <= 0 || !ptimer.is_enabled() || ptimer.is_clock_gated() {
         return 0;
     }
     let mut s = ptimer.inner.borrow();
