@@ -702,6 +702,7 @@ impl QuantumScheduler {
             if state.turn == vcpu_id {
                 self.shared.turn_active.store(false, Ordering::Release);
                 Self::advance_turn_locked(&mut state, vcpu_id);
+                self.shared.cv.notify_all();
             }
             state = self.release_barrier_if_ready(state);
             if state.stopped {
