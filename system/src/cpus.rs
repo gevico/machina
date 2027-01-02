@@ -7,10 +7,14 @@
 
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use machina_core::event_queue::EventId;
 use machina_core::rfence::RemoteFenceSlot;
+use machina_core::time_domain::TimeDomainCoordinator;
+use machina_core::vtime::{QuantumScheduler, VirtualClock};
 use machina_core::wfi::WfiWaker;
+use machina_util::symbols::SymbolTable;
 
 use crate::power::CpuPowerState;
 
@@ -202,6 +206,35 @@ pub static LAST_TB_PC: AtomicU64 = AtomicU64::new(0);
 /// Shared mip register for IRQ delivery from devices.
 pub type SharedMip = Arc<AtomicU64>;
 
+struct VtimeBinding {
+    clock: Arc<VirtualClock>,
+    sched: Arc<QuantumScheduler>,
+    vcpu_idx: usize,
+    cpu_freq_hz: u64,
+    coordinator: Option<(Arc<TimeDomainCoordinator>, usize)>,
+}
+
+struct VtimePauseGuard {
+    vtime: Option<(Arc<QuantumScheduler>, usize)>,
+}
+
+impl VtimePauseGuard {
+    fn enter(vtime: Option<(Arc<QuantumScheduler>, usize)>) -> Self {
+        if let Some((ref sched, vcpu_idx)) = vtime {
+            sched.enter_pause(vcpu_idx);
+        }
+        Self { vtime }
+    }
+}
+
+impl Drop for VtimePauseGuard {
+    fn drop(&mut self) {
+        if let Some((ref sched, vcpu_idx)) = self.vtime {
+            sched.leave_pause(vcpu_idx);
+        }
+    }
+}
+
 pub fn new_shared_mip() -> SharedMip {
     Arc::new(AtomicU64::new(0))
 }
@@ -240,10 +273,24 @@ pub struct FullSystemCpu {
     peer_waker_registered: bool,
     peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
     timebase_hz: u64,
+    vtime: Option<VtimeBinding>,
+    vtime_remaining: u64,
+    vtime_sstc_event: Mutex<Option<EventId>>,
+    symbols: Option<Arc<SymbolTable>>,
 }
 
 impl Drop for FullSystemCpu {
     fn drop(&mut self) {
+        if let Some(ref vt) = self.vtime {
+            if let Ok(mut slot) = self.vtime_sstc_event.lock() {
+                if let Some(eid) = slot.take() {
+                    vt.clock.event_queue().cancel(eid);
+                }
+            }
+            self.wfi_waker.set_wake_hook(None);
+            self.wfi_waker.clear_virtual_clock();
+        }
+        self.mark_vtime_exited();
         self.clear_cpu_reservation();
     }
 }
@@ -294,6 +341,10 @@ impl FullSystemCpu {
             peer_waker_registered: false,
             peer_waker_handle: None,
             timebase_hz: 10_000_000,
+            vtime: None,
+            vtime_remaining: 0,
+            vtime_sstc_event: Mutex::new(None),
+            symbols: None,
         }
     }
 
@@ -356,6 +407,226 @@ impl FullSystemCpu {
     pub fn set_timebase_hz(&mut self, hz: u64) {
         if hz > 0 {
             self.timebase_hz = hz;
+        }
+    }
+
+    /// Attach a deterministic virtual clock and quantum scheduler for this
+    /// vCPU slot.
+    pub fn set_virtual_time(
+        &mut self,
+        clock: Arc<VirtualClock>,
+        sched: Arc<QuantumScheduler>,
+        vcpu_idx: usize,
+    ) {
+        if let Some(ref prev_vt) = self.vtime {
+            if let Ok(mut slot) = self.vtime_sstc_event.lock() {
+                if let Some(eid) = slot.take() {
+                    prev_vt.clock.event_queue().cancel(eid);
+                }
+            }
+        }
+        let cpu_freq_hz = clock.config().cpu_freq_hz.max(1);
+        self.vtime_remaining = sched.quantum_insns().max(1);
+        self.wfi_waker.set_virtual_clock(Arc::clone(&clock));
+        let weak_sched = Arc::downgrade(&sched);
+        self.wfi_waker.set_wake_hook(Some(Arc::new(move || {
+            if let Some(s) = weak_sched.upgrade() {
+                s.wake_all();
+            }
+        })));
+        self.vtime = Some(VtimeBinding {
+            clock,
+            sched,
+            vcpu_idx,
+            cpu_freq_hz,
+            coordinator: None,
+        });
+    }
+
+    /// Override the virtual CPU instruction clock frequency in Hz for
+    /// heterogeneous core timing.
+    pub fn set_vtime_cpu_freq_hz(&mut self, hz: u64) {
+        if let Some(ref mut vt) = self.vtime {
+            vt.cpu_freq_hz = hz.max(1);
+        }
+    }
+
+    /// Attach a [`TimeDomainCoordinator`] binding for cross domain causal
+    /// synchronization at quantum boundaries and WFI entry.
+    pub fn set_time_domain_coordinator(
+        &mut self,
+        coordinator: Arc<TimeDomainCoordinator>,
+        domain_id: usize,
+    ) {
+        if let Some(ref mut vt) = self.vtime {
+            vt.coordinator = Some((coordinator, domain_id));
+        }
+    }
+
+    /// Attach an ELF symbol table for function entry tracing.
+    pub fn set_symbol_table(&mut self, table: Arc<SymbolTable>) {
+        self.symbols = Some(table);
+    }
+
+    /// Return the attached virtual clock, if virtual time is enabled.
+    #[must_use]
+    pub fn virtual_clock(&self) -> Option<Arc<VirtualClock>> {
+        self.vtime.as_ref().map(|vt| Arc::clone(&vt.clock))
+    }
+
+    /// Return the attached quantum scheduler, if virtual time is enabled.
+    #[must_use]
+    pub fn quantum_scheduler(&self) -> Option<Arc<QuantumScheduler>> {
+        self.vtime.as_ref().map(|vt| Arc::clone(&vt.sched))
+    }
+
+    pub(crate) fn vtime_sched(&self) -> Option<(Arc<QuantumScheduler>, usize)> {
+        self.vtime
+            .as_ref()
+            .map(|vt| (Arc::clone(&vt.sched), vt.vcpu_idx))
+    }
+
+    pub(crate) fn vtime_coordinator(
+        &self,
+    ) -> Option<(Arc<TimeDomainCoordinator>, usize, usize)> {
+        self.vtime.as_ref().and_then(|vt| {
+            vt.coordinator
+                .as_ref()
+                .map(|(c, id)| (Arc::clone(c), *id, vt.vcpu_idx))
+        })
+    }
+
+    /// Return the attached symbol table, if any.
+    #[must_use]
+    pub fn symbol_table(&self) -> Option<Arc<SymbolTable>> {
+        self.symbols.as_ref().map(Arc::clone)
+    }
+
+    /// Mark this vCPU exited in its quantum scheduler and time domain
+    /// coordinator so sibling vCPUs and linked domains do not block.
+    pub fn mark_vtime_exited(&self) {
+        if let Some(ref vt) = self.vtime {
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                coord.exit_vcpu(domain_id, vt.vcpu_idx);
+            }
+            vt.sched.mark_exited(vt.vcpu_idx);
+        }
+    }
+
+    fn rfence_reenter_active(&mut self) {
+        if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone) {
+            self.cpu.mmu.flush();
+            self.invalidate_inline_jmp_cache();
+            let ops = rf.enter_active();
+            if ops.sfence_vma {
+                self.cpu.mmu.flush();
+            }
+            if ops.sfence_vma || ops.fence_i {
+                self.invalidate_inline_jmp_cache();
+                self.cpu.jmp_cache_flush_pending = true;
+            }
+            if ops.fence_i && self.code_pages_registry.is_none() {
+                self.cpu.tb_flush_pending = true;
+            }
+        }
+    }
+
+    fn wait_coordinator_horizon(
+        &mut self,
+        now_ps: u128,
+        min_target_ps: u128,
+        desired_target_ps: u128,
+    ) {
+        let Some(ref vt) = self.vtime else {
+            return;
+        };
+        let Some((ref coord, domain_id)) = vt.coordinator else {
+            return;
+        };
+        let coordinator = Arc::clone(coord);
+        let sched = Arc::clone(&vt.sched);
+        let clock = Arc::clone(&vt.clock);
+        let vcpu_idx = vt.vcpu_idx;
+
+        if let Some(ref rf) = self.rfence_slot {
+            rf.leave_active();
+        }
+        let _pause = VtimePauseGuard::enter(Some((sched, vcpu_idx)));
+        coordinator.wait_for_horizon(
+            domain_id,
+            now_ps,
+            min_target_ps,
+            desired_target_ps,
+        );
+        clock.dispatch_due_events();
+        drop(_pause);
+        self.rfence_reenter_active();
+    }
+
+    fn advance_virtual_time(&mut self, insns: u64) {
+        let Some(ref vt) = self.vtime else {
+            return;
+        };
+        let clock = Arc::clone(&vt.clock);
+        let sched = Arc::clone(&vt.sched);
+        let vcpu_idx = vt.vcpu_idx;
+        let cpu_freq_hz = vt.cpu_freq_hz;
+        let coord = vt.coordinator.as_ref().map(|(c, id)| (Arc::clone(c), *id));
+
+        if insns > 0 {
+            if let Some((ref coordinator, domain_id)) = coord {
+                let projected_ps =
+                    clock.projected_ps_after_insns(insns, cpu_freq_hz);
+                if coordinator
+                    .safe_horizon_ps(domain_id)
+                    .is_some_and(|h| projected_ps > h)
+                {
+                    let now_ps = clock.now_ps();
+                    self.wait_coordinator_horizon(
+                        now_ps,
+                        projected_ps,
+                        projected_ps,
+                    );
+                }
+            }
+            clock.advance_by_insns_at_hz(insns, cpu_freq_hz);
+        } else {
+            clock.dispatch_due_events();
+        }
+
+        self.vtime_remaining = self.vtime_remaining.saturating_sub(insns);
+        if self.vtime_remaining == 0 {
+            self.vtime_remaining = sched.quantum_insns().max(1);
+            if let Some(ref rf) = self.rfence_slot {
+                rf.leave_active();
+            }
+            let cont = sched.arrive_quantum(vcpu_idx);
+            if cont {
+                clock.pace_to_host(|| self.should_exit());
+                if let Some((ref coordinator, domain_id)) = coord {
+                    coordinator.sync_domain(domain_id, clock.now_ps());
+                    clock.dispatch_due_events();
+                }
+            }
+            self.rfence_reenter_active();
+        }
+
+        if let Some((ref coordinator, domain_id)) = coord {
+            if let Some(horizon_ps) = coordinator.safe_horizon_ps(domain_id) {
+                let min_next_ps =
+                    clock.projected_ps_after_insns(1, cpu_freq_hz);
+                if min_next_ps > horizon_ps && !self.should_exit() {
+                    let now_ps = clock.now_ps();
+                    let desired_insns = self.vtime_remaining.max(1);
+                    let desired_next_ps = clock
+                        .projected_ps_after_insns(desired_insns, cpu_freq_hz);
+                    self.wait_coordinator_horizon(
+                        now_ps,
+                        min_next_ps,
+                        desired_next_ps,
+                    );
+                }
+            }
         }
     }
 
@@ -560,6 +831,58 @@ impl FullSystemCpu {
     /// Synchronize `WfiWaker`'s supervisor Sstc timer deadline with `stimecmp`
     /// without clobbering the machine ACLINT `mtimecmp` deadline.
     pub fn sync_sstc_wfi_deadline(&self) {
+        if let Some(ref vt) = self.vtime {
+            let eq = vt.clock.event_queue();
+            if let Ok(mut slot) = self.vtime_sstc_event.lock() {
+                if let Some(prev) = slot.take() {
+                    eq.cancel(prev);
+                }
+            }
+            if !self.cpu.csr.sstc_active(self.cpu.profile())
+                || (self.cpu.csr.mie & (1u64 << 5)) == 0
+                || self.cpu.csr.stimecmp == u64::MAX
+            {
+                self.wfi_waker.clear_virtual_sstc_deadline();
+                return;
+            }
+            let vc_now_ticks = vt.clock.ticks();
+            let now_ticks = if self.cpu.time_mmio_addr != 0 {
+                self.read_time_mmio()
+            } else {
+                vc_now_ticks
+            };
+            if now_ticks >= self.cpu.csr.stimecmp {
+                self.wfi_waker.clear_virtual_sstc_deadline();
+                self.wfi_waker.wake();
+                vt.sched.wake_all();
+                return;
+            }
+            let delta_ticks = self.cpu.csr.stimecmp - now_ticks;
+            let target_tick = vc_now_ticks.saturating_add(delta_ticks);
+            let at_ps = VirtualClock::ps_for_ticks(
+                target_tick,
+                vt.clock.config().freq_hz,
+            );
+            let tag = format!("sstc-hart-{}", self.cpu.csr.hart_id);
+            let exit_req = self.exit_request_handle();
+            let waker = Arc::clone(&self.wfi_waker);
+            let sched = Arc::clone(&vt.sched);
+            let eid = eq.schedule_ps(
+                at_ps,
+                Some(&tag),
+                Arc::new(move |_now_ps| {
+                    exit_req();
+                    waker.clear_virtual_sstc_deadline();
+                    waker.wake();
+                    sched.wake_all();
+                }),
+            );
+            if let Ok(mut slot) = self.vtime_sstc_event.lock() {
+                *slot = Some(eid);
+            }
+            self.wfi_waker.set_virtual_sstc_deadline_ps(at_ps);
+            return;
+        }
         if !self.cpu.csr.sstc_active(self.cpu.profile())
             || (self.cpu.csr.mie & (1u64 << 5)) == 0
         {
@@ -1067,7 +1390,10 @@ impl GuestCpu for FullSystemCpu {
             d.amocas_helper = machina_amocas_op_addr();
             d.cbo_helper = machina_cbo_op_addr();
             d.vmem_helper = machina_rvv_mem_addr();
-            d.jmp_cache_offset = if max_insns > 1 && self.gdb_state.is_none() {
+            d.jmp_cache_offset = if max_insns > 1
+                && self.gdb_state.is_none()
+                && self.vtime.is_none()
+            {
                 machina_guest_riscv::riscv::cpu::JMP_CACHE_OFFSET
             } else {
                 0
@@ -1150,7 +1476,10 @@ impl GuestCpu for FullSystemCpu {
             d.amocas_helper = machina_amocas_op_addr();
             d.cbo_helper = machina_cbo_op_addr();
             d.vmem_helper = machina_rvv_mem_addr();
-            d.jmp_cache_offset = if max_insns > 1 && self.gdb_state.is_none() {
+            d.jmp_cache_offset = if max_insns > 1
+                && self.gdb_state.is_none()
+                && self.vtime.is_none()
+            {
                 machina_guest_riscv::riscv::cpu::JMP_CACHE_OFFSET
             } else {
                 0
@@ -1354,6 +1683,9 @@ impl GuestCpu for FullSystemCpu {
                         self.htif_exit_code.store(val, Ordering::SeqCst);
                         self.stop_flag.store(false, Ordering::SeqCst);
                         self.wfi_waker.stop();
+                        if let Some(ref vt) = self.vtime {
+                            vt.sched.stop();
+                        }
                         return true;
                     }
                 }
@@ -1381,7 +1713,13 @@ impl GuestCpu for FullSystemCpu {
                     if let Some(ref rf) = self.rfence_slot {
                         rf.leave_active();
                     }
+                    let _vtime_pause = VtimePauseGuard::enter(
+                        self.vtime
+                            .as_ref()
+                            .map(|vt| (Arc::clone(&vt.sched), vt.vcpu_idx)),
+                    );
                     let quit = gs.check_and_wait();
+                    drop(_vtime_pause);
                     if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone)
                     {
                         self.cpu.mmu.flush();
@@ -1429,7 +1767,13 @@ impl GuestCpu for FullSystemCpu {
             if let Some(ref rf) = self.rfence_slot {
                 rf.leave_active();
             }
+            let _vtime_pause = VtimePauseGuard::enter(
+                self.vtime
+                    .as_ref()
+                    .map(|vt| (Arc::clone(&vt.sched), vt.vcpu_idx)),
+            );
             let quit = ms.check_pause();
+            drop(_vtime_pause);
             if let Some(rf) = self.rfence_slot.as_ref().map(Arc::clone) {
                 self.cpu.mmu.flush();
                 self.invalidate_inline_jmp_cache();
@@ -1494,6 +1838,7 @@ impl GuestCpu for FullSystemCpu {
             self.cpu.priv_level,
             self.cpu.profile.cfg.ext_sscofpmf,
         );
+        self.advance_virtual_time(insns);
     }
 
     fn take_tb_flush_pending(&mut self) -> bool {
@@ -1564,10 +1909,102 @@ impl GuestCpu for FullSystemCpu {
 
     fn wait_for_interrupt(&self) -> bool {
         self.sync_sstc_wfi_deadline();
+        if let Some(ref vt) = self.vtime {
+            let has_wake = || {
+                self.pending_wfi_wakeup()
+                    || self.pending_interrupt()
+                    || self.should_exit()
+                    || self
+                        .rfence_slot
+                        .as_ref()
+                        .is_some_and(|s| s.has_pending())
+                    || self.monitor_state.as_ref().is_some_and(|ms| {
+                        ms.is_pause_requested() || ms.is_quit_requested()
+                    })
+                    || self.gdb_state.as_ref().is_some_and(|gs| {
+                        gs.is_connected()
+                            && matches!(
+                                gs.run_state(),
+                                crate::gdb::GdbRunState::Paused
+                                    | crate::gdb::GdbRunState::PauseRequested
+                            )
+                    })
+            };
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                if has_wake() {
+                    return !self.should_exit();
+                }
+                struct CoordWfiGuard<'a> {
+                    sched: &'a QuantumScheduler,
+                    vcpu_idx: usize,
+                    coord: &'a TimeDomainCoordinator,
+                    domain_id: usize,
+                }
+                impl Drop for CoordWfiGuard<'_> {
+                    fn drop(&mut self) {
+                        self.coord
+                            .leave_vcpu_wfi(self.domain_id, self.vcpu_idx);
+                        self.sched.leave_pause(self.vcpu_idx);
+                    }
+                }
+                let wake_seq = vt.sched.enter_pause_seq(vt.vcpu_idx);
+                let _guard = CoordWfiGuard {
+                    sched: &vt.sched,
+                    vcpu_idx: vt.vcpu_idx,
+                    coord,
+                    domain_id,
+                };
+                coord.enter_vcpu_wfi(domain_id, vt.vcpu_idx);
+                let woken =
+                    vt.sched.wait_paused_since(vt.vcpu_idx, wake_seq, has_wake);
+                if woken {
+                    return !self.should_exit();
+                }
+                return false;
+            }
+            let woken = vt.sched.enter_wfi(vt.vcpu_idx, has_wake);
+            if woken {
+                return !self.should_exit();
+            }
+            return false;
+        }
         self.wfi_waker.wait_until(|| {
             self.should_exit_control()
                 || self.rfence_slot.as_ref().is_some_and(|s| s.has_pending())
         })
+    }
+
+    fn virtual_time_budget(&self) -> Option<u32> {
+        let vt = self.vtime.as_ref()?;
+        let mut budget = self.vtime_remaining.max(1);
+        if let Some(until_ev) = vt.clock.insns_until_next_event(vt.cpu_freq_hz)
+        {
+            budget = budget.min(until_ev);
+        }
+        if let Some((ref coord, domain_id)) = vt.coordinator {
+            if let Some(horizon_ps) = coord.safe_horizon_ps(domain_id) {
+                let until_horizon =
+                    vt.clock.max_insns_within_ps(horizon_ps, vt.cpu_freq_hz);
+                budget = budget.min(until_horizon);
+            }
+        }
+        Some(budget.max(1).min(u64::from(u32::MAX)) as u32)
+    }
+
+    fn on_func_trace(&mut self, pc: u64) {
+        let Some(ref sym) = self.symbols else {
+            return;
+        };
+        let Some(name) = sym.lookup_exact(pc) else {
+            return;
+        };
+        let vtime_ticks = self.vtime.as_ref().map(|vt| vt.clock.ticks());
+        machina_util::trace::trace_func_entry(
+            self.cpu.csr.hart_id as u32,
+            pc,
+            name,
+            vtime_ticks,
+        );
     }
 
     fn gdb_single_step(&self) -> bool {

@@ -21,6 +21,8 @@ use machina_accel::exec::exec_loop::{cpu_exec_loop, ExitReason};
 use machina_accel::exec::{PerCpuState, SharedState};
 use machina_accel::GuestCpu;
 use machina_accel::HostCodeGen;
+use machina_core::time_domain::TimeDomainCoordinator;
+use machina_core::vtime::QuantumScheduler;
 use machina_core::wfi::WfiWaker;
 
 use crate::loongarch_cpu::LoongArchFullSystemCpu;
@@ -56,17 +58,49 @@ impl ManagedCpu {
         }
     }
 
+    fn vtime_sched(&self) -> Option<(Arc<QuantumScheduler>, usize)> {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.vtime_sched(),
+            ManagedCpu::LoongArch(cpu) => cpu.vtime_sched(),
+        }
+    }
+
+    fn vtime_coordinator(
+        &self,
+    ) -> Option<(Arc<TimeDomainCoordinator>, usize, usize)> {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.vtime_coordinator(),
+            ManagedCpu::LoongArch(cpu) => cpu.vtime_coordinator(),
+        }
+    }
+
+    fn quantum_scheduler(&self) -> Option<Arc<QuantumScheduler>> {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.quantum_scheduler(),
+            ManagedCpu::LoongArch(cpu) => cpu.quantum_scheduler(),
+        }
+    }
+
     fn transient_wfi_waker(&self) -> WakeCallback {
+        let vtime = self.quantum_scheduler();
         match self {
             ManagedCpu::Riscv(cpu) => {
                 let wk = cpu.wfi_waker();
-                Arc::new(move || wk.notify())
+                Arc::new(move || {
+                    wk.notify();
+                    if let Some(ref sched) = vtime {
+                        sched.wake_all();
+                    }
+                })
             }
             ManagedCpu::LoongArch(cpu) => {
                 let intr = cpu.interrupt_state();
                 Arc::new(move || {
                     if let Some(ref state) = intr {
                         state.wake_waiters();
+                    }
+                    if let Some(ref sched) = vtime {
+                        sched.wake_all();
                     }
                 })
             }
@@ -84,11 +118,15 @@ impl ManagedCpu {
 
     fn permanent_stop_waiter(&self) -> WakeCallback {
         let power = self.power_state();
+        let vtime = self.quantum_scheduler();
         match self {
             ManagedCpu::Riscv(cpu) => {
                 let wk = cpu.wfi_waker();
                 Arc::new(move || {
                     wk.stop();
+                    if let Some(ref sched) = vtime {
+                        sched.stop();
+                    }
                     power.request_stop();
                 })
             }
@@ -97,6 +135,9 @@ impl ManagedCpu {
                 Arc::new(move || {
                     if let Some(ref state) = intr {
                         state.wake_waiters();
+                    }
+                    if let Some(ref sched) = vtime {
+                        sched.stop();
                     }
                     power.request_stop();
                 })
@@ -506,6 +547,16 @@ impl CpuManager {
             // All vCPU threads are joined here, so no thread is executing or
             // looking up TBs while the store and code buffer are flushed.
             shared.reset_code_cache();
+            for cpu in cpus.iter() {
+                if let Some((sched, vcpu_idx)) = cpu.vtime_sched() {
+                    sched.mark_running(vcpu_idx);
+                }
+                if let Some((coord, domain_id, vcpu_idx)) =
+                    cpu.vtime_coordinator()
+                {
+                    coord.mark_vcpu_running(domain_id, vcpu_idx);
+                }
+            }
         };
 
         for cpu in cpus.iter_mut() {
@@ -571,6 +622,25 @@ impl CpuManager {
             }
         }
 
+        struct VtimeExitGuard {
+            vtime: Option<(Arc<QuantumScheduler>, usize)>,
+            coord: Option<(Arc<TimeDomainCoordinator>, usize, usize)>,
+        }
+        impl Drop for VtimeExitGuard {
+            fn drop(&mut self) {
+                if let Some((ref coord, domain_id, vcpu_idx)) = self.coord {
+                    coord.exit_vcpu(domain_id, vcpu_idx);
+                }
+                if let Some((ref sched, vcpu_idx)) = self.vtime {
+                    sched.mark_exited(vcpu_idx);
+                }
+            }
+        }
+
+        let _vtime_exit_guard = VtimeExitGuard {
+            vtime: cpu.vtime_sched(),
+            coord: cpu.vtime_coordinator(),
+        };
         let rfence_slot = match cpu {
             ManagedCpu::Riscv(rv) => rv.rfence_slot(),
             ManagedCpu::LoongArch(_) => None,
@@ -588,13 +658,68 @@ impl CpuManager {
                 return EpochOutcome::Paused;
             }
 
-            if !cpu.power_state().should_run() {
+            let wait_outcome = if !cpu.power_state().should_run() {
                 rfence_guard.leave();
-            }
-            match cpu.power_state().wait_until_powered_on(
-                stop_signal.running_flag_ref(),
-                Some(run_gate),
-            ) {
+                if let Some((coord, domain_id, vcpu_idx)) =
+                    cpu.vtime_coordinator()
+                {
+                    struct PoweredOffCoordGuard {
+                        sched: Option<(Arc<QuantumScheduler>, usize)>,
+                        coord: Arc<TimeDomainCoordinator>,
+                        domain_id: usize,
+                        vcpu_idx: usize,
+                    }
+                    impl Drop for PoweredOffCoordGuard {
+                        fn drop(&mut self) {
+                            self.coord
+                                .leave_vcpu_wfi(self.domain_id, self.vcpu_idx);
+                            if let Some((ref sched, idx)) = self.sched {
+                                sched.leave_pause(idx);
+                            }
+                        }
+                    }
+                    let sched = cpu.vtime_sched();
+                    if let Some((ref s, idx)) = sched {
+                        s.enter_pause(idx);
+                    }
+                    let _po_guard = PoweredOffCoordGuard {
+                        sched,
+                        coord: Arc::clone(&coord),
+                        domain_id,
+                        vcpu_idx,
+                    };
+                    coord.enter_vcpu_wfi(domain_id, vcpu_idx);
+                    cpu.power_state().wait_until_powered_on(
+                        stop_signal.running_flag_ref(),
+                        Some(run_gate),
+                    )
+                } else {
+                    if let Some((sched, vcpu_idx)) = cpu.vtime_sched() {
+                        while !cpu.power_state().should_run()
+                            && stop_signal.is_running()
+                            && run_gate.load(Ordering::Acquire)
+                        {
+                            if !sched.enter_wfi(vcpu_idx, || {
+                                cpu.power_state().should_run()
+                                    || !stop_signal.is_running()
+                                    || !run_gate.load(Ordering::Acquire)
+                            }) {
+                                break;
+                            }
+                        }
+                    }
+                    cpu.power_state().wait_until_powered_on(
+                        stop_signal.running_flag_ref(),
+                        Some(run_gate),
+                    )
+                }
+            } else {
+                cpu.power_state().wait_until_powered_on(
+                    stop_signal.running_flag_ref(),
+                    Some(run_gate),
+                )
+            };
+            match wait_outcome {
                 PowerWaitOutcome::Run { entry_pc, opaque } => {
                     if let Some(pc) = entry_pc {
                         cpu.apply_power_on_entry(pc, opaque);

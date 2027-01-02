@@ -10,6 +10,8 @@ use machina_accel::ir::tb::{EXCP_LOONGARCH_DONE, EXCP_LOONGARCH_WFI};
 use machina_accel::softmmu::SoftMmuConfig;
 use machina_accel::{ArchExitAction, GuestCpu};
 use machina_core::address::GPA;
+use machina_core::time_domain::TimeDomainCoordinator;
+use machina_core::vtime::{QuantumScheduler, VirtualClock};
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, LoongArchCpuInterruptState, FAST_TLB_PTR_OFFSET,
     FAULT_PC_OFFSET, MEM_FAULT_CAUSE_OFFSET,
@@ -23,6 +25,7 @@ use machina_guest_loongarch::loongarch::trans::{
 use machina_guest_loongarch::{DisasJumpType, TranslatorOps};
 use machina_memory::address_space::AddressSpace;
 use machina_memory::ram::{GuestCodeView, RamBlock};
+use machina_util::symbols::SymbolTable;
 
 pub const LOONGARCH_TB_FLAG_PLV_MASK: u32 = 0b0000_0011;
 pub const LOONGARCH_TB_FLAG_DA: u32 = 1 << 2;
@@ -67,6 +70,35 @@ pub fn loongarch_soft_mmu_config() -> SoftMmuConfig {
     }
 }
 
+struct VtimeBinding {
+    clock: Arc<VirtualClock>,
+    sched: Arc<QuantumScheduler>,
+    vcpu_idx: usize,
+    cpu_freq_hz: u64,
+    coordinator: Option<(Arc<TimeDomainCoordinator>, usize)>,
+}
+
+struct VtimePauseGuard {
+    vtime: Option<(Arc<QuantumScheduler>, usize)>,
+}
+
+impl VtimePauseGuard {
+    fn enter(vtime: Option<(Arc<QuantumScheduler>, usize)>) -> Self {
+        if let Some((ref sched, vcpu_idx)) = vtime {
+            sched.enter_pause(vcpu_idx);
+        }
+        Self { vtime }
+    }
+}
+
+impl Drop for VtimePauseGuard {
+    fn drop(&mut self) {
+        if let Some((ref sched, vcpu_idx)) = self.vtime {
+            sched.leave_pause(vcpu_idx);
+        }
+    }
+}
+
 /// Full-system LoongArch CPU wrapper.
 ///
 /// `#[repr(C)]` keeps `cpu: LoongArchCpu` at offset 0 so the JIT env pointer
@@ -85,6 +117,20 @@ pub struct LoongArchFullSystemCpu {
     exit_slot: ExitFlagSlot,
     last_res_epoch: u64,
     peer_waker_handle: Option<Arc<dyn Fn() + Send + Sync>>,
+    vtime: Option<VtimeBinding>,
+    vtime_remaining: u64,
+    symbols: Option<Arc<SymbolTable>>,
+}
+
+impl Drop for LoongArchFullSystemCpu {
+    fn drop(&mut self) {
+        if self.vtime.is_some() {
+            if let Some(ref intr) = self.interrupts {
+                intr.set_wake_hook(None);
+            }
+        }
+        self.mark_vtime_exited();
+    }
 }
 
 impl LoongArchFullSystemCpu {
@@ -109,6 +155,9 @@ impl LoongArchFullSystemCpu {
             exit_slot,
             last_res_epoch: 0,
             peer_waker_handle: None,
+            vtime: None,
+            vtime_remaining: 0,
+            symbols: None,
         }
     }
 
@@ -134,6 +183,9 @@ impl LoongArchFullSystemCpu {
             exit_slot,
             last_res_epoch: 0,
             peer_waker_handle: None,
+            vtime: None,
+            vtime_remaining: 0,
+            symbols: None,
         }
     }
 
@@ -174,6 +226,178 @@ impl LoongArchFullSystemCpu {
     /// Attach the shared platform [`CodePageRegistry`] for SMC dirty tracking.
     pub fn set_code_pages_registry(&mut self, registry: Arc<CodePageRegistry>) {
         self.code_pages = Some(registry);
+    }
+
+    /// Attach a deterministic virtual clock and quantum scheduler for this
+    /// vCPU slot.
+    pub fn set_virtual_time(
+        &mut self,
+        clock: Arc<VirtualClock>,
+        sched: Arc<QuantumScheduler>,
+        vcpu_idx: usize,
+    ) {
+        let cpu_freq_hz = clock.config().cpu_freq_hz.max(1);
+        self.vtime_remaining = sched.quantum_insns().max(1);
+        if let Some(ref intr) = self.interrupts {
+            let weak_sched = Arc::downgrade(&sched);
+            intr.set_wake_hook(Some(Arc::new(move || {
+                if let Some(s) = weak_sched.upgrade() {
+                    s.wake_all();
+                }
+            })));
+        }
+        self.vtime = Some(VtimeBinding {
+            clock,
+            sched,
+            vcpu_idx,
+            cpu_freq_hz,
+            coordinator: None,
+        });
+    }
+
+    /// Override the virtual CPU instruction clock frequency in Hz for
+    /// heterogeneous core timing.
+    pub fn set_vtime_cpu_freq_hz(&mut self, hz: u64) {
+        if let Some(ref mut vt) = self.vtime {
+            vt.cpu_freq_hz = hz.max(1);
+        }
+    }
+
+    /// Attach a [`TimeDomainCoordinator`] binding for cross domain causal
+    /// synchronization at quantum boundaries and WFI entry.
+    pub fn set_time_domain_coordinator(
+        &mut self,
+        coordinator: Arc<TimeDomainCoordinator>,
+        domain_id: usize,
+    ) {
+        if let Some(ref mut vt) = self.vtime {
+            vt.coordinator = Some((coordinator, domain_id));
+        }
+    }
+
+    /// Attach an ELF symbol table for function entry tracing.
+    pub fn set_symbol_table(&mut self, table: Arc<SymbolTable>) {
+        self.symbols = Some(table);
+    }
+
+    /// Return the attached virtual clock, if virtual time is enabled.
+    #[must_use]
+    pub fn virtual_clock(&self) -> Option<Arc<VirtualClock>> {
+        self.vtime.as_ref().map(|vt| Arc::clone(&vt.clock))
+    }
+
+    /// Return the attached quantum scheduler, if virtual time is enabled.
+    #[must_use]
+    pub fn quantum_scheduler(&self) -> Option<Arc<QuantumScheduler>> {
+        self.vtime.as_ref().map(|vt| Arc::clone(&vt.sched))
+    }
+
+    pub(crate) fn vtime_sched(&self) -> Option<(Arc<QuantumScheduler>, usize)> {
+        self.vtime
+            .as_ref()
+            .map(|vt| (Arc::clone(&vt.sched), vt.vcpu_idx))
+    }
+
+    pub(crate) fn vtime_coordinator(
+        &self,
+    ) -> Option<(Arc<TimeDomainCoordinator>, usize, usize)> {
+        self.vtime.as_ref().and_then(|vt| {
+            vt.coordinator
+                .as_ref()
+                .map(|(c, id)| (Arc::clone(c), *id, vt.vcpu_idx))
+        })
+    }
+
+    /// Return the attached symbol table, if any.
+    #[must_use]
+    pub fn symbol_table(&self) -> Option<Arc<SymbolTable>> {
+        self.symbols.as_ref().map(Arc::clone)
+    }
+
+    /// Mark this vCPU exited in its quantum scheduler and time domain
+    /// coordinator so sibling vCPUs and linked domains do not block.
+    pub fn mark_vtime_exited(&self) {
+        if let Some(ref vt) = self.vtime {
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                coord.exit_vcpu(domain_id, vt.vcpu_idx);
+            }
+            vt.sched.mark_exited(vt.vcpu_idx);
+        }
+    }
+
+    fn advance_virtual_time(&mut self, insns: u64) {
+        let Some(ref vt) = self.vtime else {
+            return;
+        };
+        let clock = Arc::clone(&vt.clock);
+        let sched = Arc::clone(&vt.sched);
+        let vcpu_idx = vt.vcpu_idx;
+        let cpu_freq_hz = vt.cpu_freq_hz;
+        let coord = vt.coordinator.as_ref().map(|(c, id)| (Arc::clone(c), *id));
+
+        if insns > 0 {
+            if let Some((ref coordinator, domain_id)) = coord {
+                let projected_ps =
+                    clock.projected_ps_after_insns(insns, cpu_freq_hz);
+                if coordinator
+                    .safe_horizon_ps(domain_id)
+                    .is_some_and(|h| projected_ps > h)
+                {
+                    let now_ps = clock.now_ps();
+                    let _pause = VtimePauseGuard::enter(Some((
+                        Arc::clone(&sched),
+                        vcpu_idx,
+                    )));
+                    coordinator.wait_for_horizon(
+                        domain_id,
+                        now_ps,
+                        projected_ps,
+                        projected_ps,
+                    );
+                    clock.dispatch_due_events();
+                }
+            }
+            clock.advance_by_insns_at_hz(insns, cpu_freq_hz);
+        } else {
+            clock.dispatch_due_events();
+        }
+
+        self.vtime_remaining = self.vtime_remaining.saturating_sub(insns);
+        if self.vtime_remaining == 0 {
+            self.vtime_remaining = sched.quantum_insns().max(1);
+            let cont = sched.arrive_quantum(vcpu_idx);
+            if cont {
+                clock.pace_to_host(|| self.should_exit());
+                if let Some((ref coordinator, domain_id)) = coord {
+                    coordinator.sync_domain(domain_id, clock.now_ps());
+                    clock.dispatch_due_events();
+                }
+            }
+        }
+
+        if let Some((ref coordinator, domain_id)) = coord {
+            if let Some(horizon_ps) = coordinator.safe_horizon_ps(domain_id) {
+                let min_next_ps =
+                    clock.projected_ps_after_insns(1, cpu_freq_hz);
+                if min_next_ps > horizon_ps && !self.should_exit() {
+                    let now_ps = clock.now_ps();
+                    let desired_insns = self.vtime_remaining.max(1);
+                    let desired_next_ps = clock
+                        .projected_ps_after_insns(desired_insns, cpu_freq_hz);
+                    let _pause = VtimePauseGuard::enter(Some((
+                        Arc::clone(&sched),
+                        vcpu_idx,
+                    )));
+                    coordinator.wait_for_horizon(
+                        domain_id,
+                        now_ps,
+                        min_next_ps,
+                        desired_next_ps,
+                    );
+                    clock.dispatch_due_events();
+                }
+            }
+        }
     }
 
     /// Attach the shared platform [`SharedAtomicLock`] for cross-core/GDB
@@ -358,6 +582,7 @@ impl GuestCpu for LoongArchFullSystemCpu {
         self.apply_async_interrupts();
         let insns = u32::from(guest_insns).max(1);
         self.cpu.timer_tick(u64::from(insns));
+        self.advance_virtual_time(u64::from(guest_insns));
     }
 
     fn set_exit_request(&mut self) {
@@ -412,9 +637,86 @@ impl GuestCpu for LoongArchFullSystemCpu {
     }
 
     fn wait_for_interrupt(&self) -> bool {
+        if let Some(ref vt) = self.vtime {
+            let has_wake = || {
+                self.pending_interrupt()
+                    || self.async_has_pending_irq()
+                    || self.should_exit()
+            };
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                if has_wake() {
+                    return !self.should_exit();
+                }
+                struct CoordWfiGuard<'a> {
+                    sched: &'a QuantumScheduler,
+                    vcpu_idx: usize,
+                    coord: &'a TimeDomainCoordinator,
+                    domain_id: usize,
+                }
+                impl Drop for CoordWfiGuard<'_> {
+                    fn drop(&mut self) {
+                        self.coord
+                            .leave_vcpu_wfi(self.domain_id, self.vcpu_idx);
+                        self.sched.leave_pause(self.vcpu_idx);
+                    }
+                }
+                let wake_seq = vt.sched.enter_pause_seq(vt.vcpu_idx);
+                let _guard = CoordWfiGuard {
+                    sched: &vt.sched,
+                    vcpu_idx: vt.vcpu_idx,
+                    coord,
+                    domain_id,
+                };
+                coord.enter_vcpu_wfi(domain_id, vt.vcpu_idx);
+                let woken =
+                    vt.sched.wait_paused_since(vt.vcpu_idx, wake_seq, has_wake);
+                if woken {
+                    return !self.should_exit();
+                }
+                return false;
+            }
+            let woken = vt.sched.enter_wfi(vt.vcpu_idx, has_wake);
+            if woken {
+                return !self.should_exit();
+            }
+            return false;
+        }
         self.interrupts.as_ref().is_some_and(|interrupts| {
             interrupts.wait_for_irq_until(|| self.should_exit())
         })
+    }
+
+    fn virtual_time_budget(&self) -> Option<u32> {
+        let vt = self.vtime.as_ref()?;
+        let mut budget = self.vtime_remaining.max(1);
+        if let Some(until_ev) = vt.clock.insns_until_next_event(vt.cpu_freq_hz)
+        {
+            budget = budget.min(until_ev);
+        }
+        if let Some((ref coord, domain_id)) = vt.coordinator {
+            if let Some(horizon_ps) = coord.safe_horizon_ps(domain_id) {
+                let until_horizon =
+                    vt.clock.max_insns_within_ps(horizon_ps, vt.cpu_freq_hz);
+                budget = budget.min(until_horizon);
+            }
+        }
+        Some(budget.max(1).min(u64::from(u32::MAX)) as u32)
+    }
+
+    fn on_func_trace(&mut self, pc: u64) {
+        let Some(ref sym) = self.symbols else {
+            return;
+        };
+        let Some(name) = sym.lookup_exact(pc) else {
+            return;
+        };
+        let vtime_ticks = self.vtime.as_ref().map(|vt| vt.clock.ticks());
+        machina_util::trace::trace_func_entry(
+            self.cpu.csr_read(CSR_CPUID) as u32,
+            pc,
+            name,
+            vtime_ticks,
+        );
     }
 
     fn take_tb_flush_pending(&mut self) -> bool {
