@@ -6,28 +6,45 @@
 //! interrupt controllers and mapped into one address space, and the boot
 //! protocol the tree names loads the guest and reports how each CPU starts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use machina_core::machine::NetdevOpts;
 use machina_core::mobject::MObjectInfo;
+use machina_core::stimulus::StimulusQueue;
+use machina_core::time_domain::{TimeDomain, TimeDomainCoordinator};
+use machina_core::vtime::{VirtualClock, VirtualTimeConfig};
 use machina_dt::{DeviceTree, NodeId};
+use machina_hw_char::dt::{HtifDt, Pl011Dt, SifiveUartDt, Uart16550Dt};
+use machina_hw_char::pl011::Pl011;
+use machina_hw_char::riscv_htif::Htif;
+use machina_hw_char::sifive_uart::SiFiveUart;
+use machina_hw_char::uart::Uart16550;
 use machina_hw_core::block::BlockBackend;
 use machina_hw_core::bus::SysBus;
 use machina_hw_core::chardev::{
-    ByteCb, CharFrontend, ChardevResolveError, ChardevResolver,
+    ByteCb, CharFrontend, Chardev, ChardevResolveError, ChardevResolver,
 };
+use machina_hw_core::clock::ClockRegistry;
 use machina_hw_core::dt::{
     DtBackends, DtBuild, DtDevice, DtInstance, IrqDomainMap, PowerHandle,
     PowerRequest,
 };
 use machina_hw_firmware::{dt::FwCfgDt, keys as fw_cfg_keys};
+use machina_hw_gpio::dt::{Pl061Dt, SifiveGpioDt};
+use machina_hw_gpio::pl061::Pl061;
+use machina_hw_gpio::sifive_gpio::SiFiveGpio;
+use machina_hw_intc::aclint::Aclint;
+use machina_hw_intc::dt::ClintDt;
 use machina_hw_misc::dt::MemoryDt;
+use machina_hw_watchdog::dt::K230WdtDt;
+use machina_hw_watchdog::k230::K230Wdt;
+use machina_memory::fault_inject::FaultInjector;
 use machina_memory::region::MemoryRegion;
 use machina_memory::AddressSpace;
 use machina_system::StopSignal;
-
-use machina_core::machine::NetdevOpts;
+use machina_util::symbols::SymbolTable;
 
 use crate::boot::{
     enabled_cpus, run_boot, select_boot_cpu, BiosMode, BootOptions,
@@ -46,8 +63,19 @@ use crate::serial::{resolve_serials, SerialBackends, SerialSpec};
 /// Name of the system bus every machine hangs its devices on.
 const SYSBUS_NAME: &str = "sysbus0";
 
+/// Thread safe deferred custom serial backend slot.
+pub type CustomSerialSlot = Arc<Mutex<Option<Box<dyn Chardev>>>>;
+
+/// Callback delivering bytes directly to a serial UART receive FIFO.
+pub type UartInjectorFn =
+    Arc<dyn Fn(usize, &[u8]) -> Result<(), String> + Send + Sync>;
+
+/// Callback driving an external GPIO input pin on a named device.
+pub type GpioInjectorFn =
+    Arc<dyn Fn(&str, u32, bool) -> Result<(), String> + Send + Sync>;
+
 /// Everything besides the board that decides how a machine is built.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct MachineOptions {
     /// Catalog snippet names applied in the given order.
     pub snippets: Vec<String>,
@@ -71,6 +99,135 @@ pub struct MachineOptions {
     pub dtb: Option<PathBuf>,
     /// Additional `-device loader,...` images to load into guest memory.
     pub loaders: Vec<LoaderSpec>,
+    /// Optional deterministic virtual time configuration.
+    pub virtual_time: Option<VirtualTimeConfig>,
+    /// Optional preloaded ELF symbol table for function entry tracing.
+    pub symbol_table: Option<Arc<SymbolTable>>,
+    /// Optional deterministic stimulus queue for timed injections.
+    pub stimulus_queue: Option<Arc<StimulusQueue>>,
+    /// Custom serial chardev backends indexed by `/aliases/serialN`.
+    pub custom_serials: BTreeMap<usize, CustomSerialSlot>,
+}
+
+impl MachineOptions {
+    /// Registers a custom [`Chardev`] backend for `/aliases/serial{index}`
+    /// before machine realization.
+    pub fn set_serial_chardev(
+        &mut self,
+        index: usize,
+        chardev: Box<dyn Chardev>,
+    ) {
+        self.custom_serials
+            .insert(index, Arc::new(Mutex::new(Some(chardev))));
+    }
+}
+
+impl std::fmt::Debug for MachineOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineOptions")
+            .field("snippets", &self.snippets)
+            .field("overlays", &self.overlays)
+            .field("fixups", &self.fixups)
+            .field("serials", &self.serials)
+            .field("nographic", &self.nographic)
+            .field("bios", &self.bios)
+            .field("kernel", &self.kernel)
+            .field("initrd", &self.initrd)
+            .field("cmdline", &self.cmdline)
+            .field("dtb", &self.dtb)
+            .field("loaders", &self.loaders)
+            .field("virtual_time", &self.virtual_time)
+            .field("symbol_table", &self.symbol_table.as_ref().map(|t| t.len()))
+            .field("stimulus_queue", &self.stimulus_queue.is_some())
+            .field("custom_serials", &self.custom_serials.len())
+            .finish()
+    }
+}
+
+/// Loads ELF function symbols from `path` into a [`SymbolTable`].
+///
+/// # Errors
+///
+/// Returns [`PlatformError::Runtime`] when reading or parsing the ELF fails.
+pub fn load_elf_symbols(path: &Path) -> Result<SymbolTable, PlatformError> {
+    SymbolTable::from_elf_path(path)
+        .map_err(|reason| PlatformError::Runtime { reason })
+}
+
+/// Best effort ELF symbol loader scanning `options.kernel` and non raw
+/// `options.loaders`, merging all discovered function symbols.
+#[must_use]
+pub fn load_elf_symbols_from_options(
+    options: &MachineOptions,
+) -> Option<Arc<SymbolTable>> {
+    let mut merged = SymbolTable::default();
+    if let Some(ref kernel) = options.kernel {
+        if let Ok(table) = SymbolTable::from_elf_path(kernel) {
+            merged.merge(table);
+        }
+    }
+    for loader in &options.loaders {
+        if loader.force_raw {
+            continue;
+        }
+        if let Ok(table) = SymbolTable::from_elf_path(&loader.file) {
+            merged.merge(table);
+        }
+    }
+    (!merged.is_empty()).then(|| Arc::new(merged))
+}
+
+#[derive(Clone)]
+enum UartTarget {
+    Ns16550(Arc<Uart16550>),
+    Pl011(Arc<Pl011>),
+    SiFive(Arc<SiFiveUart>),
+    Htif(Arc<Htif>),
+}
+
+impl UartTarget {
+    fn receive(&self, byte: u8) {
+        match self {
+            Self::Ns16550(u) => u.receive(byte),
+            Self::Pl011(u) => u.receive(byte),
+            Self::SiFive(u) => u.receive(byte),
+            Self::Htif(u) => u.receive(byte),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum GpioTarget {
+    SiFive(Arc<SiFiveGpio>),
+    Pl061(Arc<Pl061>),
+}
+
+impl GpioTarget {
+    fn set_input(&self, pin: u32, level: bool) -> Result<(), String> {
+        match self {
+            Self::SiFive(g) => {
+                if pin >= 32 {
+                    return Err(format!("pin {pin} out of range (0..32)"));
+                }
+                g.set_input(pin as usize, level);
+                Ok(())
+            }
+            Self::Pl061(g) => {
+                if pin >= 8 {
+                    return Err(format!("pin {pin} out of range (0..8)"));
+                }
+                g.set_gpio_input(pin as usize, level);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ExternalTimeDomain {
+    pub coordinator: Arc<TimeDomainCoordinator>,
+    pub domain: Arc<TimeDomain>,
+    pub base_vcpu_idx: usize,
 }
 
 /// A machine assembled from a board devicetree.
@@ -79,6 +236,7 @@ pub struct Machine {
     tree: DeviceTree,
     sysbus: SysBus,
     address_space: Arc<AddressSpace>,
+    clocks: Arc<ClockRegistry>,
     instances: Vec<DtInstance>,
     irq_domains: IrqDomainMap,
     unbound: Vec<String>,
@@ -88,6 +246,11 @@ pub struct Machine {
     bios: BiosMode,
     stop_signal: Arc<StopSignal>,
     power_request: Arc<Mutex<Option<PowerRequest>>>,
+    virtual_time: Option<VirtualTimeConfig>,
+    vclock: Option<Arc<VirtualClock>>,
+    external_domain: Option<ExternalTimeDomain>,
+    symbol_table: Option<Arc<SymbolTable>>,
+    stimulus_queue: Option<Arc<StimulusQueue>>,
 }
 
 impl std::fmt::Debug for Machine {
@@ -131,6 +294,275 @@ impl Machine {
     #[must_use]
     pub fn address_space_arc(&self) -> Arc<AddressSpace> {
         Arc::clone(&self.address_space)
+    }
+
+    /// Shareable handle to the guest address space MMIO fault injector.
+    #[must_use]
+    pub fn fault_injector(&self) -> Arc<FaultInjector> {
+        self.address_space.fault_injector()
+    }
+
+    /// Registry of all devicetree clocks probed for this machine.
+    #[must_use]
+    pub fn clocks(&self) -> &Arc<ClockRegistry> {
+        &self.clocks
+    }
+
+    /// Returns every probed CLINT / ACLINT device in this machine.
+    #[must_use]
+    pub fn aclint_devices(&self) -> Vec<Arc<Aclint>> {
+        self.instances
+            .iter()
+            .filter_map(|inst| {
+                let dev = Arc::clone(&inst.device);
+                let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+                any.downcast::<ClintDt>()
+                    .ok()
+                    .map(|c| Arc::clone(c.device()))
+            })
+            .collect()
+    }
+
+    /// Returns every probed K230 watchdog device in this machine.
+    #[must_use]
+    pub fn watchdog_devices(&self) -> Vec<Arc<K230Wdt>> {
+        self.instances
+            .iter()
+            .filter_map(|inst| {
+                let dev = Arc::clone(&inst.device);
+                let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+                any.downcast::<K230WdtDt>()
+                    .ok()
+                    .map(|w| Arc::clone(w.device()))
+            })
+            .collect()
+    }
+
+    /// Replaces the [`Chardev`] backend attached to `/aliases/serial{index}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError::SerialBackend`] if `index` does not exist.
+    pub fn attach_serial_chardev(
+        &mut self,
+        index: usize,
+        chardev: Box<dyn Chardev>,
+    ) -> Result<(), PlatformError> {
+        self.serials.install_custom_chardev(index, chardev)
+    }
+
+    fn resolve_uart_targets(&self) -> Vec<Option<UartTarget>> {
+        self.serials
+            .assignments()
+            .iter()
+            .map(|(path, _)| {
+                let node = self.tree.node_by_path(path)?;
+                let inst = self.instances.iter().find(|i| i.node == node)?;
+                let dev = Arc::clone(&inst.device);
+                let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+                if let Ok(u) = Arc::clone(&any).downcast::<Uart16550Dt>() {
+                    return Some(UartTarget::Ns16550(Arc::clone(u.device())));
+                }
+                if let Ok(u) = Arc::clone(&any).downcast::<Pl011Dt>() {
+                    return Some(UartTarget::Pl011(Arc::clone(u.device())));
+                }
+                if let Ok(u) = Arc::clone(&any).downcast::<SifiveUartDt>() {
+                    return Some(UartTarget::SiFive(Arc::clone(u.device())));
+                }
+                if let Ok(u) = any.downcast::<HtifDt>() {
+                    return Some(UartTarget::Htif(Arc::clone(u.device())));
+                }
+                None
+            })
+            .collect()
+    }
+
+    fn resolve_gpio_targets(&self) -> Vec<(Vec<String>, GpioTarget)> {
+        let labels = node_labels(&self.tree);
+        let mut out = Vec::new();
+        for inst in &self.instances {
+            let dev = Arc::clone(&inst.device);
+            let any: Arc<dyn std::any::Any + Send + Sync> = dev;
+            let target =
+                if let Ok(g) = Arc::clone(&any).downcast::<SifiveGpioDt>() {
+                    GpioTarget::SiFive(Arc::clone(g.device()))
+                } else if let Ok(g) = any.downcast::<Pl061Dt>() {
+                    GpioTarget::Pl061(Arc::clone(g.device()))
+                } else {
+                    continue;
+                };
+            let mut names = Vec::new();
+            if let Ok(path) = self.tree.path(inst.node) {
+                names.push(path.to_string());
+            }
+            if let Ok(name) = self.tree.name(inst.node) {
+                names.push(name.to_string());
+                if let Some(stem) = name.split('@').next() {
+                    if stem != name {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+            if let Some(label) = labels.get(&inst.node) {
+                names.push(label.clone());
+            }
+            out.push((names, target));
+        }
+        out
+    }
+
+    /// Returns a `'static` thread safe callback that delivers bytes directly
+    /// into the receive FIFO of `/aliases/serial{index}`.
+    #[must_use]
+    pub fn uart_injector(&self) -> UartInjectorFn {
+        let targets = self.resolve_uart_targets();
+        Arc::new(move |index, bytes| {
+            let Some(Some(target)) = targets.get(index) else {
+                return Err(format!("serial{index} has no probed UART device"));
+            };
+            for &b in bytes {
+                target.receive(b);
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns a `'static` thread safe callback that drives an external GPIO
+    /// input pin on a named device.
+    #[must_use]
+    pub fn gpio_injector(&self) -> GpioInjectorFn {
+        let targets = self.resolve_gpio_targets();
+        Arc::new(move |device, pin, level| {
+            let Some((_, target)) = targets
+                .iter()
+                .find(|(names, _)| names.iter().any(|n| n == device))
+            else {
+                return Err(format!("GPIO device '{device}' not found"));
+            };
+            target.set_input(pin, level)
+        })
+    }
+
+    /// Injects `bytes` directly into the receive FIFO of serial port `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `index` does not refer to a probed UART device.
+    pub fn inject_uart_bytes(
+        &self,
+        index: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        (self.uart_injector())(index, bytes)
+    }
+
+    /// Drives an external GPIO input `pin` on `device` to `level`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `device` is not found or `pin` is out of range.
+    pub fn inject_gpio_pin(
+        &self,
+        device: &str,
+        pin: u32,
+        level: bool,
+    ) -> Result<(), String> {
+        (self.gpio_injector())(device, pin, level)
+    }
+
+    /// Configures or disables deterministic virtual time for this machine.
+    pub fn set_virtual_time(&mut self, config: Option<VirtualTimeConfig>) {
+        self.virtual_time = config;
+        self.vclock = config.map(|cfg| Arc::new(VirtualClock::new(cfg)));
+        if let (Some(ref vc), Some(ref sq)) =
+            (&self.vclock, &self.stimulus_queue)
+        {
+            sq.attach_virtual_clock(Arc::clone(vc));
+        }
+    }
+
+    /// Returns the local virtual time configuration, if enabled.
+    #[must_use]
+    pub const fn virtual_time_config(&self) -> Option<VirtualTimeConfig> {
+        self.virtual_time
+    }
+
+    /// Returns the active [`VirtualClock`] (external time domain clock if
+    /// attached, otherwise this machine's own virtual clock).
+    #[must_use]
+    pub fn virtual_clock(&self) -> Option<Arc<VirtualClock>> {
+        if let Some(ref ext) = self.external_domain {
+            return Some(Arc::clone(&ext.domain.clock));
+        }
+        self.vclock.as_ref().map(Arc::clone)
+    }
+
+    /// Returns the attached coordinated [`TimeDomain`], if any.
+    #[must_use]
+    pub fn time_domain(&self) -> Option<Arc<TimeDomain>> {
+        self.external_domain
+            .as_ref()
+            .map(|ext| Arc::clone(&ext.domain))
+    }
+
+    /// Attaches a coordinated [`TimeDomain`] managed by `coordinator` for
+    /// multi machine synchronized execution.
+    pub fn set_time_domain(
+        &mut self,
+        coordinator: Arc<TimeDomainCoordinator>,
+        domain: Arc<TimeDomain>,
+        base_vcpu_idx: usize,
+    ) {
+        if let Some(ref sq) = self.stimulus_queue {
+            sq.attach_virtual_clock(Arc::clone(&domain.clock));
+        }
+        self.external_domain = Some(ExternalTimeDomain {
+            coordinator,
+            domain,
+            base_vcpu_idx,
+        });
+    }
+
+    /// Detaches any coordinated [`TimeDomain`].
+    pub fn clear_time_domain(&mut self) {
+        self.external_domain = None;
+        if let Some(ref sq) = self.stimulus_queue {
+            if let Some(ref vc) = self.vclock {
+                sq.attach_virtual_clock(Arc::clone(vc));
+            } else {
+                sq.detach_virtual_clock();
+            }
+        }
+    }
+
+    pub(crate) fn external_time_domain(&self) -> Option<ExternalTimeDomain> {
+        self.external_domain.clone()
+    }
+
+    /// Attaches or clears an ELF symbol table for function entry tracing.
+    pub fn set_symbol_table(&mut self, table: Option<Arc<SymbolTable>>) {
+        self.symbol_table = table;
+    }
+
+    /// Returns the attached ELF symbol table, if any.
+    #[must_use]
+    pub fn symbol_table(&self) -> Option<Arc<SymbolTable>> {
+        self.symbol_table.as_ref().map(Arc::clone)
+    }
+
+    /// Attaches or clears a deterministic [`StimulusQueue`] for timed device
+    /// injections.
+    pub fn set_stimulus_queue(&mut self, queue: Option<Arc<StimulusQueue>>) {
+        if let (Some(ref vc), Some(ref sq)) = (self.virtual_clock(), &queue) {
+            sq.attach_virtual_clock(Arc::clone(vc));
+        }
+        self.stimulus_queue = queue;
+    }
+
+    /// Returns the attached [`StimulusQueue`], if any.
+    #[must_use]
+    pub fn stimulus_queue(&self) -> Option<Arc<StimulusQueue>> {
+        self.stimulus_queue.as_ref().map(Arc::clone)
     }
 
     /// The probed devices in build order.
@@ -267,6 +699,11 @@ impl Machine {
     ) -> Result<(), PlatformError> {
         for inst in &self.instances {
             inst.device.reset();
+        }
+        if self.external_domain.is_none() {
+            if let Some(ref vc) = self.vclock {
+                vc.reset();
+            }
         }
         self.clear_power_request();
         self.stop_signal.reset();
@@ -555,6 +992,11 @@ fn build_machine_from_tree(
             backends.stdio_quit_cb(),
             backends.stdio_monitor_cb(),
         );
+    for (&index, slot) in &options.custom_serials {
+        if let Some(chardev) = slot.lock().expect("custom serial slot").take() {
+            serials.install_custom_chardev(index, chardev)?;
+        }
+    }
     let stop_signal = Arc::new(StopSignal::new());
     let power_request: Arc<Mutex<Option<PowerRequest>>> =
         Arc::new(Mutex::new(None));
@@ -594,6 +1036,7 @@ fn build_machine_from_tree(
         .post_build_all(&mut sysbus, &mut address_space)
         .map_err(driver_error(&board, "post-build"))?;
 
+    let clocks = Arc::clone(build.clocks());
     let instances: Vec<DtInstance> = build
         .instances()
         .iter()
@@ -618,11 +1061,26 @@ fn build_machine_from_tree(
     let boot =
         prepare_boot_state(&tree, &address_space, &instances, &cpus, options)?;
 
+    let vclock = options
+        .virtual_time
+        .map(|cfg| Arc::new(VirtualClock::new(cfg)));
+    if let (Some(ref vc), Some(ref sq)) = (&vclock, &options.stimulus_queue) {
+        sq.attach_virtual_clock(Arc::clone(vc));
+    }
+    let symbol_table = options.symbol_table.clone().or_else(|| {
+        if machina_util::trace::func_trace_enabled() {
+            load_elf_symbols_from_options(options)
+        } else {
+            None
+        }
+    });
+
     Ok(Machine {
         board,
         tree,
         sysbus,
         address_space: Arc::new(address_space),
+        clocks,
         instances,
         irq_domains,
         unbound,
@@ -632,6 +1090,11 @@ fn build_machine_from_tree(
         bios: options.bios.clone(),
         stop_signal,
         power_request,
+        virtual_time: options.virtual_time,
+        vclock,
+        external_domain: None,
+        symbol_table,
+        stimulus_queue: options.stimulus_queue.clone(),
     })
 }
 

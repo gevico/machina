@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use machina_dt::DeviceTree;
 use machina_dt::NodeId;
@@ -20,6 +20,69 @@ use crate::error::PlatformError;
 
 /// Prefix of the chardev object path the devicetree drivers link to.
 const CHARDEV_PREFIX: &str = "/machine/chardev/";
+
+type SharedChardev = Arc<Mutex<Box<dyn Chardev>>>;
+
+struct SwitchableInner {
+    backend: SharedChardev,
+    rx_cb: Option<ByteCb>,
+}
+
+/// Chardev proxy that allows swapping the underlying backend cleanly
+/// before or after device realization while preserving the UART input
+/// callback.
+///
+/// The inner backend handle is cloned out before invoking `Chardev` methods
+/// so `SwitchableInner`'s mutex is never held across backend I/O or callbacks.
+struct SwitchableChardev {
+    inner: Arc<Mutex<SwitchableInner>>,
+}
+
+impl SwitchableChardev {
+    fn backend_handle(&self) -> SharedChardev {
+        Arc::clone(&self.inner.lock().expect("chardev lock").backend)
+    }
+}
+
+impl Drop for SwitchableChardev {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.rx_cb = None;
+            inner.backend = Arc::new(Mutex::new(Box::new(NullChardev)));
+        }
+    }
+}
+
+impl Chardev for SwitchableChardev {
+    fn read(&mut self) -> Option<u8> {
+        let backend = self.backend_handle();
+        let res = backend.lock().expect("chardev backend lock").read();
+        res
+    }
+
+    fn write(&mut self, data: u8) {
+        let backend = self.backend_handle();
+        backend.lock().expect("chardev backend lock").write(data);
+    }
+
+    fn can_read(&self) -> bool {
+        let backend = self.backend_handle();
+        let res = backend.lock().expect("chardev backend lock").can_read();
+        res
+    }
+
+    fn start_input(&mut self, cb: ByteCb) {
+        let backend = {
+            let mut inner = self.inner.lock().expect("chardev lock");
+            inner.rx_cb = Some(Arc::clone(&cb));
+            Arc::clone(&inner.backend)
+        };
+        backend
+            .lock()
+            .expect("chardev backend lock")
+            .start_input(cb);
+    }
+}
 
 /// One `-serial` backend selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +163,9 @@ enum Slot {
 /// by node path or by `/machine/chardev/<node name>`.
 pub struct SerialBackends {
     assigned: Vec<(String, SerialSpec)>,
-    slots: std::sync::Mutex<BTreeMap<String, Slot>>,
+    slots: Mutex<BTreeMap<String, Slot>>,
+    handles: Mutex<BTreeMap<String, Arc<Mutex<SwitchableInner>>>>,
+    custom: Mutex<BTreeMap<String, Box<dyn Chardev>>>,
     quit_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     monitor_cb: Option<ByteCb>,
 }
@@ -118,6 +183,7 @@ impl SerialBackends {
         self.monitor_cb = monitor_cb;
         self
     }
+
     /// Node path and backend of every serial alias, in alias order.
     #[must_use]
     pub fn assignments(&self) -> &[(String, SerialSpec)] {
@@ -133,6 +199,56 @@ impl SerialBackends {
             .map(|(_, s)| s)
     }
 
+    /// Installs a custom [`Chardev`] backend for `/aliases/serial{index}`.
+    ///
+    /// If the serial device has not yet been probed, the custom backend is
+    /// queued and handed out during probe without opening the default spec.
+    /// If the device is already realized, the underlying backend is swapped
+    /// in place and receives the existing UART RX callback immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError::SerialBackend`] when `index` has no
+    /// corresponding `/aliases/serialN` entry.
+    pub fn install_custom_chardev(
+        &self,
+        index: usize,
+        chardev: Box<dyn Chardev>,
+    ) -> Result<(), PlatformError> {
+        let Some((path, _)) = self.assigned.get(index) else {
+            return Err(PlatformError::SerialBackend {
+                node: format!("serial{index}"),
+                reason: format!("serial alias serial{index} not found"),
+            });
+        };
+        let existing = self
+            .handles
+            .lock()
+            .expect("serial handles poisoned")
+            .get(path)
+            .cloned();
+        if let Some(handle) = existing {
+            let new_backend: SharedChardev = Arc::new(Mutex::new(chardev));
+            let rx_cb = {
+                let mut inner = handle.lock().expect("chardev lock");
+                inner.backend = Arc::clone(&new_backend);
+                inner.rx_cb.clone()
+            };
+            if let Some(cb) = rx_cb {
+                new_backend
+                    .lock()
+                    .expect("chardev backend lock")
+                    .start_input(cb);
+            }
+            return Ok(());
+        }
+        self.custom
+            .lock()
+            .expect("serial custom poisoned")
+            .insert(path.clone(), chardev);
+        Ok(())
+    }
+
     fn node_key(&self, path: &str) -> Option<&str> {
         if let Some((p, _)) = self.assigned.iter().find(|(p, _)| p == path) {
             return Some(p);
@@ -142,6 +258,19 @@ impl SerialBackends {
             .iter()
             .find(|(p, _)| p.rsplit('/').next() == Some(name))
             .map(|(p, _)| p.as_str())
+    }
+}
+
+impl Drop for SerialBackends {
+    fn drop(&mut self) {
+        if let Ok(mut handles) = self.handles.lock() {
+            for (_, handle) in std::mem::take(&mut *handles) {
+                if let Ok(mut inner) = handle.lock() {
+                    inner.rx_cb = None;
+                    inner.backend = Arc::new(Mutex::new(Box::new(NullChardev)));
+                }
+            }
+        }
     }
 }
 
@@ -169,18 +298,41 @@ impl ChardevResolver for SerialBackends {
                 Err(ChardevResolveError::BackendUnavailable(path.to_string()))
             }
             Slot::Pending => {
-                let spec = self.backend(key).expect("assigned node");
-                match spec.open(self.quit_cb.as_ref(), self.monitor_cb.as_ref())
-                {
-                    Ok(backend) => Ok(CharFrontend::new(backend)),
-                    Err(err) => {
-                        *slot = Slot::Pending;
-                        eprintln!("serial backend of {key}: {err}");
-                        Err(ChardevResolveError::BackendUnavailable(
-                            path.to_string(),
-                        ))
+                let custom = self
+                    .custom
+                    .lock()
+                    .expect("serial custom poisoned")
+                    .remove(key);
+                let backend = if let Some(b) = custom {
+                    b
+                } else {
+                    let spec = self.backend(key).expect("assigned node");
+                    match spec
+                        .open(self.quit_cb.as_ref(), self.monitor_cb.as_ref())
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            *slot = Slot::Pending;
+                            eprintln!("serial backend of {key}: {err}");
+                            return Err(
+                                ChardevResolveError::BackendUnavailable(
+                                    path.to_string(),
+                                ),
+                            );
+                        }
                     }
-                }
+                };
+                let handle = Arc::new(Mutex::new(SwitchableInner {
+                    backend: Arc::new(Mutex::new(backend)),
+                    rx_cb: None,
+                }));
+                self.handles
+                    .lock()
+                    .expect("serial handles poisoned")
+                    .insert(key.to_string(), Arc::clone(&handle));
+                Ok(CharFrontend::new(Box::new(SwitchableChardev {
+                    inner: handle,
+                })))
             }
         }
     }
@@ -322,7 +474,9 @@ pub fn resolve_serials(
         .collect();
     Ok(SerialBackends {
         assigned,
-        slots: std::sync::Mutex::new(slots),
+        slots: Mutex::new(slots),
+        handles: Mutex::new(BTreeMap::new()),
+        custom: Mutex::new(BTreeMap::new()),
         quit_cb: None,
         monitor_cb: None,
     })

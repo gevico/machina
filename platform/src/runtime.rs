@@ -18,6 +18,9 @@ use machina_accel::new_host_backend;
 use machina_accel::HostBackend;
 use machina_core::monitor::MonitorState;
 use machina_core::rfence::RemoteFenceSlot;
+use machina_core::stimulus::{StimulusAction, StimulusQueue};
+use machina_core::time_domain::TimeDomainCoordinator;
+use machina_core::vtime::{QuantumScheduler, VirtualClock};
 use machina_dt::NodeId;
 use machina_guest_loongarch::loongarch::cpu::{
     LoongArchCpu, LoongArchCpuInterruptState, EXIT_FLAG_PTR_CPU_OFFSET,
@@ -34,6 +37,7 @@ use machina_hw_loongarch::iocsr::VirtIocsrBus;
 use machina_hw_misc::dt::MemoryDt;
 use machina_hw_riscv::dt::RiscvHartDt;
 use machina_hw_riscv::sbi::SbiBackend;
+use machina_hw_watchdog::k230::K230Wdt;
 use machina_memory::ram::RamBlock;
 use machina_memory::AddressSpace;
 use machina_system::cpus::{
@@ -44,6 +48,7 @@ use machina_system::loongarch_cpu::{
     loongarch_soft_mmu_config, LoongArchFullSystemCpu,
 };
 use machina_system::{CpuManager, CpuPowerState, FirmwareCallFn};
+use machina_util::symbols::SymbolTable;
 
 use crate::boot::{
     select_boot_cpu, BiosMode, BootPrivilege, CpuBootState, CpuPower,
@@ -352,6 +357,9 @@ struct PreparedCluster {
 struct ClusterCleanup {
     riscv_harts: Vec<Arc<RiscvHartDt>>,
     clints: Vec<Arc<Aclint>>,
+    vtime_clints: Vec<Arc<Aclint>>,
+    vtime_watchdogs: Vec<Arc<K230Wdt>>,
+    vtime_stimulus: Option<Arc<StimulusQueue>>,
     loongarch_irqs: Vec<Arc<LoongArchCpuInterruptState>>,
     reset_slots: Vec<Arc<CpuResetSlot>>,
     rfence_slots: Vec<Arc<RemoteFenceSlot>>,
@@ -382,11 +390,20 @@ impl Drop for ClusterCleanup {
             gs.clear_mem_access();
             gs.clear_runtime_hooks();
         }
+        if let Some(ref sq) = self.vtime_stimulus {
+            sq.set_on_due(None);
+        }
         for slot in &self.reset_slots {
             slot.detach();
         }
         for slot in &self.rfence_slots {
             slot.detach_waker();
+        }
+        for wdt in &self.vtime_watchdogs {
+            wdt.detach_virtual_clock();
+        }
+        for clint in &self.vtime_clints {
+            clint.detach_virtual_clock();
         }
         for clint in &self.clints {
             clint.cancel_timers();
@@ -394,11 +411,21 @@ impl Drop for ClusterCleanup {
         }
         for hart in &self.riscv_harts {
             hart.set_exit_request(None);
+            hart.wfi_waker().set_wake_hook(None);
+            hart.wfi_waker().clear_virtual_clock();
         }
         for irq_state in &self.loongarch_irqs {
             irq_state.set_exit_request(None);
+            irq_state.set_wake_hook(None);
         }
     }
+}
+
+struct VtimeRuntime {
+    vclock: Arc<VirtualClock>,
+    sched: Arc<QuantumScheduler>,
+    next_vcpu_idx: usize,
+    coordinator: Option<(Arc<TimeDomainCoordinator>, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,6 +437,8 @@ fn prepare_riscv_cluster(
     address_space: &Arc<AddressSpace>,
     consistency: PlatformConsistency,
     hooks: &RunHooks,
+    vtime: &mut Option<VtimeRuntime>,
+    symbol_table: Option<&Arc<SymbolTable>>,
     next_gdb_cpu_idx: &mut usize,
     htif_exits: &mut Vec<Arc<AtomicU64>>,
     rfence_slots: &mut HashMap<u32, Arc<RemoteFenceSlot>>,
@@ -502,6 +531,22 @@ fn prepare_riscv_cluster(
             gs.add_wfi_waker(Arc::clone(hart.wfi_waker()));
             fs_cpu.set_gdb_state(Arc::clone(gs));
         }
+        if let Some(ref mut vt) = vtime {
+            let slot = vt.next_vcpu_idx;
+            vt.next_vcpu_idx += 1;
+            fs_cpu.set_virtual_time(
+                Arc::clone(&vt.vclock),
+                Arc::clone(&vt.sched),
+                slot,
+            );
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                fs_cpu
+                    .set_time_domain_coordinator(Arc::clone(coord), domain_id);
+            }
+        }
+        if let Some(sym) = symbol_table {
+            fs_cpu.set_symbol_table(Arc::clone(sym));
+        }
         if builtin_sbi {
             fs_cpu.builtin_mode = true;
         }
@@ -557,12 +602,15 @@ fn prepare_riscv_cluster(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_loongarch_cluster(
     machine: &Machine,
     members: Vec<(usize, ResolvedCpu)>,
     ram: &(u64, Arc<RamBlock>),
     address_space: &Arc<AddressSpace>,
     consistency: PlatformConsistency,
+    vtime: &mut Option<VtimeRuntime>,
+    symbol_table: Option<&Arc<SymbolTable>>,
     cleanup: &mut ClusterCleanup,
 ) -> PreparedCluster {
     let mut backend = new_host_backend();
@@ -621,6 +669,22 @@ fn prepare_loongarch_cluster(
         fs_cpu.set_power_state(power_state);
         fs_cpu.set_code_pages_registry(Arc::clone(&shared.code_pages));
         fs_cpu.set_atomic_lock(Arc::clone(&shared.atomic_lock));
+        if let Some(ref mut vt) = vtime {
+            let slot = vt.next_vcpu_idx;
+            vt.next_vcpu_idx += 1;
+            fs_cpu.set_virtual_time(
+                Arc::clone(&vt.vclock),
+                Arc::clone(&vt.sched),
+                slot,
+            );
+            if let Some((ref coord, domain_id)) = vt.coordinator {
+                fs_cpu
+                    .set_time_domain_coordinator(Arc::clone(coord), domain_id);
+            }
+        }
+        if let Some(sym) = symbol_table {
+            fs_cpu.set_symbol_table(Arc::clone(sym));
+        }
         mgr.add_loongarch_cpu(fs_cpu);
         irq_states.push(interrupts);
     }
@@ -999,6 +1063,80 @@ impl Machine {
             }
         }
 
+        let mut vtime = if let Some(ext) = self.external_time_domain() {
+            Some(VtimeRuntime {
+                vclock: Arc::clone(&ext.domain.clock),
+                sched: Arc::clone(&ext.domain.scheduler),
+                next_vcpu_idx: ext.base_vcpu_idx,
+                coordinator: Some((ext.coordinator, ext.domain.id)),
+            })
+        } else {
+            self.virtual_clock().map(|vc| {
+                let sched = Arc::new(QuantumScheduler::new(
+                    Arc::clone(&vc),
+                    self.cpus().len(),
+                ));
+                VtimeRuntime {
+                    vclock: vc,
+                    sched,
+                    next_vcpu_idx: 0,
+                    coordinator: None,
+                }
+            })
+        };
+
+        if let Some(ref vt) = vtime {
+            for aclint in self.aclint_devices() {
+                aclint.attach_virtual_clock(Arc::clone(&vt.vclock));
+                if !cleanup.vtime_clints.iter().any(|c| Arc::ptr_eq(c, &aclint))
+                {
+                    cleanup.vtime_clints.push(Arc::clone(&aclint));
+                }
+                if !cleanup.clints.iter().any(|c| Arc::ptr_eq(c, &aclint)) {
+                    cleanup.clints.push(aclint);
+                }
+            }
+            for wdt in self.watchdog_devices() {
+                wdt.attach_virtual_clock(Arc::clone(&vt.vclock));
+                if !cleanup.vtime_watchdogs.iter().any(|w| Arc::ptr_eq(w, &wdt))
+                {
+                    cleanup.vtime_watchdogs.push(wdt);
+                }
+            }
+            if let Some(sq) = self.stimulus_queue() {
+                let sq_cb = Arc::clone(&sq);
+                let uart_inj = self.uart_injector();
+                let gpio_inj = self.gpio_injector();
+                sq.set_on_due(Some(Arc::new(move |now_ps| {
+                    for event in sq_cb.drain_due(now_ps) {
+                        match event.action {
+                            StimulusAction::UartRx { serial, bytes } => {
+                                let _ = uart_inj(serial, &bytes);
+                            }
+                            StimulusAction::GpioPin { device, pin, level } => {
+                                let _ = gpio_inj(&device, pin, level);
+                            }
+                            StimulusAction::Message { target, payload } => {
+                                machina_util::trace::trace_reg_diag(
+                                    &target,
+                                    0,
+                                    u32::try_from(payload.len())
+                                        .unwrap_or(u32::MAX),
+                                    0,
+                                    true,
+                                    "stimulus_message",
+                                );
+                            }
+                        }
+                    }
+                })));
+                sq.attach_virtual_clock(Arc::clone(&vt.vclock));
+                cleanup.vtime_stimulus = Some(sq);
+            }
+        }
+
+        let symbol_table = self.symbol_table();
+
         let mut next_gdb_cpu_idx = 0usize;
         let mut riscv_cluster_indices: Vec<usize> = Vec::new();
         let mut rfence_slots: HashMap<u32, Arc<RemoteFenceSlot>> =
@@ -1014,6 +1152,8 @@ impl Machine {
                     &address_space,
                     consistency.clone(),
                     hooks,
+                    &mut vtime,
+                    symbol_table.as_ref(),
                     &mut next_gdb_cpu_idx,
                     &mut htif_exits,
                     &mut rfence_slots,
@@ -1025,6 +1165,8 @@ impl Machine {
                     &ram,
                     &address_space,
                     consistency.clone(),
+                    &mut vtime,
+                    symbol_table.as_ref(),
                     &mut cleanup,
                 ),
             };
