@@ -11,7 +11,6 @@ pub mod optimize;
 pub mod plat;
 pub mod regalloc;
 pub mod softmmu;
-pub mod timer;
 pub mod translate;
 pub mod x86_64;
 
