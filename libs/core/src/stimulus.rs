@@ -13,7 +13,7 @@ pub const STIMULUS_EVENT_TAG: &str = "stimulus";
 
 /// Optional callback invoked outside internal locks when a scheduled stimulus
 /// event becomes due on the attached [`VirtualClock`].
-pub type StimulusCallback = Arc<dyn Fn(u128) + Send + Sync>;
+pub type StimulusCallback = Arc<dyn Fn(StimulusEvent, u128) + Send + Sync>;
 
 /// External device or bus input delivered at a deterministic virtual time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +48,7 @@ struct StimulusQueueInner {
 
 /// Thread safe priority queue of deterministic timed stimulus events.
 pub struct StimulusQueue {
-    inner: Mutex<StimulusQueueInner>,
+    inner: Arc<Mutex<StimulusQueueInner>>,
     on_due: Arc<Mutex<Option<StimulusCallback>>>,
 }
 
@@ -56,12 +56,12 @@ impl StimulusQueue {
     /// Create an empty stimulus queue with no virtual clock attached.
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(StimulusQueueInner {
+            inner: Arc::new(Mutex::new(StimulusQueueInner {
                 next_id: 1,
                 events: BTreeMap::new(),
                 clock: None,
                 event_ids: HashMap::new(),
-            }),
+            })),
             on_due: Arc::new(Mutex::new(None)),
         }
     }
@@ -98,7 +98,7 @@ impl StimulusQueue {
             let eid = eq.schedule_ps(
                 at_ps,
                 Some(STIMULUS_EVENT_TAG),
-                self.make_event_callback(),
+                self.make_event_callback(at_ps, stim_id),
             );
             scheduled.push((stim_id, at_ps, eid));
         }
@@ -156,7 +156,7 @@ impl StimulusQueue {
             let eid = eq.schedule_ps(
                 at_ps,
                 Some(STIMULUS_EVENT_TAG),
-                self.make_event_callback(),
+                self.make_event_callback(at_ps, id),
             );
             let keep = {
                 let mut inner = self.inner.lock();
@@ -250,12 +250,24 @@ impl StimulusQueue {
         }
     }
 
-    fn make_event_callback(&self) -> EventCallback {
+    fn make_event_callback(&self, at_ps: u128, stim_id: u64) -> EventCallback {
+        let inner = Arc::clone(&self.inner);
         let on_due = Arc::clone(&self.on_due);
         Arc::new(move |now_ps: u128| {
             let cb = on_due.lock().clone();
-            if let Some(cb) = cb {
-                cb(now_ps);
+            let Some(cb) = cb else {
+                return;
+            };
+            let event = {
+                let mut state = inner.lock();
+                let ev = state.events.remove(&(at_ps, stim_id));
+                if ev.is_some() {
+                    state.event_ids.remove(&stim_id);
+                }
+                ev
+            };
+            if let Some(event) = event {
+                cb(event, now_ps);
             }
         })
     }
