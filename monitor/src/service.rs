@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use machina_core::monitor::{CpuSnapshot, MonitorState, VmState};
 use machina_core::stimulus::{StimulusAction, StimulusQueue};
-use machina_core::vtime::{VirtualClock, DEFAULT_VTIME_FREQ_HZ};
+use machina_core::vtime::VirtualClock;
 use machina_memory::fault_inject::{FaultInjector, FaultRule};
 use machina_util::trace;
 
@@ -278,7 +278,8 @@ impl MonitorService {
     ///
     /// # Errors
     ///
-    /// Returns an error if no stimulus queue is attached.
+    /// Returns an error if no stimulus queue or active virtual clock is
+    /// attached.
     pub fn inject_uart_at(
         &self,
         tick: u64,
@@ -288,10 +289,10 @@ impl MonitorService {
         let Some(ref queue) = self.stimulus_queue else {
             return Err("stimulus queue not attached".to_string());
         };
-        let freq_hz = self
-            .vclock
-            .as_ref()
-            .map_or(DEFAULT_VTIME_FREQ_HZ, |c| c.config().freq_hz);
+        let Some(ref vclock) = self.vclock else {
+            return Err("virtual clock not active".to_string());
+        };
+        let freq_hz = vclock.config().freq_hz;
         Ok(queue.schedule_at_tick(
             tick,
             freq_hz,
@@ -323,7 +324,8 @@ impl MonitorService {
     ///
     /// # Errors
     ///
-    /// Returns an error if no stimulus queue is attached.
+    /// Returns an error if no stimulus queue or active virtual clock is
+    /// attached.
     pub fn inject_gpio_at(
         &self,
         tick: u64,
@@ -334,10 +336,10 @@ impl MonitorService {
         let Some(ref queue) = self.stimulus_queue else {
             return Err("stimulus queue not attached".to_string());
         };
-        let freq_hz = self
-            .vclock
-            .as_ref()
-            .map_or(DEFAULT_VTIME_FREQ_HZ, |c| c.config().freq_hz);
+        let Some(ref vclock) = self.vclock else {
+            return Err("virtual clock not active".to_string());
+        };
+        let freq_hz = vclock.config().freq_hz;
         Ok(queue.schedule_at_tick(
             tick,
             freq_hz,
