@@ -1,5 +1,122 @@
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
+use machina_core::stimulus::{StimulusAction, StimulusQueue};
+use machina_core::vtime::DEFAULT_VTIME_FREQ_HZ;
+use machina_memory::fault_inject::{
+    FaultAction, FaultDirection, FaultInjector, FaultRule,
+};
+use machina_platform::Machine;
+use machina_util::trace;
+
+/// Reset trace state, enable the in memory ring buffer with `ring_cap`
+/// entries, and activate per device MMIO tracing for every name in `devices`.
+pub fn enable_device_trace_capture(devices: &[&str], ring_cap: usize) {
+    trace::clear_events();
+    trace::clear_device_trace();
+    trace::enable_ring_buffer(ring_cap);
+    for dev in devices {
+        trace::enable_device_trace(dev);
+    }
+}
+
+/// Read up to `limit` recent formatted trace lines from the ring buffer.
+#[must_use]
+pub fn read_trace_events(limit: usize) -> Vec<String> {
+    trace::recent_events(limit)
+}
+
+/// Clear buffered trace events, device filters, and function entry tracing.
+pub fn clear_trace_capture() {
+    trace::clear_events();
+    trace::clear_device_trace();
+    trace::set_func_trace(false);
+}
+
+/// Schedule a deterministic UART receive byte payload at virtual `at_tick`
+/// (using [`DEFAULT_VTIME_FREQ_HZ`]).
+pub fn schedule_uart_rx(
+    queue: &StimulusQueue,
+    at_tick: u64,
+    serial: usize,
+    bytes: impl Into<Vec<u8>>,
+) -> u64 {
+    queue.schedule_at_tick(
+        at_tick,
+        DEFAULT_VTIME_FREQ_HZ,
+        StimulusAction::UartRx {
+            serial,
+            bytes: bytes.into(),
+        },
+    )
+}
+
+/// Schedule a deterministic external GPIO pin transition at virtual `at_tick`
+/// (using [`DEFAULT_VTIME_FREQ_HZ`]).
+pub fn schedule_gpio_pin(
+    queue: &StimulusQueue,
+    at_tick: u64,
+    device: impl Into<String>,
+    pin: u32,
+    level: bool,
+) -> u64 {
+    queue.schedule_at_tick(
+        at_tick,
+        DEFAULT_VTIME_FREQ_HZ,
+        StimulusAction::GpioPin {
+            device: device.into(),
+            pin,
+            level,
+        },
+    )
+}
+
+/// Return the [`FaultInjector`] attached to `machine`'s guest address space.
+#[must_use]
+pub fn machine_fault_injector(machine: &Machine) -> Arc<FaultInjector> {
+    machine.fault_injector()
+}
+
+/// Install a read fault rule forcing reads on `device` at `offset` (or all
+/// offsets when `None`) to return `value`.
+pub fn inject_read_fault(
+    injector: &FaultInjector,
+    device: impl Into<String>,
+    offset: Option<u64>,
+    value: u64,
+) -> u64 {
+    injector.add_rule(FaultRule {
+        id: 0,
+        device: device.into(),
+        offset,
+        offset_end: None,
+        direction: FaultDirection::Read,
+        action: FaultAction::ForceRead(value),
+        skip_hits: 0,
+        max_triggers: None,
+    })
+}
+
+/// Install a write fault rule dropping writes to `device` at `offset` (or all
+/// offsets when `None`).
+pub fn inject_drop_write_fault(
+    injector: &FaultInjector,
+    device: impl Into<String>,
+    offset: Option<u64>,
+) -> u64 {
+    injector.add_rule(FaultRule {
+        id: 0,
+        device: device.into(),
+        offset,
+        offset_end: None,
+        direction: FaultDirection::Write,
+        action: FaultAction::DropWrite,
+        skip_hits: 0,
+        max_triggers: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Read;
