@@ -1915,3 +1915,204 @@ fn ptimer_tick_drive_and_schedule_honor_device_clock_gating() {
     timer_clock.step(1_000);
     assert_eq!(sched_fires.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn ptimer_detach_and_rebind_virtual_clock_preserves_elapsed_ticks() {
+    let clk_a = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let clk_b = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let fires = Arc::new(AtomicUsize::new(0));
+    let fires_cb = Arc::clone(&fires);
+    let ptimer = Ptimer::new(
+        Some(Arc::new(move || {
+            fires_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    ptimer.attach_virtual_clock(Arc::clone(&clk_a), "ptimer-rebind");
+    ptimer.set_freq(1_000_000); // 1 tick = 1 us = 1_000_000 ps.
+    ptimer.set_limit(100, true);
+    ptimer.run(true);
+
+    // Advance 40 ticks on clk_a, then detach: remaining count must stay 60.
+    clk_a.advance_ps(40 * 1_000_000);
+    assert_eq!(ptimer.get_count(), 60);
+    ptimer.detach_virtual_clock();
+    assert_eq!(ptimer.get_count(), 60);
+    assert_eq!(clk_a.next_event_ps(), None);
+
+    // Advance clk_b to 10 us and rebind: expiry must be scheduled for the
+    // remaining 60 us (at t = 70 us), not a full 100 us.
+    clk_b.advance_ps(10 * 1_000_000);
+    ptimer.attach_virtual_clock(Arc::clone(&clk_b), "ptimer-rebind-b");
+    assert_eq!(clk_b.next_event_ps(), Some(70 * 1_000_000));
+    assert_eq!(clk_b.warp_to_next_event(), Some(70 * 1_000_000));
+    assert_eq!(fires.load(Ordering::Acquire), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn hub_net_backend_timed_delivery_completes_rx_synchronously_in_event() {
+    use machina_core::address::GPA;
+    use machina_hw_core::interconnect::{TimedDeliverFn, VirtualEthernetHub};
+    use machina_hw_core::irq::IrqLine;
+    use machina_hw_virtio::mmio::VirtioMmio;
+    use machina_hw_virtio::net::{
+        HubNetBackend, NetBackend, VirtioNet, VIRTIO_NET_HDR_SIZE_BASE,
+    };
+    use machina_hw_virtio::queue::VirtQueue;
+    use machina_hw_virtio::VirtioDevice;
+    use machina_memory::address_space::AddressSpace;
+    use machina_memory::region::MemoryRegion;
+
+    let clk_a = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let clk_b = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let latency_ps: u128 = 50_000_000; // 50 us
+
+    let hub = VirtualEthernetHub::new();
+    let clk_a_sched = Arc::clone(&clk_a);
+    let clk_b_sched = Arc::clone(&clk_b);
+    let sched: TimedDeliverFn = Arc::new(move |src, dst, lat_ps, deliver| {
+        let src_clk = if src == "vm0" {
+            &clk_a_sched
+        } else {
+            &clk_b_sched
+        };
+        let dst_clk = if dst == "vm0" {
+            &clk_a_sched
+        } else {
+            &clk_b_sched
+        };
+        let at_ps = src_clk.now_ps().saturating_add(lat_ps);
+        dst_clk.event_queue().schedule_ps(
+            at_ps,
+            Some("eth-sync-test"),
+            Arc::new(move |_| deliver()),
+        );
+    });
+    hub.set_timed_delivery(latency_ps, Some(sched));
+
+    let backend_a =
+        Arc::new(HubNetBackend::new(hub.add_port("vm0")).expect("hub net a"));
+    let backend_b =
+        Arc::new(HubNetBackend::new(hub.add_port("vm1")).expect("hub net b"));
+
+    const RAM_BASE: u64 = 0x8000_0000;
+    let make_ram = || {
+        let mut root = MemoryRegion::container("dma", u64::MAX);
+        let (ram, _) = MemoryRegion::ram("ram", 2 * 1024 * 1024);
+        root.add_subregion(ram, GPA::new(RAM_BASE));
+        Arc::new(AddressSpace::new(root))
+    };
+    let space_a = make_ram();
+    let space_b = make_ram();
+
+    let mac_a = [0x52, 0x54, 0x00, 0x00, 0x00, 0x11];
+    let mac_b = [0x52, 0x54, 0x00, 0x00, 0x00, 0x12];
+    let mut net_a =
+        VirtioNet::new(Arc::clone(&backend_a) as Arc<dyn NetBackend>, mac_a);
+    let net_b =
+        VirtioNet::new(Arc::clone(&backend_b) as Arc<dyn NetBackend>, mac_b);
+    let sink_b = Arc::new(TestIrqSink::new());
+    let mmio_b = VirtioMmio::new(
+        Box::new(net_b),
+        IrqLine::new(Arc::clone(&sink_b) as Arc<dyn IrqSink>, 1),
+        Arc::clone(&space_b),
+    );
+
+    // Prepare node B RX virtqueue 0.
+    let rx_desc = 0x10000u64;
+    let rx_avail = 0x11000u64;
+    let rx_used = 0x12000u64;
+    let rx_buf = 0x13000u64;
+    let mut desc = [0u8; 16];
+    desc[0..8].copy_from_slice(&(RAM_BASE + rx_buf).to_le_bytes());
+    desc[8..12].copy_from_slice(&2048u32.to_le_bytes());
+    desc[12..14].copy_from_slice(&2u16.to_le_bytes()); // VRING_DESC_F_WRITE
+    assert!(space_b.write_bytes(GPA::new(RAM_BASE + rx_desc), &desc));
+    let mut avail = [0u8; 6];
+    avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(space_b.write_bytes(GPA::new(RAM_BASE + rx_avail), &avail));
+    assert!(space_b.write_bytes(GPA::new(RAM_BASE + rx_used), &[0u8; 4]));
+
+    mmio_b.write(0x030, 4, 0);
+    mmio_b.write(0x038, 4, 16);
+    mmio_b.write(0x080, 4, (RAM_BASE + rx_desc) & 0xffff_ffff);
+    mmio_b.write(0x084, 4, (RAM_BASE + rx_desc) >> 32);
+    mmio_b.write(0x090, 4, (RAM_BASE + rx_avail) & 0xffff_ffff);
+    mmio_b.write(0x094, 4, (RAM_BASE + rx_avail) >> 32);
+    mmio_b.write(0x0a0, 4, (RAM_BASE + rx_used) & 0xffff_ffff);
+    mmio_b.write(0x0a4, 4, (RAM_BASE + rx_used) >> 32);
+    mmio_b.write(0x044, 4, 1);
+    mmio_b.write(0x070, 4, 0x0f); // DRIVER_OK
+
+    // Build Ethernet frame and transmit from node A at t = 0.
+    let mut wire_frame = Vec::new();
+    wire_frame.extend_from_slice(&mac_b);
+    wire_frame.extend_from_slice(&mac_a);
+    wire_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    wire_frame.extend_from_slice(b"SYNC_ETH_PAYLOAD");
+    let hdr = VIRTIO_NET_HDR_SIZE_BASE;
+    let mut tx_packet = vec![0u8; hdr + wire_frame.len()];
+    tx_packet[hdr..].copy_from_slice(&wire_frame);
+
+    let tx_desc = 0x1000u64;
+    let tx_avail = 0x2000u64;
+    let tx_used = 0x3000u64;
+    let tx_data = 0x4000u64;
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_data), &tx_packet));
+    let mut tdesc = [0u8; 16];
+    tdesc[0..8].copy_from_slice(&(RAM_BASE + tx_data).to_le_bytes());
+    tdesc[8..12].copy_from_slice(&(tx_packet.len() as u32).to_le_bytes());
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_desc), &tdesc));
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_avail), &avail));
+    assert!(space_a.write_bytes(GPA::new(RAM_BASE + tx_used), &[0u8; 4]));
+
+    let mut tx_q = VirtQueue::new();
+    tx_q.num = 16;
+    tx_q.ready = true;
+    tx_q.desc_addr = RAM_BASE + tx_desc;
+    tx_q.avail_addr = RAM_BASE + tx_avail;
+    tx_q.used_addr = RAM_BASE + tx_used;
+    assert_eq!(net_a.handle_queue_space(1, &mut tx_q, &space_a), 1);
+
+    // Schedule a follow up timer event at the exact same arrival timestamp to
+    // verify RX IRQ and virtqueue write are visible before subsequent events.
+    let saw_rx_before_timer = Arc::new(AtomicBool::new(false));
+    let saw_rx_cb = Arc::clone(&saw_rx_before_timer);
+    let sink_b_cb = Arc::clone(&sink_b);
+    let space_b_cb = Arc::clone(&space_b);
+    clk_b.event_queue().schedule_ps(
+        latency_ps,
+        Some("after-rx-timer"),
+        Arc::new(move |_| {
+            let mut raw = [0u8; 2];
+            assert!(space_b_cb
+                .read_bytes(GPA::new(RAM_BASE + rx_used + 2), &mut raw));
+            let used_idx = u16::from_le_bytes(raw);
+            if used_idx == 1 && sink_b_cb.level() {
+                saw_rx_cb.store(true, Ordering::Release);
+            }
+        }),
+    );
+
+    // Before arrival timestamp: neither RX ring nor IRQ has updated.
+    clk_b.advance_ps(latency_ps - 1);
+    let mut raw = [0u8; 2];
+    assert!(space_b.read_bytes(GPA::new(RAM_BASE + rx_used + 2), &mut raw));
+    assert_eq!(u16::from_le_bytes(raw), 0);
+    assert!(!sink_b.level());
+
+    // Advancing 1 ps dispatches the timed Ethernet event synchronously without
+    // any sleep or async polling, before the subsequent timer callback.
+    clk_b.advance_ps(1);
+    assert!(saw_rx_before_timer.load(Ordering::Acquire));
+    assert!(sink_b.level());
+    let mut received = vec![0u8; hdr + wire_frame.len()];
+    assert!(space_b.read_bytes(GPA::new(RAM_BASE + rx_buf), &mut received));
+    assert_eq!(&received[hdr..], wire_frame.as_slice());
+
+    drop(mmio_b);
+    drop(net_a);
+}
