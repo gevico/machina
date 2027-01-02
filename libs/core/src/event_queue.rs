@@ -3,13 +3,37 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
+use std::thread::{self, ThreadId};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 const NO_EVENT_NS: u64 = u64::MAX;
 const PS_PER_NS_U128: u128 = 1_000;
+
+struct DispatchGate {
+    owner: Option<ThreadId>,
+    depth: usize,
+}
+
+struct DispatchGuard<'a> {
+    queue: &'a EventQueue,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.queue.dispatch_gate.lock();
+        gate.depth = gate.depth.saturating_sub(1);
+        if gate.depth == 0 {
+            gate.owner = None;
+            self.queue
+                .dispatch_active
+                .store(false, AtomicOrdering::Release);
+            self.queue.dispatch_cv.notify_all();
+        }
+    }
+}
 
 /// Unique identifier for an event scheduled in an [`EventQueue`].
 pub type EventId = u64;
@@ -140,6 +164,9 @@ fn scale_u128_by_u64_ratio(value: u128, num: u64, den: u64) -> u128 {
 /// deterministically by `(at_ps, seq)`.
 pub struct EventQueue {
     next_event_ns: AtomicU64,
+    dispatch_active: AtomicBool,
+    dispatch_gate: Mutex<DispatchGate>,
+    dispatch_cv: Condvar,
     inner: Mutex<EventQueueInner>,
 }
 
@@ -160,6 +187,12 @@ impl EventQueue {
     pub fn new() -> Self {
         Self {
             next_event_ns: AtomicU64::new(NO_EVENT_NS),
+            dispatch_active: AtomicBool::new(false),
+            dispatch_gate: Mutex::new(DispatchGate {
+                owner: None,
+                depth: 0,
+            }),
+            dispatch_cv: Condvar::new(),
             inner: Mutex::new(EventQueueInner {
                 next_id: 1,
                 next_seq: 1,
@@ -168,6 +201,21 @@ impl EventQueue {
                 observers: Vec::new(),
             }),
         }
+    }
+
+    fn acquire_dispatch(&self) -> DispatchGuard<'_> {
+        let me = thread::current().id();
+        let mut gate = self.dispatch_gate.lock();
+        while let Some(owner) = gate.owner {
+            if owner == me {
+                break;
+            }
+            self.dispatch_cv.wait(&mut gate);
+        }
+        gate.owner = Some(me);
+        gate.depth += 1;
+        self.dispatch_active.store(true, AtomicOrdering::Release);
+        DispatchGuard { queue: self }
     }
 
     /// Schedule a callback at `at_ps` picoseconds with an optional tag and
@@ -313,15 +361,17 @@ impl EventQueue {
     /// Dispatch all events with `at_ps <= now_ps` in deterministic
     /// `(at_ps, seq)` order and return the number of dispatched events.
     ///
-    /// Releases the internal mutex before calling each callback so callbacks
-    /// may safely reschedule or cancel events without deadlocking.
+    /// Serializes callback execution across threads while allowing reentrant
+    /// scheduling, cancellation, or nested dispatch on the owning thread.
     pub fn dispatch_due(&self, now_ps: u128) -> usize {
         let cached_ns = self.next_event_ns.load(AtomicOrdering::Acquire);
-        if cached_ns == NO_EVENT_NS
-            || (now_ps / PS_PER_NS_U128) < u128::from(cached_ns)
+        if !self.dispatch_active.load(AtomicOrdering::Acquire)
+            && (cached_ns == NO_EVENT_NS
+                || (now_ps / PS_PER_NS_U128) < u128::from(cached_ns))
         {
             return 0;
         }
+        let _dispatch_guard = self.acquire_dispatch();
         let mut dispatched = 0usize;
         loop {
             let next = {
