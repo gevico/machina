@@ -741,7 +741,7 @@ impl Ptimer {
     }
 
     fn on_virtual_expiry(&self, gen: u64, fire_ps: u128) {
-        let (was_oneshot, callback) = {
+        let (was_oneshot, scheduled_expiry_ps, callback) = {
             let mut s = self.inner.borrow();
             if s.event_gen != gen
                 || s.enabled == Enabled::Disabled
@@ -749,11 +749,16 @@ impl Ptimer {
             {
                 return;
             }
+            let scheduled_expiry_ps = s.armed_expiry_ps.unwrap_or(fire_ps);
             s.scheduled_event = None;
             s.armed_start_ps = None;
             s.armed_expiry_ps = None;
             s.delta = 0;
-            (s.enabled == Enabled::OneShot, s.callback.clone())
+            (
+                s.enabled == Enabled::OneShot,
+                scheduled_expiry_ps,
+                s.callback.clone(),
+            )
         };
 
         if let Some(cb) = callback {
@@ -784,7 +789,7 @@ impl Ptimer {
             }
         };
         if need_reschedule {
-            self.sync_virtual_event_at(fire_ps);
+            self.sync_virtual_event_at(scheduled_expiry_ps);
         }
     }
 
