@@ -1480,3 +1480,82 @@ fn ptimer_virtual_stop_and_resume_preserves_elapsed_ticks() {
     );
     assert_eq!(fires.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn ptimer_periodic_virtual_rearm_preserves_phase_on_overshoot() {
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let fires = Arc::new(AtomicUsize::new(0));
+    let fires_cb = Arc::clone(&fires);
+    let ptimer = Ptimer::new(
+        Some(Arc::new(move || {
+            fires_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    ptimer.attach_virtual_clock(Arc::clone(&vclock), "ptimer-phase-test");
+    ptimer.set_freq(1_000_000); // 1 tick = 1 us = 1_000_000 ps.
+    ptimer.set_limit(100, true); // 100 us period.
+    ptimer.run(false);
+
+    // Overshoot directly to 250 us: must fire for 100 us and 200 us, keep
+    // phase aligned at 300 us, and report 50 remaining ticks.
+    vclock.advance_ps(250 * 1_000_000);
+    assert_eq!(fires.load(Ordering::Acquire), 2);
+    assert_eq!(vclock.next_event_ps(), Some(300 * 1_000_000));
+    assert_eq!(ptimer.get_count(), 50);
+}
+
+#[test]
+fn stimulus_queue_preserves_interleaved_event_queue_order() {
+    use machina_core::stimulus::{StimulusAction, StimulusQueue};
+
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let sq = Arc::new(StimulusQueue::new());
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let log_stim = Arc::clone(&log);
+    sq.set_on_due(Some(Arc::new(move |ev, _| match ev.action {
+        StimulusAction::GpioPin { level: true, .. } => {
+            log_stim.lock().unwrap().push("gpio_high");
+        }
+        StimulusAction::GpioPin { level: false, .. } => {
+            log_stim.lock().unwrap().push("gpio_low");
+        }
+        _ => {}
+    })));
+    sq.attach_virtual_clock(Arc::clone(&vclock));
+
+    // Schedule GPIO high, then a timer callback, then GPIO low at the exact
+    // same virtual timestamp.
+    let ts = 1_000_000u128;
+    sq.schedule_ps(
+        ts,
+        StimulusAction::GpioPin {
+            device: "gpio0".to_string(),
+            pin: 0,
+            level: true,
+        },
+    );
+    let log_timer = Arc::clone(&log);
+    vclock.event_queue().schedule_ps(
+        ts,
+        Some("mid-timer"),
+        Arc::new(move |_| {
+            log_timer.lock().unwrap().push("timer");
+        }),
+    );
+    sq.schedule_ps(
+        ts,
+        StimulusAction::GpioPin {
+            device: "gpio0".to_string(),
+            pin: 0,
+            level: false,
+        },
+    );
+
+    vclock.advance_ps(ts);
+    assert_eq!(*log.lock().unwrap(), vec!["gpio_high", "timer", "gpio_low"]);
+    assert_eq!(sq.pending_len(), 0);
+}
