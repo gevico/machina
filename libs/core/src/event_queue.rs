@@ -286,6 +286,58 @@ impl EventQueue {
         removed
     }
 
+    /// Recompute remaining picoseconds proportionally for a single pending
+    /// event `id` when its clock changes from `old_freq_hz` to `new_freq_hz`.
+    ///
+    /// Returns `true` if `id` was pending.
+    pub fn rescale_event(
+        &self,
+        id: EventId,
+        now_ps: u128,
+        old_freq_hz: u64,
+        new_freq_hz: u64,
+    ) -> bool {
+        if old_freq_hz == 0 || new_freq_hz == 0 {
+            return false;
+        }
+        let (found, observers) = {
+            let mut inner = self.inner.lock();
+            let Some(rec) = inner.events.get_mut(&id) else {
+                return false;
+            };
+            let mut updated = None;
+            if rec.at_ps > now_ps {
+                let rem_ps = rec.at_ps - now_ps;
+                let new_rem_ps =
+                    scale_u128_by_u64_ratio(rem_ps, old_freq_hz, new_freq_hz);
+                let new_at_ps = now_ps.saturating_add(new_rem_ps);
+                if new_at_ps != rec.at_ps {
+                    rec.at_ps = new_at_ps;
+                    rec.generation = rec.generation.wrapping_add(1);
+                    updated = Some(HeapItem {
+                        at_ps: new_at_ps,
+                        seq: rec.seq,
+                        id,
+                        generation: rec.generation,
+                    });
+                }
+            }
+            if let Some(item) = updated {
+                inner.heap.push(Reverse(item));
+                inner.maybe_compact_heap();
+                self.next_event_ns
+                    .store(inner.peek_next_ns(), AtomicOrdering::Release);
+                (true, inner.collect_observers())
+            } else {
+                (true, Vec::new())
+            }
+        };
+        for observer in observers {
+            observer();
+        }
+        found
+    }
+
     /// Recompute remaining picoseconds proportionally for all pending events
     /// matching `tag` when a clock changes from `old_freq_hz` to `new_freq_hz`.
     ///
