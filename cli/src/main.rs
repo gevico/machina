@@ -13,16 +13,20 @@ use std::sync::Arc;
 use machina_accel::exec::ExitReason;
 #[cfg(target_os = "linux")]
 use machina_core::machine::NetdevOpts;
+use machina_core::stimulus::StimulusQueue;
+use machina_core::vtime::VirtualTimeConfig;
 use machina_hw_core::dt::PowerRequest;
 use machina_hw_storage::FileBackend;
 use machina_platform::{
     build_machine, build_machine_from_dtb, build_machine_from_dts,
     discover_project_overlays, dump_dts, dump_dts_from_dtb, dump_dts_from_dts,
-    list_compatibles, parse_serial_specs, BiosMode, CliFixups, HwRoot,
-    LoaderSpec as PlatformLoaderSpec, MachineOptions, RunHooks,
-    RuntimeBackends,
+    list_compatibles, load_elf_symbols_from_options, parse_serial_specs,
+    BiosMode, CliFixups, HwRoot, LoaderSpec as PlatformLoaderSpec,
+    MachineOptions, RunHooks, RuntimeBackends,
 };
 use machina_system::cpus::LAST_TB_PC;
+
+const DEFAULT_TRACE_RING_CAP: usize = 4096;
 
 fn usage() {
     eprintln!("Usage: machina [options]");
@@ -89,6 +93,17 @@ fn usage() {
          [,force-raw=on]"
     );
     eprintln!("  --trace file  Trace output file");
+    eprintln!(
+        "  --virtual-time [spec]  Deterministic virtual time \
+         (quantum=N,cpu-freq=H,freq=F,pacing=on|off)"
+    );
+    eprintln!(
+        "  --trace-device name  Enable per device MMIO tracing (repeatable)"
+    );
+    eprintln!(
+        "  --trace-funcs  Trace ELF function entries from kernel/loader ELFs"
+    );
+    eprintln!("  --trace-log path  Shared cross thread trace log output file");
     eprintln!("  -h, --help    Show this help");
     eprintln!();
     eprintln!("Examples:");
@@ -141,6 +156,10 @@ struct CliArgs {
     #[cfg(target_os = "linux")]
     device_net_raw: Option<String>,
     trace: Option<PathBuf>,
+    virtual_time: Option<VirtualTimeConfig>,
+    trace_devices: Vec<String>,
+    trace_funcs: bool,
+    trace_log: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -182,8 +201,63 @@ impl Default for CliArgs {
             #[cfg(target_os = "linux")]
             device_net_raw: None,
             trace: None,
+            virtual_time: None,
+            trace_devices: Vec::new(),
+            trace_funcs: false,
+            trace_log: None,
         }
     }
+}
+
+fn parse_virtual_time_spec(spec: &str) -> Result<VirtualTimeConfig, String> {
+    let mut cfg = VirtualTimeConfig::default();
+    if spec.is_empty() || spec == "default" || spec == "auto" {
+        return Ok(cfg);
+    }
+    for part in spec.split(',') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, raw)) = part.split_once('=') else {
+            return Err(format!(
+                "--virtual-time: invalid option '{part}' \
+                 (expected quantum=N, cpu-freq=H, freq=F, or pacing=on|off)"
+            ));
+        };
+        if key == "pacing" {
+            cfg.real_time_pacing = match raw {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => {
+                    return Err(format!(
+                        "--virtual-time: invalid pacing value '{raw}' \
+                         (expected on or off)"
+                    ));
+                }
+            };
+            continue;
+        }
+        let val = raw.parse::<u64>().map_err(|_| {
+            format!("--virtual-time: invalid integer for {key}: '{raw}'")
+        })?;
+        if val == 0 {
+            return Err(format!(
+                "--virtual-time: {key} must be greater than 0"
+            ));
+        }
+        match key {
+            "quantum" => cfg.quantum_insns = val,
+            "cpu-freq" | "cpu_freq" => cfg.cpu_freq_hz = val,
+            "freq" => cfg.freq_hz = val,
+            _ => {
+                return Err(format!(
+                    "--virtual-time: unknown key '{key}' \
+                     (expected quantum, cpu-freq, freq, or pacing)"
+                ));
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -446,6 +520,51 @@ fn parse_args() -> Result<CliArgs, String> {
                 let s = args.get(i).ok_or("--trace requires argument")?;
                 cli.trace = Some(PathBuf::from(s));
             }
+            "--virtual-time" => {
+                let spec = match args.get(i + 1) {
+                    Some(next) if !next.starts_with('-') => {
+                        i += 1;
+                        next.as_str()
+                    }
+                    _ => "",
+                };
+                cli.virtual_time = Some(parse_virtual_time_spec(spec)?);
+            }
+            arg if arg.starts_with("--virtual-time=") => {
+                let spec = arg.strip_prefix("--virtual-time=").unwrap_or("");
+                cli.virtual_time = Some(parse_virtual_time_spec(spec)?);
+            }
+            "--trace-device" => {
+                i += 1;
+                let s =
+                    args.get(i).ok_or("--trace-device requires argument")?;
+                if s.is_empty() {
+                    return Err("--trace-device requires a device name".into());
+                }
+                cli.trace_devices.push(s.clone());
+            }
+            arg if arg.starts_with("--trace-device=") => {
+                let name = arg.strip_prefix("--trace-device=").unwrap_or("");
+                if name.is_empty() {
+                    return Err("--trace-device requires a device name".into());
+                }
+                cli.trace_devices.push(name.to_string());
+            }
+            "--trace-funcs" => {
+                cli.trace_funcs = true;
+            }
+            "--trace-log" => {
+                i += 1;
+                let s = args.get(i).ok_or("--trace-log requires argument")?;
+                cli.trace_log = Some(PathBuf::from(s));
+            }
+            arg if arg.starts_with("--trace-log=") => {
+                let p = arg.strip_prefix("--trace-log=").unwrap_or("");
+                if p.is_empty() {
+                    return Err("--trace-log requires a path".into());
+                }
+                cli.trace_log = Some(PathBuf::from(p));
+            }
             "-initrd" => {
                 i += 1;
                 let path: PathBuf = args
@@ -663,7 +782,10 @@ fn build_platform_options(
         drives,
         netdevs,
     };
-    Ok(MachineOptions {
+    let stimulus_queue =
+        (cli.virtual_time.is_some() || cli.monitor.is_some() || cli.nographic)
+            .then(|| Arc::new(StimulusQueue::new()));
+    let mut opts = MachineOptions {
         snippets: cli.snippets.clone(),
         overlays,
         fixups,
@@ -675,7 +797,15 @@ fn build_platform_options(
         cmdline: cli.append.clone(),
         dtb: cli.dtb.clone(),
         loaders: cli.platform_loaders.clone(),
-    })
+        virtual_time: cli.virtual_time,
+        symbol_table: None,
+        stimulus_queue,
+        custom_serials: std::collections::BTreeMap::new(),
+    };
+    if cli.trace_funcs || cli.monitor.is_some() || cli.nographic {
+        opts.symbol_table = load_elf_symbols_from_options(&opts);
+    }
+    Ok(opts)
 }
 
 fn build_stdio_monitor_cb(
@@ -958,10 +1088,19 @@ fn run_platform_cli(
 
     let ram_size = machine.total_ram_size();
     let ram_mib = ram_size / (1024 * 1024);
-    monitor_svc
-        .lock()
-        .expect("monitor mutex poisoned")
-        .set_ram_size(ram_size);
+    {
+        let mut svc = monitor_svc.lock().expect("monitor mutex poisoned");
+        svc.set_ram_size(ram_size);
+        svc.set_fault_injector(machine.fault_injector());
+        if let Some(sq) = machine.stimulus_queue() {
+            svc.set_stimulus_queue(sq);
+        }
+        if let Some(vc) = machine.virtual_clock() {
+            svc.set_virtual_clock(vc);
+        }
+        svc.set_uart_injector(machine.uart_injector());
+        svc.set_gpio_injector(machine.gpio_injector());
+    }
 
     let htif_tohost = find_htif_tohost(cli, &options, machine);
     eprintln!("machina: {}, {} MiB RAM", machine.board(), ram_mib);
@@ -1224,6 +1363,33 @@ fn main() {
             machina_hw_core::chardev::restore_terminal();
             process::exit(1);
         }
+    }
+
+    if let Some(ref log_path) = cli.trace_log {
+        if let Err(e) = machina_util::trace::init_shared_trace(log_path) {
+            eprintln!("machina: --trace-log: {e}");
+            machina_hw_core::chardev::restore_terminal();
+            process::exit(1);
+        }
+        if !machina_util::trace::ring_buffer_enabled() {
+            machina_util::trace::enable_ring_buffer(DEFAULT_TRACE_RING_CAP);
+        }
+    }
+
+    if !cli.trace_devices.is_empty() {
+        if !machina_util::trace::ring_buffer_enabled() {
+            machina_util::trace::enable_ring_buffer(DEFAULT_TRACE_RING_CAP);
+        }
+        for dev in &cli.trace_devices {
+            machina_util::trace::enable_device_trace(dev);
+        }
+    }
+
+    if cli.trace_funcs {
+        if !machina_util::trace::ring_buffer_enabled() {
+            machina_util::trace::enable_ring_buffer(DEFAULT_TRACE_RING_CAP);
+        }
+        machina_util::trace::set_func_trace(true);
     }
 
     let code = run_platform_cli(&cli, netdev);
