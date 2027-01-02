@@ -1023,3 +1023,34 @@ fn elf_function_tracing_during_full_system_cpu_execution() {
         "expected zero FUNC trace entries when disabled, got {untraced:?}"
     );
 }
+
+#[test]
+fn monitor_timed_injections_require_active_virtual_clock() {
+    let state = Arc::new(MonitorState::new());
+    let mut service = MonitorService::new(state);
+    let stim = Arc::new(StimulusQueue::new());
+    service.set_stimulus_queue(Arc::clone(&stim));
+    let svc = Arc::new(Mutex::new(service));
+
+    let hmp_uart = hmp::handle_line("inject-uart-at 500 0 hi", &svc).unwrap();
+    assert!(hmp_uart.contains("virtual clock not active"), "{hmp_uart}");
+
+    let hmp_gpio =
+        hmp::handle_line("inject-gpio-at 700 gpio0 1 1", &svc).unwrap();
+    assert!(hmp_gpio.contains("virtual clock not active"), "{hmp_gpio}");
+
+    let mmp_uart = mmp::dispatch_with_args(
+        "inject-uart-at",
+        &json!({"tick": 500, "serial": 0, "text": "hi"}),
+        &svc,
+    );
+    assert_eq!(mmp_uart["error"]["class"], "GenericError");
+
+    let mmp_gpio = mmp::dispatch_with_args(
+        "inject-gpio-at",
+        &json!({"tick": 700, "device": "gpio0", "pin": 1, "level": true}),
+        &svc,
+    );
+    assert_eq!(mmp_gpio["error"]["class"], "GenericError");
+    assert_eq!(stim.pending_len(), 0);
+}

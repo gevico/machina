@@ -1372,3 +1372,111 @@ fn virtual_can_and_eth_timed_delivery_uses_sender_and_recipient_clocks() {
     clk_c.advance_ps(expected_eth_ps - clk_c.now_ps());
     assert_eq!(p_c.recv_frame(), Some(eth_frame));
 }
+
+#[test]
+fn event_queue_dispatch_due_serializes_concurrent_dispatchers() {
+    let eq = Arc::new(EventQueue::new());
+    let log = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Barrier::new(2));
+
+    let eq_cb1 = Arc::clone(&eq);
+    let log_cb1 = Arc::clone(&log);
+    let in_flight_cb1 = Arc::clone(&in_flight);
+    let entered_cb1 = Arc::clone(&entered);
+    eq.schedule_ps(
+        100,
+        Some("e1"),
+        Arc::new(move |now_ps| {
+            assert_eq!(in_flight_cb1.fetch_add(1, Ordering::SeqCst), 0);
+            entered_cb1.wait();
+            std::thread::sleep(Duration::from_millis(15));
+            log_cb1.lock().unwrap().push(1);
+            // Reentrant scheduling and nested dispatch on owning thread.
+            let log_nested = Arc::clone(&log_cb1);
+            eq_cb1.schedule_ps(
+                150,
+                Some("e1-nested"),
+                Arc::new(move |_| {
+                    log_nested.lock().unwrap().push(2);
+                }),
+            );
+            eq_cb1.dispatch_due(150);
+            assert_eq!(now_ps, 200);
+            assert_eq!(in_flight_cb1.fetch_sub(1, Ordering::SeqCst), 1);
+        }),
+    );
+
+    let log_cb2 = Arc::clone(&log);
+    let in_flight_cb2 = Arc::clone(&in_flight);
+    eq.schedule_ps(
+        200,
+        Some("e2"),
+        Arc::new(move |_| {
+            assert_eq!(in_flight_cb2.fetch_add(1, Ordering::SeqCst), 0);
+            log_cb2.lock().unwrap().push(3);
+            assert_eq!(in_flight_cb2.fetch_sub(1, Ordering::SeqCst), 1);
+        }),
+    );
+
+    let eq_t2 = Arc::clone(&eq);
+    let entered_t2 = Arc::clone(&entered);
+    let t2 = std::thread::spawn(move || {
+        entered_t2.wait();
+        eq_t2.dispatch_due(200)
+    });
+
+    let d1 = eq.dispatch_due(200);
+    let d2 = t2.join().unwrap();
+    assert_eq!(d1 + d2, 2);
+    assert_eq!(*log.lock().unwrap(), vec![1, 2, 3]);
+}
+
+#[test]
+fn ptimer_virtual_stop_and_resume_preserves_elapsed_ticks() {
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    let fires = Arc::new(AtomicUsize::new(0));
+    let fires_cb = Arc::clone(&fires);
+    let ptimer = Ptimer::new(
+        Some(Arc::new(move || {
+            fires_cb.fetch_add(1, Ordering::AcqRel);
+        })),
+        policy::NO_IMMEDIATE_TRIGGER
+            | policy::NO_IMMEDIATE_RELOAD
+            | policy::NO_COUNTER_ROUND_DOWN,
+    );
+    ptimer.attach_virtual_clock(Arc::clone(&vclock), "ptimer-stop-test");
+    ptimer.set_freq(1_000_000); // 1 tick = 1 us = 1_000_000 ps.
+    ptimer.set_limit(100, true);
+    ptimer.run(true);
+
+    // Advance 40 ticks, then stop directly: 60 ticks must remain.
+    vclock.advance_ps(40 * 1_000_000);
+    ptimer.stop();
+    assert_eq!(ptimer.get_count(), 60);
+    assert_eq!(vclock.next_event_ps(), None);
+
+    // Advance while stopped; remaining count must stay 60.
+    vclock.advance_ps(50 * 1_000_000);
+    assert_eq!(ptimer.get_count(), 60);
+    assert_eq!(fires.load(Ordering::Acquire), 0);
+
+    // Resume and advance 25 ticks, then stop inside a transaction: 35 remain.
+    ptimer.run(true);
+    vclock.advance_ps(25 * 1_000_000);
+    ptimer.begin();
+    ptimer.stop();
+    ptimer.commit();
+    assert_eq!(ptimer.get_count(), 35);
+    assert_eq!(vclock.next_event_ps(), None);
+
+    // Resume again; must fire after the remaining 35 ticks (not 100).
+    let resume_ps = vclock.now_ps();
+    ptimer.run(true);
+    assert_eq!(vclock.next_event_ps(), Some(resume_ps + 35 * 1_000_000));
+    assert_eq!(
+        vclock.warp_to_next_event(),
+        Some(resume_ps + 35 * 1_000_000)
+    );
+    assert_eq!(fires.load(Ordering::Acquire), 1);
+}
