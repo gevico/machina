@@ -14,7 +14,7 @@ use machina_core::vtime::{
     QuantumScheduler, VirtualClock, VirtualTimeConfig, DEFAULT_VTIME_FREQ_HZ,
     PS_PER_NS, PS_PER_SEC,
 };
-use machina_hw_core::clock::{ClockChange, DeviceClock};
+use machina_hw_core::clock::{ClockChange, ClockSource, DeviceClock};
 use machina_hw_core::dt::PowerRequest;
 use machina_hw_core::irq::{InterruptSource, IrqSink};
 use machina_hw_timer::{policy, Ptimer};
@@ -909,7 +909,10 @@ fn device_clock_tree_listeners_dt_registry_and_dynamic_rescaling() {
             | policy::NO_COUNTER_ROUND_DOWN,
     );
     ptimer.attach_device_clock(Arc::clone(&ptimer_clk));
-    ptimer.attach_virtual_clock(Arc::clone(&vclock_pt), "ptimer-td");
+    ptimer.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&vclock_pt)),
+        "ptimer-td",
+    );
 
     // 4_000_000 ticks at 1 MHz = 4 virtual seconds.
     ptimer.begin();
@@ -959,7 +962,9 @@ fn device_clock_tree_listeners_dt_registry_and_dynamic_rescaling() {
         0,
     ));
     wdt.attach_device_clock(Arc::clone(&wdt_clk));
-    wdt.attach_virtual_clock(Arc::clone(&vclock_wdt));
+    wdt.attach_clock_source(ClockSource::from_virtual_clock(Arc::clone(
+        &vclock_wdt,
+    )));
 
     // TOP=1 gives timeout = 2^17 = 131_072 ticks = 4s at 32_768 Hz.
     let mmio = K230WdtMmio(Arc::clone(&wdt));
@@ -1445,7 +1450,10 @@ fn ptimer_virtual_stop_and_resume_preserves_elapsed_ticks() {
             | policy::NO_IMMEDIATE_RELOAD
             | policy::NO_COUNTER_ROUND_DOWN,
     );
-    ptimer.attach_virtual_clock(Arc::clone(&vclock), "ptimer-stop-test");
+    ptimer.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&vclock)),
+        "ptimer-stop-test",
+    );
     ptimer.set_freq(1_000_000); // 1 tick = 1 us = 1_000_000 ps.
     ptimer.set_limit(100, true);
     ptimer.run(true);
@@ -1494,7 +1502,10 @@ fn ptimer_periodic_virtual_rearm_preserves_phase_on_overshoot() {
             | policy::NO_IMMEDIATE_RELOAD
             | policy::NO_COUNTER_ROUND_DOWN,
     );
-    ptimer.attach_virtual_clock(Arc::clone(&vclock), "ptimer-phase-test");
+    ptimer.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&vclock)),
+        "ptimer-phase-test",
+    );
     ptimer.set_freq(1_000_000); // 1 tick = 1 us = 1_000_000 ps.
     ptimer.set_limit(100, true); // 100 us period.
     ptimer.run(false);
@@ -1590,8 +1601,14 @@ fn ptimer_rescale_only_affects_owning_timer_with_shared_tag() {
     timer_a.attach_device_clock(Arc::clone(&clk_a));
     timer_b.attach_device_clock(Arc::clone(&clk_b));
     // Both timers intentionally share the same tag on one VirtualClock.
-    timer_a.attach_virtual_clock(Arc::clone(&vclock), "shared-wdt");
-    timer_b.attach_virtual_clock(Arc::clone(&vclock), "shared-wdt");
+    timer_a.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&vclock)),
+        "shared-wdt",
+    );
+    timer_b.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&vclock)),
+        "shared-wdt",
+    );
 
     timer_a.set_limit(1_000_000, true);
     timer_b.set_limit(1_000_000, true);
@@ -1839,7 +1856,6 @@ fn quantum_scheduler_wfi_handoff_wakes_turn_waiter() {
 
 #[test]
 fn ptimer_tick_drive_and_schedule_honor_device_clock_gating() {
-    use machina_accel::timer::{ClockType, VirtualClock as TimerClock};
     use machina_hw_timer::{drive_ptimer, schedule_ptimer};
 
     // 1. Direct tick() / step() and drive_ptimer() honor clock gating without
@@ -1865,18 +1881,18 @@ fn ptimer_tick_drive_and_schedule_honor_device_clock_gating() {
     assert!(ptimer.is_clock_gated());
     assert!(!ptimer.tick());
     assert_eq!(ptimer.step(10), 0);
-    let legacy_clk = TimerClock::new(ClockType::Virtual);
-    assert_eq!(drive_ptimer(&ptimer, &legacy_clk, 10_500), 0);
+    let local_clk = ClockSource::new();
+    assert_eq!(drive_ptimer(&ptimer, &local_clk, 10_500), 0);
     assert_eq!(ptimer.get_count(), 4);
     assert_eq!(fires.load(Ordering::Acquire), 0);
 
     // Ungate and confirm full 4 ticks remain with no leaked residual.
     DeviceClock::set_enabled(&clk, true);
     assert!(!ptimer.is_clock_gated());
-    assert_eq!(drive_ptimer(&ptimer, &legacy_clk, 3_500), 0);
+    assert_eq!(drive_ptimer(&ptimer, &local_clk, 3_500), 0);
     assert_eq!(ptimer.get_count(), 1);
     assert_eq!(fires.load(Ordering::Acquire), 0);
-    assert_eq!(drive_ptimer(&ptimer, &legacy_clk, 500), 1);
+    assert_eq!(drive_ptimer(&ptimer, &local_clk, 500), 1);
     assert_eq!(fires.load(Ordering::Acquire), 1);
 
     // 2. schedule_ptimer() pauses countdown while gated and resumes cleanly
@@ -1896,23 +1912,23 @@ fn ptimer_tick_drive_and_schedule_honor_device_clock_gating() {
     sched_ptimer.set_limit(3, true);
     sched_ptimer.run(true);
 
-    let timer_clock = Arc::new(TimerClock::new(ClockType::Virtual));
+    let timer_clock = ClockSource::new();
     let _handle =
-        schedule_ptimer(Arc::clone(&sched_ptimer), Arc::clone(&timer_clock));
+        schedule_ptimer(Arc::clone(&sched_ptimer), timer_clock.clone());
 
     DeviceClock::set_enabled(&sched_clk, false);
     for _ in 0..5 {
-        timer_clock.step(1_000);
+        timer_clock.advance_ns(1_000);
     }
     assert_eq!(sched_ptimer.get_count(), 3);
     assert_eq!(sched_fires.load(Ordering::Acquire), 0);
 
     DeviceClock::set_enabled(&sched_clk, true);
-    timer_clock.step(1_000);
-    timer_clock.step(1_000);
+    timer_clock.advance_ns(1_000);
+    timer_clock.advance_ns(1_000);
     assert_eq!(sched_ptimer.get_count(), 1);
     assert_eq!(sched_fires.load(Ordering::Acquire), 0);
-    timer_clock.step(1_000);
+    timer_clock.advance_ns(1_000);
     assert_eq!(sched_fires.load(Ordering::Acquire), 1);
 }
 
@@ -1930,7 +1946,10 @@ fn ptimer_detach_and_rebind_virtual_clock_preserves_elapsed_ticks() {
             | policy::NO_IMMEDIATE_RELOAD
             | policy::NO_COUNTER_ROUND_DOWN,
     );
-    ptimer.attach_virtual_clock(Arc::clone(&clk_a), "ptimer-rebind");
+    ptimer.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&clk_a)),
+        "ptimer-rebind",
+    );
     ptimer.set_freq(1_000_000); // 1 tick = 1 us = 1_000_000 ps.
     ptimer.set_limit(100, true);
     ptimer.run(true);
@@ -1938,14 +1957,17 @@ fn ptimer_detach_and_rebind_virtual_clock_preserves_elapsed_ticks() {
     // Advance 40 ticks on clk_a, then detach: remaining count must stay 60.
     clk_a.advance_ps(40 * 1_000_000);
     assert_eq!(ptimer.get_count(), 60);
-    ptimer.detach_virtual_clock();
+    ptimer.detach_clock_source();
     assert_eq!(ptimer.get_count(), 60);
     assert_eq!(clk_a.next_event_ps(), None);
 
     // Advance clk_b to 10 us and rebind: expiry must be scheduled for the
     // remaining 60 us (at t = 70 us), not a full 100 us.
     clk_b.advance_ps(10 * 1_000_000);
-    ptimer.attach_virtual_clock(Arc::clone(&clk_b), "ptimer-rebind-b");
+    ptimer.attach_clock_source(
+        ClockSource::from_virtual_clock(Arc::clone(&clk_b)),
+        "ptimer-rebind-b",
+    );
     assert_eq!(clk_b.next_event_ps(), Some(70 * 1_000_000));
     assert_eq!(clk_b.warp_to_next_event(), Some(70 * 1_000_000));
     assert_eq!(fires.load(Ordering::Acquire), 1);
@@ -2181,7 +2203,9 @@ fn k230_wdt_preserves_virtual_phase_on_overshoot() {
         Arc::clone(&sink) as Arc<dyn IrqSink>,
         0,
     ));
-    wdt.attach_virtual_clock(Arc::clone(&vclock));
+    wdt.attach_clock_source(ClockSource::from_virtual_clock(Arc::clone(
+        &vclock,
+    )));
 
     // TOP = 1 -> 2^17 = 131_072 ticks at 32_768 Hz = 4 virtual seconds.
     let mmio = K230WdtMmio(Arc::clone(&wdt));
@@ -2335,4 +2359,167 @@ fn hub_net_backend_zero_latency_virtual_delivery_is_synchronous() {
 
     drop(mmio_b);
     drop(net_a);
+}
+
+#[test]
+fn clock_registry_binds_probed_peripherals_without_device_vclock_plumbing() {
+    let dir = work_tempdir();
+    let dts = r#"/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "acme,unified-clk-board";
+    chosen { machina,boot-protocol = "elf"; };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            riscv,isa = "rv64imafdc";
+            cpu0_intc: interrupt-controller {
+                #interrupt-cells = <1>;
+                interrupt-controller;
+                compatible = "riscv,cpu-intc";
+            };
+        };
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x00100000>;
+    };
+    wdt_clk: clock-wdt {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <32768>;
+        clock-output-names = "wdt_ref";
+    };
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        compatible = "simple-bus";
+        ranges;
+        wdt0: watchdog@91100000 {
+            compatible = "machina,k230-wdt";
+            reg = <0x0 0x91100000 0x0 0x100>;
+            clocks = <&wdt_clk>;
+        };
+        wdt1: watchdog@91101000 {
+            compatible = "machina,k230-wdt";
+            reg = <0x0 0x91101000 0x0 0x100>;
+        };
+    };
+};
+"#;
+    let dts_path = write_file(dir.path(), "unified_clk.dts", dts.as_bytes());
+    let elf = make_elf64_riscv(0x8000_0000, &rv_jal(0, 0).to_le_bytes());
+    let kernel = write_file(dir.path(), "unified_nop.elf", &elf);
+    let backends = RuntimeBackends::new();
+    let machine = build_machine_from_dts(
+        &dts_path,
+        None,
+        &MachineOptions {
+            kernel: Some(kernel),
+            ..MachineOptions::default()
+        },
+        &backends,
+    )
+    .expect("build machine with unified ClockRegistry");
+
+    let wdt0_dt = machine.device::<K230WdtDt>("wdt0").expect("wdt0");
+    let wdt1_dt = machine.device::<K230WdtDt>("wdt1").expect("wdt1");
+    let mmio0 = K230WdtMmio(Arc::clone(wdt0_dt.device()));
+    let mmio1 = K230WdtMmio(Arc::clone(wdt1_dt.device()));
+
+    // Arm both watchdogs (one using a DT fixed-clock, one using its default
+    // clock) before binding virtual time.
+    mmio0.write(TORR, 4, 1); // 4 s at 32_768 Hz
+    mmio0.write(CR, 4, u64::from(CR_RMOD | CR_WDT_EN));
+    mmio1.write(TORR, 4, 0); // 2 s at 32_768 Hz
+    mmio1.write(CR, 4, u64::from(CR_RMOD | CR_WDT_EN));
+
+    // Binding the registry's virtual clock automatically schedules both
+    // watchdogs with zero per device virtual clock calls.
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig::default()));
+    machine
+        .clocks()
+        .bind_virtual_clock(Some(Arc::clone(&vclock)));
+    assert_eq!(vclock.next_event_ps(), Some(2 * PS_PER_SEC));
+
+    assert_eq!(vclock.warp_to_next_event(), Some(2 * PS_PER_SEC));
+    assert_eq!(
+        mmio1.read(STAT, 4) & u64::from(STAT_INT),
+        u64::from(STAT_INT)
+    );
+    assert_eq!(mmio0.read(STAT, 4) & u64::from(STAT_INT), 0);
+
+    assert_eq!(vclock.warp_to_next_event(), Some(4 * PS_PER_SEC));
+    assert_eq!(
+        mmio0.read(STAT, 4) & u64::from(STAT_INT),
+        u64::from(STAT_INT)
+    );
+
+    // Unbinding cancels pending events cleanly on the virtual clock.
+    machine.clocks().bind_virtual_clock(None);
+    assert_eq!(vclock.next_event_ps(), None);
+}
+
+#[test]
+fn loongarch_idle_timer_advances_virtual_time_in_event_order() {
+    use machina_accel::ir::tb::EXCP_LOONGARCH_WFI;
+    use machina_accel::{ArchExitAction, GuestCpu};
+    use machina_guest_loongarch::loongarch::cpu::{
+        LoongArchCpu, LoongArchCpuInterruptState,
+    };
+    use machina_guest_loongarch::loongarch::csr::{
+        CSR_CRMD, CSR_ECFG, CSR_EENTRY, CSR_TCFG, CSR_TVAL,
+    };
+    use machina_memory::ram::RamBlock;
+    use machina_system::loongarch_cpu::LoongArchFullSystemCpu;
+
+    let ram = Arc::new(RamBlock::new(4096));
+    let mut raw_cpu = LoongArchCpu::new();
+    raw_cpu.csr_write(CSR_CRMD, 0x04); // IE = 1
+    raw_cpu.csr_write(CSR_ECFG, 1 << 11); // LIE.TI = 1
+    raw_cpu.csr_write(CSR_EENTRY, 0x1000);
+    // TCFG: En = 1, InitVal[47:2] -> initial countdown = 1_000 ticks
+    // (1_000_000 ps at 1 GHz).
+    raw_cpu.csr_write(CSR_TCFG, 1_000 | 1);
+    assert_eq!(raw_cpu.tval(), 1_000);
+
+    let stop_flag = Arc::new(AtomicBool::new(true));
+    let intr = Arc::new(LoongArchCpuInterruptState::default());
+    let mut fs_cpu = LoongArchFullSystemCpu::new_with_interrupts(
+        raw_cpu, ram, 0x0, None, stop_flag, intr,
+    );
+
+    let vclock = Arc::new(VirtualClock::new(VirtualTimeConfig {
+        cpu_freq_hz: 1_000_000_000,
+        ..VirtualTimeConfig::default()
+    }));
+    let sched = Arc::new(QuantumScheduler::new(Arc::clone(&vclock), 1));
+    fs_cpu.set_virtual_time(Arc::clone(&vclock), sched, 0);
+
+    // Schedule an earlier stimulus event at 400_000 ps (before the 1_000_000 ps
+    // timer expiry) and record event timestamps.
+    let events = Arc::new(Mutex::new(Vec::<(&'static str, u128)>::new()));
+    let ev_stim = Arc::clone(&events);
+    vclock.event_queue().schedule_ps(
+        400_000,
+        Some("earlier-stim"),
+        Arc::new(move |now_ps| {
+            ev_stim.lock().unwrap().push(("stimulus", now_ps));
+        }),
+    );
+
+    let action = fs_cpu.handle_arch_exit(EXCP_LOONGARCH_WFI);
+    assert_eq!(action, ArchExitAction::Continue);
+    // Virtual clock must have advanced to the timer expiry (1_000_000 ps),
+    // dispatching the earlier stimulus at 400_000 ps first, then jumping to
+    // the timer trap entry at EENTRY.
+    assert_eq!(vclock.now_ps(), 1_000_000);
+    assert_eq!(*events.lock().unwrap(), vec![("stimulus", 400_000)]);
+    assert_eq!(fs_cpu.cpu.pc(), 0x1000);
+    assert_eq!(fs_cpu.cpu.csr_read(CSR_TVAL), 0);
 }
