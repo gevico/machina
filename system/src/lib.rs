@@ -81,6 +81,13 @@ impl ManagedCpu {
         }
     }
 
+    fn clear_vtime_turn(&self) {
+        match self {
+            ManagedCpu::Riscv(cpu) => cpu.clear_vtime_turn(),
+            ManagedCpu::LoongArch(cpu) => cpu.clear_vtime_turn(),
+        }
+    }
+
     fn transient_wfi_waker(&self) -> WakeCallback {
         let vtime = self.quantum_scheduler();
         match self {
@@ -746,6 +753,7 @@ impl CpuManager {
                     cpu_exec_loop(shared, &mut per_cpu, la.as_mut())
                 }
             };
+            cpu.clear_vtime_turn();
 
             if !stop_signal.is_running() {
                 return EpochOutcome::Stopped;

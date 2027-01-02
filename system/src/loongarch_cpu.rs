@@ -75,28 +75,8 @@ struct VtimeBinding {
     sched: Arc<QuantumScheduler>,
     vcpu_idx: usize,
     cpu_freq_hz: u64,
+    holds_turn: Arc<AtomicBool>,
     coordinator: Option<(Arc<TimeDomainCoordinator>, usize)>,
-}
-
-struct VtimePauseGuard {
-    vtime: Option<(Arc<QuantumScheduler>, usize)>,
-}
-
-impl VtimePauseGuard {
-    fn enter(vtime: Option<(Arc<QuantumScheduler>, usize)>) -> Self {
-        if let Some((ref sched, vcpu_idx)) = vtime {
-            sched.enter_pause(vcpu_idx);
-        }
-        Self { vtime }
-    }
-}
-
-impl Drop for VtimePauseGuard {
-    fn drop(&mut self) {
-        if let Some((ref sched, vcpu_idx)) = self.vtime {
-            sched.leave_pause(vcpu_idx);
-        }
-    }
 }
 
 /// Full-system LoongArch CPU wrapper.
@@ -251,6 +231,7 @@ impl LoongArchFullSystemCpu {
             sched,
             vcpu_idx,
             cpu_freq_hz,
+            holds_turn: Arc::new(AtomicBool::new(false)),
             coordinator: None,
         });
     }
@@ -314,10 +295,17 @@ impl LoongArchFullSystemCpu {
         self.symbols.as_ref().map(Arc::clone)
     }
 
+    pub(crate) fn clear_vtime_turn(&self) {
+        if let Some(ref vt) = self.vtime {
+            vt.holds_turn.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Mark this vCPU exited in its quantum scheduler and time domain
     /// coordinator so sibling vCPUs and linked domains do not block.
     pub fn mark_vtime_exited(&self) {
         if let Some(ref vt) = self.vtime {
+            vt.holds_turn.store(false, Ordering::Relaxed);
             if let Some((ref coord, domain_id)) = vt.coordinator {
                 coord.exit_vcpu(domain_id, vt.vcpu_idx);
             }
@@ -331,6 +319,7 @@ impl LoongArchFullSystemCpu {
         };
         let clock = Arc::clone(&vt.clock);
         let sched = Arc::clone(&vt.sched);
+        let holds_turn = Arc::clone(&vt.holds_turn);
         let vcpu_idx = vt.vcpu_idx;
         let cpu_freq_hz = vt.cpu_freq_hz;
         let coord = vt.coordinator.as_ref().map(|(c, id)| (Arc::clone(c), *id));
@@ -344,10 +333,6 @@ impl LoongArchFullSystemCpu {
                     .is_some_and(|h| projected_ps > h)
                 {
                     let now_ps = clock.now_ps();
-                    let _pause = VtimePauseGuard::enter(Some((
-                        Arc::clone(&sched),
-                        vcpu_idx,
-                    )));
                     coordinator.wait_for_horizon(
                         domain_id,
                         now_ps,
@@ -365,13 +350,15 @@ impl LoongArchFullSystemCpu {
         self.vtime_remaining = self.vtime_remaining.saturating_sub(insns);
         if self.vtime_remaining == 0 {
             self.vtime_remaining = sched.quantum_insns().max(1);
-            let cont = sched.arrive_quantum(vcpu_idx);
-            if cont {
-                clock.pace_to_host(|| self.should_exit());
-                if let Some((ref coordinator, domain_id)) = coord {
-                    coordinator.sync_domain(domain_id, clock.now_ps());
-                    clock.dispatch_due_events();
-                }
+            clock.pace_to_host(|| self.should_exit());
+            if let Some((ref coordinator, domain_id)) = coord {
+                coordinator.sync_domain(domain_id, clock.now_ps());
+                clock.dispatch_due_events();
+            }
+            if sched.vcpu_count() > 1 {
+                holds_turn.store(false, Ordering::Relaxed);
+                sched.yield_turn(vcpu_idx);
+                return;
             }
         }
 
@@ -384,10 +371,6 @@ impl LoongArchFullSystemCpu {
                     let desired_insns = self.vtime_remaining.max(1);
                     let desired_next_ps = clock
                         .projected_ps_after_insns(desired_insns, cpu_freq_hz);
-                    let _pause = VtimePauseGuard::enter(Some((
-                        Arc::clone(&sched),
-                        vcpu_idx,
-                    )));
                     coordinator.wait_for_horizon(
                         domain_id,
                         now_ps,
@@ -660,6 +643,7 @@ impl GuestCpu for LoongArchFullSystemCpu {
                         self.sched.leave_pause(self.vcpu_idx);
                     }
                 }
+                vt.holds_turn.store(false, Ordering::Relaxed);
                 let wake_seq = vt.sched.enter_pause_seq(vt.vcpu_idx);
                 let _guard = CoordWfiGuard {
                     sched: &vt.sched,
@@ -675,6 +659,7 @@ impl GuestCpu for LoongArchFullSystemCpu {
                 }
                 return false;
             }
+            vt.holds_turn.store(false, Ordering::Relaxed);
             let woken = vt.sched.enter_wfi(vt.vcpu_idx, has_wake);
             if woken {
                 return !self.should_exit();
@@ -684,6 +669,23 @@ impl GuestCpu for LoongArchFullSystemCpu {
         self.interrupts.as_ref().is_some_and(|interrupts| {
             interrupts.wait_for_irq_until(|| self.should_exit())
         })
+    }
+
+    fn acquire_vtime_turn(&mut self) -> bool {
+        let Some(ref vt) = self.vtime else {
+            return true;
+        };
+        if vt.holds_turn.load(Ordering::Relaxed) {
+            return !self.should_exit();
+        }
+        let sched = Arc::clone(&vt.sched);
+        let holds_turn = Arc::clone(&vt.holds_turn);
+        let vcpu_idx = vt.vcpu_idx;
+        let ok = sched.acquire_turn(vcpu_idx, || self.should_exit());
+        if ok {
+            holds_turn.store(true, Ordering::Relaxed);
+        }
+        ok
     }
 
     fn virtual_time_budget(&self) -> Option<u32> {

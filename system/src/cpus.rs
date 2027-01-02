@@ -211,6 +211,7 @@ struct VtimeBinding {
     sched: Arc<QuantumScheduler>,
     vcpu_idx: usize,
     cpu_freq_hz: u64,
+    holds_turn: Arc<AtomicBool>,
     coordinator: Option<(Arc<TimeDomainCoordinator>, usize)>,
 }
 
@@ -219,7 +220,13 @@ struct VtimePauseGuard {
 }
 
 impl VtimePauseGuard {
-    fn enter(vtime: Option<(Arc<QuantumScheduler>, usize)>) -> Self {
+    fn enter(
+        vtime: Option<(Arc<QuantumScheduler>, usize)>,
+        holds_turn: Option<&Arc<AtomicBool>>,
+    ) -> Self {
+        if let Some(flag) = holds_turn {
+            flag.store(false, Ordering::Relaxed);
+        }
         if let Some((ref sched, vcpu_idx)) = vtime {
             sched.enter_pause(vcpu_idx);
         }
@@ -439,6 +446,7 @@ impl FullSystemCpu {
             sched,
             vcpu_idx,
             cpu_freq_hz,
+            holds_turn: Arc::new(AtomicBool::new(false)),
             coordinator: None,
         });
     }
@@ -502,10 +510,17 @@ impl FullSystemCpu {
         self.symbols.as_ref().map(Arc::clone)
     }
 
+    pub(crate) fn clear_vtime_turn(&self) {
+        if let Some(ref vt) = self.vtime {
+            vt.holds_turn.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Mark this vCPU exited in its quantum scheduler and time domain
     /// coordinator so sibling vCPUs and linked domains do not block.
     pub fn mark_vtime_exited(&self) {
         if let Some(ref vt) = self.vtime {
+            vt.holds_turn.store(false, Ordering::Relaxed);
             if let Some((ref coord, domain_id)) = vt.coordinator {
                 coord.exit_vcpu(domain_id, vt.vcpu_idx);
             }
@@ -544,14 +559,11 @@ impl FullSystemCpu {
             return;
         };
         let coordinator = Arc::clone(coord);
-        let sched = Arc::clone(&vt.sched);
         let clock = Arc::clone(&vt.clock);
-        let vcpu_idx = vt.vcpu_idx;
 
         if let Some(ref rf) = self.rfence_slot {
             rf.leave_active();
         }
-        let _pause = VtimePauseGuard::enter(Some((sched, vcpu_idx)));
         coordinator.wait_for_horizon(
             domain_id,
             now_ps,
@@ -559,7 +571,6 @@ impl FullSystemCpu {
             desired_target_ps,
         );
         clock.dispatch_due_events();
-        drop(_pause);
         self.rfence_reenter_active();
     }
 
@@ -569,6 +580,7 @@ impl FullSystemCpu {
         };
         let clock = Arc::clone(&vt.clock);
         let sched = Arc::clone(&vt.sched);
+        let holds_turn = Arc::clone(&vt.holds_turn);
         let vcpu_idx = vt.vcpu_idx;
         let cpu_freq_hz = vt.cpu_freq_hz;
         let coord = vt.coordinator.as_ref().map(|(c, id)| (Arc::clone(c), *id));
@@ -600,15 +612,17 @@ impl FullSystemCpu {
             if let Some(ref rf) = self.rfence_slot {
                 rf.leave_active();
             }
-            let cont = sched.arrive_quantum(vcpu_idx);
-            if cont {
-                clock.pace_to_host(|| self.should_exit());
-                if let Some((ref coordinator, domain_id)) = coord {
-                    coordinator.sync_domain(domain_id, clock.now_ps());
-                    clock.dispatch_due_events();
-                }
+            clock.pace_to_host(|| self.should_exit());
+            if let Some((ref coordinator, domain_id)) = coord {
+                coordinator.sync_domain(domain_id, clock.now_ps());
+                clock.dispatch_due_events();
             }
             self.rfence_reenter_active();
+            if sched.vcpu_count() > 1 {
+                holds_turn.store(false, Ordering::Relaxed);
+                sched.yield_turn(vcpu_idx);
+                return;
+            }
         }
 
         if let Some((ref coordinator, domain_id)) = coord {
@@ -1717,6 +1731,7 @@ impl GuestCpu for FullSystemCpu {
                         self.vtime
                             .as_ref()
                             .map(|vt| (Arc::clone(&vt.sched), vt.vcpu_idx)),
+                        self.vtime.as_ref().map(|vt| &vt.holds_turn),
                     );
                     let quit = gs.check_and_wait();
                     drop(_vtime_pause);
@@ -1771,6 +1786,7 @@ impl GuestCpu for FullSystemCpu {
                 self.vtime
                     .as_ref()
                     .map(|vt| (Arc::clone(&vt.sched), vt.vcpu_idx)),
+                self.vtime.as_ref().map(|vt| &vt.holds_turn),
             );
             let quit = ms.check_pause();
             drop(_vtime_pause);
@@ -1947,6 +1963,7 @@ impl GuestCpu for FullSystemCpu {
                         self.sched.leave_pause(self.vcpu_idx);
                     }
                 }
+                vt.holds_turn.store(false, Ordering::Relaxed);
                 let wake_seq = vt.sched.enter_pause_seq(vt.vcpu_idx);
                 let _guard = CoordWfiGuard {
                     sched: &vt.sched,
@@ -1962,6 +1979,7 @@ impl GuestCpu for FullSystemCpu {
                 }
                 return false;
             }
+            vt.holds_turn.store(false, Ordering::Relaxed);
             let woken = vt.sched.enter_wfi(vt.vcpu_idx, has_wake);
             if woken {
                 return !self.should_exit();
@@ -1972,6 +1990,27 @@ impl GuestCpu for FullSystemCpu {
             self.should_exit_control()
                 || self.rfence_slot.as_ref().is_some_and(|s| s.has_pending())
         })
+    }
+
+    fn acquire_vtime_turn(&mut self) -> bool {
+        let Some(ref vt) = self.vtime else {
+            return true;
+        };
+        if vt.holds_turn.load(Ordering::Relaxed) {
+            return !self.should_exit();
+        }
+        let sched = Arc::clone(&vt.sched);
+        let holds_turn = Arc::clone(&vt.holds_turn);
+        let vcpu_idx = vt.vcpu_idx;
+        if let Some(ref rf) = self.rfence_slot {
+            rf.leave_active();
+        }
+        let ok = sched.acquire_turn(vcpu_idx, || self.should_exit());
+        self.rfence_reenter_active();
+        if ok {
+            holds_turn.store(true, Ordering::Relaxed);
+        }
+        ok
     }
 
     fn virtual_time_budget(&self) -> Option<u32> {
